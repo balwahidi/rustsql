@@ -8,25 +8,33 @@ use std::process::ExitCode;
 use std::thread;
 
 use rustsql::ast::Statement;
+use rustsql::ast::TableOp;
+use rustsql::memory::MemoryLimits;
+use rustsql::server::CONNECTION_THREAD_STACK_BYTES;
 use rustsql::storage::pager::{DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES};
 use rustsql::{
-    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, PitrRestoreOptions, PitrTarget,
-    QueryOutput, ServerConfig, Session, SessionConfig, SqlError, backup_data_dir_with_wal_archive,
-    check_import_sql, disable_wal_archiving, doctor_report_with_backup,
-    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_locked_readonly_catalog,
-    parse_pitr_timestamp_utc, parse_statement, preview_alter_data_dir, promote_replica_offline,
-    prune_wal_archive_dir, restore_backup, restore_backup_pitr, seed_replica_from_backup,
-    split_statements, status_report, verify_backup, verify_wal_archive_dir,
+    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LogLevel, LoopbackServer, PitrRestoreOptions,
+    PitrTarget, QueryOutput, ServerConfig, Session, SessionConfig, SqlError,
+    backup_data_dir_with_report, check_import_sql, disable_wal_archiving,
+    doctor_report_with_backup, export_logical_sql_with_warnings, import_logical_sql,
+    integrity_check, open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
+    preview_alter_data_dir, promote_replica_offline, prune_wal_archive_dir, restore_backup,
+    restore_backup_pitr, seed_replica_from_backup, split_statements, sql_text_from_bytes,
+    status_report, take_next_statement, verify_backup, verify_wal_archive_dir,
+    verify_wal_archive_for, write_private_file,
 };
+
+mod signals;
+use signals::StopSignals;
 
 enum CliCommand {
     Help,
     Script {
         continue_on_error: bool,
-        config: SessionConfig,
+        config: Box<SessionConfig>,
         data_dir: Option<PathBuf>,
     },
-    Serve(ServerConfig),
+    Serve(Box<ServerConfig>),
     Backup {
         data_dir: PathBuf,
         backup_dir: PathBuf,
@@ -40,6 +48,8 @@ enum CliCommand {
     Archive {
         archive_dir: PathBuf,
         retain_from_lsn: Option<u64>,
+        /// The data directory or backup that the archive is checked against.
+        database_dir: Option<PathBuf>,
     },
     ArchiveDisable {
         data_dir: PathBuf,
@@ -88,10 +98,10 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--bind-address <IP>] [--allow-insecure-non-loopback] [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--new-accounts] [--secure-file-priv <DIR>] [--max-connections <N>] [--max-packet-bytes <N>] [--max-undo-bytes <N>] [--max-transaction-bytes <N>] [--tls-cert <PATH> --tls-key <PATH> [--tls-ca <PATH> [--tls-require-client-cert]]] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>] [--log-level <off|error|warn|info>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <DIR>]\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
-           rustsql archive-verify --wal-archive <DIR>\n  \
+           rustsql archive-verify --wal-archive <DIR> [--data-dir <DIR> | --backup-dir <DIR>]\n  \
            rustsql archive-prune --wal-archive <DIR> --retain-from-lsn <N>\n  \
            rustsql archive-disable --data-dir <DIR> [--force]\n  \
            rustsql verify --backup-dir <BACKUP_DIR>\n  \
@@ -111,27 +121,49 @@ fn print_root_help() {
            --no-backslash-escapes   Treat backslash literally inside string literals\n  \
            -h, --help               Show this help message\n\n\
          Serve Options (reads password ONLY from RUSTSQL_PASSWORD env var):\n  \
-           --port <PORT>            Loopback TCP port on 127.0.0.1 (0 for ephemeral)\n  \
+           --port <PORT>            MySQL listener TCP port (0 for ephemeral)\n  \
+           --bind-address <IP>      MySQL listener bind IP (default: 127.0.0.1)\n  \
+           --allow-insecure-non-loopback  Allow plaintext listeners on non-loopback bind addresses\n  \
            --user <USER>            Authenticated username\n  \
            --database <DB>          Database name\n  \
            --data-dir <PATH>        Persist tables, catalog, and accounts in <PATH> across restarts\n  \
            --wal-archive-dir <DIR>  Archive WAL before checkpoint recycling (requires --data-dir)\n  \
            --backup-dir <DIR>       Confine SQL BACKUP DATABASE TO '<dir>' destinations under <DIR>\n  \
            --local-infile           Enable LOAD DATA LOCAL INFILE (default: disabled)\n  \
+           --new-accounts           Start with <USER> as the only account if rustsql.auth was lost\n  \
            --secure-file-priv <DIR> Confine server-side LOAD DATA INFILE reads to existing <DIR>\n  \
            --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})\n  \
+           --max-packet-bytes <N>   max_allowed_packet, the largest statement or parameter (default: 67108864)\n  \
+           --max-undo-bytes <N>     Row history kept for open snapshots, in memory (default: 536870912)\n  \
+           --max-transaction-bytes <N>\n  \
+                                    Pages one transaction may change, in bytes; half as much in\n  \
+                                    buffered rows. All of it is kept in memory (default: 1073741824)\n  \
+           --max-query-memory-bytes <N>\n  \
+                                    Memory one query may hold; more fails with error 1038\n  \
+                                    (default: a quarter of the machine's memory)\n  \
+           --max-total-query-memory-bytes <N>\n  \
+                                    The same for all queries together (default: half of it)\n  \
+           --max-query-temp-bytes <N>\n  \
+                                    Temporary files of one query, for sorting and for results\n  \
+                                    that wait for a slow client (default: 4294967296)\n  \
            --tls-cert <PATH>        PEM certificate chain file to enable TLS (requires --tls-key)\n  \
            --tls-key <PATH>         PEM private key file to enable TLS (requires --tls-cert)\n  \
+           --tls-ca <PATH>          PEM CA bundle verifying client certificates (requires --tls-cert/--tls-key)\n  \
+           --tls-require-client-cert  Require CA-verified client cert on all TLS connections (requires --tls-ca)\n  \
            --max-execution-time-ms <MS>  Default per-query execution timeout in milliseconds\n  \
            --metrics-port <PORT>    Loopback HTTP endpoint for /metrics, /healthz, /readyz (omitted = disabled)\n  \
            --slow-query-log <PATH>  JSONL slow-query log file (rotates at 64 MiB)\n  \
            --long-query-time-ms <MS>   Slow-query threshold in milliseconds (default: 1000)\n  \
-           --replication-port <PORT>   Loopback replication listener port (0 for ephemeral)\n  \
+           --log-level <LEVEL>         Events logged on stderr: off, error, warn or info (default: info)\n  \
+           --replication-port <PORT>   Replication listener port (0 for ephemeral)\n  \
+           --replication-bind-address <IP>  Replication listener bind IP (default: 127.0.0.1)\n  \
            --max-replicas <N>          Max concurrent replicas (default: 16)\n  \
-           --wal-keep-bytes <BYTES>    In-memory WAL segment retention cap (default: 64 MiB when replication enabled)\n  \
+           --wal-keep-bytes <BYTES>    Completed WAL kept on disk in <data-dir>/rustsql.replwal for replicas (default with replication: twice --max-transaction-bytes, 2 GiB)\n  \
            --replica-of <HOST:PORT>    Start as async standby replicating from primary (password via RUSTSQL_REPLICA_PASSWORD or RUSTSQL_PASSWORD)\n  \
            --replica-user <USER>       Replication user for --replica-of (defaults to --user)\n  \
-           --replica-tls-ca <PATH>     PEM CA certificate for TLS verification to --replica-of"
+           --replica-tls-ca <PATH>     PEM CA certificate for TLS verification to --replica-of\n  \
+           --replica-tls-cert <PATH>   PEM client certificate for standby mTLS (requires --replica-tls-key, --replica-tls-ca)\n  \
+           --replica-tls-key <PATH>    PEM client private key for standby mTLS (requires --replica-tls-cert, --replica-tls-ca)"
     );
 }
 
@@ -146,24 +178,40 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut wal_archive_dir = None;
     let mut backup_dir: Option<PathBuf> = None;
     let mut local_infile = false;
+    let mut new_accounts = false;
     let mut secure_file_priv: Option<PathBuf> = None;
+    let mut log_level = LogLevel::Info;
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut max_packet_bytes: Option<usize> = None;
+    let mut max_undo_bytes: Option<usize> = None;
+    let mut max_transaction_bytes: Option<usize> = None;
+    let mut max_query_memory: Option<u64> = None;
+    let mut max_total_query_memory: Option<u64> = None;
+    let mut max_query_temp: Option<u64> = None;
     // Stage 7:
+    // Block N2: networking & mTLS flags.
+    let mut bind_address: Option<std::net::IpAddr> = None;
+    let mut replication_bind_address: Option<std::net::IpAddr> = None;
+    let mut allow_insecure_non_loopback = false;
+    // Stage 7 + Block N2:
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_require_client_cert = false;
     let mut max_execution_time_ms: Option<u64> = None;
     // Block O:
     let mut metrics_port: Option<u16> = None;
     let mut slow_query_log: Option<PathBuf> = None;
     let mut long_query_time_ms: Option<u64> = None;
-    // Block R3:
+    // Block R3 + Block N2:
     let mut replication_port: Option<u16> = None;
     let mut max_replicas: Option<usize> = None;
     let mut wal_keep_bytes: Option<u64> = None;
     let mut replica_of: Option<String> = None;
     let mut replica_user: Option<String> = None;
     let mut replica_tls_ca: Option<PathBuf> = None;
+    let mut replica_tls_cert: Option<PathBuf> = None;
+    let mut replica_tls_key: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -183,6 +231,25 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             );
         } else if flag_matches(arg, "--port") {
             port = Some(parse_flag_num(args, &mut i, "--port")?);
+        } else if flag_matches(arg, "--log-level") {
+            let name = take_flag_value(args, &mut i, "--log-level")?;
+            log_level = LogLevel::parse(name).ok_or_else(|| {
+                format!("--log-level must be off, error, warn or info, not {name}")
+            })?;
+        } else if flag_matches(arg, "--bind-address") {
+            let raw = take_flag_value(args, &mut i, "--bind-address")?;
+            let ip: std::net::IpAddr = raw
+                .parse()
+                .map_err(|_| format!("Invalid --bind-address IP: '{raw}'"))?;
+            bind_address = Some(ip);
+        } else if flag_matches(arg, "--replication-bind-address") {
+            let raw = take_flag_value(args, &mut i, "--replication-bind-address")?;
+            let ip: std::net::IpAddr = raw
+                .parse()
+                .map_err(|_| format!("Invalid --replication-bind-address IP: '{raw}'"))?;
+            replication_bind_address = Some(ip);
+        } else if arg == "--allow-insecure-non-loopback" {
+            allow_insecure_non_loopback = true;
         } else if flag_matches(arg, "--user") {
             user = Some(take_raw_flag_value(args, &mut i, "--user")?.to_owned());
         } else if flag_matches(arg, "--database") {
@@ -209,6 +276,8 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             )?));
         } else if arg == "--local-infile" {
             local_infile = true;
+        } else if arg == "--new-accounts" {
+            new_accounts = true;
         } else if flag_matches(arg, "--secure-file-priv") {
             secure_file_priv = Some(PathBuf::from(take_flag_value(
                 args,
@@ -227,10 +296,25 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                 return Err("--max-packet-bytes must be at least 64".to_owned());
             }
             max_packet_bytes = Some(parsed);
+        } else if flag_matches(arg, "--max-undo-bytes") {
+            max_undo_bytes = Some(parse_flag_num(args, &mut i, "--max-undo-bytes")?);
+        } else if flag_matches(arg, "--max-transaction-bytes") {
+            max_transaction_bytes = Some(parse_flag_num(args, &mut i, "--max-transaction-bytes")?);
+        } else if flag_matches(arg, "--max-query-memory-bytes") {
+            max_query_memory = Some(parse_flag_num(args, &mut i, "--max-query-memory-bytes")?);
+        } else if flag_matches(arg, "--max-total-query-memory-bytes") {
+            let flag = "--max-total-query-memory-bytes";
+            max_total_query_memory = Some(parse_flag_num(args, &mut i, flag)?);
+        } else if flag_matches(arg, "--max-query-temp-bytes") {
+            max_query_temp = Some(parse_flag_num(args, &mut i, "--max-query-temp-bytes")?);
         } else if flag_matches(arg, "--tls-cert") {
             tls_cert = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-cert")?));
         } else if flag_matches(arg, "--tls-key") {
             tls_key = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-key")?));
+        } else if flag_matches(arg, "--tls-ca") {
+            tls_ca = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-ca")?));
+        } else if arg == "--tls-require-client-cert" {
+            tls_require_client_cert = true;
         } else if flag_matches(arg, "--max-execution-time-ms") {
             let parsed: u64 = parse_flag_num(args, &mut i, "--max-execution-time-ms")?;
             max_execution_time_ms = (parsed > 0).then_some(parsed);
@@ -270,6 +354,18 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                 &mut i,
                 "--replica-tls-ca",
             )?));
+        } else if flag_matches(arg, "--replica-tls-cert") {
+            replica_tls_cert = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--replica-tls-cert",
+            )?));
+        } else if flag_matches(arg, "--replica-tls-key") {
+            replica_tls_key = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--replica-tls-key",
+            )?));
         } else {
             return Err(format!("Unknown serve option: {arg}"));
         }
@@ -293,8 +389,20 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
 
     let mut config =
         ServerConfig::new(port, user, password, database).with_max_connections(max_connections);
+    config = config.with_log_level(log_level);
     if let Some(max_pkt) = max_packet_bytes {
         config = config.with_max_packet_bytes(max_pkt);
+    }
+    if let Some(max_undo) = max_undo_bytes {
+        config = config.with_max_undo_bytes(max_undo);
+    }
+    if let Some(max_tx) = max_transaction_bytes {
+        config = config.with_max_transaction_bytes(max_tx);
+    }
+    config.memory_limits =
+        MemoryLimits::of_machine().with(max_query_memory, max_total_query_memory)?;
+    if let Some(bytes) = max_query_temp {
+        config.max_spill_bytes = bytes;
     }
     if let Some(dir) = data_dir {
         config = config.with_data_dir(dir);
@@ -308,10 +416,21 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     if local_infile {
         config = config.with_local_infile(true);
     }
+    config = config.with_new_accounts(new_accounts);
     if let Some(dir) = secure_file_priv {
         config = config.with_secure_file_priv(dir);
     }
-    // Stage 7:
+    // Block N2:
+    if let Some(addr) = bind_address {
+        config = config.with_bind_address(addr);
+    }
+    if let Some(addr) = replication_bind_address {
+        config = config.with_replication_bind_address(addr);
+    }
+    if allow_insecure_non_loopback {
+        config = config.with_allow_insecure_non_loopback(true);
+    }
+    // Stage 7 + Block N2:
     match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
             config = config.with_tls_files(cert, key);
@@ -320,6 +439,18 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
         _ => {
             return Err("Both --tls-cert and --tls-key must be supplied together".to_owned());
         }
+    }
+    if let Some(ca) = tls_ca {
+        if config.tls_cert.is_none() || config.tls_key.is_none() {
+            return Err("--tls-ca requires --tls-cert and --tls-key".to_owned());
+        }
+        config = config.with_tls_ca(ca);
+    }
+    if tls_require_client_cert {
+        if config.tls_ca.is_none() {
+            return Err("--tls-require-client-cert requires --tls-ca".to_owned());
+        }
+        config = config.with_tls_require_client_cert(true);
     }
     if max_execution_time_ms.is_some() {
         config = config.with_max_execution_time_ms(max_execution_time_ms);
@@ -365,10 +496,35 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
         if let Some(ca) = replica_tls_ca {
             config = config.with_replica_tls_ca(ca);
         }
-    } else if replica_user.is_some() || replica_tls_ca.is_some() {
-        return Err("--replica-user and --replica-tls-ca require --replica-of".to_owned());
+        match (replica_tls_cert, replica_tls_key) {
+            (Some(cert), Some(key)) => {
+                if config.replica_tls_ca.is_none() {
+                    return Err(
+                        "--replica-tls-cert and --replica-tls-key require --replica-tls-ca"
+                            .to_owned(),
+                    );
+                }
+                config = config.with_replica_tls_client_cert(cert, key);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "Both --replica-tls-cert and --replica-tls-key must be supplied together"
+                        .to_owned(),
+                );
+            }
+        }
+    } else if replica_user.is_some()
+        || replica_tls_ca.is_some()
+        || replica_tls_cert.is_some()
+        || replica_tls_key.is_some()
+    {
+        return Err(
+            "--replica-user, --replica-tls-ca, --replica-tls-cert, and --replica-tls-key require --replica-of"
+                .to_owned(),
+        );
     }
-    Ok(CliCommand::Serve(config))
+    Ok(CliCommand::Serve(Box::new(config)))
 }
 
 fn take_raw_flag_value<'a>(
@@ -584,6 +740,7 @@ fn parse_restore_args(args: &[String]) -> Result<CliCommand, String> {
 
 fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String> {
     let mut archive_dir = None;
+    let mut database_dir = None;
     let mut retain_from_lsn = None;
     let mut i = 0;
     while i < args.len() {
@@ -603,6 +760,14 @@ fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String
                 &mut i,
                 "--wal-archive-dir",
             )?));
+        } else if !prune && flag_matches(arg, "--data-dir") {
+            database_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if !prune && flag_matches(arg, "--backup-dir") {
+            database_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--backup-dir",
+            )?));
         } else if prune && flag_matches(arg, "--retain-from-lsn") {
             let lsn: u64 = parse_flag_num(args, &mut i, "--retain-from-lsn")?;
             if lsn == 0 {
@@ -621,6 +786,7 @@ fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String
         archive_dir: archive_dir
             .ok_or_else(|| "Missing required option --wal-archive <DIR>".to_owned())?,
         retain_from_lsn,
+        database_dir,
     })
 }
 
@@ -929,7 +1095,7 @@ fn parse_args() -> Result<CliCommand, String> {
 
     Ok(CliCommand::Script {
         continue_on_error,
-        config,
+        config: Box::new(config),
         data_dir,
     })
 }
@@ -990,7 +1156,7 @@ fn write_output(out: &mut impl Write, result: &QueryOutput) -> io::Result<()> {
 }
 
 fn run_serve(config: ServerConfig) -> ExitCode {
-    let server = match LoopbackServer::bind(config) {
+    let mut server = match LoopbackServer::bind(config) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("error: failed to start loopback server: {err}");
@@ -998,8 +1164,17 @@ fn run_serve(config: ServerConfig) -> ExitCode {
         }
     };
 
+    let signals = match StopSignals::listen() {
+        Ok(signals) => signals,
+        Err(err) => {
+            eprintln!("error: cannot listen for signals: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
     let mut ready_line = format!(
-        "{{\"ready\":true,\"host\":\"127.0.0.1\",\"port\":{},\"database\":\"{}\",\"tls\":{}",
+        "{{\"ready\":true,\"host\":\"{}\",\"port\":{},\"database\":\"{}\",\"tls\":{}",
+        server.local_addr().ip(),
         server.port(),
         json_escape(server.database()),
         server.tls_enabled()
@@ -1023,8 +1198,21 @@ fn run_serve(config: ServerConfig) -> ExitCode {
         eprintln!("Metrics HTTP: http://{maddr}/metrics (healthz, readyz)");
     }
 
-    loop {
-        thread::park();
+    let requested_by =
+        server.wait_for_shutdown_request_or(|| signals.received().map(str::to_owned));
+    server.log(LogLevel::Info, &format!("shutting down: {requested_by}"));
+    match server.shutdown_gracefully() {
+        Ok(()) => {
+            server.log(LogLevel::Info, "shutdown complete");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            server.log(
+                LogLevel::Error,
+                &format!("shutdown could not checkpoint: {err}"),
+            );
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1052,6 +1240,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowWarnings
         | Statement::ShowCreateTable(_)
         | Statement::ShowCreateView(_)
+        | Statement::ShowCreateTrigger(_)
+        | Statement::ShowTriggers { .. }
         | Statement::ShowCreateDatabase(_)
         | Statement::ShowCollation { .. }
         | Statement::ShowCharset { .. }
@@ -1063,10 +1253,22 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowTableStatus { .. }
         | Statement::Use(_)
         | Statement::EmptyComment
-        | Statement::ShowGrants { .. }
         | Statement::ShowTables { .. }
-        | Statement::ShowProcesslist { .. } => true,
-        Statement::CreateDatabase { .. }
+        | Statement::ShowProcesslist { .. }
+        | Statement::ShowExtra { .. }
+        | Statement::ShowWhere { .. }
+        | Statement::TableMaintenance {
+            op: TableOp::Check | TableOp::Checksum,
+            ..
+        } => true,
+        Statement::TableMaintenance { .. } => false,
+        Statement::Account(stmt) => !stmt.changes_accounts(),
+        Statement::Prepare { .. }
+        | Statement::Execute { .. }
+        | Statement::Deallocate { .. }
+        | Statement::Do(_)
+        | Statement::MissingRoutine { .. }
+        | Statement::CreateDatabase { .. }
         | Statement::AlterDatabase { .. }
         | Statement::DropDatabase { .. }
         | Statement::CreateTable(_)
@@ -1076,6 +1278,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::RenameTables(_)
         | Statement::CreateView(_)
         | Statement::DropView { .. }
+        | Statement::CreateTrigger(_)
+        | Statement::DropTrigger { .. }
         | Statement::CreateIndex(_)
         | Statement::DropIndex(_)
         | Statement::Insert(_)
@@ -1086,6 +1290,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::Set(_)
         | Statement::Begin
         | Statement::BeginConsistentSnapshot
+        | Statement::StartTransaction { .. }
+        | Statement::EndTransaction { .. }
         | Statement::Commit
         | Statement::Rollback
         | Statement::Savepoint(_)
@@ -1093,11 +1299,6 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ReleaseSavepoint(_)
         | Statement::LockTables(_)
         | Statement::UnlockTables
-        | Statement::CreateUser { .. }
-        | Statement::AlterUser { .. }
-        | Statement::DropUser { .. }
-        | Statement::Grant { .. }
-        | Statement::Revoke { .. }
         | Statement::KillQuery { .. }
         | Statement::KillConnection { .. }
         | Statement::BackupDatabase { .. }
@@ -1108,7 +1309,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowReplicas
         | Statement::StartReplica
         | Statement::StopReplica
-        | Statement::PromoteReplica => false,
+        | Statement::PromoteReplica
+        | Statement::Shutdown => false,
     }
 }
 
@@ -1120,6 +1322,24 @@ fn script_is_strictly_readonly(statements: &[&str], config: &SessionConfig) -> b
 }
 
 fn main() -> ExitCode {
+    // `import`, `dump` and recovery parse stored SQL as deeply as a connection does, which the
+    // platform's main thread (1 MiB on Windows) cannot hold.
+    let cli = thread::Builder::new()
+        .name("rustsql-main".to_owned())
+        .stack_size(CONNECTION_THREAD_STACK_BYTES)
+        .spawn(run_cli);
+    match cli {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(e) => {
+            eprintln!("error: could not start the main thread: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli() -> ExitCode {
     let cmd = match parse_args() {
         Ok(cmd) => cmd,
         Err(msg) => {
@@ -1130,58 +1350,88 @@ fn main() -> ExitCode {
 
     match cmd {
         CliCommand::Help => ExitCode::SUCCESS,
-        CliCommand::Serve(config) => run_serve(config),
+        CliCommand::Serve(config) => run_serve(*config),
         CliCommand::Backup {
             data_dir,
             backup_dir,
             wal_archive_dir,
-        } => match backup_data_dir_with_wal_archive(
-            &data_dir,
-            &backup_dir,
-            wal_archive_dir.as_deref(),
-        ) {
-            Ok(manifest) => {
-                println!("backup_dir: {}", backup_dir.display());
-                println!("format_version: {}", manifest.format_version);
-                println!("files: {}", manifest.file_sha256.len());
-                println!("tables: {}", manifest.table_digests.len());
-                println!("total_rows: {}", manifest.total_rows);
-                if let Some(backup_lsn) = manifest.backup_lsn {
-                    println!("backup_lsn: {backup_lsn}");
+        } => {
+            match backup_data_dir_with_report(&data_dir, &backup_dir, wal_archive_dir.as_deref()) {
+                Ok((manifest, broken_foreign_keys)) => {
+                    println!("backup_dir: {}", backup_dir.display());
+                    println!("format_version: {}", manifest.format_version);
+                    println!("files: {}", manifest.file_sha256.len());
+                    println!("tables: {}", manifest.table_digests.len());
+                    println!("total_rows: {}", manifest.total_rows);
+                    if let Some(backup_lsn) = manifest.backup_lsn {
+                        println!("backup_lsn: {backup_lsn}");
+                    }
+                    if let Some(wal_generation) = manifest.wal_generation {
+                        println!("wal_generation: {wal_generation}");
+                    }
+                    if let Some(ref timeline_id) = manifest.timeline_id {
+                        println!("timeline_id: {timeline_id}");
+                    }
+                    println!("verified: {}", manifest.verified);
+                    for key in &broken_foreign_keys {
+                        println!("warning: {key}");
+                    }
+                    ExitCode::SUCCESS
                 }
-                if let Some(wal_generation) = manifest.wal_generation {
-                    println!("wal_generation: {wal_generation}");
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
                 }
-                if let Some(ref timeline_id) = manifest.timeline_id {
-                    println!("timeline_id: {timeline_id}");
-                }
-                println!("verified: {}", manifest.verified);
-                ExitCode::SUCCESS
             }
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::FAILURE
-            }
-        },
-        CliCommand::Restore { backup_dir, target_dir, pitr } => match pitr {
-            Some((archive_dir, opts)) => print_report(restore_backup_pitr(backup_dir, archive_dir, target_dir, &opts)),
+        }
+        CliCommand::Restore {
+            backup_dir,
+            target_dir,
+            pitr,
+        } => match pitr {
+            Some((archive_dir, opts)) => print_report(restore_backup_pitr(
+                backup_dir,
+                archive_dir,
+                target_dir,
+                &opts,
+            )),
             None => print_report(restore_backup(backup_dir, target_dir)),
         },
-        CliCommand::Archive { archive_dir, retain_from_lsn: Some(lsn) } => {
-            print_report(prune_wal_archive_dir(archive_dir, lsn).map(|report| format!(
+        CliCommand::Archive {
+            archive_dir,
+            retain_from_lsn: Some(lsn),
+            ..
+        } => print_report(prune_wal_archive_dir(archive_dir, lsn).map(|report| {
+            format!(
                 "removed_generations: {:?}\nretained_segments: {}\nfreed_bytes: {}\n",
                 report.removed_generations, report.retained_segments, report.freed_bytes
-            )))
-        }
-        CliCommand::Archive { archive_dir, retain_from_lsn: None } => {
-            print_report(verify_wal_archive_dir(archive_dir).and_then(|report| {
+            )
+        })),
+        CliCommand::Archive {
+            archive_dir,
+            retain_from_lsn: None,
+            database_dir,
+        } => {
+            let verified = match &database_dir {
+                Some(database) => verify_wal_archive_for(archive_dir, database),
+                None => verify_wal_archive_dir(archive_dir),
+            };
+            print_report(verified.and_then(|report| {
                 if !report.verified {
                     return Err(SqlError::storage(format!(
                         "WAL archive failed continuity verification (missing generations: {:?}, errors: {:?})",
                         report.missing_generations, report.continuity_errors
                     )));
                 }
-                Ok(format!("segments: {}\ntotal_bytes: {}\nverified: true\n", report.segments.len(), report.total_bytes))
+                let database = database_dir.as_ref().map_or_else(
+                    || "not checked (pass --data-dir or --backup-dir)".to_owned(),
+                    |dir| format!("matches {}", dir.display()),
+                );
+                Ok(format!(
+                    "segments: {}\ntotal_bytes: {}\ndatabase: {database}\nverified: true\n",
+                    report.segments.len(),
+                    report.total_bytes
+                ))
             }))
         }
         CliCommand::ArchiveDisable { data_dir, force } => {
@@ -1200,10 +1450,13 @@ fn main() -> ExitCode {
         CliCommand::Dump {
             data_dir,
             output_file,
-        } => match export_logical_sql_from_dir(&data_dir) {
-            Ok(sql) => {
+        } => match export_logical_sql_with_warnings(&data_dir) {
+            Ok((sql, warnings)) => {
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
                 if let Some(path) = output_file {
-                    if let Err(err) = fs::write(&path, sql.as_bytes()) {
+                    if let Err(err) = write_private_file(&path, sql.as_bytes()) {
                         eprintln!(
                             "error: failed to write dump file '{}': {err}",
                             path.display()
@@ -1225,21 +1478,29 @@ fn main() -> ExitCode {
             input_file,
             check_only,
         } => {
-            let sql = match input_file {
-                Some(path) => match fs::read_to_string(&path) {
-                    Ok(s) => s,
+            let bytes = match input_file {
+                Some(path) => match fs::read(&path) {
+                    Ok(bytes) => bytes,
                     Err(err) => {
                         eprintln!("error: failed to read '{}': {err}", path.display());
                         return ExitCode::FAILURE;
                     }
                 },
                 None => {
-                    let mut buf = String::new();
-                    if let Err(err) = io::stdin().read_to_string(&mut buf) {
+                    let mut buf = Vec::new();
+                    if let Err(err) = io::stdin().read_to_end(&mut buf) {
                         eprintln!("error: failed to read stdin: {err}");
                         return ExitCode::from(2);
                     }
                     buf
+                }
+            };
+            let sql = match sql_text_from_bytes(&bytes, false) {
+                Ok(sql) => sql,
+                Err(at) => {
+                    let line = bytes[..at].iter().filter(|&&b| b == b'\n').count() + 1;
+                    eprintln!("error: the input is not UTF-8 (line {line})");
+                    return ExitCode::FAILURE;
                 }
             };
             if check_only {
@@ -1345,7 +1606,19 @@ fn main() -> ExitCode {
             // Acquire the exclusive FilePageStore directory lock (`rustsql.lock`) and hold it
             // across the entire read + atomic rewrite of `rustsql.auth` so a live server cannot
             // race with or overwrite the upgraded auth file.
-            let catalog = match Catalog::open(&data_dir) {
+            // A replica keeps its auth file too; it opens as a standby, without writing data.
+            let standby_mode = rustsql::storage::standby::is_standby_dir(&data_dir);
+            let catalog = match standby_mode.map_err(rustsql::SqlError::from).and_then(
+                |standby_mode| {
+                    Catalog::open_with_config(
+                        &data_dir,
+                        rustsql::storage::PersistentStoreConfig {
+                            standby_mode,
+                            ..Default::default()
+                        },
+                    )
+                },
+            ) {
                 Ok(cat) => cat,
                 Err(err) if err.message.contains("already locked") => {
                     eprintln!(
@@ -1428,6 +1701,9 @@ fn main() -> ExitCode {
                     report.tables_verified,
                     report.total_rows
                 );
+                for key in &report.broken_foreign_keys {
+                    println!("warning: {key}");
+                }
                 ExitCode::SUCCESS
             }
             Err(err) => {
@@ -1457,17 +1733,18 @@ fn main() -> ExitCode {
             config,
             data_dir,
         } => {
+            let config = *config;
             let mut script = String::new();
             if let Err(err) = io::stdin().read_to_string(&mut script) {
                 eprintln!("error: failed to read stdin: {err}");
                 return ExitCode::from(2);
             }
 
-            let statements = split_statements(&script, config.no_backslash_escapes);
+            // A script that changes the `sql_mode` is not read-only, so its start mode is enough here.
             let readonly_dir = data_dir
                 .as_ref()
                 .is_some_and(|dir| dir.join(DB_FILE_NAME).exists())
-                && script_is_strictly_readonly(&statements, &config);
+                && script_is_strictly_readonly(&split_statements(&script, &config), &config);
             let mut session = match data_dir {
                 Some(dir) if readonly_dir => {
                     match open_locked_readonly_catalog(&dir, DEFAULT_MAX_CACHED_PAGES) {
@@ -1492,7 +1769,12 @@ fn main() -> ExitCode {
             let mut had_error = false;
             let mut executed_any_write = false;
 
-            for sql in statements {
+            let mut remaining = script.as_str();
+            while let Some((sql, rest)) = take_next_statement(remaining, session.config()) {
+                remaining = rest;
+                if sql.is_empty() {
+                    continue;
+                }
                 let is_write = !readonly_dir && !stmt_is_strictly_readonly(sql, session.config());
                 match session.execute_one(sql) {
                     Ok(result) => {
@@ -1673,6 +1955,7 @@ mod tests {
         let CliCommand::Archive {
             archive_dir,
             retain_from_lsn,
+            database_dir,
         } = parse_archive_args(&s(&["--wal-archive-dir=/a"]), false)
             .expect("archive-verify --wal-archive-dir")
         else {
@@ -1680,6 +1963,7 @@ mod tests {
         };
         assert_eq!(archive_dir, PathBuf::from("/a"));
         assert_eq!(retain_from_lsn, None);
+        assert_eq!(database_dir, None);
 
         let prune_zero_err = parse_archive_args(
             &s(&["--wal-archive-dir=/a", "--retain-from-lsn", "0"]),

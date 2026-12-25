@@ -1,9 +1,15 @@
 use std::borrow::Cow;
 
-use crate::catalog::OnDeleteAction;
+use crate::catalog::{GeneratedStorage, IndexExtra, IndexKind, NamedCollation, OnDeleteAction};
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::types::{ColumnType, Value};
+
+mod accounts;
+pub use accounts::{
+    AccountOptions, AccountStmt, GrantTarget, PasswordExpiry, PrivilegeItem, PrivilegeKind,
+    RequireTls, UserAuth, UserSpec,
+};
 
 /// Identifier carrying its decoded name, whether it was backtick-quoted, and source span.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +69,16 @@ pub enum ExplainFormat {
 pub struct ExplainOptions {
     pub analyze: bool,
     pub format: ExplainFormat,
+    /// The body is how this data change finds its rows.
+    pub dml: Option<ExplainDml>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplainDml {
+    Insert,
+    Replace,
+    Update,
+    Delete,
 }
 
 /// Parsed SQL statement (Stage 1–5 DML/DDL, startup/session, transactions, indexes, EXPLAIN).
@@ -77,11 +93,14 @@ pub enum Statement<'a> {
     CreateDatabase {
         if_not_exists: bool,
         name: Ident<'a>,
-        collation: Option<Collation>,
+        collation: Option<NamedCollation>,
+        warnings: Vec<(u16, &'static str)>,
     },
     AlterDatabase {
         name: Option<Ident<'a>>,
-        collation: Collation,
+        /// `None` keeps the collation.
+        collation: Option<NamedCollation>,
+        warnings: Vec<(u16, &'static str)>,
     },
     DropDatabase {
         if_exists: bool,
@@ -90,6 +109,8 @@ pub enum Statement<'a> {
     CreateTable(Box<CreateTableStmt<'a>>),
     DropTable {
         if_exists: bool,
+        /// `DROP TEMPORARY TABLE`: only tables of the session.
+        temporary: bool,
         tables: Vec<QualifiedTable<'a>>,
     },
     TruncateTable {
@@ -97,12 +118,22 @@ pub enum Statement<'a> {
     },
     AlterTable(Box<AlterTableStmt<'a>>),
     RenameTables(Vec<(QualifiedTable<'a>, QualifiedTable<'a>)>),
+    /// `CHECK`, `OPTIMIZE`, `REPAIR` or `CHECKSUM TABLE`.
+    TableMaintenance {
+        op: TableOp,
+        tables: Vec<QualifiedTable<'a>>,
+    },
     CreateView(Box<CreateViewStmt<'a>>),
     DropView {
         if_exists: bool,
         views: Vec<QualifiedTable<'a>>,
     },
-    CreateIndex(CreateIndexStmt<'a>),
+    CreateTrigger(Box<CreateTriggerStmt<'a>>),
+    DropTrigger {
+        if_exists: bool,
+        name: QualifiedTable<'a>,
+    },
+    CreateIndex(Box<CreateIndexStmt<'a>>),
     DropIndex(DropIndexStmt<'a>),
     Insert(Box<InsertStmt<'a>>),
     Update(Box<UpdateStmt<'a>>),
@@ -113,6 +144,12 @@ pub enum Statement<'a> {
     ShowWarnings,
     ShowCreateTable(QualifiedTable<'a>),
     ShowCreateView(QualifiedTable<'a>),
+    ShowCreateTrigger(QualifiedTable<'a>),
+    ShowTriggers {
+        database: Option<Ident<'a>>,
+        like: Option<Cow<'a, str>>,
+        where_clause: Option<Box<Expr<'a>>>,
+    },
     ShowCreateDatabase(Ident<'a>),
     ShowCollation {
         like: Option<Cow<'a, str>>,
@@ -147,6 +184,27 @@ pub enum Statement<'a> {
     Use(Ident<'a>),
     Begin,
     BeginConsistentSnapshot,
+    /// `START TRANSACTION READ ONLY | READ WRITE [, WITH CONSISTENT SNAPSHOT]`.
+    StartTransaction {
+        read_only: bool,
+        snapshot: bool,
+    },
+    /// `COMMIT` or `ROLLBACK` with `AND [NO] CHAIN` or `[NO] RELEASE`.
+    EndTransaction {
+        commit: bool,
+        chain: Option<bool>,
+        release: Option<bool>,
+    },
+    /// A `SHOW` of something that has no storage of its own.
+    ShowExtra {
+        kind: ShowKind,
+        like: Option<String>,
+    },
+    /// `SHOW ... WHERE condition`.
+    ShowWhere {
+        show: Box<Statement<'a>>,
+        filter: Box<Expr<'a>>,
+    },
     Commit,
     Rollback,
     Savepoint(Ident<'a>),
@@ -156,36 +214,7 @@ pub enum Statement<'a> {
     UnlockTables,
     EmptyComment,
     // Stage 7: accounts, grants, metadata, and query cancellation.
-    CreateUser {
-        if_not_exists: bool,
-        user: UserSpec<'a>,
-        password: Cow<'a, str>,
-        password_span: Span,
-    },
-    AlterUser {
-        if_exists: bool,
-        user: UserSpec<'a>,
-        password: Cow<'a, str>,
-        password_span: Span,
-    },
-    DropUser {
-        if_exists: bool,
-        user: UserSpec<'a>,
-    },
-    Grant {
-        privileges: Vec<PrivilegeKind>,
-        target: GrantTarget<'a>,
-        user: UserSpec<'a>,
-        with_grant_option: bool,
-    },
-    Revoke {
-        privileges: Vec<PrivilegeKind>,
-        target: GrantTarget<'a>,
-        user: UserSpec<'a>,
-    },
-    ShowGrants {
-        for_user: Option<UserSpec<'a>>,
-    },
+    Account(Box<AccountStmt<'a>>),
     ShowTables {
         full: bool,
         database: Option<Ident<'a>>,
@@ -225,39 +254,86 @@ pub enum Statement<'a> {
     StartReplica,
     StopReplica,
     PromoteReplica,
+    Shutdown,
+    Prepare {
+        name: Ident<'a>,
+        source: PrepareSource<'a>,
+    },
+    Execute {
+        name: Ident<'a>,
+        /// The user variables of `USING`.
+        using: Vec<Cow<'a, str>>,
+    },
+    Deallocate {
+        name: Ident<'a>,
+    },
+    Do(Vec<Expr<'a>>),
+    /// `CALL`, or `DROP PROCEDURE | FUNCTION | EVENT`: no routine exists.
+    MissingRoutine {
+        kind: &'static str,
+        name: QualifiedTable<'a>,
+        if_exists: bool,
+    },
 }
 
-// Stage 7: account specifier `'user'[@'host']`.
+/// The text of `PREPARE ... FROM`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserSpec<'a> {
-    pub username: Cow<'a, str>,
-    pub host: Option<Cow<'a, str>>,
-    pub span: Span,
+pub enum PrepareSource<'a> {
+    Text(Cow<'a, str>),
+    Variable(Cow<'a, str>),
 }
 
-// Stage 7: privilege target (`*.*`, `db.*`, `db.table`, or `table`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrantTarget<'a> {
-    pub database: Option<Cow<'a, str>>,
-    pub table: Option<Cow<'a, str>>,
-    pub span: Span,
-}
-
-// Stage 7: parsed privilege keyword in `GRANT` / `REVOKE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrivilegeKind {
-    Select,
-    Insert,
-    Update,
-    Delete,
-    Create,
-    Alter,
-    Drop,
-    Index,
-    GrantOption,
-    Usage,
-    Super,
+pub enum IndexHintKind {
+    Use,
+    Ignore,
+    Force,
+}
+
+/// The `FOR` part of an index hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintScope {
     All,
+    Join,
+    OrderBy,
+    GroupBy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexHint<'a> {
+    pub kind: IndexHintKind,
+    pub scope: IndexHintScope,
+    pub names: Vec<Ident<'a>>,
+}
+
+/// `INTO OUTFILE` / `INTO DUMPFILE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntoFile<'a> {
+    pub dump: bool,
+    pub path: Cow<'a, str>,
+    pub fields_terminated_by: String,
+    pub fields_enclosed_by: String,
+    pub fields_optionally_enclosed: bool,
+    pub fields_escaped_by: String,
+    pub lines_starting_by: String,
+    pub lines_terminated_by: String,
+}
+
+/// What a [`Statement::ShowExtra`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowKind {
+    Engines,
+    Plugins,
+    Privileges,
+    Events,
+    FunctionStatus,
+    ProcedureStatus,
+    BinaryLogStatus,
+    BinaryLogs,
+    OpenTables,
+    Errors,
+    CountWarnings,
+    CountErrors,
 }
 
 /// Optional scope qualifier for a system variable reference (`@@SESSION.x` / `@@GLOBAL.x`).
@@ -349,9 +425,14 @@ pub enum SetStmt<'a> {
         charset: Cow<'a, str>,
         collation: Option<Cow<'a, str>>,
         span: Span,
+        /// Written as `SET CHARACTER SET`, which keeps the database's collation.
+        character_set: bool,
     },
-    TransactionIsolation {
-        level: String,
+    /// `SET [GLOBAL | SESSION] TRANSACTION`. Without a scope it is for the next transaction only.
+    Transaction {
+        scope: Option<SetScope>,
+        isolation: Option<String>,
+        read_only: Option<bool>,
         span: Span,
     },
     Assignments(Vec<SetAssignment<'a>>),
@@ -389,6 +470,7 @@ pub struct TableRef<'a> {
     pub source: TableSource<'a>,
     pub alias: Option<Ident<'a>>,
     pub lateral: bool,
+    pub index_hints: Vec<IndexHint<'a>>,
     pub span: Span,
 }
 
@@ -443,6 +525,8 @@ pub struct SetOpQuery<'a> {
     pub branches: Vec<SetOpBranch<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<LimitClause>,
+    /// Whether this is an operand of another set operation, which then decides the collations.
+    pub nested: bool,
 }
 
 /// Query body accepted by `EXPLAIN`, subqueries, and derived tables (`SELECT` or `UNION`).
@@ -462,9 +546,10 @@ pub enum CastType {
     Binary(Option<u32>),
     Double,
     Date,
-    DateTime,
+    DateTime(u8),
     Time(u8),
     Json,
+    Year,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -532,17 +617,14 @@ impl LimitParam {
                     .get(idx)
                     .ok_or_else(|| SqlError::unbound_placeholder(Some(span)))?;
                 match val {
-                    Value::TinyInt(n) => {
-                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
-                    }
-                    Value::Int(n) => {
-                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
-                    }
-                    Value::BigInt(n) => {
-                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
-                    }
-                    Value::Decimal(d) if d.scale() == 0 && d.unscaled() >= 0 => {
-                        usize::try_from(d.unscaled())
+                    Value::Null => Ok(0),
+                    Value::TinyInt(n) => limit_from(i64::from(*n), span),
+                    Value::SmallInt(n) => limit_from(i64::from(*n), span),
+                    Value::Int(n) => limit_from(i64::from(*n), span),
+                    Value::BigInt(n) => limit_from(*n, span),
+                    Value::UInt(n) => Ok(usize::try_from(*n).unwrap_or(usize::MAX)),
+                    Value::Decimal(d) if d.scale() == 0 && !d.is_negative() => {
+                        usize::try_from(d.to_i128_rounded())
                             .map_err(|_| SqlError::invalid_limit_arg(Some(span)))
                     }
                     Value::Float(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 => {
@@ -571,6 +653,10 @@ impl LimitParam {
             }
         }
     }
+}
+
+fn limit_from(number: i64, span: Span) -> Result<usize, SqlError> {
+    usize::try_from(number).map_err(|_| SqlError::negative_limit(span))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,6 +714,13 @@ pub struct SelectLockClause {
     pub span: Span,
 }
 
+/// A clause like `FOR UPDATE OF a, b`. Without tables it is for all of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableLocks<'a> {
+    pub clause: SelectLockClause,
+    pub tables: Vec<QualifiedTable<'a>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectStmt<'a> {
     pub ctes: Vec<CteDef<'a>>,
@@ -641,6 +734,55 @@ pub struct SelectStmt<'a> {
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<LimitClause>,
     pub lock: Option<SelectLockClause>,
+    /// `GROUP BY ... WITH ROLLUP`.
+    pub rollup: bool,
+    /// The user variables of `INTO @a, @b`.
+    pub into: Vec<Cow<'a, str>>,
+    /// Set for `JSON_TABLE`: the rows come from the document that is the one projection.
+    pub json_table: Option<Box<JsonTable>>,
+    pub outfile: Option<Box<IntoFile<'a>>>,
+    /// `SQL_CALC_FOUND_ROWS`.
+    pub calc_found_rows: bool,
+    /// `SQL_BUFFER_RESULT`.
+    pub buffer_result: bool,
+    /// `INTO` stands before the locking clause, which MySQL warns of.
+    pub into_before_lock: bool,
+    /// All locking clauses, if one has `OF` or there are several. `lock` is the first one.
+    pub lock_of: Vec<TableLocks<'a>>,
+}
+
+/// `JSON_TABLE(doc, path COLUMNS (..))` without the document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonTable {
+    pub path: String,
+    pub columns: Vec<JsonTableColumn>,
+    pub plan: crate::exec::JsonTablePlan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonTableColumn {
+    Ordinality(String),
+    Value(String, JsonTableValue),
+    Nested(String, Vec<JsonTableColumn>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonTableValue {
+    pub col_type: ColumnType,
+    pub fsp: u8,
+    /// The members of an `ENUM` or `SET`.
+    pub members: Vec<String>,
+    pub path: String,
+    pub exists: bool,
+    pub on_empty: JsonTableOn,
+    pub on_error: JsonTableOn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonTableOn {
+    Null,
+    Error,
+    Default(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -660,6 +802,104 @@ pub struct CreateViewStmt<'a> {
     pub definition_sql: Cow<'a, str>,
     pub check_option: ViewCheckOption,
     pub temptable: bool,
+    /// `SQL SECURITY INVOKER`.
+    pub invoker: bool,
+    pub span: Span,
+    /// `ALTER VIEW`: the view has to be there.
+    pub must_exist: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    Before,
+    After,
+}
+
+impl TriggerTiming {
+    pub const fn as_sql_str(self) -> &'static str {
+        match self {
+            Self::Before => "BEFORE",
+            Self::After => "AFTER",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl TriggerEvent {
+    pub const fn as_sql_str(self) -> &'static str {
+        match self {
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerOrder<'a> {
+    Follows(Ident<'a>),
+    Precedes(Ident<'a>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerDefiner<'a> {
+    CurrentUser,
+    User(UserSpec<'a>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerSetTarget<'a> {
+    New {
+        column: Ident<'a>,
+        value: Expr<'a>,
+        span: Span,
+    },
+    Old {
+        column: Ident<'a>,
+        span: Span,
+    },
+    UserVar {
+        name: Cow<'a, str>,
+        value: Expr<'a>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum TriggerStmt<'a> {
+    Set(Vec<TriggerSetTarget<'a>>),
+    If {
+        branches: Vec<(Expr<'a>, Vec<TriggerStmt<'a>>)>,
+        else_body: Vec<TriggerStmt<'a>>,
+        span: Span,
+    },
+    Signal {
+        sqlstate: Cow<'a, str>,
+        message_text: Option<Expr<'a>>,
+        mysql_errno: Option<Expr<'a>>,
+        span: Span,
+    },
+    Dml(Box<Statement<'a>>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateTriggerStmt<'a> {
+    pub definer: Option<TriggerDefiner<'a>>,
+    pub if_not_exists: bool,
+    pub name: QualifiedTable<'a>,
+    pub timing: TriggerTiming,
+    pub event: TriggerEvent,
+    pub table: QualifiedTable<'a>,
+    pub order: Option<TriggerOrder<'a>>,
+    pub body: Vec<TriggerStmt<'a>>,
+    pub body_sql: Cow<'a, str>,
     pub span: Span,
 }
 
@@ -668,27 +908,50 @@ pub struct CheckConstraintAst<'a> {
     pub name: Option<Ident<'a>>,
     pub expr_sql: Cow<'a, str>,
     pub expr: Expr<'a>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InlineForeignKeyAst<'a> {
-    pub ref_table: QualifiedTable<'a>,
-    pub ref_column: Ident<'a>,
-    pub on_delete: OnDeleteAction,
-    pub on_update: OnDeleteAction,
+    pub enforced: bool,
+    /// The column whose definition contains the check, which may read no other one.
+    pub only_column: Option<Ident<'a>>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyAst<'a> {
     pub name: Option<Ident<'a>>,
+    /// `FOREIGN KEY index_name (...)`: a name for the index that the key gets.
+    pub index_name: Option<Ident<'a>>,
     pub columns: Vec<Ident<'a>>,
     pub ref_table: QualifiedTable<'a>,
     pub ref_columns: Vec<Ident<'a>>,
     pub on_delete: OnDeleteAction,
     pub on_update: OnDeleteAction,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedColAst<'a> {
+    pub expr: Expr<'a>,
+    pub expr_sql: Cow<'a, str>,
+    pub storage: GeneratedStorage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexKeyPartAst<'a> {
+    Column {
+        ident: Ident<'a>,
+        prefix_len: Option<u32>,
+    },
+    Expr {
+        expr: Expr<'a>,
+        expr_sql: Cow<'a, str>,
+        span: Span,
+    },
+}
+
+/// A column of a primary key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryKeyPart<'a> {
+    pub name: Ident<'a>,
+    pub prefix_len: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -704,43 +967,161 @@ pub struct ColumnDefAst<'a> {
     pub default_current_timestamp: bool,
     pub default_current_timestamp_fsp: u8,
     pub default_value: Option<Expr<'a>>,
-    pub references: Option<InlineForeignKeyAst<'a>>,
+    /// `DEFAULT (expr)`, evaluated for each row.
+    pub default_expr: Option<Box<DefaultExprAst<'a>>>,
+    /// The precision of `ON UPDATE CURRENT_TIMESTAMP`.
+    pub on_update_now: Option<u8>,
+    pub invisible: bool,
+    pub comment: String,
     pub checks: Vec<CheckConstraintAst<'a>>,
     pub collation: Option<Collation>,
+    /// `CHARACTER SET utf8mb4` without a collation.
+    pub is_utf8mb4: bool,
     pub zerofill: bool,
     pub display_width: Option<u8>,
     pub enum_values: Vec<String>,
+    /// `(M, D)` of `DOUBLE(M,D)` / `FLOAT(M,D)`.
+    pub float_scale: Option<(u8, u8)>,
+    pub legacy_collation: Option<&'static str>,
+    /// `UNSIGNED` on a `DECIMAL`, `FLOAT` or `DOUBLE`.
+    pub unsigned_number: bool,
+    pub generated: Option<GeneratedColAst<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableIndexAst<'a> {
     pub name: Option<Ident<'a>>,
-    pub columns: Vec<Ident<'a>>,
+    pub key_parts: Vec<IndexKeyPartAst<'a>>,
     pub unique: bool,
+    pub kind: IndexKind,
     pub span: Span,
+    pub extra: IndexExtra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTableStmt<'a> {
     pub if_not_exists: bool,
+    /// `CREATE TEMPORARY TABLE`: a table of the session.
+    pub temporary: bool,
     pub table: QualifiedTable<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
-    pub table_pk: Vec<Ident<'a>>,
+    pub table_pk: Vec<PrimaryKeyPart<'a>>,
     pub table_indexes: Vec<TableIndexAst<'a>>,
     pub foreign_keys: Vec<ForeignKeyAst<'a>>,
     pub check_constraints: Vec<CheckConstraintAst<'a>>,
     pub auto_increment_start: Option<u64>,
     pub default_collation: Option<Collation>,
+    /// `CREATE TABLE t LIKE other`: everything else is empty.
+    pub like: Option<QualifiedTable<'a>>,
+    pub primary_extra: IndexExtra,
+    pub comment: String,
+    pub legacy_collation: Option<&'static str>,
+    /// `CHARACTER SET utf8mb4` without a collation.
+    pub is_utf8mb4: bool,
+    /// `[IGNORE | REPLACE] [AS] query`.
+    pub source: Option<Box<CreateSource<'a>>>,
+    /// Warnings about the statement's text.
+    pub warnings: Vec<(u16, &'static str)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSource<'a> {
+    pub mode: InsertMode,
+    pub query: QueryBody<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableOp {
+    Check,
+    Optimize,
+    Repair,
+    Checksum,
+}
+
+impl TableOp {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Optimize => "optimize",
+            Self::Repair => "repair",
+            Self::Checksum => "checksum",
+        }
+    }
+}
+
+/// A table-wide clause of `ALTER TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterOption<'a> {
+    AutoIncrement(u64),
+    Comment(String),
+    /// `FORCE`, or a table option that only affects MySQL's storage.
+    Rebuild,
+    Storage,
+    OrderBy(Vec<(Ident<'a>, bool)>),
+    Algorithm(AlterAlgorithm),
+    Lock(AlterLock),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlterAlgorithm {
+    Default,
+    Instant,
+    Inplace,
+    Copy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlterLock {
+    Default,
+    None,
+    Shared,
+    Exclusive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterTableStmt<'a> {
     pub table: QualifiedTable<'a>,
     pub actions: Vec<AlterTableAction<'a>>,
+    pub warnings: Vec<(u16, &'static str)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlterTableAction<'a> {
+    /// The `FIRST`/`AFTER column` of an added or changed column.
+    MoveColumn {
+        name: Ident<'a>,
+        after: Option<Ident<'a>>,
+    },
+    AlterColumnDefault {
+        name: Ident<'a>,
+        /// A literal; neither for `DROP DEFAULT`.
+        default: Option<Expr<'a>>,
+        default_expr: Option<Box<DefaultExprAst<'a>>>,
+    },
+    /// Checks what depends on several columns, after the other actions: what each `DEFAULT (expr)`
+    /// reads, and whether the columns of a full-text index have one collation.
+    CheckTable,
+    SetColumnVisibility {
+        name: Ident<'a>,
+        visible: bool,
+    },
+    AddPrimaryKey {
+        columns: Vec<PrimaryKeyPart<'a>>,
+        span: Span,
+        extra: IndexExtra,
+    },
+    Option(AlterOption<'a>),
+    /// Internal: turns on `AUTO_INCREMENT` of an added column and numbers the existing rows.
+    NumberRows(Ident<'a>),
+    RenameIndex {
+        old: Ident<'a>,
+        new: Ident<'a>,
+    },
+    /// `ALTER INDEX name {VISIBLE | INVISIBLE}`
+    SetIndexVisibility {
+        name: Ident<'a>,
+        visible: bool,
+    },
     AddColumn(ColumnDefAst<'a>),
     DropColumn(Ident<'a>),
     ModifyColumn(ColumnDefAst<'a>),
@@ -756,9 +1137,11 @@ pub enum AlterTableAction<'a> {
     RenameTable(QualifiedTable<'a>),
     AddIndex {
         name: Option<Ident<'a>>,
-        columns: Vec<Ident<'a>>,
+        key_parts: Vec<IndexKeyPartAst<'a>>,
         unique: bool,
+        kind: IndexKind,
         span: Span,
+        extra: IndexExtra,
     },
     DropIndex(Ident<'a>),
     AddForeignKey(ForeignKeyAst<'a>),
@@ -768,11 +1151,18 @@ pub enum AlterTableAction<'a> {
         name: Ident<'a>,
         is_generic_constraint: bool,
     },
+    /// `ALTER {CHECK | CONSTRAINT} name [NOT] ENFORCED`
+    AlterCheck {
+        name: Ident<'a>,
+        is_generic_constraint: bool,
+        enforced: bool,
+    },
     DisableKeys,
     EnableKeys,
-    SetDefaultCollation(Collation),
+    SetDefaultCollation(Collation, Option<&'static str>),
     ConvertToCharset {
         collation: Collation,
+        legacy: Option<&'static str>,
     },
 }
 
@@ -780,14 +1170,20 @@ pub enum AlterTableAction<'a> {
 pub struct CreateIndexStmt<'a> {
     pub name: Ident<'a>,
     pub table: QualifiedTable<'a>,
-    pub columns: Vec<Ident<'a>>,
+    pub key_parts: Vec<IndexKeyPartAst<'a>>,
     pub unique: bool,
+    pub extra: IndexExtra,
+    pub algorithm: AlterAlgorithm,
+    pub lock: AlterLock,
+    pub kind: IndexKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropIndexStmt<'a> {
     pub name: Ident<'a>,
     pub table: QualifiedTable<'a>,
+    pub algorithm: AlterAlgorithm,
+    pub lock: AlterLock,
 }
 
 /// Source of rows for an `INSERT INTO` statement: `VALUES (...)` or a query (`SELECT`/`UNION`/`WITH`).
@@ -812,6 +1208,10 @@ pub struct InsertStmt<'a> {
     pub columns: Vec<Ident<'a>>,
     pub source: InsertSource<'a>,
     pub row_alias: Option<Ident<'a>>,
+    /// The column names of `AS v(x, y)`.
+    pub row_columns: Vec<Ident<'a>>,
+    /// `INSERT DELAYED`, which MySQL runs as a plain `INSERT` with a warning.
+    pub delayed: bool,
     pub on_duplicate: Vec<Assignment<'a>>,
 }
 
@@ -824,6 +1224,7 @@ pub struct Assignment<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStmt<'a> {
+    pub ignore: bool,
     pub table: QualifiedTable<'a>,
     pub alias: Option<Ident<'a>>,
     pub assignments: Vec<Assignment<'a>>,
@@ -832,16 +1233,32 @@ pub struct UpdateStmt<'a> {
     pub limit: Option<LimitParam>,
 }
 
+/// What a view with `CHECK OPTION` demands of a row that a multi-table `UPDATE` writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewCheck<'a> {
+    /// The view's name in the statement.
+    pub alias: String,
+    /// The database and the name of the view's table.
+    pub table: (String, String),
+    pub database: String,
+    pub view: String,
+    pub condition: Expr<'a>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiUpdateStmt<'a> {
+    pub ignore: bool,
     pub from: TableRef<'a>,
     pub joins: Vec<JoinClause<'a>>,
     pub assignments: Vec<Assignment<'a>>,
     pub where_clause: Option<Expr<'a>>,
+    /// `WITH CHECK OPTION` of the views that this statement was written with.
+    pub view_checks: Vec<ViewCheck<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteStmt<'a> {
+    pub ignore: bool,
     pub table: QualifiedTable<'a>,
     pub where_clause: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
@@ -856,6 +1273,7 @@ pub struct MultiDeleteTarget<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiDeleteStmt<'a> {
+    pub ignore: bool,
     pub targets: Vec<MultiDeleteTarget<'a>>,
     pub from: TableRef<'a>,
     pub joins: Vec<JoinClause<'a>>,
@@ -890,6 +1308,50 @@ pub enum AggFunc {
     Avg,
     JsonArrayAgg,
     JsonObjectAgg,
+    Stat(StatFunc),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatFunc {
+    StdPop,
+    StdSamp,
+    VarPop,
+    VarSamp,
+    BitAnd,
+    BitOr,
+    BitXor,
+}
+
+impl StatFunc {
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            ("STD", Self::StdPop),
+            ("STDDEV", Self::StdPop),
+            ("STDDEV_POP", Self::StdPop),
+            ("STDDEV_SAMP", Self::StdSamp),
+            ("VARIANCE", Self::VarPop),
+            ("VAR_POP", Self::VarPop),
+            ("VAR_SAMP", Self::VarSamp),
+            ("BIT_AND", Self::BitAnd),
+            ("BIT_OR", Self::BitOr),
+            ("BIT_XOR", Self::BitXor),
+        ]
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, f)| f)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::StdPop => "std",
+            Self::StdSamp => "stddev_samp",
+            Self::VarPop => "variance",
+            Self::VarSamp => "var_samp",
+            Self::BitAnd => "bit_and",
+            Self::BitOr => "bit_or",
+            Self::BitXor => "bit_xor",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -907,6 +1369,41 @@ pub enum WindowFunc {
     Avg,
     Min,
     Max,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    NthValue,
+    /// An aggregate without a variant of its own.
+    Agg(AggFunc),
+}
+
+impl WindowFunc {
+    /// The name as MySQL's messages print it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RowNumber => "row_number",
+            Self::Rank => "rank",
+            Self::DenseRank => "dense_rank",
+            Self::Lag => "lag",
+            Self::Lead => "lead",
+            Self::FirstValue => "first_value",
+            Self::LastValue => "last_value",
+            Self::PercentRank => "percent_rank",
+            Self::CumeDist => "cume_dist",
+            Self::Ntile => "ntile",
+            Self::NthValue => "nth_value",
+            Self::CountStar | Self::Count | Self::Agg(AggFunc::CountStar | AggFunc::Count) => {
+                "count"
+            }
+            Self::Sum | Self::Agg(AggFunc::Sum) => "sum",
+            Self::Avg | Self::Agg(AggFunc::Avg) => "avg",
+            Self::Min | Self::Agg(AggFunc::Min) => "min",
+            Self::Max | Self::Agg(AggFunc::Max) => "max",
+            Self::Agg(AggFunc::JsonArrayAgg) => "json_arrayagg",
+            Self::Agg(AggFunc::JsonObjectAgg) => "json_objectagg",
+            Self::Agg(AggFunc::Stat(stat)) => stat.name(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -942,6 +1439,9 @@ pub struct WindowFrame<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowSpec<'a> {
+    /// The named window this one builds on, and whether it was written `OVER name`. Resolved by
+    /// the parser, so always `None` in a parsed statement.
+    pub base: Option<Box<(Ident<'a>, bool)>>,
     pub partition_by: Vec<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub frame: Option<WindowFrame<'a>>,
@@ -959,6 +1459,115 @@ pub enum IntervalUnit {
     Month,
     Quarter,
     Year,
+    YearMonth,
+    DayHour,
+    DayMinute,
+    DaySecond,
+    DayMicrosecond,
+    HourMinute,
+    HourSecond,
+    HourMicrosecond,
+    MinuteSecond,
+    MinuteMicrosecond,
+    SecondMicrosecond,
+}
+
+impl IntervalUnit {
+    const NAMES: [(&'static str, Self); 20] = [
+        ("MICROSECOND", Self::Microsecond),
+        ("SECOND", Self::Second),
+        ("MINUTE", Self::Minute),
+        ("HOUR", Self::Hour),
+        ("DAY", Self::Day),
+        ("WEEK", Self::Week),
+        ("MONTH", Self::Month),
+        ("QUARTER", Self::Quarter),
+        ("YEAR", Self::Year),
+        ("YEAR_MONTH", Self::YearMonth),
+        ("DAY_HOUR", Self::DayHour),
+        ("DAY_MINUTE", Self::DayMinute),
+        ("DAY_SECOND", Self::DaySecond),
+        ("DAY_MICROSECOND", Self::DayMicrosecond),
+        ("HOUR_MINUTE", Self::HourMinute),
+        ("HOUR_SECOND", Self::HourSecond),
+        ("HOUR_MICROSECOND", Self::HourMicrosecond),
+        ("MINUTE_SECOND", Self::MinuteSecond),
+        ("MINUTE_MICROSECOND", Self::MinuteMicrosecond),
+        ("SECOND_MICROSECOND", Self::SecondMicrosecond),
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|&(_, unit)| unit)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|&&(_, unit)| unit == self)
+            .map_or("", |&(name, _)| name)
+    }
+
+    /// The single units a unit is made of, from the largest.
+    pub fn parts(self) -> &'static [Self] {
+        const ALL: [IntervalUnit; 5] = [
+            IntervalUnit::Day,
+            IntervalUnit::Hour,
+            IntervalUnit::Minute,
+            IntervalUnit::Second,
+            IntervalUnit::Microsecond,
+        ];
+        match self {
+            Self::YearMonth => &[Self::Year, Self::Month],
+            Self::DayHour => &[Self::Day, Self::Hour],
+            Self::DayMinute => &[Self::Day, Self::Hour, Self::Minute],
+            Self::DaySecond => &[Self::Day, Self::Hour, Self::Minute, Self::Second],
+            Self::DayMicrosecond => &ALL,
+            Self::HourMinute => &[Self::Hour, Self::Minute],
+            Self::HourSecond => &[Self::Hour, Self::Minute, Self::Second],
+            Self::HourMicrosecond => &[Self::Hour, Self::Minute, Self::Second, Self::Microsecond],
+            Self::MinuteSecond => &[Self::Minute, Self::Second],
+            Self::MinuteMicrosecond => &[Self::Minute, Self::Second, Self::Microsecond],
+            Self::SecondMicrosecond => &[Self::Second, Self::Microsecond],
+            _ => &[],
+        }
+    }
+
+    /// The number of values an amount of this unit has.
+    pub fn fields(self) -> usize {
+        self.parts().len().max(1)
+    }
+
+    fn any_part(self, test: fn(Self) -> bool) -> bool {
+        match self.parts() {
+            [] => test(self),
+            parts => parts.iter().any(|&p| test(p)),
+        }
+    }
+
+    pub fn has_date_field(self) -> bool {
+        self.any_part(|u| {
+            matches!(
+                u,
+                Self::Day | Self::Week | Self::Month | Self::Quarter | Self::Year
+            )
+        })
+    }
+
+    pub fn has_time_field(self) -> bool {
+        self.any_part(|u| {
+            matches!(
+                u,
+                Self::Hour | Self::Minute | Self::Second | Self::Microsecond
+            )
+        })
+    }
+
+    pub fn ends_in_microseconds(self) -> bool {
+        self.parts().last() == Some(&Self::Microsecond)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -973,6 +1582,23 @@ pub struct Expr<'a> {
     pub span: Span,
 }
 
+/// Search modifier for `MATCH(...) AGAINST(... <mode>)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FulltextMode {
+    NaturalLanguage,
+    NaturalLanguageQueryExpansion,
+    Boolean,
+    QueryExpansion,
+}
+
+/// Qualified or unqualified column reference (`[schema.][table.]column`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnRefAst<'a> {
+    pub schema: Option<Ident<'a>>,
+    pub table: Option<Ident<'a>>,
+    pub column: Ident<'a>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprKind<'a> {
     NullLit,
@@ -981,7 +1607,8 @@ pub enum ExprKind<'a> {
     DecLit(Cow<'a, str>),
     StrLit(Cow<'a, str>),
     HexLit(Box<[u8]>),
-    BitLit(u64, u8),
+    /// `b'1'`: the same binary string as a hexadecimal literal, but a signed number.
+    BitLit(Box<[u8]>),
     Placeholder(usize),
     Column {
         schema: Option<Box<Ident<'a>>>,
@@ -1069,7 +1696,7 @@ pub enum ExprKind<'a> {
     },
     Collate {
         expr: Box<Expr<'a>>,
-        collation: Collation,
+        collation: NamedCollation,
     },
     ConvertUsing {
         expr: Box<Expr<'a>>,
@@ -1096,6 +1723,126 @@ pub enum ExprKind<'a> {
     ConnectionId,
     // Block T: SQL `DEFAULT` keyword in INSERT VALUES / UPDATE SET / ON DUPLICATE KEY UPDATE.
     DefaultVal,
+    // Block I2: `MATCH (col1, ...) AGAINST (expr [modifier])`.
+    MatchAgainst {
+        columns: Vec<ColumnRefAst<'a>>,
+        query: Box<Expr<'a>>,
+        mode: FulltextMode,
+    },
+    /// The value of the n-th (0-based) select item, referred to by position or alias from
+    /// `GROUP BY` / `HAVING` / `ORDER BY`. The parser never produces this; the executor binds it.
+    SelectRef(usize),
+}
+
+impl<'a> Expr<'a> {
+    /// The position this names in `ORDER BY` / `GROUP BY`: MySQL reads a bare unsigned integer
+    /// that way. `+n` counts (and so does `(n)`, which leaves no AST node); `-n`, `1+1`, `'1'`
+    /// and `?` are constants.
+    pub(crate) fn positional_literal(&self) -> Option<u64> {
+        match &self.kind {
+            ExprKind::IntLit(n) => u64::try_from(*n).ok(),
+            ExprKind::UnaryPos(inner) => inner.positional_literal(),
+            _ => None,
+        }
+    }
+
+    /// Calls `f` on every direct child expression. Subquery bodies are a separate name scope
+    /// and are not visited.
+    pub(crate) fn for_each_child_mut<E>(
+        &mut self,
+        f: &mut impl FnMut(&mut Expr<'a>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match &mut self.kind {
+            ExprKind::NullLit
+            | ExprKind::BoolLit(_)
+            | ExprKind::IntLit(_)
+            | ExprKind::DecLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::HexLit(_)
+            | ExprKind::BitLit(_)
+            | ExprKind::Placeholder(_)
+            | ExprKind::Column { .. }
+            | ExprKind::SysVar { .. }
+            | ExprKind::UserVar(_)
+            | ExprKind::ScalarSubquery(_)
+            | ExprKind::Exists { .. }
+            | ExprKind::CurrentUser
+            | ExprKind::ConnectionId
+            | ExprKind::DefaultVal
+            | ExprKind::SelectRef(_) => Ok(()),
+            ExprKind::UnaryPos(e)
+            | ExprKind::UnaryNeg(e)
+            | ExprKind::UnaryBinary(e)
+            | ExprKind::Not(e)
+            | ExprKind::IsNull { expr: e, .. }
+            | ExprKind::AssignUserVar { value: e, .. }
+            | ExprKind::Cast { expr: e, .. }
+            | ExprKind::Collate { expr: e, .. }
+            | ExprKind::ConvertUsing { expr: e, .. }
+            | ExprKind::InSubquery { expr: e, .. }
+            | ExprKind::QuantifiedSubquery { expr: e, .. } => f(e),
+            ExprKind::Binary { left, right, .. } => {
+                f(left)?;
+                f(right)
+            }
+            ExprKind::Between {
+                expr, low, high, ..
+            } => {
+                f(expr)?;
+                f(low)?;
+                f(high)
+            }
+            ExprKind::InList { expr, list, .. } => {
+                f(expr)?;
+                list.iter_mut().try_for_each(f)
+            }
+            ExprKind::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                f(expr)?;
+                f(pattern)?;
+                escape.iter_mut().try_for_each(|e| f(e))
+            }
+            ExprKind::Regexp { expr, pattern, .. } => {
+                f(expr)?;
+                f(pattern)
+            }
+            ExprKind::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => {
+                operand.iter_mut().try_for_each(|e| f(e))?;
+                for (when, then) in when_clauses {
+                    f(when)?;
+                    f(then)?;
+                }
+                else_expr.iter_mut().try_for_each(|e| f(e))
+            }
+            ExprKind::FuncCall { args, .. } | ExprKind::Aggregate { args, .. } => {
+                args.iter_mut().try_for_each(f)
+            }
+            ExprKind::Window { args, over, .. } => {
+                args.iter_mut().try_for_each(&mut *f)?;
+                over.partition_by.iter_mut().try_for_each(&mut *f)?;
+                over.order_by.iter_mut().try_for_each(|o| f(&mut o.expr))
+            }
+            ExprKind::GroupConcat {
+                exprs, order_by, ..
+            } => {
+                exprs.iter_mut().try_for_each(&mut *f)?;
+                order_by.iter_mut().try_for_each(|o| f(&mut o.expr))
+            }
+            ExprKind::DateAddSub { base, amount, .. } => {
+                f(base)?;
+                f(amount)
+            }
+            ExprKind::MatchAgainst { query, .. } => f(query),
+        }
+    }
 }
 
 #[inline]
@@ -1123,26 +1870,6 @@ impl QualifiedTable<'_> {
         QualifiedTable {
             schema: self.schema.map(Ident::into_owned),
             table: self.table.into_owned(),
-        }
-    }
-}
-
-impl UserSpec<'_> {
-    pub fn into_owned(self) -> UserSpec<'static> {
-        UserSpec {
-            username: cow_into_owned(self.username),
-            host: opt_cow_into_owned(self.host),
-            span: self.span,
-        }
-    }
-}
-
-impl GrantTarget<'_> {
-    pub fn into_owned(self) -> GrantTarget<'static> {
-        GrantTarget {
-            database: opt_cow_into_owned(self.database),
-            table: opt_cow_into_owned(self.table),
-            span: self.span,
         }
     }
 }
@@ -1196,14 +1923,24 @@ impl SetStmt<'_> {
                 charset,
                 collation,
                 span,
+                character_set,
             } => SetStmt::Names {
                 charset: cow_into_owned(charset),
                 collation: opt_cow_into_owned(collation),
                 span,
+                character_set,
             },
-            Self::TransactionIsolation { level, span } => {
-                SetStmt::TransactionIsolation { level, span }
-            }
+            Self::Transaction {
+                scope,
+                isolation,
+                read_only,
+                span,
+            } => SetStmt::Transaction {
+                scope,
+                isolation,
+                read_only,
+                span,
+            },
             Self::Assignments(list) => {
                 SetStmt::Assignments(list.into_iter().map(SetAssignment::into_owned).collect())
             }
@@ -1254,6 +1991,15 @@ impl TableRef<'_> {
             source: self.source.into_owned(),
             alias: self.alias.map(Ident::into_owned),
             lateral: self.lateral,
+            index_hints: self
+                .index_hints
+                .into_iter()
+                .map(|hint| IndexHint {
+                    kind: hint.kind,
+                    scope: hint.scope,
+                    names: hint.names.into_iter().map(Ident::into_owned).collect(),
+                })
+                .collect(),
             span: self.span,
         }
     }
@@ -1298,11 +2044,23 @@ impl SetOpQuery<'_> {
                 .map(OrderByItem::into_owned)
                 .collect(),
             limit: self.limit,
+            nested: self.nested,
         }
     }
 }
 
 impl QueryBody<'_> {
+    /// Marks a set operation as an operand of an outer one, through any `ORDER BY` / `LIMIT`
+    /// wrappers around it.
+    pub fn mark_set_op_operand(&mut self) {
+        if let QueryBody::Union(u) = self {
+            u.nested = true;
+            if u.branches.is_empty() {
+                u.first.mark_set_op_operand();
+            }
+        }
+    }
+
     pub fn into_owned(self) -> QueryBody<'static> {
         match self {
             Self::Select(s) => QueryBody::Select(Box::new(s.into_owned())),
@@ -1347,6 +2105,35 @@ impl SelectStmt<'_> {
             joins: self.joins.into_iter().map(JoinClause::into_owned).collect(),
             where_clause: self.where_clause.map(Expr::into_owned),
             group_by: self.group_by.into_iter().map(Expr::into_owned).collect(),
+            rollup: self.rollup,
+            into: self.into.into_iter().map(cow_into_owned).collect(),
+            json_table: self.json_table,
+            outfile: self.outfile.map(|f| {
+                Box::new(IntoFile {
+                    path: cow_into_owned(f.path),
+                    ..IntoFile {
+                        dump: f.dump,
+                        path: Cow::Borrowed(""),
+                        fields_terminated_by: f.fields_terminated_by,
+                        fields_enclosed_by: f.fields_enclosed_by,
+                        fields_optionally_enclosed: f.fields_optionally_enclosed,
+                        fields_escaped_by: f.fields_escaped_by,
+                        lines_starting_by: f.lines_starting_by,
+                        lines_terminated_by: f.lines_terminated_by,
+                    }
+                })
+            }),
+            calc_found_rows: self.calc_found_rows,
+            buffer_result: self.buffer_result,
+            into_before_lock: self.into_before_lock,
+            lock_of: (self.lock_of.into_iter())
+                .map(|locks| TableLocks {
+                    clause: locks.clause,
+                    tables: (locks.tables.into_iter())
+                        .map(QualifiedTable::into_owned)
+                        .collect(),
+                })
+                .collect(),
             having: self.having.map(Expr::into_owned),
             order_by: self
                 .order_by
@@ -1369,6 +2156,110 @@ impl CreateViewStmt<'_> {
             definition_sql: cow_into_owned(self.definition_sql),
             check_option: self.check_option,
             temptable: self.temptable,
+            invoker: self.invoker,
+            must_exist: self.must_exist,
+            span: self.span,
+        }
+    }
+}
+
+impl TriggerOrder<'_> {
+    pub fn into_owned(self) -> TriggerOrder<'static> {
+        match self {
+            Self::Follows(id) => TriggerOrder::Follows(id.into_owned()),
+            Self::Precedes(id) => TriggerOrder::Precedes(id.into_owned()),
+        }
+    }
+}
+
+impl TriggerDefiner<'_> {
+    pub fn into_owned(self) -> TriggerDefiner<'static> {
+        match self {
+            Self::CurrentUser => TriggerDefiner::CurrentUser,
+            Self::User(u) => TriggerDefiner::User(u.into_owned()),
+        }
+    }
+}
+
+impl TriggerSetTarget<'_> {
+    pub fn into_owned(self) -> TriggerSetTarget<'static> {
+        match self {
+            Self::New {
+                column,
+                value,
+                span,
+            } => TriggerSetTarget::New {
+                column: column.into_owned(),
+                value: value.into_owned(),
+                span,
+            },
+            Self::Old { column, span } => TriggerSetTarget::Old {
+                column: column.into_owned(),
+                span,
+            },
+            Self::UserVar { name, value, span } => TriggerSetTarget::UserVar {
+                name: cow_into_owned(name),
+                value: value.into_owned(),
+                span,
+            },
+        }
+    }
+}
+
+impl TriggerStmt<'_> {
+    pub fn into_owned(self) -> TriggerStmt<'static> {
+        match self {
+            Self::Set(items) => TriggerStmt::Set(
+                items
+                    .into_iter()
+                    .map(TriggerSetTarget::into_owned)
+                    .collect(),
+            ),
+            Self::If {
+                branches,
+                else_body,
+                span,
+            } => TriggerStmt::If {
+                branches: branches
+                    .into_iter()
+                    .map(|(cond, stmts)| {
+                        (
+                            cond.into_owned(),
+                            stmts.into_iter().map(TriggerStmt::into_owned).collect(),
+                        )
+                    })
+                    .collect(),
+                else_body: else_body.into_iter().map(TriggerStmt::into_owned).collect(),
+                span,
+            },
+            Self::Signal {
+                sqlstate,
+                message_text,
+                mysql_errno,
+                span,
+            } => TriggerStmt::Signal {
+                sqlstate: cow_into_owned(sqlstate),
+                message_text: message_text.map(Expr::into_owned),
+                mysql_errno: mysql_errno.map(Expr::into_owned),
+                span,
+            },
+            Self::Dml(stmt) => TriggerStmt::Dml(Box::new(stmt.into_owned())),
+        }
+    }
+}
+
+impl CreateTriggerStmt<'_> {
+    pub fn into_owned(self) -> CreateTriggerStmt<'static> {
+        CreateTriggerStmt {
+            definer: self.definer.map(TriggerDefiner::into_owned),
+            if_not_exists: self.if_not_exists,
+            name: self.name.into_owned(),
+            timing: self.timing,
+            event: self.event,
+            table: self.table.into_owned(),
+            order: self.order.map(TriggerOrder::into_owned),
+            body: self.body.into_iter().map(TriggerStmt::into_owned).collect(),
+            body_sql: cow_into_owned(self.body_sql),
             span: self.span,
         }
     }
@@ -1380,19 +2271,18 @@ impl CheckConstraintAst<'_> {
             name: self.name.map(Ident::into_owned),
             expr_sql: cow_into_owned(self.expr_sql),
             expr: self.expr.into_owned(),
+            enforced: self.enforced,
+            only_column: self.only_column.map(Ident::into_owned),
             span: self.span,
         }
     }
 }
 
-impl InlineForeignKeyAst<'_> {
-    pub fn into_owned(self) -> InlineForeignKeyAst<'static> {
-        InlineForeignKeyAst {
-            ref_table: self.ref_table.into_owned(),
-            ref_column: self.ref_column.into_owned(),
-            on_delete: self.on_delete,
-            on_update: self.on_update,
-            span: self.span,
+impl PrimaryKeyPart<'_> {
+    pub fn into_owned(self) -> PrimaryKeyPart<'static> {
+        PrimaryKeyPart {
+            name: self.name.into_owned(),
+            prefix_len: self.prefix_len,
         }
     }
 }
@@ -1401,6 +2291,7 @@ impl ForeignKeyAst<'_> {
     pub fn into_owned(self) -> ForeignKeyAst<'static> {
         ForeignKeyAst {
             name: self.name.map(Ident::into_owned),
+            index_name: self.index_name.map(Ident::into_owned),
             columns: self.columns.into_iter().map(Ident::into_owned).collect(),
             ref_table: self.ref_table.into_owned(),
             ref_columns: self
@@ -1411,6 +2302,51 @@ impl ForeignKeyAst<'_> {
             on_delete: self.on_delete,
             on_update: self.on_update,
             span: self.span,
+        }
+    }
+}
+
+impl GeneratedColAst<'_> {
+    pub fn into_owned(self) -> GeneratedColAst<'static> {
+        GeneratedColAst {
+            expr: self.expr.into_owned(),
+            expr_sql: cow_into_owned(self.expr_sql),
+            storage: self.storage,
+        }
+    }
+}
+
+impl IndexKeyPartAst<'_> {
+    pub fn into_owned(self) -> IndexKeyPartAst<'static> {
+        match self {
+            Self::Column { ident, prefix_len } => IndexKeyPartAst::Column {
+                ident: ident.into_owned(),
+                prefix_len,
+            },
+            Self::Expr {
+                expr,
+                expr_sql,
+                span,
+            } => IndexKeyPartAst::Expr {
+                expr: expr.into_owned(),
+                expr_sql: cow_into_owned(expr_sql),
+                span,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultExprAst<'a> {
+    pub expr: Expr<'a>,
+    pub sql: Cow<'a, str>,
+}
+
+impl DefaultExprAst<'_> {
+    pub fn into_owned(self) -> DefaultExprAst<'static> {
+        DefaultExprAst {
+            expr: self.expr.into_owned(),
+            sql: Cow::Owned(self.sql.into_owned()),
         }
     }
 }
@@ -1429,7 +2365,9 @@ impl ColumnDefAst<'_> {
             default_current_timestamp: self.default_current_timestamp,
             default_current_timestamp_fsp: self.default_current_timestamp_fsp,
             default_value: self.default_value.map(Expr::into_owned),
-            references: self.references.map(InlineForeignKeyAst::into_owned),
+            default_expr: self.default_expr.map(|d| Box::new(d.into_owned())),
+            on_update_now: self.on_update_now,
+            comment: self.comment,
             checks: self
                 .checks
                 .into_iter()
@@ -1439,6 +2377,12 @@ impl ColumnDefAst<'_> {
             zerofill: self.zerofill,
             display_width: self.display_width,
             enum_values: self.enum_values,
+            float_scale: self.float_scale,
+            legacy_collation: self.legacy_collation,
+            is_utf8mb4: self.is_utf8mb4,
+            unsigned_number: self.unsigned_number,
+            invisible: self.invisible,
+            generated: self.generated.map(GeneratedColAst::into_owned),
         }
     }
 }
@@ -1447,9 +2391,15 @@ impl TableIndexAst<'_> {
     pub fn into_owned(self) -> TableIndexAst<'static> {
         TableIndexAst {
             name: self.name.map(Ident::into_owned),
-            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            key_parts: self
+                .key_parts
+                .into_iter()
+                .map(IndexKeyPartAst::into_owned)
+                .collect(),
             unique: self.unique,
+            kind: self.kind,
             span: self.span,
+            extra: self.extra,
         }
     }
 }
@@ -1458,13 +2408,19 @@ impl CreateTableStmt<'_> {
     pub fn into_owned(self) -> CreateTableStmt<'static> {
         CreateTableStmt {
             if_not_exists: self.if_not_exists,
+            temporary: self.temporary,
             table: self.table.into_owned(),
             columns: self
                 .columns
                 .into_iter()
                 .map(ColumnDefAst::into_owned)
                 .collect(),
-            table_pk: self.table_pk.into_iter().map(Ident::into_owned).collect(),
+            like: self.like.map(QualifiedTable::into_owned),
+            table_pk: self
+                .table_pk
+                .into_iter()
+                .map(PrimaryKeyPart::into_owned)
+                .collect(),
             table_indexes: self
                 .table_indexes
                 .into_iter()
@@ -1482,6 +2438,17 @@ impl CreateTableStmt<'_> {
                 .collect(),
             auto_increment_start: self.auto_increment_start,
             default_collation: self.default_collation,
+            primary_extra: self.primary_extra,
+            comment: self.comment,
+            legacy_collation: self.legacy_collation,
+            is_utf8mb4: self.is_utf8mb4,
+            source: self.source.map(|source| {
+                Box::new(CreateSource {
+                    mode: source.mode,
+                    query: source.query.into_owned(),
+                })
+            }),
+            warnings: self.warnings,
         }
     }
 }
@@ -1489,6 +2456,46 @@ impl CreateTableStmt<'_> {
 impl AlterTableAction<'_> {
     pub fn into_owned(self) -> AlterTableAction<'static> {
         match self {
+            Self::MoveColumn { name, after } => AlterTableAction::MoveColumn {
+                name: name.into_owned(),
+                after: after.map(Ident::into_owned),
+            },
+            Self::SetColumnVisibility { name, visible } => AlterTableAction::SetColumnVisibility {
+                name: name.into_owned(),
+                visible,
+            },
+            Self::AlterColumnDefault {
+                name,
+                default,
+                default_expr,
+            } => AlterTableAction::AlterColumnDefault {
+                name: name.into_owned(),
+                default: default.map(Expr::into_owned),
+                default_expr: default_expr.map(|default| Box::new(default.into_owned())),
+            },
+            Self::CheckTable => AlterTableAction::CheckTable,
+            Self::AddPrimaryKey {
+                columns,
+                span,
+                extra,
+            } => AlterTableAction::AddPrimaryKey {
+                columns: columns
+                    .into_iter()
+                    .map(PrimaryKeyPart::into_owned)
+                    .collect(),
+                span,
+                extra,
+            },
+            Self::Option(option) => AlterTableAction::Option(option.into_owned()),
+            Self::NumberRows(name) => AlterTableAction::NumberRows(name.into_owned()),
+            Self::RenameIndex { old, new } => AlterTableAction::RenameIndex {
+                old: old.into_owned(),
+                new: new.into_owned(),
+            },
+            Self::SetIndexVisibility { name, visible } => AlterTableAction::SetIndexVisibility {
+                name: name.into_owned(),
+                visible,
+            },
             Self::AddColumn(c) => AlterTableAction::AddColumn(c.into_owned()),
             Self::DropColumn(i) => AlterTableAction::DropColumn(i.into_owned()),
             Self::ModifyColumn(c) => AlterTableAction::ModifyColumn(c.into_owned()),
@@ -1504,14 +2511,21 @@ impl AlterTableAction<'_> {
             Self::RenameTable(t) => AlterTableAction::RenameTable(t.into_owned()),
             Self::AddIndex {
                 name,
-                columns,
+                key_parts,
                 unique,
+                kind,
                 span,
+                extra,
             } => AlterTableAction::AddIndex {
                 name: name.map(Ident::into_owned),
-                columns: columns.into_iter().map(Ident::into_owned).collect(),
+                key_parts: key_parts
+                    .into_iter()
+                    .map(IndexKeyPartAst::into_owned)
+                    .collect(),
                 unique,
+                kind,
                 span,
+                extra,
             },
             Self::DropIndex(i) => AlterTableAction::DropIndex(i.into_owned()),
             Self::AddForeignKey(fk) => AlterTableAction::AddForeignKey(fk.into_owned()),
@@ -1524,11 +2538,22 @@ impl AlterTableAction<'_> {
                 name: name.into_owned(),
                 is_generic_constraint,
             },
+            Self::AlterCheck {
+                name,
+                is_generic_constraint,
+                enforced,
+            } => AlterTableAction::AlterCheck {
+                name: name.into_owned(),
+                is_generic_constraint,
+                enforced,
+            },
             Self::DisableKeys => AlterTableAction::DisableKeys,
             Self::EnableKeys => AlterTableAction::EnableKeys,
-            Self::SetDefaultCollation(c) => AlterTableAction::SetDefaultCollation(c),
-            Self::ConvertToCharset { collation } => {
-                AlterTableAction::ConvertToCharset { collation }
+            Self::SetDefaultCollation(c, legacy) => {
+                AlterTableAction::SetDefaultCollation(c, legacy)
+            }
+            Self::ConvertToCharset { collation, legacy } => {
+                AlterTableAction::ConvertToCharset { collation, legacy }
             }
         }
     }
@@ -1543,6 +2568,7 @@ impl AlterTableStmt<'_> {
                 .into_iter()
                 .map(AlterTableAction::into_owned)
                 .collect(),
+            warnings: self.warnings,
         }
     }
 }
@@ -1552,8 +2578,34 @@ impl CreateIndexStmt<'_> {
         CreateIndexStmt {
             name: self.name.into_owned(),
             table: self.table.into_owned(),
-            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            key_parts: self
+                .key_parts
+                .into_iter()
+                .map(IndexKeyPartAst::into_owned)
+                .collect(),
             unique: self.unique,
+            kind: self.kind,
+            extra: self.extra,
+            algorithm: self.algorithm,
+            lock: self.lock,
+        }
+    }
+}
+
+impl AlterOption<'_> {
+    pub fn into_owned(self) -> AlterOption<'static> {
+        match self {
+            Self::AutoIncrement(v) => AlterOption::AutoIncrement(v),
+            Self::Comment(text) => AlterOption::Comment(text),
+            Self::Rebuild => AlterOption::Rebuild,
+            Self::Storage => AlterOption::Storage,
+            Self::OrderBy(keys) => AlterOption::OrderBy(
+                keys.into_iter()
+                    .map(|(name, desc)| (name.into_owned(), desc))
+                    .collect(),
+            ),
+            Self::Algorithm(v) => AlterOption::Algorithm(v),
+            Self::Lock(v) => AlterOption::Lock(v),
         }
     }
 }
@@ -1563,6 +2615,8 @@ impl DropIndexStmt<'_> {
         DropIndexStmt {
             name: self.name.into_owned(),
             table: self.table.into_owned(),
+            algorithm: self.algorithm,
+            lock: self.lock,
         }
     }
 }
@@ -1598,6 +2652,12 @@ impl InsertStmt<'_> {
             columns: self.columns.into_iter().map(Ident::into_owned).collect(),
             source: self.source.into_owned(),
             row_alias: self.row_alias.map(Ident::into_owned),
+            row_columns: self
+                .row_columns
+                .into_iter()
+                .map(Ident::into_owned)
+                .collect(),
+            delayed: self.delayed,
             on_duplicate: self
                 .on_duplicate
                 .into_iter()
@@ -1610,6 +2670,7 @@ impl InsertStmt<'_> {
 impl UpdateStmt<'_> {
     pub fn into_owned(self) -> UpdateStmt<'static> {
         UpdateStmt {
+            ignore: self.ignore,
             table: self.table.into_owned(),
             alias: self.alias.map(Ident::into_owned),
             assignments: self
@@ -1631,6 +2692,7 @@ impl UpdateStmt<'_> {
 impl MultiUpdateStmt<'_> {
     pub fn into_owned(self) -> MultiUpdateStmt<'static> {
         MultiUpdateStmt {
+            ignore: self.ignore,
             from: self.from.into_owned(),
             joins: self.joins.into_iter().map(JoinClause::into_owned).collect(),
             assignments: self
@@ -1639,6 +2701,17 @@ impl MultiUpdateStmt<'_> {
                 .map(Assignment::into_owned)
                 .collect(),
             where_clause: self.where_clause.map(Expr::into_owned),
+            view_checks: self
+                .view_checks
+                .into_iter()
+                .map(|check| ViewCheck {
+                    alias: check.alias,
+                    table: check.table,
+                    database: check.database,
+                    view: check.view,
+                    condition: check.condition.into_owned(),
+                })
+                .collect(),
         }
     }
 }
@@ -1646,6 +2719,7 @@ impl MultiUpdateStmt<'_> {
 impl DeleteStmt<'_> {
     pub fn into_owned(self) -> DeleteStmt<'static> {
         DeleteStmt {
+            ignore: self.ignore,
             table: self.table.into_owned(),
             where_clause: self.where_clause.map(Expr::into_owned),
             order_by: self
@@ -1670,6 +2744,7 @@ impl MultiDeleteTarget<'_> {
 impl MultiDeleteStmt<'_> {
     pub fn into_owned(self) -> MultiDeleteStmt<'static> {
         MultiDeleteStmt {
+            ignore: self.ignore,
             targets: self
                 .targets
                 .into_iter()
@@ -1733,6 +2808,7 @@ impl<'a> WindowFrame<'a> {
 impl WindowSpec<'_> {
     pub fn into_owned(self) -> WindowSpec<'static> {
         WindowSpec {
+            base: self.base.map(|b| Box::new((b.0.into_owned(), b.1))),
             partition_by: self
                 .partition_by
                 .into_iter()
@@ -1757,6 +2833,16 @@ impl Expr<'_> {
     }
 }
 
+impl ColumnRefAst<'_> {
+    pub fn into_owned(self) -> ColumnRefAst<'static> {
+        ColumnRefAst {
+            schema: self.schema.map(Ident::into_owned),
+            table: self.table.map(Ident::into_owned),
+            column: self.column.into_owned(),
+        }
+    }
+}
+
 impl ExprKind<'_> {
     pub fn into_owned(self) -> ExprKind<'static> {
         match self {
@@ -1766,7 +2852,7 @@ impl ExprKind<'_> {
             Self::DecLit(s) => ExprKind::DecLit(cow_into_owned(s)),
             Self::StrLit(s) => ExprKind::StrLit(cow_into_owned(s)),
             Self::HexLit(b) => ExprKind::HexLit(b),
-            Self::BitLit(v, w) => ExprKind::BitLit(v, w),
+            Self::BitLit(b) => ExprKind::BitLit(b),
             Self::Placeholder(i) => ExprKind::Placeholder(i),
             Self::Column {
                 schema,
@@ -1934,6 +3020,16 @@ impl ExprKind<'_> {
             Self::CurrentUser => ExprKind::CurrentUser,
             Self::ConnectionId => ExprKind::ConnectionId,
             Self::DefaultVal => ExprKind::DefaultVal,
+            Self::SelectRef(idx) => ExprKind::SelectRef(idx),
+            Self::MatchAgainst {
+                columns,
+                query,
+                mode,
+            } => ExprKind::MatchAgainst {
+                columns: columns.into_iter().map(ColumnRefAst::into_owned).collect(),
+                query: Box::new(query.into_owned()),
+                mode,
+            },
         }
     }
 }
@@ -1951,28 +3047,44 @@ impl Statement<'_> {
                 if_not_exists,
                 name,
                 collation,
+                warnings,
             } => Statement::CreateDatabase {
                 if_not_exists,
                 name: name.into_owned(),
                 collation,
+                warnings,
             },
-            Self::AlterDatabase { name, collation } => Statement::AlterDatabase {
+            Self::AlterDatabase {
+                name,
+                collation,
+                warnings,
+            } => Statement::AlterDatabase {
                 name: name.map(Ident::into_owned),
                 collation,
+                warnings,
             },
             Self::DropDatabase { if_exists, name } => Statement::DropDatabase {
                 if_exists,
                 name: name.into_owned(),
             },
             Self::CreateTable(s) => Statement::CreateTable(Box::new(s.into_owned())),
-            Self::DropTable { if_exists, tables } => Statement::DropTable {
+            Self::DropTable {
                 if_exists,
+                temporary,
+                tables,
+            } => Statement::DropTable {
+                if_exists,
+                temporary,
                 tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
             },
             Self::TruncateTable { table } => Statement::TruncateTable {
                 table: table.into_owned(),
             },
             Self::AlterTable(s) => Statement::AlterTable(Box::new(s.into_owned())),
+            Self::TableMaintenance { op, tables } => Statement::TableMaintenance {
+                op,
+                tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
+            },
             Self::RenameTables(pairs) => Statement::RenameTables(
                 pairs
                     .into_iter()
@@ -1984,7 +3096,12 @@ impl Statement<'_> {
                 if_exists,
                 views: views.into_iter().map(QualifiedTable::into_owned).collect(),
             },
-            Self::CreateIndex(i) => Statement::CreateIndex(i.into_owned()),
+            Self::CreateTrigger(t) => Statement::CreateTrigger(Box::new(t.into_owned())),
+            Self::DropTrigger { if_exists, name } => Statement::DropTrigger {
+                if_exists,
+                name: name.into_owned(),
+            },
+            Self::CreateIndex(i) => Statement::CreateIndex(Box::new(i.into_owned())),
             Self::DropIndex(i) => Statement::DropIndex(i.into_owned()),
             Self::Insert(i) => Statement::Insert(Box::new(i.into_owned())),
             Self::Update(u) => Statement::Update(Box::new(u.into_owned())),
@@ -1993,8 +3110,39 @@ impl Statement<'_> {
             Self::MultiDelete(d) => Statement::MultiDelete(Box::new(d.into_owned())),
             Self::Set(s) => Statement::Set(s.into_owned()),
             Self::ShowWarnings => Statement::ShowWarnings,
+            Self::StartTransaction {
+                read_only,
+                snapshot,
+            } => Statement::StartTransaction {
+                read_only,
+                snapshot,
+            },
+            Self::EndTransaction {
+                commit,
+                chain,
+                release,
+            } => Statement::EndTransaction {
+                commit,
+                chain,
+                release,
+            },
+            Self::ShowExtra { kind, like } => Statement::ShowExtra { kind, like },
+            Self::ShowWhere { show, filter } => Statement::ShowWhere {
+                show: Box::new(show.into_owned()),
+                filter: Box::new(filter.into_owned()),
+            },
             Self::ShowCreateTable(t) => Statement::ShowCreateTable(t.into_owned()),
             Self::ShowCreateView(t) => Statement::ShowCreateView(t.into_owned()),
+            Self::ShowCreateTrigger(t) => Statement::ShowCreateTrigger(t.into_owned()),
+            Self::ShowTriggers {
+                database,
+                like,
+                where_clause,
+            } => Statement::ShowTriggers {
+                database: database.map(Ident::into_owned),
+                like: opt_cow_into_owned(like),
+                where_clause: where_clause.map(|e| Box::new(e.into_owned())),
+            },
             Self::ShowCreateDatabase(d) => Statement::ShowCreateDatabase(d.into_owned()),
             Self::ShowCollation { like } => Statement::ShowCollation {
                 like: opt_cow_into_owned(like),
@@ -2032,55 +3180,7 @@ impl Statement<'_> {
             }
             Self::UnlockTables => Statement::UnlockTables,
             Self::EmptyComment => Statement::EmptyComment,
-            Self::CreateUser {
-                if_not_exists,
-                user,
-                password,
-                password_span,
-            } => Statement::CreateUser {
-                if_not_exists,
-                user: user.into_owned(),
-                password: cow_into_owned(password),
-                password_span,
-            },
-            Self::AlterUser {
-                if_exists,
-                user,
-                password,
-                password_span,
-            } => Statement::AlterUser {
-                if_exists,
-                user: user.into_owned(),
-                password: cow_into_owned(password),
-                password_span,
-            },
-            Self::DropUser { if_exists, user } => Statement::DropUser {
-                if_exists,
-                user: user.into_owned(),
-            },
-            Self::Grant {
-                privileges,
-                target,
-                user,
-                with_grant_option,
-            } => Statement::Grant {
-                privileges,
-                target: target.into_owned(),
-                user: user.into_owned(),
-                with_grant_option,
-            },
-            Self::Revoke {
-                privileges,
-                target,
-                user,
-            } => Statement::Revoke {
-                privileges,
-                target: target.into_owned(),
-                user: user.into_owned(),
-            },
-            Self::ShowGrants { for_user } => Statement::ShowGrants {
-                for_user: for_user.map(UserSpec::into_owned),
-            },
+            Self::Account(stmt) => Statement::Account(Box::new(stmt.into_owned())),
             Self::ShowTables {
                 full,
                 database,
@@ -2154,6 +3254,31 @@ impl Statement<'_> {
             Self::StartReplica => Statement::StartReplica,
             Self::StopReplica => Statement::StopReplica,
             Self::PromoteReplica => Statement::PromoteReplica,
+            Self::Shutdown => Statement::Shutdown,
+            Self::Prepare { name, source } => Statement::Prepare {
+                name: name.into_owned(),
+                source: match source {
+                    PrepareSource::Text(text) => PrepareSource::Text(cow_into_owned(text)),
+                    PrepareSource::Variable(name) => PrepareSource::Variable(cow_into_owned(name)),
+                },
+            },
+            Self::Execute { name, using } => Statement::Execute {
+                name: name.into_owned(),
+                using: using.into_iter().map(cow_into_owned).collect(),
+            },
+            Self::Deallocate { name } => Statement::Deallocate {
+                name: name.into_owned(),
+            },
+            Self::Do(exprs) => Statement::Do(exprs.into_iter().map(Expr::into_owned).collect()),
+            Self::MissingRoutine {
+                kind,
+                name,
+                if_exists,
+            } => Statement::MissingRoutine {
+                kind,
+                name: name.into_owned(),
+                if_exists,
+            },
         }
     }
 }

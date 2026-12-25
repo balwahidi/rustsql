@@ -177,33 +177,33 @@ fn block_b3_window_functions_frames_ctes_grouped_and_errors() {
         vec![
             vec![
                 Value::Int(1),
-                Value::BigInt(100),
-                Value::BigInt(100),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(100, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(100, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::Text("Alice".into()),
                 Value::Text("Dave".into())
             ],
             vec![
                 Value::Int(2),
-                Value::BigInt(340),
-                Value::BigInt(220),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(340, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(220, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::Text("Alice".into()),
                 Value::Text("Dave".into())
             ],
             vec![
                 Value::Int(3),
-                Value::BigInt(340),
-                Value::BigInt(340),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(340, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(340, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::Text("Alice".into()),
                 Value::Text("Dave".into())
             ],
             vec![
                 Value::Int(4),
-                Value::BigInt(490),
-                Value::BigInt(490),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::Text("Alice".into()),
                 Value::Text("Dave".into())
             ],
@@ -223,25 +223,25 @@ fn block_b3_window_functions_frames_ctes_grouped_and_errors() {
         vec![
             vec![
                 Value::Int(1),
-                Value::BigInt(220),
-                Value::BigInt(270),
+                Value::Decimal(rustsql::DecimalVal::new(220, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(270, 0)),
                 Value::BigInt(2)
             ],
             vec![
                 Value::Int(2),
-                Value::BigInt(340),
-                Value::BigInt(150),
+                Value::Decimal(rustsql::DecimalVal::new(340, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(150, 0)),
                 Value::BigInt(1)
             ],
             vec![
                 Value::Int(3),
-                Value::BigInt(390),
+                Value::Decimal(rustsql::DecimalVal::new(390, 0)),
                 Value::Null,
                 Value::BigInt(0)
             ],
             vec![
                 Value::Int(4),
-                Value::BigInt(270),
+                Value::Decimal(rustsql::DecimalVal::new(270, 0)),
                 Value::Null,
                 Value::BigInt(0)
             ],
@@ -277,15 +277,15 @@ fn block_b3_window_functions_frames_ctes_grouped_and_errors() {
         vec![
             vec![
                 Value::Text("eng".into()),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::BigInt(1),
-                Value::BigInt(490)
+                Value::Decimal(rustsql::DecimalVal::new(490, 0))
             ],
             vec![
                 Value::Text("sales".into()),
-                Value::BigInt(290),
+                Value::Decimal(rustsql::DecimalVal::new(290, 0)),
                 Value::BigInt(2),
-                Value::BigInt(780)
+                Value::Decimal(rustsql::DecimalVal::new(780, 0))
             ],
         ]
     );
@@ -354,8 +354,8 @@ fn block_b3_distinct_aggregates_and_right_cross_comma_joins() {
         vec![vec![
             Value::BigInt(2),
             Value::BigInt(3),
-            Value::BigInt(60),
-            Value::float(20.0),
+            Value::Decimal(rustsql::DecimalVal::new(60, 0)),
+            Value::Decimal(rustsql::DecimalVal::new(200_000, 4)),
         ]]
     );
     assert_eq!(
@@ -367,12 +367,12 @@ fn block_b3_distinct_aggregates_and_right_cross_comma_joins() {
             vec![
                 Value::Text("east".into()),
                 Value::BigInt(2),
-                Value::BigInt(30)
+                Value::Decimal(rustsql::DecimalVal::new(30, 0))
             ],
             vec![
                 Value::Text("west".into()),
                 Value::BigInt(1),
-                Value::BigInt(30)
+                Value::Decimal(rustsql::DecimalVal::new(30, 0))
             ],
         ]
     );
@@ -472,18 +472,18 @@ fn run_dml_suite(s: &mut Session) {
         s,
         "CREATE TABLE items (\
             id INT PRIMARY KEY AUTO_INCREMENT, \
-            pid INT NOT NULL REFERENCES p_ref (pid), \
+            pid INT NOT NULL, FOREIGN KEY (pid) REFERENCES p_ref (pid), \
             sku VARCHAR(32) NOT NULL UNIQUE, \
             qty INT NOT NULL\
         )",
     );
     exec_ok(
         s,
-        "CREATE TABLE child_r (cid INT PRIMARY KEY, item_id INT NOT NULL REFERENCES items (id) ON DELETE RESTRICT)",
+        "CREATE TABLE child_r (cid INT PRIMARY KEY, item_id INT NOT NULL, FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE RESTRICT)",
     );
     exec_ok(
         s,
-        "CREATE TABLE child_c (cid INT PRIMARY KEY, item_id INT NOT NULL REFERENCES items (id) ON DELETE CASCADE)",
+        "CREATE TABLE child_c (cid INT PRIMARY KEY, item_id INT NOT NULL, FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE)",
     );
     exec_ok(
         s,
@@ -947,7 +947,7 @@ fn block_b3_insert_ignore_auto_inc_and_overflow_safety() {
         assert_err_code(
             s,
             "INSERT INTO ai_norm (id, email) VALUES (2147483647, 'x@x'), (NULL, 'b@x')",
-            1264,
+            1062,
         );
         exec_ok(s, "INSERT INTO ai_norm (email) VALUES ('c@x')");
         assert_eq!(
@@ -1182,8 +1182,7 @@ fn block_b3_pr7_devin_review_regressions() {
             "{label}: skipped INSERT IGNORE upsert must not consume auto_inc id 3"
         );
 
-        // Finding #6: Plain unordered UPDATE supports atomic PK swaps & UNIQUE swaps,
-        // while explicit ORDER BY still enforces sequential validation!
+        // Finding #6: an UPDATE validates its rows one by one, with ORDER BY and without.
         exec_ok(
             s,
             "CREATE TABLE swap_t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(16))",
@@ -1192,41 +1191,24 @@ fn block_b3_pr7_devin_review_regressions() {
             s,
             "INSERT INTO swap_t VALUES (1, 10, 'one'), (2, 20, 'two')",
         );
-        // Atomic PK swap (no ORDER BY)
-        assert_eq!(
-            exec_ok(
-                s,
-                "UPDATE swap_t SET id = CASE WHEN id = 1 THEN 2 ELSE 1 END"
-            )
-            .2,
-            2,
-            "{label}: plain PK swap must succeed atomically"
+        // MySQL changes row by row, so the first row meets the key of the second one.
+        assert_err_code(
+            s,
+            "UPDATE swap_t SET id = CASE WHEN id = 1 THEN 2 ELSE 1 END",
+            1062,
+        );
+        assert_err_code(
+            s,
+            "UPDATE swap_t SET u = CASE WHEN id = 1 THEN 20 ELSE 10 END",
+            1062,
         );
         assert_eq!(
             query_rows(s, "SELECT id, u, v FROM swap_t ORDER BY id"),
             vec![
-                vec![Value::Int(1), Value::Int(20), Value::Text("two".into())],
-                vec![Value::Int(2), Value::Int(10), Value::Text("one".into())],
+                vec![Value::Int(1), Value::Int(10), Value::Text("one".into())],
+                vec![Value::Int(2), Value::Int(20), Value::Text("two".into())],
             ],
-            "{label}: rows after plain PK swap"
-        );
-        // Atomic UNIQUE swap (no ORDER BY)
-        assert_eq!(
-            exec_ok(
-                s,
-                "UPDATE swap_t SET u = CASE WHEN id = 1 THEN 10 ELSE 20 END"
-            )
-            .2,
-            2,
-            "{label}: plain UNIQUE swap must succeed atomically"
-        );
-        assert_eq!(
-            query_rows(s, "SELECT id, u, v FROM swap_t ORDER BY id"),
-            vec![
-                vec![Value::Int(1), Value::Int(10), Value::Text("two".into())],
-                vec![Value::Int(2), Value::Int(20), Value::Text("one".into())],
-            ],
-            "{label}: rows after plain UNIQUE swap"
+            "{label}: rows after the refused swaps"
         );
         // Explicit ORDER BY ASC PK bump still fails 1062 and rolls back cleanly!
         assert_err_code(s, "UPDATE swap_t SET id = id + 1 ORDER BY id ASC", 1062);
@@ -1238,8 +1220,8 @@ fn block_b3_pr7_devin_review_regressions() {
         assert_eq!(
             query_rows(s, "SELECT id, u, v FROM swap_t ORDER BY id"),
             vec![
-                vec![Value::Int(2), Value::Int(10), Value::Text("two".into())],
-                vec![Value::Int(3), Value::Int(20), Value::Text("one".into())],
+                vec![Value::Int(2), Value::Int(10), Value::Text("one".into())],
+                vec![Value::Int(3), Value::Int(20), Value::Text("two".into())],
             ],
             "{label}: rows after ORDER BY DESC PK bump"
         );
@@ -1432,20 +1414,20 @@ fn block_b3_pr7_devin_review_regressions() {
         vec![
             vec![
                 Value::Int(1),
-                Value::BigInt(30),
+                Value::Decimal(rustsql::DecimalVal::new(30, 0)),
                 Value::BigInt(2),
                 Value::Null
             ],
             vec![
                 Value::Int(2),
-                Value::BigInt(30),
+                Value::Decimal(rustsql::DecimalVal::new(30, 0)),
                 Value::BigInt(2),
                 Value::Int(10),
             ],
             vec![Value::Int(3), Value::Null, Value::BigInt(0), Value::Int(10)],
             vec![
                 Value::Int(4),
-                Value::BigInt(50),
+                Value::Decimal(rustsql::DecimalVal::new(50, 0)),
                 Value::BigInt(1),
                 Value::Int(20),
             ],
@@ -1527,8 +1509,7 @@ fn block_b3_pr7_devin_review_regressions() {
         Value::float((1.0_f64 + 1.0_f64) + 10_000_000_000_000_000.0_f64)
     );
 
-    // 2. Sliding Decimal SUM does NOT hide an intermediate overflow via regrouping:
-    //    (9e37 + 9e37) - 9e37 overflows i128 left-to-right -> must report 1264!
+    // 2. A sliding sum of DECIMAL(38,0) is a DECIMAL(60,0), so it can exceed 38 digits.
     exec_ok(
         &mut w,
         "CREATE TABLE dec_ovf (id INT PRIMARY KEY, x DECIMAL(38, 0))",
@@ -1540,14 +1521,19 @@ fn block_b3_pr7_devin_review_regressions() {
          (2, 90000000000000000000000000000000000000), \
          (3, -90000000000000000000000000000000000000)",
     );
-    assert_err_code(
+    let sums = query_rows(
         &mut w,
-        "SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
+        "SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
          FROM dec_ovf ORDER BY id",
-        1264,
+    );
+    let sums: Vec<String> = sums.iter().map(|row| row[0].to_string()).collect();
+    let nines = "90000000000000000000000000000000000000";
+    assert_eq!(
+        sums,
+        [nines, "180000000000000000000000000000000000000", nines]
     );
 
-    // 3. Sliding MIN/MAX over CASE mixing Decimal and Double matches strict left-to-right order.
+    // 3. CASE mixing DECIMAL and DOUBLE is a DOUBLE in every row, so MIN/MAX compare doubles.
     exec_ok(
         &mut w,
         "CREATE TABLE mix_ext (id INT PRIMARY KEY, d DECIMAL(20, 0), f DOUBLE, use_f INT)",
@@ -1566,10 +1552,7 @@ fn block_b3_pr7_devin_review_regressions() {
                 OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
          FROM mix_ext ORDER BY id",
     );
-    assert_eq!(
-        mix_rows[2][1],
-        Value::Decimal(rustsql::DecimalVal::new(1_000_000_000_000_000_002, 0))
-    );
+    assert_eq!(mix_rows[2][1], Value::float(1e18));
 
     // 4. Unordered concurrent UPDATE ... LIMIT 1 with subquery predicate flipping
     //    true -> false -> true across lock waits must NOT permanently miss row 1!

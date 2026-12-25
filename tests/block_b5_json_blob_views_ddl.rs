@@ -508,11 +508,12 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
             "backend={backend}"
         );
 
-        // Atomic rollback on failed MODIFY: narrowing VARCHAR(8) -> VARCHAR(1) fails with 1406
+        // Atomic rollback on failed MODIFY: narrowing VARCHAR(8) -> VARCHAR(1) fails with
+        // 1265, and not with 1406 as in an INSERT
         let err_trunc = s
             .execute_one("ALTER TABLE users MODIFY COLUMN code VARCHAR(1);")
             .unwrap_err();
-        assert_eq!(err_trunc.errno, 1406, "backend={backend}");
+        assert_eq!(err_trunc.errno, 1265, "backend={backend}");
         assert_eq!(
             select_rows(s, "SELECT code FROM users WHERE code = 'a1';"),
             vec![vec![Value::Text("a1".into())]],
@@ -539,10 +540,19 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
             "backend={backend}"
         );
 
-        // ALTER TABLE RENAME COLUMN updates indexes, referencing FKs, and CHECK constraints!
-        s.execute_one("ALTER TABLE users RENAME COLUMN age TO years;")
-            .unwrap();
-        // CHECK constraint was rewritten to reference `years`!
+        // MySQL 8.4 refuses to rename a column that a CHECK constraint reads.
+        assert_eq!(
+            s.execute_one("ALTER TABLE users RENAME COLUMN age TO years;")
+                .unwrap_err()
+                .errno,
+            3959,
+            "backend={backend}"
+        );
+        s.execute_one(
+            "ALTER TABLE users DROP CHECK chk_age, RENAME COLUMN age TO years, \
+             ADD CONSTRAINT chk_age CHECK (years >= 0);",
+        )
+        .unwrap();
         assert_eq!(
             s.execute_one("INSERT INTO users (id, years) VALUES (4, -5);")
                 .unwrap_err()
@@ -573,6 +583,8 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
         s.execute_one("ALTER TABLE users CHANGE COLUMN years age_big BIGINT NOT NULL DEFAULT 0;")
             .unwrap_err(); // row 2 has NULL!
         s.execute_one("UPDATE users SET years = 18 WHERE years IS NULL;")
+            .unwrap();
+        s.execute_one("ALTER TABLE users DROP CHECK chk_age;")
             .unwrap();
         s.execute_one("ALTER TABLE users CHANGE COLUMN years age_big BIGINT NOT NULL DEFAULT 0;")
             .unwrap();
@@ -746,7 +758,7 @@ fn extended_fks_composite_set_null_on_update_and_check_constraints_all_backends(
         s.execute_one(
             "CREATE TABLE lvl2 (
                 id INT PRIMARY KEY,
-                p1 INT,
+                p1 INT UNIQUE,
                 FOREIGN KEY (p1) REFERENCES lvl1(id) ON UPDATE CASCADE
             );",
         )
@@ -1069,7 +1081,7 @@ fn views_ddl_expansion_info_schema_privileges_and_persistence_all_backends() {
         let scv = select_rows(s, "SHOW CREATE VIEW v_eng_renamed;");
         assert_eq!(scv[0][0], Value::Text("v_eng_renamed".into()));
         assert!(
-            matches!(&scv[0][1], Value::Text(ddl) if ddl.contains("CREATE VIEW") && ddl.contains("emp_id")),
+            matches!(&scv[0][1], Value::Text(ddl) if ddl.starts_with("CREATE ALGORITHM=UNDEFINED ") && ddl.contains("VIEW `v_eng_renamed` (`emp_id`")),
             "backend={backend}, ddl={:?}",
             scv[0][1]
         );
@@ -1930,7 +1942,7 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
         let err_b1 = s
             .execute_one("ALTER TABLE bp1 MODIFY COLUMN k BINARY(4);")
             .unwrap_err();
-        assert_eq!(err_b1.errno, 3780, "backend={backend}");
+        assert_eq!(err_b1.errno, 1833, "backend={backend}");
 
         s.execute_one("CREATE TABLE bp2 (k BINARY(2) PRIMARY KEY);")
             .unwrap();
@@ -1944,7 +1956,7 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
         let err_b2 = s
             .execute_one("ALTER TABLE bp2 MODIFY COLUMN k BINARY(4);")
             .unwrap_err();
-        assert_eq!(err_b2.errno, 1451, "backend={backend}");
+        assert_eq!(err_b2.errno, 1833, "backend={backend}");
         assert_eq!(
             select_rows(s, "SELECT HEX(k) FROM bp2;"),
             vec![vec![Value::Text("4142".into())]],
@@ -1964,9 +1976,9 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
         let err_b3 = s
             .execute_one("ALTER TABLE bc3 MODIFY COLUMN pk BINARY(4);")
             .unwrap_err();
-        assert_eq!(err_b3.errno, 1452, "backend={backend}");
+        assert_eq!(err_b3.errno, 1832, "backend={backend}");
 
-        // Finding #6: ALTER TABLE MODIFY/CHANGE with inline REFERENCES installs & validates FK
+        // Finding #6: ALTER TABLE MODIFY/CHANGE with ADD FOREIGN KEY installs & validates FK
         s.execute_one("CREATE TABLE m_parent (id INT PRIMARY KEY);")
             .unwrap();
         s.execute_one("INSERT INTO m_parent VALUES (1), (2);")
@@ -1977,14 +1989,14 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             .unwrap();
         // Existing orphan row rejected with 1452
         let err_mfk = s
-            .execute_one("ALTER TABLE m_child MODIFY COLUMN pid INT REFERENCES m_parent(id);")
+            .execute_one("ALTER TABLE m_child MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES m_parent(id);")
             .unwrap_err();
         assert_eq!(err_mfk.errno, 1452, "backend={backend}");
-        // Fix row, install inline FK with ON DELETE CASCADE via MODIFY
+        // Fix row, install the FK with ON DELETE CASCADE beside MODIFY
         s.execute_one("UPDATE m_child SET pid = 1 WHERE id = 10;")
             .unwrap();
         s.execute_one(
-            "ALTER TABLE m_child MODIFY COLUMN pid INT REFERENCES m_parent(id) ON DELETE CASCADE;",
+            "ALTER TABLE m_child MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES m_parent(id) ON DELETE CASCADE;",
         )
         .unwrap();
         assert_eq!(
@@ -1999,13 +2011,13 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             select_rows(s, "SELECT id FROM m_child;").is_empty(),
             "backend={backend}"
         );
-        // Inline FK via CHANGE COLUMN
+        // FK beside CHANGE COLUMN
         s.execute_one("CREATE TABLE m_child2 (id INT PRIMARY KEY, ref_col INT);")
             .unwrap();
         s.execute_one("INSERT INTO m_child2 VALUES (1, 2);")
             .unwrap();
         s.execute_one(
-            "ALTER TABLE m_child2 CHANGE COLUMN ref_col parent_id INT REFERENCES m_parent(id) ON DELETE SET NULL;",
+            "ALTER TABLE m_child2 CHANGE COLUMN ref_col parent_id INT, ADD FOREIGN KEY (parent_id) REFERENCES m_parent(id) ON DELETE SET NULL;",
         )
         .unwrap();
         s.execute_one("DELETE FROM m_parent WHERE id = 2;").unwrap();
@@ -2015,11 +2027,22 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             "backend={backend}"
         );
 
-        // Finding #7: Renaming CHECK-constrained column to a SQL keyword (`order`, `select`)
+        // Finding #7: CHECK-constrained column named like a SQL keyword (`order`, `select`).
+        // MySQL 8.4 renames it only when the same statement drops the constraint.
         s.execute_one("CREATE TABLE chk_kw (id INT PRIMARY KEY, x INT, CHECK (x > 0));")
             .unwrap();
-        s.execute_one("ALTER TABLE chk_kw RENAME COLUMN x TO `order`;")
-            .unwrap();
+        assert_eq!(
+            s.execute_one("ALTER TABLE chk_kw RENAME COLUMN x TO `order`;")
+                .unwrap_err()
+                .errno,
+            3959,
+            "backend={backend}"
+        );
+        s.execute_one(
+            "ALTER TABLE chk_kw DROP CHECK chk_kw_chk_1, RENAME COLUMN x TO `order`, \
+             ADD CHECK (`order` > 0);",
+        )
+        .unwrap();
         s.execute_one("INSERT INTO chk_kw VALUES (1, 5);").unwrap();
         assert_eq!(
             s.execute_one("INSERT INTO chk_kw VALUES (2, -1);")
@@ -2028,8 +2051,11 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             3819,
             "backend={backend}"
         );
-        s.execute_one("ALTER TABLE chk_kw CHANGE COLUMN `order` `select` INT;")
-            .unwrap();
+        s.execute_one(
+            "ALTER TABLE chk_kw DROP CHECK chk_kw_chk_1, CHANGE COLUMN `order` `select` INT, \
+             ADD CHECK (`select` > 0);",
+        )
+        .unwrap();
         s.execute_one("INSERT INTO chk_kw VALUES (3, 7);").unwrap();
         assert_eq!(
             s.execute_one("UPDATE chk_kw SET `select` = 0 WHERE id = 1;")
@@ -2148,10 +2174,10 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
     root.execute_one("ALTER TABLE sec_t ADD COLUMN private_col VARCHAR(16) DEFAULT 'secret';")
         .unwrap();
 
-    // Creator user has CREATE + SELECT, but NO DROP!
+    // Creator user has CREATE VIEW + SELECT, but NO DROP!
     root.execute_one("CREATE USER 'creator'@'%' IDENTIFIED BY 'cpw';")
         .unwrap();
-    root.execute_one("GRANT CREATE, SELECT ON app.* TO 'creator'@'%';")
+    root.execute_one("GRANT CREATE VIEW, SELECT ON app.* TO 'creator'@'%';")
         .unwrap();
     let mut creator = Session::with_shared_catalog(
         SessionConfig {
@@ -2163,7 +2189,7 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
         shared.clone(),
     )
     .with_account_store(accounts.clone());
-    // Creating a new view succeeds with CREATE + SELECT
+    // Creating a new view succeeds with CREATE VIEW + SELECT, as in MySQL
     creator
         .execute_one("CREATE VIEW v_new_c AS SELECT id FROM sec_t;")
         .unwrap();
@@ -2370,8 +2396,10 @@ fn round2_review_regressions_views_limits_fks_and_preview() {
         }
         s.execute_one("COMMIT;").unwrap();
         let t0 = std::time::Instant::now();
-        s.execute_one("ALTER TABLE big_c MODIFY COLUMN pid INT REFERENCES big_p(id);")
-            .unwrap();
+        s.execute_one(
+            "ALTER TABLE big_c MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES big_p(id);",
+        )
+        .unwrap();
         s.execute_one("ALTER TABLE big_c MODIFY COLUMN note VARCHAR(64);")
             .unwrap();
         assert!(
@@ -2381,7 +2409,7 @@ fn round2_review_regressions_views_limits_fks_and_preview() {
         );
     }
 
-    // Finding #6: preview_alter catches orphaned rows on MODIFY/CHANGE with inline REFERENCES
+    // Finding #6: preview_alter catches orphaned rows on MODIFY/CHANGE with ADD FOREIGN KEY
     //             and on parent BINARY(2) -> BINARY(4) widening!
     let dir_prev = temp_dir("preview_modify_fk");
     {
@@ -2400,19 +2428,19 @@ fn round2_review_regressions_views_limits_fks_and_preview() {
     }
     {
         let mut cat = Catalog::open(&dir_prev).unwrap();
-        // Orphaned pid=999 -> preview_alter MUST mark MODIFY ... REFERENCES unsafe!
+        // Orphaned pid=999 -> preview_alter MUST mark MODIFY + FK unsafe!
         let p_mod = preview_alter(
             &mut cat,
-            "ALTER TABLE pc MODIFY COLUMN pid INT REFERENCES pp(id);",
+            "ALTER TABLE pc MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES pp(id);",
         )
         .unwrap();
         assert!(!p_mod.safe_to_execute);
         assert!(!p_mod.precheck_errors.is_empty());
 
-        // Orphaned pid=999 -> preview_alter MUST mark CHANGE ... REFERENCES unsafe!
+        // Orphaned pid=999 -> preview_alter MUST mark CHANGE + FK unsafe!
         let p_chg = preview_alter(
             &mut cat,
-            "ALTER TABLE pc CHANGE COLUMN pid parent_id INT REFERENCES pp(id);",
+            "ALTER TABLE pc CHANGE COLUMN pid parent_id INT, ADD FOREIGN KEY (parent_id) REFERENCES pp(id);",
         )
         .unwrap();
         assert!(!p_chg.safe_to_execute);
@@ -2435,7 +2463,7 @@ fn round2_review_regressions_views_limits_fks_and_preview() {
         let mut cat = Catalog::open(&dir_prev).unwrap();
         let p_ok = preview_alter(
             &mut cat,
-            "ALTER TABLE pc MODIFY COLUMN pid INT REFERENCES pp(id);",
+            "ALTER TABLE pc MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES pp(id);",
         )
         .unwrap();
         assert!(
@@ -2887,7 +2915,7 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         .unwrap();
     root.execute_one("CREATE USER 'u1'@'%' IDENTIFIED BY 'pw1';")
         .unwrap();
-    root.execute_one("GRANT CREATE, SELECT ON db1.* TO 'u1'@'%';")
+    root.execute_one("GRANT CREATE VIEW, SELECT ON db1.* TO 'u1'@'%';")
         .unwrap();
     root.execute_one("GRANT SELECT ON db2.src TO 'u1'@'%';")
         .unwrap();
@@ -2910,7 +2938,7 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         select_rows(&mut u1, "SELECT id, v FROM db1.v;"),
         vec![vec![Value::Int(1), Value::Text("ok".into())]]
     );
-    // u1 CANNOT create db2.v (no CREATE on db2)
+    // u1 CANNOT create db2.v (no CREATE VIEW on db2)
     assert_eq!(
         u1.execute_one("CREATE VIEW db2.v AS SELECT id FROM db2.src;")
             .unwrap_err()
@@ -2972,6 +3000,11 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len);
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 12);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // ext_tlv_sections = 0
+        payload[0..4].copy_from_slice(&10u32.to_le_bytes());
+        let old_len = old_len - 4;
+        let payload = &mut payload[..old_len];
         assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 10);
         assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // view_check_options = 0
         payload[0..4].copy_from_slice(&9u32.to_le_bytes());
@@ -3108,7 +3141,7 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             s.execute_one("CREATE TABLE bad_uv (id INT PRIMARY KEY, CHECK (id = @v));")
                 .unwrap_err()
                 .errno,
-            3814,
+            3816,
             "backend={backend}"
         );
 
@@ -3168,47 +3201,39 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
         s.execute_one("CREATE VIEW v_src AS SELECT id, bonus FROM m_src;")
             .unwrap();
 
-        // Locking SELECT over views (primary or joined, execute OR prepare) MUST fail with 1235
-        // rather than silently returning unlocked rows!
-        assert_eq!(
-            s.execute_one("SELECT id, bonus FROM v_src ORDER BY id FOR UPDATE;")
-                .unwrap_err()
-                .errno,
-            1235,
-            "backend={backend}"
-        );
-        assert_eq!(
-            s.execute_one("SELECT id, bonus FROM v_src FOR SHARE;")
-                .unwrap_err()
-                .errno,
-            1235,
-            "backend={backend}"
-        );
-        assert_eq!(
-            s.execute_one(
-                "SELECT p.id, v.bonus FROM m_par p JOIN v_src v ON p.id = v.id FOR UPDATE;"
-            )
-            .unwrap_err()
-            .errno,
-            1235,
-            "backend={backend}"
-        );
-        assert_eq!(
-            s.prepare_statement("SELECT id, bonus FROM v_src WHERE id = ? FOR UPDATE;")
-                .unwrap_err()
-                .errno,
-            1235,
-            "backend={backend}"
-        );
-        assert_eq!(
-            s.prepare_statement(
-                "SELECT p.id FROM m_par p JOIN v_src v ON p.id = v.id WHERE p.id = ? FOR SHARE;"
-            )
-            .unwrap_err()
-            .errno,
-            1235,
-            "backend={backend}"
-        );
+        // Locking SELECT over views (primary or joined, execute OR prepare) returns the rows of the
+        // view, as on MySQL 8.4. `audit_dml_locked_views.rs` tests which rows get locked.
+        let both = vec![
+            vec![Value::Int(1), Value::Int(5)],
+            vec![Value::Int(2), Value::Int(15)],
+        ];
+        for sql in [
+            "SELECT id, bonus FROM v_src ORDER BY id FOR UPDATE;",
+            "SELECT id, bonus FROM v_src FOR SHARE;",
+            "SELECT p.id, v.bonus FROM m_par p JOIN v_src v ON p.id = v.id FOR UPDATE;",
+        ] {
+            assert_eq!(select_rows(s, sql), both, "backend={backend}, {sql}");
+        }
+        for (sql, row) in [
+            (
+                "SELECT id, bonus FROM v_src WHERE id = ? FOR UPDATE;",
+                vec![Value::Int(2), Value::Int(15)],
+            ),
+            (
+                "SELECT p.id FROM m_par p JOIN v_src v ON p.id = v.id WHERE p.id = ? FOR SHARE;",
+                vec![Value::Int(2)],
+            ),
+        ] {
+            let (num_params, columns) = s.prepare_statement(sql).unwrap();
+            assert_eq!(num_params, 1, "backend={backend}, {sql}");
+            assert_eq!(columns.len(), row.len(), "backend={backend}, {sql}");
+            let QueryOutput::Rows { rows, .. } =
+                s.execute_with_params(sql, &[Value::Int(2)]).unwrap()
+            else {
+                panic!("rows expected");
+            };
+            assert_eq!(rows, vec![row], "backend={backend}, {sql}");
+        }
         // Non-locking read of the view still works cleanly, and CTE shadowing view name is allowed
         assert_eq!(
             select_rows(s, "SELECT id, bonus FROM v_src ORDER BY id;"),
@@ -3226,7 +3251,7 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             vec![vec![Value::BigInt(1)]],
             "backend={backend}"
         );
-        // Case-variant table `CaseItems` + view `caseitems`: exact table lock succeeds, view lock fails 1235!
+        // Case-variant table `CaseItems` + view `caseitems`: each name finds its own.
         s.execute_one("CREATE TABLE CaseItems (id INT PRIMARY KEY);")
             .unwrap();
         s.execute_one("INSERT INTO CaseItems VALUES (42);").unwrap();
@@ -3238,13 +3263,15 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("SELECT id FROM caseitems FOR UPDATE;")
-                .unwrap_err()
-                .errno,
-            1235,
+            select_rows(s, "SELECT id FROM caseitems FOR UPDATE;"),
+            vec![vec![Value::BigInt(99)]],
             "backend={backend}"
         );
-        // Multi-UPDATE joining read-only view succeeds; attempting to mutate view fails 1288
+        // Multi-UPDATE joining a view succeeds; changing a view that groups rows fails with 1288
+        s.execute_one(
+            "CREATE VIEW v_sum AS SELECT id, SUM(bonus) AS bonus FROM m_src GROUP BY id;",
+        )
+        .unwrap();
         s.execute_one(
             "UPDATE m_par p JOIN v_src v ON p.id = v.id SET p.score = p.score + v.bonus;",
         )
@@ -3258,19 +3285,52 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
+            s.execute_one("UPDATE v_sum v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
                 .unwrap_err()
                 .errno,
             1288,
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;")
+            s.execute_one("DELETE v FROM v_sum v JOIN m_par p ON v.id = p.id;")
                 .unwrap_err()
                 .errno,
             1288,
             "backend={backend}"
         );
+        s.execute_one("CREATE VIEW v_fixed AS SELECT DISTINCT id, bonus FROM m_src;")
+            .unwrap();
+        for change in [
+            "UPDATE v_fixed v JOIN m_par p ON v.id = p.id SET v.bonus = 0;",
+            "DELETE v FROM v_fixed v JOIN m_par p ON v.id = p.id;",
+        ] {
+            assert_eq!(
+                s.execute_one(change).unwrap_err().errno,
+                1288,
+                "backend={backend}: {change}"
+            );
+        }
+        s.execute_one("DROP VIEW v_fixed;").unwrap();
+
+        // A view of the rows of one table can be written, as in MySQL.
+        let bonus = |s: &mut Session| select_rows(s, "SELECT id, bonus FROM m_src ORDER BY id;");
+        let before = bonus(s);
+        s.execute_one("UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
+            .unwrap();
+        assert_eq!(
+            bonus(s),
+            vec![
+                vec![Value::Int(1), Value::Int(0)],
+                vec![Value::Int(2), Value::Int(0)],
+            ],
+            "backend={backend}"
+        );
+        s.execute_one("DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;")
+            .unwrap();
+        assert!(bonus(s).is_empty(), "backend={backend}");
+        s.execute_one("INSERT INTO m_src VALUES (1, 5), (2, 15);")
+            .unwrap();
+        assert_eq!(bonus(s), before, "backend={backend}");
 
         // 4. Multi-UPDATE CHECK violation rolls back atomically (3819)
         assert_eq!(
@@ -3446,24 +3506,21 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
             .unwrap();
         root.execute_one("GRANT SELECT ON app.secret TO 'reader'@'%';")
             .unwrap();
-        root.execute_one("GRANT SELECT, DROP ON app.secretview TO 'reader'@'%';")
+        root.execute_one("GRANT SELECT, DROP, CREATE ON app.secretview TO 'reader'@'%';")
             .unwrap();
 
         let mut reader = make_session("reader", "%");
         let mut writer = make_session("root", "127.0.0.1");
 
-        // Reader CAN read view `caseitems`, gets 1235 on FOR SHARE against view `caseitems`,
-        // and 1142 on FOR UPDATE (lacks UPDATE/DELETE privilege). Root gets 1235 on view FOR UPDATE.
+        // Reader CAN read view `caseitems`, also with FOR SHARE, and gets 1142 on FOR UPDATE (lacks
+        // UPDATE/DELETE privilege). Root can read the view FOR UPDATE.
         assert_eq!(
             select_rows(&mut reader, "SELECT id FROM caseitems;"),
             vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
-            reader
-                .execute_one("SELECT id FROM caseitems FOR SHARE;")
-                .unwrap_err()
-                .errno,
-            1235
+            select_rows(&mut reader, "SELECT id FROM caseitems FOR SHARE;"),
+            vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
             reader
@@ -3473,10 +3530,8 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
             1142
         );
         assert_eq!(
-            root.execute_one("SELECT id FROM caseitems FOR UPDATE;")
-                .unwrap_err()
-                .errno,
-            1235
+            select_rows(&mut root, "SELECT id FROM caseitems FOR UPDATE;"),
+            vec![vec![Value::BigInt(99)]]
         );
 
         // Reader CANNOT read or lock base table `CaseItems` (1142) even inside an explicit tx!
@@ -3652,7 +3707,7 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
             .unwrap();
         s.execute_one("GRANT SELECT ON app.caseitems TO 'reader'@'%';")
             .unwrap();
-        s.execute_one("GRANT SELECT, DROP ON app.secretview TO 'reader'@'%';")
+        s.execute_one("GRANT SELECT, DROP, CREATE ON app.secretview TO 'reader'@'%';")
             .unwrap();
 
         s.config_mut().current_user = Some("reader".to_owned());
@@ -3662,10 +3717,8 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
             vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
-            s.execute_one("SELECT id FROM caseitems FOR SHARE;")
-                .unwrap_err()
-                .errno,
-            1235
+            select_rows(&mut s, "SELECT id FROM caseitems FOR SHARE;"),
+            vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
             s.execute_one("SELECT id FROM CaseItems FOR SHARE;")
@@ -3759,8 +3812,9 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
             .unwrap();
         s.execute_one("GRANT CREATE, ALTER ON app.* TO 'attacker'@'%';")
             .unwrap();
-        // Attacker only has SELECT on lowercase `secretparent`, NOT `SecretParent`!
-        s.execute_one("GRANT SELECT ON app.secretparent TO 'attacker'@'%';")
+        // Attacker only has rights on lowercase `secretparent`, NOT `SecretParent`! As in MySQL, a
+        // grant on a table that does not exist needs CREATE in it.
+        s.execute_one("GRANT SELECT, REFERENCES, CREATE ON app.secretparent TO 'attacker'@'%';")
             .unwrap();
 
         s.config_mut().current_user = Some("attacker".to_owned());
@@ -3774,10 +3828,10 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
             .errno,
             1142
         );
-        // 2. CREATE TABLE with inline REFERENCES referencing case-variant `secretparent` -> 1142!
+        // 2. CREATE TABLE with a second form of FK referencing case-variant `secretparent` -> 1142!
         assert_eq!(
             s.execute_one(
-                "CREATE TABLE app.probe_inline (id INT PRIMARY KEY, pid INT REFERENCES app.secretparent(id));"
+                "CREATE TABLE app.probe_inline (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.secretparent(id));"
             )
             .unwrap_err()
             .errno,
@@ -3797,7 +3851,7 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
         );
         assert_eq!(
             s.execute_one(
-                "ALTER TABLE app.probe ADD COLUMN pid2 INT REFERENCES app.secretparent(id);"
+                "ALTER TABLE app.probe ADD COLUMN pid2 INT, ADD FOREIGN KEY (pid2) REFERENCES app.secretparent(id);"
             )
             .unwrap_err()
             .errno,
@@ -3805,7 +3859,7 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
         );
         assert_eq!(
             s.execute_one(
-                "ALTER TABLE app.probe MODIFY COLUMN pid INT REFERENCES app.secretparent(id);"
+                "ALTER TABLE app.probe MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES app.secretparent(id);"
             )
             .unwrap_err()
             .errno,
@@ -3813,17 +3867,17 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
         );
         assert_eq!(
             s.execute_one(
-                "ALTER TABLE app.probe CHANGE COLUMN pid pid_new INT REFERENCES app.secretparent(id);"
+                "ALTER TABLE app.probe CHANGE COLUMN pid pid_new INT, ADD FOREIGN KEY (pid_new) REFERENCES app.secretparent(id);"
             )
             .unwrap_err()
             .errno,
             1142
         );
 
-        // 4. Granting SELECT on the exact parent `app.SecretParent` allows attaching the FK cleanly.
+        // 4. Granting REFERENCES on the exact parent `app.SecretParent` allows attaching the FK cleanly.
         s.config_mut().current_user = Some("root".to_owned());
         s.config_mut().current_host = "127.0.0.1".to_owned();
-        s.execute_one("GRANT SELECT ON app.SecretParent TO 'attacker'@'%';")
+        s.execute_one("GRANT REFERENCES ON app.SecretParent TO 'attacker'@'%';")
             .unwrap();
         s.config_mut().current_user = Some("attacker".to_owned());
         s.config_mut().current_host = "%".to_owned();
@@ -3975,13 +4029,13 @@ fn bug_0001_fk_case_variant_single_grant_on_actual_parent_and_no_existence_oracl
         s.execute_one("INSERT INTO SecretParent VALUES (1);")
             .unwrap();
 
-        // Migration user has CREATE/ALTER on app.* and ONLY SELECT on the actual parent `app.SecretParent`
+        // Migration user has CREATE/ALTER on app.* and ONLY REFERENCES on the actual parent `app.SecretParent`
         // (NO duplicate grant on lowercase `app.secretparent`!).
         s.execute_one("CREATE USER 'migrator'@'%' IDENTIFIED BY 'mpw';")
             .unwrap();
         s.execute_one("GRANT CREATE, ALTER ON app.* TO 'migrator'@'%';")
             .unwrap();
-        s.execute_one("GRANT SELECT ON app.SecretParent TO 'migrator'@'%';")
+        s.execute_one("GRANT REFERENCES ON app.SecretParent TO 'migrator'@'%';")
             .unwrap();
 
         // Unprivileged user has CREATE/ALTER on app.* and ZERO SELECT grants on any parent.
@@ -3998,7 +4052,7 @@ fn bug_0001_fk_case_variant_single_grant_on_actual_parent_and_no_existence_oracl
         )
         .unwrap();
         s.execute_one(
-            "CREATE TABLE app.mig_inline (id INT PRIMARY KEY, pid INT REFERENCES app.secretparent(id));",
+            "CREATE TABLE app.mig_inline (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.secretparent(id));",
         )
         .unwrap();
         s.execute_one("CREATE TABLE app.mig_alter (id INT PRIMARY KEY, pid INT);")
@@ -4008,15 +4062,18 @@ fn bug_0001_fk_case_variant_single_grant_on_actual_parent_and_no_existence_oracl
         )
         .unwrap();
         s.execute_one(
-            "ALTER TABLE app.mig_alter ADD COLUMN pid2 INT REFERENCES app.secretparent(id);",
+            "ALTER TABLE app.mig_alter ADD COLUMN pid2 INT, ADD FOREIGN KEY (pid2) REFERENCES app.secretparent(id);",
         )
         .unwrap();
         s.execute_one(
-            "ALTER TABLE app.mig_alter MODIFY COLUMN pid INT REFERENCES app.secretparent(id);",
+            "ALTER TABLE app.mig_alter MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES app.secretparent(id);",
         )
         .unwrap();
+        // As in MySQL, a column of a foreign key gets its new name without a copy of the table.
+        s.execute_one("CREATE TABLE app.mig_change (id INT PRIMARY KEY, pid INT);")
+            .unwrap();
         s.execute_one(
-            "ALTER TABLE app.mig_alter CHANGE COLUMN pid pid_new INT REFERENCES app.secretparent(id);",
+            "ALTER TABLE app.mig_change CHANGE COLUMN pid pid_new INT, ADD FOREIGN KEY (pid_new) REFERENCES app.secretparent(id);",
         )
         .unwrap();
 
@@ -4679,12 +4736,12 @@ fn round4_denied_fk_preserves_open_tx_for_rollback_and_hides_canonical_parent_na
         s.execute_one("GRANT CREATE, ALTER, SELECT, INSERT ON app.* TO 'appuser'@'%';")
             .unwrap();
 
-        // Separate user with NO SELECT on app.SecretParent (only SELECT on lowercase `app.secretparent`).
+        // Separate user with NO REFERENCES on app.SecretParent (only on lowercase `app.secretparent`).
         s.execute_one("CREATE USER 'probe'@'%' IDENTIFIED BY 'ppw';")
             .unwrap();
         s.execute_one("GRANT CREATE, ALTER ON app.* TO 'probe'@'%';")
             .unwrap();
-        s.execute_one("GRANT SELECT ON app.secretparent TO 'probe'@'%';")
+        s.execute_one("GRANT SELECT, REFERENCES, CREATE ON app.secretparent TO 'probe'@'%';")
             .unwrap();
 
         // 1. BUG_0001: Denied FK in CREATE TABLE and ALTER TABLE must NOT implicitly commit an open tx!
@@ -4694,11 +4751,11 @@ fn round4_denied_fk_preserves_open_tx_for_rollback_and_hides_canonical_parent_na
         s.execute_one("INSERT INTO app.own_t VALUES (1);").unwrap();
         for denied_sql in [
             "CREATE TABLE app.own_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id));",
-            "CREATE TABLE app.own_c2 (id INT PRIMARY KEY, pid INT REFERENCES secret_db.secretparent(id));",
+            "CREATE TABLE app.own_c2 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id));",
             "ALTER TABLE app.own_existing ADD FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id);",
-            "ALTER TABLE app.own_existing ADD COLUMN pid2 INT REFERENCES secret_db.secretparent(id);",
-            "ALTER TABLE app.own_existing MODIFY COLUMN pid INT REFERENCES secret_db.secretparent(id);",
-            "ALTER TABLE app.own_existing CHANGE COLUMN pid pid_n INT REFERENCES secret_db.secretparent(id);",
+            "ALTER TABLE app.own_existing ADD COLUMN pid2 INT, ADD FOREIGN KEY (pid2) REFERENCES secret_db.secretparent(id);",
+            "ALTER TABLE app.own_existing MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id);",
+            "ALTER TABLE app.own_existing CHANGE COLUMN pid pid_n INT, ADD FOREIGN KEY (pid_n) REFERENCES secret_db.secretparent(id);",
         ] {
             let err = s.execute_one(denied_sql).unwrap_err();
             assert_eq!(err.errno, 1142, "expected 1142 for `{denied_sql}`");
@@ -4832,7 +4889,7 @@ fn round5_create_table_if_not_exists_skips_unused_fk_parent_privilege_check() {
         )
         .unwrap();
         s.execute_one(
-            "CREATE TABLE IF NOT EXISTS app.existing_view (id INT PRIMARY KEY, pid INT REFERENCES app.SecretParent(id));",
+            "CREATE TABLE IF NOT EXISTS app.existing_view (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.SecretParent(id));",
         )
         .unwrap();
 

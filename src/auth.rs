@@ -2,215 +2,743 @@
 //! per-global / per-database / per-table privilege bitmasks, atomic `rustsql.auth` persistence,
 //! and connection-level query cancellation (`CancelRegistry`).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
-use std::net::{Shutdown, TcpStream};
-use std::ops::{BitAnd, BitOr, BitOrAssign};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use crc32fast::Hasher as Crc32Hasher;
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
-
-use crate::ast::PrivilegeKind;
+pub use crate::ast::RequireTls;
 use crate::catalog::{Catalog, split_storage_table_key};
-use crate::error::{Span, SqlError};
+use crate::error::SqlError;
 
-const AUTH_FILE_MAGIC: &[u8; 8] = b"RSQLAUTH";
-/// Legacy auth file format version where table-level grants were folded case-insensitively.
-pub const AUTH_FILE_VERSION_V1: u32 = 1;
-/// Current auth file format version with exact-case table-level grant semantics.
-pub const AUTH_FILE_VERSION: u32 = 2;
+mod changes;
+mod checks;
+mod credential;
+mod file;
+mod login;
+mod privileges;
 
-/// Default loopback host used when `@'host'` is omitted in account DDL.
+pub(crate) use changes::{ANY_HOST, Name, NewPassword};
+use credential::Credential;
+pub use credential::{compute_password_stage2, verify_stage2_scramble};
+pub use file::{
+    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, AUTH_FILE_VERSION_V2, AUTH_FILE_VERSION_V3,
+};
+use file::{decode_accounts, encode_accounts_versioned};
+pub(crate) use login::{LoginRequest, LoginStep};
+pub use privileges::{GrantLevel, Privilege};
+
+/// Maximum permitted byte length of an X.509 `REQUIRE ISSUER` / `REQUIRE SUBJECT` DN string.
+pub const MAX_DN_LEN: usize = 1024;
+
+/// Validates an X.509 DN string for `REQUIRE ISSUER` / `REQUIRE SUBJECT` and `rustsql.auth` V3.
+pub fn validate_dn_string(s: &str, label: &str) -> Result<(), String> {
+    if s.is_empty() {
+        return Err(format!("{label} value must not be empty"));
+    }
+    if s.len() > MAX_DN_LEN {
+        return Err(format!(
+            "{label} value exceeds maximum length of {MAX_DN_LEN} bytes"
+        ));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(format!("{label} value must not contain control characters"));
+    }
+    Ok(())
+}
+
+/// The loopback host of the administrator that the server creates.
 pub const DEFAULT_ACCOUNT_HOST: &str = "127.0.0.1";
 
-/// Per-scope MySQL privilege bitmask.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub struct Privilege(u32);
+/// Verified client certificate distinguished names formatted in OpenSSL/MySQL slash notation
+/// (for example `"/C=US/CN=replica-1"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCertInfo {
+    pub issuer: String,
+    pub subject: String,
+    /// The same names in the [`OTHER_FORMS`].
+    other_issuers: Vec<String>,
+    other_subjects: Vec<String>,
+}
 
-impl Privilege {
-    pub const NONE: Self = Self(0);
-    pub const SELECT: Self = Self(1 << 0);
-    pub const INSERT: Self = Self(1 << 1);
-    pub const UPDATE: Self = Self(1 << 2);
-    pub const DELETE: Self = Self(1 << 3);
-    pub const CREATE: Self = Self(1 << 4);
-    pub const ALTER: Self = Self(1 << 5);
-    pub const DROP: Self = Self(1 << 6);
-    pub const INDEX: Self = Self(1 << 7);
-    pub const GRANT_OPTION: Self = Self(1 << 8);
-    pub const SUPER: Self = Self(1 << 9);
-
-    /// All 8 core data/DDL privileges (`SELECT` through `INDEX`).
-    pub const ALL: Self = Self(
-        Self::SELECT.0
-            | Self::INSERT.0
-            | Self::UPDATE.0
-            | Self::DELETE.0
-            | Self::CREATE.0
-            | Self::ALTER.0
-            | Self::DROP.0
-            | Self::INDEX.0,
-    );
-
-    /// Full administrative privileges (`ALL | GRANT_OPTION`).
-    pub const ALL_WITH_GRANT: Self = Self(Self::ALL.0 | Self::GRANT_OPTION.0);
-
-    pub const fn bits(self) -> u32 {
-        self.0
+impl ClientCertInfo {
+    fn is_issued_by(&self, name: &str) -> bool {
+        self.issuer == name || self.other_issuers.iter().any(|other| other == name)
     }
 
-    pub const fn from_bits(bits: u32) -> Self {
-        Self(bits & (Self::ALL_WITH_GRANT.0 | Self::SUPER.0))
+    fn is_for(&self, name: &str) -> bool {
+        self.subject == name || self.other_subjects.iter().any(|other| other == name)
+    }
+}
+
+impl RequireTls {
+    /// Returns `true` when the account imposes no TLS/client-certificate restriction.
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
     }
 
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    pub const fn contains(self, required: Self) -> bool {
-        (self.0 & required.0) == required.0
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    pub const fn difference(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    /// Converts parsed SQL `PrivilegeKind` tokens + optional `WITH GRANT OPTION` into a bitmask.
-    pub fn from_kinds(kinds: &[PrivilegeKind], with_grant_option: bool) -> Self {
-        let mut mask = Self::NONE;
-        for kind in kinds {
-            mask |= match kind {
-                PrivilegeKind::Select => Self::SELECT,
-                PrivilegeKind::Insert => Self::INSERT,
-                PrivilegeKind::Update => Self::UPDATE,
-                PrivilegeKind::Delete => Self::DELETE,
-                PrivilegeKind::Create => Self::CREATE,
-                PrivilegeKind::Alter => Self::ALTER,
-                PrivilegeKind::Drop => Self::DROP,
-                PrivilegeKind::Index => Self::INDEX,
-                PrivilegeKind::GrantOption => Self::GRANT_OPTION,
-                PrivilegeKind::Usage => Self::NONE,
-                PrivilegeKind::Super => Self::SUPER,
-                PrivilegeKind::All => Self::ALL,
-            };
-        }
-        if with_grant_option {
-            mask |= Self::GRANT_OPTION;
-        }
-        mask
-    }
-
-    /// Formats the non-`GRANT_OPTION` privileges for `SHOW GRANTS` output.
-    pub fn format_grant_list(self) -> String {
-        let core = Self(self.0 & Self::ALL.0);
-        let has_super = self.contains(Self::SUPER);
-        if core.is_empty() && !has_super {
-            return "USAGE".to_owned();
-        }
-        if core == Self::ALL {
-            return if has_super {
-                "ALL PRIVILEGES, SUPER".to_owned()
-            } else {
-                "ALL PRIVILEGES".to_owned()
-            };
-        }
-        const NAMES: &[(Privilege, &str)] = &[
-            (Privilege::SELECT, "SELECT"),
-            (Privilege::INSERT, "INSERT"),
-            (Privilege::UPDATE, "UPDATE"),
-            (Privilege::DELETE, "DELETE"),
-            (Privilege::CREATE, "CREATE"),
-            (Privilege::ALTER, "ALTER"),
-            (Privilege::DROP, "DROP"),
-            (Privilege::INDEX, "INDEX"),
-            (Privilege::SUPER, "SUPER"),
-        ];
-        let mut parts = Vec::new();
-        for &(bit, name) in NAMES {
-            if self.contains(bit) {
-                parts.push(name);
+    /// Checks whether a connection's TLS state and verified peer leaf certificate satisfy this
+    /// account's `REQUIRE` clause.
+    pub fn satisfied_by(&self, tls_active: bool, client_cert: Option<&ClientCertInfo>) -> bool {
+        match self {
+            Self::None => true,
+            Self::Ssl => tls_active,
+            Self::X509 { issuer, subject } => {
+                if !tls_active {
+                    return false;
+                }
+                let Some(cert) = client_cert else {
+                    return false;
+                };
+                (issuer.as_deref()).is_none_or(|name| cert.is_issued_by(name))
+                    && (subject.as_deref()).is_none_or(|name| cert.is_for(name))
             }
         }
-        parts.join(", ")
+    }
+
+    /// Formats the trailing `REQUIRE ...` clause for `SHOW GRANTS` (empty for `RequireTls::None`).
+    pub fn format_sql_clause(&self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Ssl => " REQUIRE SSL".to_owned(),
+            Self::X509 {
+                issuer: None,
+                subject: None,
+            } => " REQUIRE X509".to_owned(),
+            Self::X509 {
+                issuer: Some(i),
+                subject: None,
+            } => format!(" REQUIRE ISSUER '{}'", escape_sql_single_quoted(i)),
+            Self::X509 {
+                issuer: None,
+                subject: Some(s),
+            } => format!(" REQUIRE SUBJECT '{}'", escape_sql_single_quoted(s)),
+            Self::X509 {
+                issuer: Some(i),
+                subject: Some(s),
+            } => format!(
+                " REQUIRE ISSUER '{}' AND SUBJECT '{}'",
+                escape_sql_single_quoted(i),
+                escape_sql_single_quoted(s)
+            ),
+        }
     }
 }
 
-impl BitOr for Privilege {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self::Output {
-        self.union(rhs)
+fn escape_sql_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_sql_backtick(s: &str) -> String {
+    s.replace('`', "``")
+}
+
+/// Strictly bounded pure-Rust ASN.1 DER TLV reader (rejects BER indefinite lengths and truncation).
+fn read_der_tlv<'a>(data: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
+    let tag = *data.get(*pos)?;
+    *pos += 1;
+    let first_len = *data.get(*pos)?;
+    *pos += 1;
+    let len = if (first_len & 0x80) == 0 {
+        usize::from(first_len)
+    } else {
+        let num_octets = usize::from(first_len & 0x7F);
+        if num_octets == 0 || num_octets > 4 || num_octets > std::mem::size_of::<usize>() {
+            return None;
+        }
+        let len_start = *pos;
+        let len_end = len_start.checked_add(num_octets)?;
+        if len_end > data.len() {
+            return None;
+        }
+        if data[len_start] == 0 {
+            return None;
+        }
+        let mut acc = 0usize;
+        for &b in &data[len_start..len_end] {
+            acc = acc.checked_shl(8)?.checked_add(usize::from(b))?;
+        }
+        if acc < 128 {
+            return None;
+        }
+        *pos = len_end;
+        acc
+    };
+    let val_end = (*pos).checked_add(len)?;
+    if val_end > data.len() {
+        return None;
+    }
+    let val = &data[*pos..val_end];
+    *pos = val_end;
+    Some((tag, val))
+}
+
+fn decode_oid_subid(bytes: &[u8], pos: &mut usize) -> Option<u128> {
+    let first = *bytes.get(*pos)?;
+    // Reject non-minimal leading 0x80 continuation byte (X.690 §8.19.2).
+    if first == 0x80 {
+        return None;
+    }
+    let mut val: u128 = 0;
+    loop {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        val = val.checked_mul(128)?.checked_add(u128::from(byte & 0x7F))?;
+        if (byte & 0x80) == 0 {
+            return Some(val);
+        }
     }
 }
 
-impl BitOrAssign for Privilege {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
+/// How a distinguished name is written. No name looks in one form like another name in another form.
+#[derive(Clone, Copy)]
+enum NameForm {
+    /// With the attribute names of OpenSSL, and the values as [`append_dn_attr_value`] writes them.
+    Own,
+    /// Like OpenSSL's `X509_NAME_oneline`; see [`append_openssl_value`].
+    OpenSsl,
+    /// As older versions wrote it: they knew fewer attribute names and used the numbers.
+    Numbers,
 }
 
-impl BitAnd for Privilege {
-    type Output = Self;
-    fn bitand(self, rhs: Self) -> Self::Output {
-        Self(self.0 & rhs.0)
-    }
-}
+/// The forms besides [`NameForm::Own`] in which `REQUIRE` may give a name.
+const OTHER_FORMS: [NameForm; 2] = [NameForm::OpenSsl, NameForm::Numbers];
 
-impl fmt::Debug for Privilege {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Privilege(0x{:03X}: {}{})",
-            self.0,
-            self.format_grant_list(),
-            if self.contains(Self::GRANT_OPTION) {
-                " + GRANT OPTION"
-            } else {
-                ""
+impl NameForm {
+    /// The name of an attribute with this dotted number.
+    fn attribute(self, number: String) -> String {
+        const ALWAYS_NAMED: [&str; 7] = ["C", "ST", "L", "O", "OU", "CN", "emailAddress"];
+        match x509_attribute_name(&number) {
+            Some(name) if !matches!(self, Self::Numbers) || ALWAYS_NAMED.contains(&name) => {
+                name.to_owned()
             }
-        )
+            _ => number,
+        }
+    }
+
+    fn append_value(self, tag: u8, value: &[u8], out: &mut String) -> Option<()> {
+        match self {
+            Self::Own | Self::Numbers => append_dn_attr_value(tag, value, out),
+            Self::OpenSsl => append_openssl_value(value, out),
+        }
     }
 }
 
-/// Computes MySQL `caching_sha2_password` stage2 hash `SHA256(SHA256(password))`.
-/// Plaintext passwords and `stage1` are NEVER persisted.
-pub fn compute_password_stage2(password: &str) -> [u8; 32] {
-    let stage1: [u8; 32] = Sha256::digest(password.as_bytes()).into();
-    Sha256::digest(stage1).into()
+/// The name that OpenSSL has for an attribute of a distinguished name, by its dotted number.
+fn x509_attribute_name(oid: &str) -> Option<&'static str> {
+    Some(match oid {
+        "2.5.4.3" => "CN",
+        "2.5.4.4" => "SN",
+        "2.5.4.5" => "serialNumber",
+        "2.5.4.6" => "C",
+        "2.5.4.7" => "L",
+        "2.5.4.8" => "ST",
+        "2.5.4.9" => "street",
+        "2.5.4.10" => "O",
+        "2.5.4.11" => "OU",
+        "2.5.4.12" => "title",
+        "2.5.4.13" => "description",
+        "2.5.4.15" => "businessCategory",
+        "2.5.4.17" => "postalCode",
+        "2.5.4.41" => "name",
+        "2.5.4.42" => "GN",
+        "2.5.4.43" => "initials",
+        "2.5.4.44" => "generationQualifier",
+        "2.5.4.45" => "x500UniqueIdentifier",
+        "2.5.4.46" => "dnQualifier",
+        "2.5.4.65" => "pseudonym",
+        "2.5.4.97" => "organizationIdentifier",
+        "0.9.2342.19200300.100.1.1" => "UID",
+        "0.9.2342.19200300.100.1.25" => "DC",
+        "1.2.840.113549.1.9.1" => "emailAddress",
+        "1.2.840.113549.1.9.2" => "unstructuredName",
+        "1.2.840.113549.1.9.8" => "unstructuredAddress",
+        "1.3.6.1.4.1.311.60.2.1.1" => "jurisdictionL",
+        "1.3.6.1.4.1.311.60.2.1.2" => "jurisdictionST",
+        "1.3.6.1.4.1.311.60.2.1.3" => "jurisdictionC",
+        _ => return None,
+    })
 }
 
-/// Verifies a 32-byte `caching_sha2_password` fast-auth scramble using ONLY stored `stage2`.
-///
-/// Client computes: `token = XOR(stage1, SHA256(stage2 || nonce))`.
-/// Server recovers `candidate_stage1 = XOR(token, SHA256(stage2 || nonce))` and checks
-/// `SHA256(candidate_stage1) == stage2` in constant time.
-pub fn verify_stage2_scramble(stage2: &[u8; 32], nonce: &[u8; 20], response: &[u8]) -> bool {
-    let mut hasher = Sha256::new();
-    hasher.update(stage2);
-    hasher.update(nonce);
-    let stage3: [u8; 32] = hasher.finalize().into();
+fn format_der_oid(oid: &[u8]) -> Option<String> {
+    if oid.is_empty() {
+        return None;
+    }
+    let mut pos = 0usize;
+    let first = decode_oid_subid(oid, &mut pos)?;
+    let (a, b) = if first < 40 {
+        (0u128, first)
+    } else if first < 80 {
+        (1u128, first - 40)
+    } else {
+        (2u128, first - 80)
+    };
+    let mut parts = vec![a.to_string(), b.to_string()];
+    while pos < oid.len() {
+        parts.push(decode_oid_subid(oid, &mut pos)?.to_string());
+    }
+    Some(parts.join("."))
+}
 
-    if response.len() != 32 {
-        let _ = [0u8; 32].ct_eq(stage2);
-        return false;
+fn decode_x509_attr_value(tag: u8, val: &[u8]) -> Option<String> {
+    let s = match tag {
+        // UTF8String, PrintableString, IA5String
+        0x0C | 0x13 | 0x16 => std::str::from_utf8(val).ok()?.to_owned(),
+        // NumericString, TeletexString, VisibleString (accept ASCII bytes strictly)
+        0x12 | 0x14 | 0x1A => {
+            if !val.is_ascii() {
+                return None;
+            }
+            std::str::from_utf8(val).ok()?.to_owned()
+        }
+        // BMPString (UTF-16BE)
+        0x1E => {
+            if !val.len().is_multiple_of(2) {
+                return None;
+            }
+            let units: Vec<u16> = val
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).ok()?
+        }
+        _ => return None,
+    };
+    if s.chars().any(char::is_control) {
+        return None;
+    }
+    Some(s)
+}
+
+fn append_dn_attr_value(tag: u8, value: &[u8], out: &mut String) -> Option<()> {
+    for ch in decode_x509_attr_value(tag, value)?.chars() {
+        if matches!(ch, '\\' | '/' | '=' | '+') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    Some(())
+}
+
+/// Writes a value like OpenSSL's `X509_NAME_oneline`, whose text MySQL compares with that of the
+/// account: the stored bytes, those that are not printable ASCII as `\xC3`, and a backslash before
+/// `/` and `+`, but not before `=` or another backslash. `None` if a backslash of the value could
+/// be taken for one that is added, here or in our own form: `/O=a\/CN=b` is both one attribute and
+/// two.
+fn append_openssl_value(value: &[u8], out: &mut String) -> Option<()> {
+    let mut bytes = value.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\'
+                if (bytes.peek()).is_none_or(|next| {
+                    !matches!(next, b' '..=b'~') || br"/+=\x".contains(next)
+                }) =>
+            {
+                return None;
+            }
+            b'/' | b'+' => out.extend(['\\', char::from(byte)]),
+            b' '..=b'~' => out.push(char::from(byte)),
+            _ => out.push_str(&format!("\\x{byte:02X}")),
+        }
+    }
+    Some(())
+}
+
+/// The name in slash notation.
+fn parse_x509_name_slash(name_der: &[u8], form: NameForm) -> Option<String> {
+    let mut pos = 0usize;
+    let mut out = String::new();
+    while pos < name_der.len() {
+        let (rdn_tag, rdn_val) = read_der_tlv(name_der, &mut pos)?;
+        if rdn_tag != 0x31 || rdn_val.is_empty() {
+            return None;
+        }
+        let mut rpos = 0usize;
+        let mut first_in_rdn = true;
+        while rpos < rdn_val.len() {
+            let (atv_tag, atv_val) = read_der_tlv(rdn_val, &mut rpos)?;
+            if atv_tag != 0x30 {
+                return None;
+            }
+            let mut apos = 0usize;
+            let (oid_tag, oid_val) = read_der_tlv(atv_val, &mut apos)?;
+            if oid_tag != 0x06 {
+                return None;
+            }
+            let (str_tag, str_val) = read_der_tlv(atv_val, &mut apos)?;
+            if apos != atv_val.len() {
+                return None;
+            }
+            let key = form.attribute(format_der_oid(oid_val)?);
+            out.push(if first_in_rdn { '/' } else { '+' });
+            first_in_rdn = false;
+            out.push_str(&key);
+            out.push('=');
+            form.append_value(str_tag, str_val, &mut out)?;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Parses an X.509 DER-encoded certificate and returns its `issuer` and `subject` DNs in
+/// OpenSSL/MySQL slash format (`"/C=.../CN=..."`). Fails closed (`None`) on any malformed DER.
+pub fn parse_x509_cert_dn_info(cert_der: &[u8]) -> Option<ClientCertInfo> {
+    let mut outer_pos = 0usize;
+    let (cert_tag, cert_val) = read_der_tlv(cert_der, &mut outer_pos)?;
+    if cert_tag != 0x30 || outer_pos != cert_der.len() {
+        return None;
     }
 
-    let mut candidate_stage1 = [0u8; 32];
-    for i in 0..32 {
-        candidate_stage1[i] = response[i] ^ stage3[i];
+    let mut cert_pos = 0usize;
+    let (tbs_tag, tbs_val) = read_der_tlv(cert_val, &mut cert_pos)?;
+    if tbs_tag != 0x30 {
+        return None;
     }
-    let candidate_stage2: [u8; 32] = Sha256::digest(candidate_stage1).into();
-    bool::from(candidate_stage2.ct_eq(stage2))
+
+    let mut tbs_pos = 0usize;
+    let (mut tag, mut val) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    // Optional explicit [0] version tag (RFC 5280: v2 = 1, v3 = 2; v1 = 0 must be omitted).
+    if tag == 0xA0 {
+        let mut vpos = 0usize;
+        let (ver_tag, ver_val) = read_der_tlv(val, &mut vpos)?;
+        if ver_tag != 0x02 || vpos != val.len() || ver_val.len() != 1 {
+            return None;
+        }
+        if !matches!(ver_val[0], 1 | 2) {
+            return None;
+        }
+        (tag, val) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    }
+    // serialNumber INTEGER
+    if tag != 0x02 || val.is_empty() {
+        return None;
+    }
+    // signature AlgorithmIdentifier SEQUENCE
+    let (sig_tag, _) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if sig_tag != 0x30 {
+        return None;
+    }
+    // issuer Name SEQUENCE
+    let (issuer_tag, issuer_der) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if issuer_tag != 0x30 {
+        return None;
+    }
+    // validity Validity SEQUENCE
+    let (validity_tag, _) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if validity_tag != 0x30 {
+        return None;
+    }
+    // subject Name SEQUENCE
+    let (subject_tag, subject_der) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if subject_tag != 0x30 {
+        return None;
+    }
+    // subjectPublicKeyInfo SubjectPublicKeyInfo SEQUENCE
+    let (spki_tag, _) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    // Optional trailing TBSCertificate fields in strict tag order:
+    // [1] issuerUniqueID (0x81), [2] subjectUniqueID (0x82), [3] extensions (0xA3).
+    let mut min_next_order = 0u8;
+    while tbs_pos < tbs_val.len() {
+        let (opt_tag, _) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+        let order = match opt_tag {
+            0x81 => 1u8,
+            0x82 => 2u8,
+            0xA3 => 3u8,
+            _ => return None,
+        };
+        if order <= min_next_order {
+            return None;
+        }
+        min_next_order = order;
+    }
+    // Certificate signatureAlgorithm AlgorithmIdentifier SEQUENCE
+    let (cert_sig_alg_tag, _) = read_der_tlv(cert_val, &mut cert_pos)?;
+    if cert_sig_alg_tag != 0x30 {
+        return None;
+    }
+    // Certificate signatureValue BIT STRING (DER X.690 §8.6.2 / §11.2.1)
+    let (cert_sig_val_tag, cert_sig_val) = read_der_tlv(cert_val, &mut cert_pos)?;
+    if cert_sig_val_tag != 0x03 || cert_sig_val.is_empty() {
+        return None;
+    }
+    let unused = cert_sig_val[0];
+    if unused > 7
+        || (cert_sig_val.len() == 1 && unused != 0)
+        || (unused > 0
+            && cert_sig_val.len() > 1
+            && (cert_sig_val[cert_sig_val.len() - 1] & ((1u8 << unused) - 1)) != 0)
+    {
+        return None;
+    }
+    if cert_pos != cert_val.len() {
+        return None;
+    }
+
+    let other_forms = |name| {
+        Vec::from_iter((OTHER_FORMS.iter()).filter_map(|form| parse_x509_name_slash(name, *form)))
+    };
+    Some(ClientCertInfo {
+        issuer: parse_x509_name_slash(issuer_der, NameForm::Own)?,
+        // A certificate can name its holder in the alternative names alone.
+        subject: match subject_der {
+            [] => String::new(),
+            name => parse_x509_name_slash(name, NameForm::Own)?,
+        },
+        other_issuers: other_forms(issuer_der),
+        other_subjects: other_forms(subject_der),
+    })
+}
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to `IpAddr::V4(a.b.c.d)`.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+fn parse_cidr_pattern(pattern: &str) -> Result<(IpAddr, u8), String> {
+    let mut parts = pattern.split('/');
+    let ip_part = parts
+        .next()
+        .ok_or_else(|| format!("invalid CIDR host pattern '{pattern}'"))?;
+    let mask_part = parts
+        .next()
+        .ok_or_else(|| format!("invalid CIDR host pattern '{pattern}'"))?;
+    if parts.next().is_some() || ip_part.is_empty() || mask_part.is_empty() {
+        return Err(format!("invalid CIDR host pattern '{pattern}'"));
+    }
+    if ip_part.contains('%') || ip_part.contains('_') {
+        return Err(format!(
+            "wildcards cannot be combined with CIDR notation in host pattern '{pattern}'"
+        ));
+    }
+    let addr: IpAddr = ip_part
+        .parse()
+        .map_err(|_| format!("invalid IP address '{ip_part}' in host pattern '{pattern}'"))?;
+    match addr {
+        IpAddr::V4(_) => {
+            if mask_part.bytes().all(|b| b.is_ascii_digit()) {
+                if mask_part.len() > 1 && mask_part.starts_with('0') {
+                    return Err(format!(
+                        "leading zero in IPv4 prefix length '{mask_part}' in '{pattern}'"
+                    ));
+                }
+                let prefix: u8 = mask_part.parse().map_err(|_| {
+                    format!("invalid IPv4 prefix length '{mask_part}' in '{pattern}'")
+                })?;
+                if prefix > 32 {
+                    return Err(format!(
+                        "IPv4 prefix length /{prefix} out of range (0..=32) in '{pattern}'"
+                    ));
+                }
+                Ok((addr, prefix))
+            } else {
+                let mask: Ipv4Addr = mask_part
+                    .parse()
+                    .map_err(|_| format!("invalid IPv4 netmask '{mask_part}' in '{pattern}'"))?;
+                let bits = u32::from(mask);
+                let inv = !bits;
+                if (inv & inv.wrapping_add(1)) != 0 {
+                    return Err(format!(
+                        "non-contiguous IPv4 netmask '{mask_part}' in '{pattern}'"
+                    ));
+                }
+                Ok((addr, bits.leading_ones() as u8))
+            }
+        }
+        IpAddr::V6(_) => {
+            if !mask_part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "invalid IPv6 prefix length '{mask_part}' in '{pattern}'"
+                ));
+            }
+            if mask_part.len() > 1 && mask_part.starts_with('0') {
+                return Err(format!(
+                    "leading zero in IPv6 prefix length '{mask_part}' in '{pattern}'"
+                ));
+            }
+            let prefix: u8 = mask_part
+                .parse()
+                .map_err(|_| format!("invalid IPv6 prefix length '{mask_part}' in '{pattern}'"))?;
+            if prefix > 128 {
+                return Err(format!(
+                    "IPv6 prefix length /{prefix} out of range (0..=128) in '{pattern}'"
+                ));
+            }
+            Ok((addr, prefix))
+        }
+    }
+}
+
+/// Validates an account `@'host'` ACL pattern (`CREATE USER` rejects invalid CIDR/netmasks).
+pub fn validate_host_pattern(host: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err("Host must not be empty".to_owned());
+    }
+    if host.contains('\0') || host.chars().any(char::is_whitespace) {
+        return Err(format!("invalid host pattern '{host}'"));
+    }
+    if host.contains('/') {
+        let _ = parse_cidr_pattern(host)?;
+    }
+    Ok(())
+}
+
+/// Iterative ASCII case-insensitive SQL LIKE matcher (`%` = 0+ chars, `_` = 1 char).
+fn like_match_host(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'_' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'%' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Evaluates whether account host pattern `pattern` matches `peer_ip`, returning its MySQL-style
+/// specificity precedence tuple `(tier, specificity_bits_or_prefix, total_literal_chars, host)`.
+/// Higher tuples take strict precedence.
+pub fn host_match_precedence(pattern: &str, peer_ip: IpAddr) -> Option<(u8, u32, usize, &str)> {
+    let norm_peer = normalize_ip(peer_ip);
+
+    // Tier 4: exact IP match (normalizing IPv4-mapped IPv6).
+    if let Ok(pat_ip) = pattern.parse::<IpAddr>() {
+        let norm_pat = normalize_ip(pat_ip);
+        if norm_pat == norm_peer {
+            let bits = match norm_peer {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            return Some((4, bits, pattern.len(), pattern));
+        }
+        return None;
+    }
+
+    // Tier 3: "localhost" (matches 127.0.0.1 or ::1).
+    if pattern.eq_ignore_ascii_case("localhost") {
+        if norm_peer == IpAddr::V4(Ipv4Addr::LOCALHOST)
+            || norm_peer == IpAddr::V6(Ipv6Addr::LOCALHOST)
+        {
+            return Some((3, 0, pattern.len(), pattern));
+        }
+        return None;
+    }
+
+    // Tier 2: CIDR / IPv4 netmask (`/32 > /24 > ... > /0`).
+    if pattern.contains('/') {
+        let (net_ip, prefix) = parse_cidr_pattern(pattern).ok()?;
+        let (matched, effective_prefix) = match (net_ip, norm_peer) {
+            (IpAddr::V4(net_v4), IpAddr::V4(peer_v4)) => {
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                (
+                    (u32::from(peer_v4) & mask) == (u32::from(net_v4) & mask),
+                    u32::from(prefix),
+                )
+            }
+            (IpAddr::V6(net_v6), IpAddr::V4(peer_v4)) => {
+                if let Some(net_mapped) = net_v6.to_ipv4_mapped()
+                    && prefix >= 96
+                {
+                    let v4_prefix = prefix - 96;
+                    let mask = if v4_prefix == 0 {
+                        0u32
+                    } else {
+                        u32::MAX << (32 - v4_prefix)
+                    };
+                    (
+                        (u32::from(peer_v4) & mask) == (u32::from(net_mapped) & mask),
+                        u32::from(v4_prefix),
+                    )
+                } else {
+                    (false, 0)
+                }
+            }
+            (IpAddr::V6(net_v6), IpAddr::V6(peer_v6)) => {
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                (
+                    (u128::from(peer_v6) & mask) == (u128::from(net_v6) & mask),
+                    u32::from(prefix),
+                )
+            }
+            (IpAddr::V4(_), IpAddr::V6(_)) => (false, 0),
+        };
+        return matched.then_some((2, effective_prefix, pattern.len(), pattern));
+    }
+
+    // Tier 0: "%" catch-all (including repeated "%%").
+    if !pattern.is_empty() && pattern.bytes().all(|b| b == b'%') {
+        return Some((0, 0, 0, pattern));
+    }
+
+    // Tier 1: non-catchall LIKE wildcard (`%`, `_`).
+    if pattern.contains('%') || pattern.contains('_') {
+        let peer_str = norm_peer.to_string();
+        if like_match_host(pattern, &peer_str) {
+            let non_pct = pattern.chars().filter(|&c| c != '%').count() as u32;
+            let literals = pattern.chars().filter(|&c| c != '%' && c != '_').count();
+            return Some((1, non_pct, literals, pattern));
+        }
+        return None;
+    }
+
+    None
+}
+
+/// Why a replica was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicationAuthError {
+    BadCredentials,
+    TlsRequired,
+    MissingPrivilege,
 }
 
 /// Resolved identity returned by `AccountStore::authenticate`.
@@ -220,15 +748,53 @@ pub struct AuthenticatedUser {
     pub host: String,
 }
 
-/// One user account stored in `AccountStore` (stores ONLY `stage2`, never plaintext).
-#[derive(Clone)]
+/// `PASSWORD EXPIRE DEFAULT | NEVER | INTERVAL n DAY`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PasswordLifetime {
+    /// Passwords do not expire by themselves, as with MySQL's default settings.
+    #[default]
+    Default,
+    Never,
+    Days(u16),
+}
+
+/// What an account is besides its password and its privileges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccountState {
+    /// `ACCOUNT LOCK`
+    pub locked: bool,
+    /// `PASSWORD EXPIRE`
+    pub expired: bool,
+    pub lifetime: PasswordLifetime,
+    /// In seconds since 1970; 0 if the password is older than the record.
+    pub password_changed: u64,
+    /// The privileges are older than version 4 of the file. So `SELECT` is still enough to lock a
+    /// table for reading, and `SELECT` with `UPDATE` for writing, and to revoke a privilege also
+    /// revokes what the upgrade made of it. Ends when `LOCK TABLES` or everything is revoked.
+    pub granted_before_v4: bool,
+}
+
+/// One user account stored in `AccountStore` (never holds the password itself).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Account {
     pub username: String,
     pub host: String,
-    stage2: [u8; 32],
+    credential: Credential,
     pub global_privs: Privilege,
     pub db_privs: BTreeMap<String, Privilege>,
     pub table_privs: BTreeMap<(String, String), Privilege>,
+    /// By table, then by column.
+    pub column_privs: BTreeMap<(String, String), BTreeMap<String, Privilege>>,
+    pub require_tls: RequireTls,
+    pub state: AccountState,
+}
+
+type AccountMap = BTreeMap<(String, String), Account>;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl fmt::Debug for Account {
@@ -236,10 +802,13 @@ impl fmt::Debug for Account {
         f.debug_struct("Account")
             .field("username", &self.username)
             .field("host", &self.host)
-            .field("stage2", &"<redacted>")
+            .field("credential", &"<redacted>")
             .field("global_privs", &self.global_privs)
             .field("db_privs", &self.db_privs)
             .field("table_privs", &self.table_privs)
+            .field("column_privs", &self.column_privs)
+            .field("require_tls", &self.require_tls)
+            .field("state", &self.state)
             .finish()
     }
 }
@@ -251,29 +820,39 @@ impl Account {
         password: &str,
         global_privs: Privilege,
     ) -> Result<Self, String> {
+        Self::new_with_require_tls(username, host, password, global_privs, RequireTls::None)
+    }
+
+    pub fn new_with_require_tls(
+        username: impl Into<String>,
+        host: impl Into<String>,
+        password: &str,
+        global_privs: Privilege,
+        require_tls: RequireTls,
+    ) -> Result<Self, String> {
         let username = username.into();
         let host = host.into();
         if username.is_empty() {
             return Err("Username must not be empty".to_owned());
         }
-        if host.is_empty() {
-            return Err("Host must not be empty".to_owned());
-        }
+        validate_host_pattern(&host)?;
         if password.is_empty() {
             return Err("Password must not be empty (no default password is permitted)".to_owned());
         }
         Ok(Self {
             username,
             host,
-            stage2: compute_password_stage2(password),
+            credential: Credential::new(compute_password_stage2(password), !require_tls.is_none())?,
             global_privs,
             db_privs: BTreeMap::new(),
             table_privs: BTreeMap::new(),
+            column_privs: BTreeMap::new(),
+            require_tls,
+            state: AccountState {
+                password_changed: unix_now(),
+                ..AccountState::default()
+            },
         })
-    }
-
-    pub fn stage2(&self) -> &[u8; 32] {
-        &self.stage2
     }
 
     pub fn effective_privs(&self, db: Option<&str>, table: Option<&str>) -> Privilege {
@@ -295,65 +874,120 @@ impl Account {
         mask
     }
 
+    /// The columns of `db.table` with a privilege of their own.
+    fn columns_of<'s>(
+        &'s self,
+        db: &'s str,
+        table: &'s str,
+    ) -> impl Iterator<Item = (&'s str, Privilege)> {
+        (self.column_privs.iter())
+            .filter(move |((k_db, k_tbl), _)| k_db.eq_ignore_ascii_case(db) && k_tbl == table)
+            .flat_map(|(_, columns)| columns.iter())
+            .map(|(name, privs)| (name.as_str(), *privs))
+    }
+
+    /// Whether the account may use `db` at all: `CREATE USER` or `PROCESS` do not count.
     pub fn has_any_database_priv(&self, db: &str) -> bool {
-        if !self.global_privs.is_empty() {
-            return true;
-        }
-        if self
-            .db_privs
-            .iter()
-            .any(|(k_db, &p)| k_db.eq_ignore_ascii_case(db) && !p.is_empty())
-        {
-            return true;
-        }
-        self.table_privs
-            .iter()
-            .any(|((k_db, _), &p)| k_db.eq_ignore_ascii_case(db) && !p.is_empty())
+        const OF_DATA: Privilege =
+            Privilege(Privilege::ALL_OBJECT.0 | Privilege::GRANT_OPTION.0 | Privilege::SUPER.0);
+        self.global_privs.intersects(OF_DATA)
+            || (self.db_privs.iter())
+                .any(|(k_db, p)| k_db.eq_ignore_ascii_case(db) && !p.is_empty())
+            || (self.table_privs.iter())
+                .any(|((k_db, _), p)| k_db.eq_ignore_ascii_case(db) && !p.is_empty())
+            || (self.column_privs.keys()).any(|(k_db, _)| k_db.eq_ignore_ascii_case(db))
+    }
+
+    /// The key under which privileges on `db.table` are stored.
+    fn table_entry(&self, db: &str, table: &str) -> (String, String) {
+        (self.table_privs.keys().chain(self.column_privs.keys()))
+            .find(|(k_db, k_tbl)| k_db.eq_ignore_ascii_case(db) && k_tbl == table)
+            .cloned()
+            .unwrap_or_else(|| (db.to_owned(), table.to_owned()))
+    }
+
+    fn remove_empty_entries(&mut self) {
+        self.db_privs.retain(|_, privs| !privs.is_empty());
+        self.table_privs.retain(|_, privs| !privs.is_empty());
+        self.column_privs.retain(|_, columns| {
+            columns.retain(|_, privs| !privs.is_empty());
+            !columns.is_empty()
+        });
+    }
+
+    fn quoted_name(&self) -> String {
+        format!(
+            "`{}`@`{}`",
+            escape_sql_backtick(&self.username),
+            escape_sql_backtick(&self.host)
+        )
     }
 
     pub fn render_grants(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let user_spec = format!("'{}'@'{}'", self.username, self.host);
-
-        let global_list = self.global_privs.format_grant_list();
-        let global_grant_opt = if self.global_privs.contains(Privilege::GRANT_OPTION) {
-            " WITH GRANT OPTION"
-        } else {
-            ""
+        let user_spec = self.quoted_name();
+        let option = |privs: Privilege| match privs.contains(Privilege::GRANT_OPTION) {
+            true => " WITH GRANT OPTION",
+            false => "",
         };
-        out.push(format!(
-            "GRANT {global_list} ON *.* TO {user_spec}{global_grant_opt}"
-        ));
-
-        for (db, &privs) in &self.db_privs {
-            if privs.is_empty() {
-                continue;
-            }
-            let list = privs.format_grant_list();
-            let opt = if privs.contains(Privilege::GRANT_OPTION) {
-                " WITH GRANT OPTION"
-            } else {
-                ""
-            };
-            out.push(format!("GRANT {list} ON `{db}`.* TO {user_spec}{opt}"));
+        let mut out = vec![format!(
+            "GRANT {} ON *.* TO {user_spec}{}{}",
+            self.global_privs.format_grant_list(),
+            option(self.global_privs),
+            self.require_tls.format_sql_clause()
+        )];
+        if let Some(list) = self.global_privs.format_dynamic_list() {
+            out.push(format!("GRANT {list} ON *.* TO {user_spec}"));
         }
-
-        for ((db, tbl), &privs) in &self.table_privs {
-            if privs.is_empty() {
-                continue;
-            }
-            let list = privs.format_grant_list();
-            let opt = if privs.contains(Privilege::GRANT_OPTION) {
-                " WITH GRANT OPTION"
-            } else {
-                ""
-            };
+        for (db, &privs) in &self.db_privs {
             out.push(format!(
-                "GRANT {list} ON `{db}`.`{tbl}` TO {user_spec}{opt}"
+                "GRANT {} ON `{}`.* TO {user_spec}{}",
+                privs.format_grant_list_at(GrantLevel::Database),
+                escape_sql_backtick(db),
+                option(privs)
             ));
         }
-
+        let objects: std::collections::BTreeSet<_> =
+            (self.table_privs.keys().chain(self.column_privs.keys())).collect();
+        for object in objects {
+            let privs = self.table_privs.get(object).copied().unwrap_or_default();
+            let list = privs.format_table_list(|bit| {
+                (self.column_privs.get(object).into_iter().flatten())
+                    .filter(|(_, privs)| privs.contains(bit))
+                    .map(|(column, _)| format!("`{}`", escape_sql_backtick(column)))
+                    .collect()
+            });
+            out.push(format!(
+                "GRANT {list} ON `{}`.`{}` TO {user_spec}{}",
+                escape_sql_backtick(&object.0),
+                escape_sql_backtick(&object.1),
+                option(privs)
+            ));
+        }
         out
+    }
+
+    /// `SHOW CREATE USER`, with `<secret>` in place of the password hash.
+    fn render_create_user(&self) -> String {
+        let require = match self.require_tls.format_sql_clause() {
+            clause if clause.is_empty() => " REQUIRE NONE".to_owned(),
+            clause => clause,
+        };
+        let expire = match (self.state.expired, self.state.lifetime) {
+            (true, _) => String::new(),
+            (false, PasswordLifetime::Default) => " DEFAULT".to_owned(),
+            (false, PasswordLifetime::Never) => " NEVER".to_owned(),
+            (false, PasswordLifetime::Days(days)) => format!(" INTERVAL {days} DAY"),
+        };
+        let lock = match self.state.locked {
+            true => "LOCK",
+            false => "UNLOCK",
+        };
+        format!(
+            "CREATE USER {} IDENTIFIED WITH 'caching_sha2_password' AS <secret>{require} \
+             PASSWORD EXPIRE{expire} ACCOUNT {lock} PASSWORD HISTORY DEFAULT PASSWORD REUSE \
+             INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT",
+            self.quoted_name()
+        )
     }
 }
 
@@ -385,7 +1019,7 @@ impl fmt::Display for LegacyTableGrantConflict {
             "'{}'@'{}': legacy grant {} ON `{}`.`{}` matches catalog object(s): {}",
             self.username,
             self.host,
-            self.privileges.format_grant_list(),
+            self.privileges.names(),
             self.grant_db,
             self.grant_table,
             objects
@@ -393,22 +1027,78 @@ impl fmt::Display for LegacyTableGrantConflict {
     }
 }
 
-#[derive(Debug)]
 struct AccountStoreInner {
     bootstrap_user: Option<String>,
-    accounts: BTreeMap<(String, String), Account>,
+    /// The host of the administrator that the server creates, besides the loopback ones.
+    bootstrap_host: Option<String>,
+    accounts: AccountMap,
     persist_path: Option<PathBuf>,
+    /// The version of the file as it is on disk.
     format_version: u32,
+    /// The stored and the fast hash of accounts with a salted password that have logged in.
+    fast_hashes: HashMap<(String, String), ([u8; 32], [u8; 32])>,
+}
+
+impl AccountStoreInner {
+    fn new(accounts: AccountMap, persist_path: Option<PathBuf>, format_version: u32) -> Self {
+        Self {
+            bootstrap_user: None,
+            bootstrap_host: None,
+            accounts,
+            persist_path,
+            format_version,
+            fast_hashes: HashMap::new(),
+        }
+    }
+
+    /// Whether the server has created this account for its administrator.
+    fn is_bootstrap(&self, user: &str, host: &str) -> bool {
+        self.bootstrap_user.as_deref() == Some(user)
+            && (matches!(host, DEFAULT_ACCOUNT_HOST | "::1")
+                || self.bootstrap_host.as_deref() == Some(host))
+    }
+
+    /// `SHA256(SHA256(password))` of an account, if it is known.
+    fn fast_hash(&self, acct: &Account) -> Option<[u8; 32]> {
+        if let Some(fast) = acct.credential.fast() {
+            return Some(*fast);
+        }
+        let key = (acct.username.clone(), acct.host.clone());
+        (self.fast_hashes.get(&key))
+            .filter(|(stored, _)| stored == acct.credential.stored())
+            .map(|(_, fast)| *fast)
+    }
 }
 
 /// Thread-safe multi-account & privilege store with optional atomic persistence to `rustsql.auth`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AccountStore {
     inner: Arc<Mutex<AccountStoreInner>>,
+    /// Held while a change of the accounts is made and saved.
+    changes: Arc<Mutex<()>>,
+    login: Option<login::Login>,
+}
+
+impl fmt::Debug for AccountStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountStore").finish_non_exhaustive()
+    }
 }
 
 impl AccountStore {
-    /// Creates an in-memory `AccountStore` seeded with the bootstrap admin (`ALL | GRANT_OPTION`).
+    fn from_inner(inner: AccountStoreInner) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+            changes: Arc::default(),
+            login: None,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AccountStoreInner> {
+        (self.inner.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Creates an in-memory `AccountStore` with the administrator `bootstrap_user`.
     pub fn new_in_memory(bootstrap_user: &str, bootstrap_password: &str) -> Result<Self, String> {
         let admin = Account::new(
             bootstrap_user,
@@ -416,75 +1106,49 @@ impl AccountStore {
             bootstrap_password,
             Privilege::ALL_WITH_GRANT,
         )?;
-        let mut accounts = BTreeMap::new();
-        accounts.insert((admin.username.clone(), admin.host.clone()), admin);
-        Ok(Self {
-            inner: Arc::new(Mutex::new(AccountStoreInner {
-                bootstrap_user: Some(bootstrap_user.to_owned()),
-                accounts,
-                persist_path: None,
-                format_version: AUTH_FILE_VERSION,
-            })),
-        })
+        let accounts = AccountMap::from([((admin.username.clone(), admin.host.clone()), admin)]);
+        let mut inner = AccountStoreInner::new(accounts, None, AUTH_FILE_VERSION);
+        inner.bootstrap_user = Some(bootstrap_user.to_owned());
+        Ok(Self::from_inner(inner))
     }
 
     /// Opens an existing `<data_dir>/rustsql.auth` file without seeding accounts or modifying disk.
     pub fn open_existing(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        let bytes = fs::read(&path)?;
-        let (accounts, format_version) = decode_accounts(&bytes)?;
-        Ok(Self {
-            inner: Arc::new(Mutex::new(AccountStoreInner {
-                bootstrap_user: None,
-                accounts,
-                persist_path: Some(path),
-                format_version,
-            })),
-        })
+        let (accounts, version) = decode_accounts(&fs::read(&path)?)?;
+        Ok(Self::from_inner(AccountStoreInner::new(
+            accounts,
+            Some(path),
+            version,
+        )))
     }
 
-    /// Opens an existing `<data_dir>/rustsql.auth` file or initializes a new one seeded with the
-    /// configured bootstrap admin account (`ALL | GRANT_OPTION`).
+    /// Opens an existing `<data_dir>/rustsql.auth` file or creates one with the administrator
+    /// `bootstrap_user`.
     pub fn open_or_init(
         path: impl Into<PathBuf>,
         bootstrap_user: &str,
         bootstrap_password: &str,
     ) -> io::Result<Self> {
         let path = path.into();
-        let admin = Account::new(
-            bootstrap_user,
-            DEFAULT_ACCOUNT_HOST,
-            bootstrap_password,
-            Privilege::ALL_WITH_GRANT,
-        )
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
-
-        let existed = path.exists();
-        let (mut accounts, format_version) = if existed {
-            let bytes = fs::read(&path)?;
-            decode_accounts(&bytes)?
-        } else {
-            (BTreeMap::new(), AUTH_FILE_VERSION)
+        let store = match path.exists() {
+            true => Self::open_existing(path)?,
+            false => Self::new_file(path)?,
         };
+        store.ensure_bootstrap_admin(bootstrap_user, bootstrap_password)?;
+        Ok(store)
+    }
 
-        let key = (admin.username.clone(), admin.host.clone());
-        let seeded = !accounts.contains_key(&key);
-        if seeded {
-            accounts.insert(key, admin);
+    /// A store without accounts. The file is written with the first one.
+    pub(crate) fn new_file(path: PathBuf) -> io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
         }
-
-        if seeded || !existed {
-            persist_accounts_atomic_versioned(&path, &accounts, format_version)?;
-        }
-
-        Ok(Self {
-            inner: Arc::new(Mutex::new(AccountStoreInner {
-                bootstrap_user: Some(bootstrap_user.to_owned()),
-                accounts,
-                persist_path: Some(path),
-                format_version,
-            })),
-        })
+        Ok(Self::from_inner(AccountStoreInner::new(
+            AccountMap::new(),
+            Some(path),
+            AUTH_FILE_VERSION,
+        )))
     }
 
     /// Ensures the configured bootstrap admin account exists, seeding and persisting it if absent.
@@ -493,42 +1157,74 @@ impl AccountStore {
         bootstrap_user: &str,
         bootstrap_password: &str,
     ) -> io::Result<()> {
-        let admin = Account::new(
+        self.ensure_bootstrap_host(
             bootstrap_user,
-            DEFAULT_ACCOUNT_HOST,
             bootstrap_password,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
             Privilege::ALL_WITH_GRANT,
-        )
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.bootstrap_user = Some(bootstrap_user.to_owned());
-        let key = (admin.username.clone(), admin.host.clone());
-        if let std::collections::btree_map::Entry::Vacant(e) = guard.accounts.entry(key) {
-            e.insert(admin);
-            if let Some(ref path) = guard.persist_path {
-                persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)?;
-            }
-        }
+        )?;
         Ok(())
     }
 
-    /// Returns the on-disk `rustsql.auth` format version currently tracked by this store.
+    /// Lets the administrator of the command line log in from `address`. Returns whether an account
+    /// was created for that. The ones for loopback addresses are there after every start. For
+    /// another address there is a new one only if none of the administrator's accounts is used
+    /// there; one that is there stays as it is, also if it can do less.
+    pub(crate) fn ensure_bootstrap_host(
+        &self,
+        bootstrap_user: &str,
+        bootstrap_password: &str,
+        address: IpAddr,
+        privileges: Privilege,
+    ) -> io::Result<bool> {
+        let address = normalize_ip(address);
+        let admin = Account::new(
+            bootstrap_user,
+            address.to_string(),
+            bootstrap_password,
+            privileges,
+        )
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        let key = (admin.username.clone(), admin.host.clone());
+        let created = self.change(std::convert::identity, |accounts| {
+            let found = match address.is_loopback() {
+                true => accounts.contains_key(&key),
+                false => Self::find_best_matching_key(accounts, bootstrap_user, address).is_some(),
+            };
+            if !found {
+                accounts.insert(key.clone(), admin);
+            }
+            Ok::<_, io::Error>(!found)
+        })?;
+        let mut inner = self.lock();
+        inner.bootstrap_user = Some(bootstrap_user.to_owned());
+        // One that somebody else has made with fewer rights must not gain any by its name.
+        if !address.is_loopback()
+            && (inner.accounts.get(&key))
+                .is_some_and(|admin| admin.global_privs.contains(Privilege::ALL_WITH_GRANT))
+        {
+            inner.bootstrap_host = Some(key.1);
+        }
+        Ok(created)
+    }
+
+    /// The file as a build that writes `version` would leave it, without what that build does not
+    /// know. For tests of an upgrade.
+    #[doc(hidden)]
+    pub fn encode_as_version(&self, version: u32) -> Vec<u8> {
+        encode_accounts_versioned(&self.lock().accounts, version)
+    }
+
+    /// The version of `rustsql.auth` as it is on disk.
     pub fn format_version(&self) -> u32 {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.format_version
+        self.lock().format_version
     }
 
     fn find_legacy_table_grant_conflicts_locked(
         guard: &AccountStoreInner,
         catalog: &Catalog,
     ) -> Vec<LegacyTableGrantConflict> {
-        if guard.format_version >= AUTH_FILE_VERSION {
+        if guard.format_version >= AUTH_FILE_VERSION_V2 {
             return Vec::new();
         }
         let legacy_single_db = !catalog.databases_explicit();
@@ -579,35 +1275,29 @@ impl AccountStore {
     }
 
     /// Detects legacy V1 table-level grants that conflict with V2 exact-case table matching.
-    /// Returns an empty list if the auth store is already on V2 (`AUTH_FILE_VERSION`) or newer.
+    /// Returns an empty list if the auth store is already on V2 (`AUTH_FILE_VERSION_V2`) or newer.
     pub fn find_legacy_table_grant_conflicts(
         &self,
         catalog: &Catalog,
     ) -> Vec<LegacyTableGrantConflict> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock();
         Self::find_legacy_table_grant_conflicts_locked(&guard, catalog)
     }
 
-    /// Validates a legacy V1 `rustsql.auth` file against `catalog` and upgrades it to V2 if clean.
+    /// Validates a legacy V1 `rustsql.auth` file against `catalog` and upgrades it to V3 if clean.
     ///
     /// Refuses startup with `io::ErrorKind::InvalidData` if any legacy V1 table grant matches
     /// multiple case-distinct catalog objects or has a case-mismatched spelling against a catalog
     /// object. Never copies combined privileges to matching objects.
     pub fn validate_or_upgrade_legacy_table_grants(&self, catalog: &Catalog) -> io::Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.format_version >= AUTH_FILE_VERSION {
+        let guard = self.lock();
+        if guard.format_version >= AUTH_FILE_VERSION_V2 {
             return Ok(());
         }
         let conflicts = Self::find_legacy_table_grant_conflicts_locked(&guard, catalog);
         if !conflicts.is_empty() {
             let mut details = String::from(
-                "Legacy rustsql.auth v1 contains table-level grant(s) incompatible with exact-case table grants (v2):\n",
+                "Legacy rustsql.auth v1 contains table-level grant(s) incompatible with exact-case table grants (v3):\n",
             );
             for conflict in &conflicts {
                 details.push_str("  - ");
@@ -615,204 +1305,48 @@ impl AccountStore {
                 details.push('\n');
             }
             details.push_str(
-                "Run `rustsql auth-upgrade --data-dir <DIR> --clear-conflicting-grants` to remove only these conflicting legacy grants and upgrade rustsql.auth to v2, then reapply the intended exact-case GRANT statements.",
+                "Run `rustsql auth-upgrade --data-dir <DIR> --clear-conflicting-grants` to remove only these conflicting legacy grants and upgrade rustsql.auth to v3, then reapply the intended exact-case GRANT statements.",
             );
             return Err(io::Error::new(io::ErrorKind::InvalidData, details));
         }
-        guard.format_version = AUTH_FILE_VERSION;
-        if let Some(ref path) = guard.persist_path {
-            persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)?;
-        }
+        drop(guard);
+        self.write_current_version(&[])?;
         Ok(())
     }
 
     /// Removes ONLY conflicting legacy V1 table-level grants (never copying privileges to any
-    /// catalog object), upgrades `rustsql.auth` to V2, persists atomically, and returns the
+    /// catalog object), upgrades `rustsql.auth` to V3, persists atomically, and returns the
     /// cleared conflicts so an administrator can reapply the intended exact-case `GRANT`s.
     pub fn clear_conflicting_legacy_table_grants(
         &self,
         catalog: &Catalog,
     ) -> io::Result<Vec<LegacyTableGrantConflict>> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.format_version >= AUTH_FILE_VERSION {
+        let guard = self.lock();
+        if guard.format_version >= AUTH_FILE_VERSION_V2 {
             return Ok(Vec::new());
         }
         let conflicts = Self::find_legacy_table_grant_conflicts_locked(&guard, catalog);
-        for c in &conflicts {
-            let key = (c.username.clone(), c.host.clone());
-            if let Some(acct) = guard.accounts.get_mut(&key) {
-                acct.table_privs
-                    .remove(&(c.grant_db.clone(), c.grant_table.clone()));
-            }
-        }
-        guard.format_version = AUTH_FILE_VERSION;
-        if let Some(ref path) = guard.persist_path {
-            persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)?;
-        }
+        drop(guard);
+        self.write_current_version(&conflicts)?;
         Ok(conflicts)
     }
 
-    /// Constant-time `caching_sha2_password` fast-auth verification over loopback hosts
-    /// (`127.0.0.1`, `localhost`, `%`).
-    pub fn authenticate(
-        &self,
-        username: &str,
-        nonce: &[u8; 20],
-        response: &[u8],
-    ) -> Option<AuthenticatedUser> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let candidate_key = ["127.0.0.1", "localhost", "%"].into_iter().find_map(|h| {
-            let key = (username.to_owned(), h.to_owned());
-            guard.accounts.contains_key(&key).then_some(key)
-        });
-
-        let Some(key) = candidate_key else {
-            // Dummy constant-time work so unknown usernames do not create a timing oracle.
-            let dummy = [0u8; 32];
-            let _ = verify_stage2_scramble(&dummy, nonce, response);
-            return None;
-        };
-
-        let acct = &guard.accounts[&key];
-        if verify_stage2_scramble(&acct.stage2, nonce, response) {
-            Some(AuthenticatedUser {
-                username: acct.username.clone(),
-                host: acct.host.clone(),
-            })
-        } else {
-            None
-        }
-    }
-
-    fn find_account_key(
-        accounts: &BTreeMap<(String, String), Account>,
-        username: &str,
-        host: Option<&str>,
-    ) -> Option<(String, String)> {
-        if let Some(h) = host {
-            let key = (username.to_owned(), h.to_owned());
-            return accounts.contains_key(&key).then_some(key);
-        }
-        for h in [DEFAULT_ACCOUNT_HOST, "localhost", "%"] {
-            let key = (username.to_owned(), h.to_owned());
-            if accounts.contains_key(&key) {
-                return Some(key);
+    /// Leaves out the grants of version 1 that conflict with the catalog and writes the file in the
+    /// current version.
+    fn write_current_version(&self, without: &[LegacyTableGrantConflict]) -> io::Result<()> {
+        let mut inner = self.lock();
+        let mut accounts = inner.accounts.clone();
+        for c in without {
+            if let Some(acct) = accounts.get_mut(&(c.username.clone(), c.host.clone())) {
+                (acct.table_privs).remove(&(c.grant_db.clone(), c.grant_table.clone()));
             }
         }
-        accounts.keys().find(|(u, _)| u == username).cloned()
-    }
-
-    /// Checks whether `user@host` holds `required` privilege on `(db, table)`.
-    /// Returns MySQL `1142 / 42000` (`... command denied to user '...'@'127.0.0.1'`) on failure.
-    pub fn check_privilege(
-        &self,
-        username: &str,
-        host: &str,
-        db: Option<&str>,
-        table: Option<&str>,
-        required: Privilege,
-        command: &str,
-    ) -> Result<(), SqlError> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
-        let allowed = acct.is_some_and(|a| a.effective_privs(db, table).contains(required));
-        if allowed {
-            Ok(())
-        } else {
-            Err(SqlError::command_denied(
-                command,
-                username,
-                table.unwrap_or(""),
-            ))
+        if let Some(path) = &inner.persist_path {
+            file::persist_accounts_atomic_versioned(path, &accounts, AUTH_FILE_VERSION)?;
         }
-    }
-
-    /// Returns true if `user@host` holds `GRANT_OPTION` on `(db, table)` (or globally).
-    pub fn has_grant_option(
-        &self,
-        username: &str,
-        host: &str,
-        db: Option<&str>,
-        table: Option<&str>,
-    ) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
-        acct.is_some_and(|a| {
-            a.effective_privs(db, table)
-                .contains(Privilege::GRANT_OPTION)
-        })
-    }
-
-    /// Returns true if the exact `(username, host)` account exists and holds `required` privilege
-    /// on `(db, table)`.
-    pub fn has_privilege(
-        &self,
-        username: &str,
-        host: &str,
-        db: Option<&str>,
-        table: Option<&str>,
-        required: Privilege,
-    ) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        guard
-            .accounts
-            .get(&key)
-            .is_some_and(|a| a.effective_privs(db, table).contains(required))
-    }
-
-    /// Only the configured bootstrap account can delegate SUPER before it has been granted.
-    pub(crate) fn is_bootstrap(&self, user: &str, host: &str) -> bool {
-        host == DEFAULT_ACCOUNT_HOST
-            && self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .bootstrap_user
-                .as_deref()
-                == Some(user)
-    }
-
-    pub(crate) fn protected_account(&self, username: &str, host: Option<&str>) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = Self::find_account_key(&guard.accounts, username, host).unwrap_or_else(|| {
-            (
-                username.to_owned(),
-                host.unwrap_or(DEFAULT_ACCOUNT_HOST).to_owned(),
-            )
-        });
-        (guard.bootstrap_user.as_deref() == Some(username) && key.1 == DEFAULT_ACCOUNT_HOST)
-            || guard
-                .accounts
-                .get(&key)
-                .is_some_and(|a| a.global_privs.contains(Privilege::SUPER))
+        inner.accounts = accounts;
+        inner.format_version = AUTH_FILE_VERSION;
+        Ok(())
     }
 
     pub(crate) fn persistent_path(&self) -> Option<PathBuf> {
@@ -823,440 +1357,6 @@ impl AccountStore {
             .clone()
     }
 
-    /// Returns true if the exact `(username, host)` account holds global `Privilege::SUPER`
-    /// (NOT merely `GRANT_OPTION`). Never falls back to another host's account if the connection's
-    /// account was dropped.
-    pub fn has_super(&self, username: &str, host: &str) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        guard
-            .accounts
-            .get(&key)
-            .is_some_and(|a| a.global_privs.contains(Privilege::SUPER))
-    }
-
-    /// Authenticates `(username, nonce, response)` and verifies global `Privilege::SUPER` under a
-    /// single lock acquisition, returning `(AuthenticatedUser, stage2)` with no TOCTOU window.
-    ///
-    /// Distinguishes bad credentials (`Err(false)`) from valid credentials lacking global `SUPER`
-    /// (`Err(true)`).
-    pub fn authenticate_super_with_stage2(
-        &self,
-        username: &str,
-        nonce: &[u8; 20],
-        response: &[u8],
-    ) -> Result<(AuthenticatedUser, [u8; 32]), bool> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let candidate_key = ["127.0.0.1", "localhost", "%"].into_iter().find_map(|h| {
-            let key = (username.to_owned(), h.to_owned());
-            guard.accounts.contains_key(&key).then_some(key)
-        });
-
-        let Some(key) = candidate_key else {
-            let dummy = [0u8; 32];
-            let _ = verify_stage2_scramble(&dummy, nonce, response);
-            return Err(false);
-        };
-
-        let acct = &guard.accounts[&key];
-        if !verify_stage2_scramble(&acct.stage2, nonce, response) {
-            return Err(false);
-        }
-        if !acct.global_privs.contains(Privilege::SUPER) {
-            return Err(true);
-        }
-        Ok((
-            AuthenticatedUser {
-                username: acct.username.clone(),
-                host: acct.host.clone(),
-            },
-            acct.stage2,
-        ))
-    }
-
-    /// Returns the `stage2` credential digest for the exact `(username, host)` account if it
-    /// exists and holds global `Privilege::SUPER`.
-    pub fn super_stage2_if_authorized(&self, username: &str, host: &str) -> Option<[u8; 32]> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        guard
-            .accounts
-            .get(&key)
-            .filter(|a| a.global_privs.contains(Privilege::SUPER))
-            .map(|a| a.stage2)
-    }
-
-    /// Returns true if the exact `(username, host)` account still exists, still holds global
-    /// `Privilege::SUPER`, and still has the exact same `stage2` credential digest (constant-time).
-    pub fn verify_super_unchanged(
-        &self,
-        username: &str,
-        host: &str,
-        expected_stage2: &[u8; 32],
-    ) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        guard.accounts.get(&key).is_some_and(|a| {
-            a.global_privs.contains(Privilege::SUPER) && bool::from(a.stage2.ct_eq(expected_stage2))
-        })
-    }
-
-    /// Returns true if the exact `(username, host)` account holds global administrative/SUPER
-    /// privileges (used for `SHOW PROCESSLIST` visibility of all threads and `KILL` of other
-    /// users' threads). Never falls back to another host's account if the connection's account
-    /// was dropped.
-    pub fn has_super_or_admin(&self, username: &str, host: &str) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        guard.accounts.get(&key).is_some_and(|a| {
-            a.global_privs.contains(Privilege::GRANT_OPTION)
-                || a.global_privs.contains(Privilege::SUPER)
-        })
-    }
-
-    /// Returns true if `user@host` has any privilege visible on `(db, table)` (used for `SHOW TABLES`).
-    pub fn has_any_table_privilege(
-        &self,
-        username: &str,
-        host: &str,
-        db: &str,
-        table: &str,
-    ) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
-        acct.is_some_and(|a| !a.effective_privs(Some(db), Some(table)).is_empty())
-    }
-
-    /// Returns true if `user@host` has any privilege on database `db` (global, DB-level, or on
-    /// any table inside `db`). Used for `SHOW DATABASES`, `USE db`, `COM_INIT_DB`, and
-    /// `INFORMATION_SCHEMA.SCHEMATA`.
-    pub fn has_any_database_privilege(&self, username: &str, host: &str, db: &str) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
-        acct.is_some_and(|a| a.has_any_database_priv(db))
-    }
-
-    /// Checks whether `user@host` holds `required` database-level (or global) privilege on `db`.
-    /// Returns MySQL `1044 / 42000` (`Access denied for user '...'@'...' to database '...'`) on failure.
-    pub fn check_database_privilege(
-        &self,
-        username: &str,
-        host: &str,
-        db: &str,
-        required: Privilege,
-        span: Option<Span>,
-    ) -> Result<(), SqlError> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
-        let allowed = acct.is_some_and(|a| a.effective_privs(Some(db), None).contains(required));
-        if allowed {
-            Ok(())
-        } else {
-            Err(SqlError::db_access_denied(username, host, db, span))
-        }
-    }
-
-    /// `CREATE USER [IF NOT EXISTS] 'user'[@'host'] IDENTIFIED BY 'password'`.
-    pub fn create_user(
-        &self,
-        username: &str,
-        host: Option<&str>,
-        password: &str,
-        if_not_exists: bool,
-        span: Option<Span>,
-        password_span: Option<Span>,
-    ) -> Result<(), SqlError> {
-        if password.is_empty() {
-            return Err(SqlError::empty_password_rejected(password_span));
-        }
-        let resolved_host = host.unwrap_or(DEFAULT_ACCOUNT_HOST);
-        let acct = Account::new(username, resolved_host, password, Privilege::NONE)
-            .map_err(|msg| SqlError::syntax(msg, span))?;
-
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (acct.username.clone(), acct.host.clone());
-        if guard.accounts.contains_key(&key) {
-            if if_not_exists {
-                return Ok(());
-            }
-            return Err(SqlError::account_operation_failed(
-                "CREATE USER",
-                username,
-                resolved_host,
-                span,
-            ));
-        }
-
-        guard.accounts.insert(key, acct);
-        Self::persist_locked(&guard)
-    }
-
-    /// `ALTER USER [IF EXISTS] 'user'[@'host'] IDENTIFIED BY 'password'`.
-    pub fn alter_user(
-        &self,
-        username: &str,
-        host: Option<&str>,
-        password: &str,
-        if_exists: bool,
-        span: Option<Span>,
-        password_span: Option<Span>,
-    ) -> Result<(), SqlError> {
-        if password.is_empty() {
-            return Err(SqlError::empty_password_rejected(password_span));
-        }
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(key) = Self::find_account_key(&guard.accounts, username, host) else {
-            if if_exists {
-                return Ok(());
-            }
-            return Err(SqlError::account_operation_failed(
-                "ALTER USER",
-                username,
-                host.unwrap_or(DEFAULT_ACCOUNT_HOST),
-                span,
-            ));
-        };
-        let new_stage2 = compute_password_stage2(password);
-        if let Some(acct) = guard.accounts.get_mut(&key) {
-            acct.stage2 = new_stage2;
-        }
-        Self::persist_locked(&guard)
-    }
-
-    /// `DROP USER [IF EXISTS] 'user'[@'host']`.
-    pub fn drop_user(
-        &self,
-        username: &str,
-        host: Option<&str>,
-        if_exists: bool,
-        span: Option<Span>,
-    ) -> Result<(), SqlError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(key) = Self::find_account_key(&guard.accounts, username, host) else {
-            if if_exists {
-                return Ok(());
-            }
-            return Err(SqlError::account_operation_failed(
-                "DROP USER",
-                username,
-                host.unwrap_or(DEFAULT_ACCOUNT_HOST),
-                span,
-            ));
-        };
-        guard.accounts.remove(&key);
-        Self::persist_locked(&guard)
-    }
-
-    /// `GRANT <privs> ON <scope> TO 'user'[@'host']`.
-    pub fn grant(
-        &self,
-        username: &str,
-        host: Option<&str>,
-        db: Option<&str>,
-        table: Option<&str>,
-        privs: Privilege,
-        span: Option<Span>,
-    ) -> Result<(), SqlError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(key) = Self::find_account_key(&guard.accounts, username, host) else {
-            return Err(SqlError::account_operation_failed(
-                "GRANT",
-                username,
-                host.unwrap_or(DEFAULT_ACCOUNT_HOST),
-                span,
-            ));
-        };
-        if let Some(acct) = guard.accounts.get_mut(&key) {
-            match (db, table) {
-                (None, None) => {
-                    acct.global_privs |= privs;
-                }
-                (Some(d), None) => {
-                    let existing_key = acct
-                        .db_privs
-                        .keys()
-                        .find(|k| k.eq_ignore_ascii_case(d))
-                        .cloned()
-                        .unwrap_or_else(|| d.to_owned());
-                    let entry = acct.db_privs.entry(existing_key).or_default();
-                    *entry |= privs;
-                }
-                (Some(d), Some(t)) => {
-                    let existing_key = acct
-                        .table_privs
-                        .keys()
-                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt == t)
-                        .cloned()
-                        .unwrap_or_else(|| (d.to_owned(), t.to_owned()));
-                    let entry = acct.table_privs.entry(existing_key).or_default();
-                    *entry |= privs;
-                }
-                (None, Some(_)) => {
-                    return Err(SqlError::syntax(
-                        "No database selected for table-level GRANT",
-                        span,
-                    ));
-                }
-            }
-        }
-        Self::persist_locked(&guard)
-    }
-
-    /// `REVOKE <privs> ON <scope> FROM 'user'[@'host']`.
-    pub fn revoke(
-        &self,
-        username: &str,
-        host: Option<&str>,
-        db: Option<&str>,
-        table: Option<&str>,
-        privs: Privilege,
-        span: Option<Span>,
-    ) -> Result<(), SqlError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(key) = Self::find_account_key(&guard.accounts, username, host) else {
-            return Err(SqlError::account_operation_failed(
-                "REVOKE",
-                username,
-                host.unwrap_or(DEFAULT_ACCOUNT_HOST),
-                span,
-            ));
-        };
-        // `REVOKE ALL [PRIVILEGES]` clears both data/DDL bits and GRANT_OPTION at that scope.
-        let effective_revoke = if privs.contains(Privilege::ALL) {
-            privs | Privilege::GRANT_OPTION
-        } else {
-            privs
-        };
-        if let Some(acct) = guard.accounts.get_mut(&key) {
-            match (db, table) {
-                (None, None) => {
-                    acct.global_privs = acct.global_privs.difference(effective_revoke);
-                }
-                (Some(d), None) => {
-                    if let Some(existing_key) = acct
-                        .db_privs
-                        .keys()
-                        .find(|k| k.eq_ignore_ascii_case(d))
-                        .cloned()
-                        && let Some(entry) = acct.db_privs.get_mut(&existing_key)
-                    {
-                        *entry = entry.difference(effective_revoke);
-                        if entry.is_empty() {
-                            acct.db_privs.remove(&existing_key);
-                        }
-                    }
-                }
-                (Some(d), Some(t)) => {
-                    if let Some(existing_key) = acct
-                        .table_privs
-                        .keys()
-                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt == t)
-                        .cloned()
-                        && let Some(entry) = acct.table_privs.get_mut(&existing_key)
-                    {
-                        *entry = entry.difference(effective_revoke);
-                        if entry.is_empty() {
-                            acct.table_privs.remove(&existing_key);
-                        }
-                    }
-                }
-                (None, Some(_)) => {
-                    return Err(SqlError::syntax(
-                        "No database selected for table-level REVOKE",
-                        span,
-                    ));
-                }
-            }
-        }
-        Self::persist_locked(&guard)
-    }
-
-    /// Returns `(column_header, grant_lines)` for `SHOW GRANTS [FOR 'user'[@'host']]`.
-    pub fn show_grants(
-        &self,
-        username: &str,
-        host: Option<&str>,
-        span: Option<Span>,
-    ) -> Result<(String, Vec<String>), SqlError> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(key) = Self::find_account_key(&guard.accounts, username, host) else {
-            return Err(SqlError::account_operation_failed(
-                "SHOW GRANTS",
-                username,
-                host.unwrap_or(DEFAULT_ACCOUNT_HOST),
-                span,
-            ));
-        };
-        let acct = &guard.accounts[&key];
-        let header = format!("Grants for {}@{}", acct.username, acct.host);
-        Ok((header, acct.render_grants()))
-    }
-
-    fn persist_locked(guard: &AccountStoreInner) -> Result<(), SqlError> {
-        if let Some(ref path) = guard.persist_path {
-            persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)
-                .map_err(|err| {
-                    SqlError::storage(format!("Failed to persist rustsql.auth: {err}"))
-                })?;
-        }
-        Ok(())
-    }
-
     /// Encodes the current persisted `rustsql.auth` payload directly from memory without doing
     /// disk I/O under the mutex, avoiding Windows sharing-violation races with concurrent
     /// `CREATE USER` / `GRANT` atomic renames during online hot backups.
@@ -1265,10 +1365,7 @@ impl AccountStore {
     pub fn snapshot_encoded_bytes(
         &self,
     ) -> Result<Option<Vec<u8>>, crate::storage::format::StorageError> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock();
         if guard.persist_path.is_none() {
             return Ok(None);
         }
@@ -1277,205 +1374,6 @@ impl AccountStore {
             guard.format_version,
         )))
     }
-}
-
-fn write_len_str(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(bytes);
-}
-
-fn read_u32(data: &[u8], pos: &mut usize) -> io::Result<u32> {
-    if *pos + 4 > data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated u32 in rustsql.auth",
-        ));
-    }
-    let val = u32::from_le_bytes(data[*pos..*pos + 4].try_into().expect("4 bytes"));
-    *pos += 4;
-    Ok(val)
-}
-
-fn read_len_str(data: &[u8], pos: &mut usize) -> io::Result<String> {
-    let len = read_u32(data, pos)? as usize;
-    if *pos + len > data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated string in rustsql.auth",
-        ));
-    }
-    let s = std::str::from_utf8(&data[*pos..*pos + len])
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in rustsql.auth"))?
-        .to_owned();
-    *pos += len;
-    Ok(s)
-}
-
-fn encode_accounts_versioned(
-    accounts: &BTreeMap<(String, String), Account>,
-    version: u32,
-) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&(accounts.len() as u32).to_le_bytes());
-    for acct in accounts.values() {
-        write_len_str(&mut body, &acct.username);
-        write_len_str(&mut body, &acct.host);
-        body.extend_from_slice(&acct.stage2);
-        body.extend_from_slice(&acct.global_privs.bits().to_le_bytes());
-
-        body.extend_from_slice(&(acct.db_privs.len() as u32).to_le_bytes());
-        for (db, privs) in &acct.db_privs {
-            write_len_str(&mut body, db);
-            body.extend_from_slice(&privs.bits().to_le_bytes());
-        }
-
-        body.extend_from_slice(&(acct.table_privs.len() as u32).to_le_bytes());
-        for ((db, tbl), privs) in &acct.table_privs {
-            write_len_str(&mut body, db);
-            write_len_str(&mut body, tbl);
-            body.extend_from_slice(&privs.bits().to_le_bytes());
-        }
-    }
-
-    let mut crc = Crc32Hasher::new();
-    crc.update(&body);
-    let checksum = crc.finalize();
-
-    let mut file_bytes = Vec::with_capacity(20 + body.len());
-    file_bytes.extend_from_slice(AUTH_FILE_MAGIC);
-    file_bytes.extend_from_slice(&version.to_le_bytes());
-    file_bytes.extend_from_slice(&checksum.to_le_bytes());
-    file_bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    file_bytes.extend_from_slice(&body);
-    file_bytes
-}
-
-type AccountMap = BTreeMap<(String, String), Account>;
-
-fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
-    if bytes.len() < 20 || &bytes[0..8] != AUTH_FILE_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "corrupt rustsql.auth header",
-        ));
-    }
-    let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
-    if version != AUTH_FILE_VERSION_V1 && version != AUTH_FILE_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported rustsql.auth version {version}"),
-        ));
-    }
-    let expected_crc = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes"));
-    let body_len = u32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes")) as usize;
-    if 20 + body_len != bytes.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated rustsql.auth body",
-        ));
-    }
-    let body = &bytes[20..];
-    let mut crc = Crc32Hasher::new();
-    crc.update(body);
-    if crc.finalize() != expected_crc {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "checksum mismatch in rustsql.auth",
-        ));
-    }
-
-    let mut pos = 0usize;
-    let count = read_u32(body, &mut pos)? as usize;
-    let mut accounts = BTreeMap::new();
-    for _ in 0..count {
-        let username = read_len_str(body, &mut pos)?;
-        let host = read_len_str(body, &mut pos)?;
-        if pos + 32 > body.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated stage2 hash in rustsql.auth",
-            ));
-        }
-        let mut stage2 = [0u8; 32];
-        stage2.copy_from_slice(&body[pos..pos + 32]);
-        pos += 32;
-        let global_privs = Privilege::from_bits(read_u32(body, &mut pos)?);
-
-        let db_count = read_u32(body, &mut pos)? as usize;
-        let mut db_privs = BTreeMap::new();
-        for _ in 0..db_count {
-            let db = read_len_str(body, &mut pos)?;
-            let p = Privilege::from_bits(read_u32(body, &mut pos)?);
-            db_privs.insert(db, p);
-        }
-
-        let tbl_count = read_u32(body, &mut pos)? as usize;
-        let mut table_privs = BTreeMap::new();
-        for _ in 0..tbl_count {
-            let db = read_len_str(body, &mut pos)?;
-            let tbl = read_len_str(body, &mut pos)?;
-            let p = Privilege::from_bits(read_u32(body, &mut pos)?);
-            table_privs.insert((db, tbl), p);
-        }
-
-        let key = (username.clone(), host.clone());
-        accounts.insert(
-            key,
-            Account {
-                username,
-                host,
-                stage2,
-                global_privs,
-                db_privs,
-                table_privs,
-            },
-        );
-    }
-
-    Ok((accounts, version))
-}
-
-fn persist_accounts_atomic_versioned(
-    path: &Path,
-    accounts: &BTreeMap<(String, String), Account>,
-    version: u32,
-) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_path = path.with_extension("auth.tmp");
-    let encoded = encode_accounts_versioned(accounts, version);
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(&encoded)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let dir_path = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        fs::File::open(dir_path)?.sync_all()?;
-    }
-    Ok(())
 }
 
 // ============================================================================
@@ -1503,6 +1401,20 @@ pub fn sanitize_sql_for_processlist(sql: &str) -> std::borrow::Cow<'_, str> {
     sanitize_sql_for_processlist_with_mode(sql, false)
 }
 
+/// Longest statement text the process list keeps (MySQL's `PROCESSLIST.INFO` is as long).
+const MAX_PROCESSLIST_INFO_BYTES: usize = 65_535;
+/// Longest statement that is redacted token by token rather than as a whole.
+const MAX_REDACTABLE_SQL_BYTES: usize = 2 * 1024 * 1024;
+
+/// The first `max` bytes of `text`, not splitting a character.
+pub(crate) fn clip_text(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Mode-aware variant of [`sanitize_sql_for_processlist`] honoring the session's
 /// `NO_BACKSLASH_ESCAPES` SQL mode so string boundaries match the SQL parser identically.
 pub fn sanitize_sql_for_processlist_with_mode(
@@ -1513,12 +1425,22 @@ pub fn sanitize_sql_for_processlist_with_mode(
 
     use crate::lexer::{Lexer, TokenKind};
 
-    let might_have_secret = sql
-        .as_bytes()
-        .windows(8)
-        .any(|w| w.eq_ignore_ascii_case(b"identifi") || w.eq_ignore_ascii_case(b"password"));
-    if !might_have_secret {
+    let might_have_secret = |text: &str| {
+        // This looks at every byte of every statement.
+        let bytes = text.as_bytes();
+        bytes.iter().enumerate().any(|(at, &first)| {
+            matches!(first, b'i' | b'I' | b'p' | b'P')
+                && bytes[at..].first_chunk::<8>().is_some_and(|word| {
+                    word.eq_ignore_ascii_case(b"identifi") || word.eq_ignore_ascii_case(b"password")
+                })
+        })
+    };
+    if !might_have_secret(sql) {
         return Cow::Borrowed(sql);
+    }
+    // Redacting needs all tokens at once, which for a huge statement is many times its size.
+    if sql.len() > MAX_REDACTABLE_SQL_BYTES {
+        return Cow::Borrowed("<redacted>");
     }
 
     let mut lexer = Lexer::new(sql, no_backslash_escapes);
@@ -1546,6 +1468,18 @@ pub fn sanitize_sql_for_processlist_with_mode(
 
     while i < tokens.len() {
         match &tokens[i].kind {
+            // `PREPARE <name> FROM '<statement with a password>'`.
+            TokenKind::Word(w)
+                if w.eq_ignore_ascii_case("PREPARE")
+                    && tokens.get(i + 3).is_some_and(
+                        |t| matches!(&t.kind, TokenKind::StrLit(text) if might_have_secret(text)),
+                    ) =>
+            {
+                let source = tokens[i + 3].span;
+                redact_ranges.push((source.start, source.end));
+                i += 4;
+                continue;
+            }
             // `SET PASSWORD [FOR user] = <secret> [REPLACE <old>] ...` anywhere in the token
             // stream (including multi-statement batches like `SELECT 1; SET PASSWORD = 'secret'`).
             TokenKind::Word(w)
@@ -1639,6 +1573,11 @@ pub fn sanitize_sql_for_processlist_with_mode(
                     match &tokens[j].kind {
                         TokenKind::Semicolon | TokenKind::Comma | TokenKind::Eof => break,
                         TokenKind::Word(kw) if kw.eq_ignore_ascii_case("IDENTIFIED") => break,
+                        TokenKind::Word(kw)
+                            if saw_handled_clause && kw.eq_ignore_ascii_case("REQUIRE") =>
+                        {
+                            break;
+                        }
                         TokenKind::Word(kw) if kw.eq_ignore_ascii_case("BY") => {
                             if let Some(val) = tokens.get(j + 1)
                                 && is_secret_lit(&val.kind)
@@ -1784,6 +1723,8 @@ pub fn sanitize_sql_for_processlist_with_mode(
 
 struct CancelEntry {
     flag: Arc<AtomicBool>,
+    /// Waiting for the next command: there is nothing that `KILL QUERY` could interrupt.
+    is_waiting: bool,
     kill_conn_flag: Arc<AtomicBool>,
     peer_tcp: Option<TcpStream>,
     username: String,
@@ -1809,11 +1750,32 @@ impl fmt::Debug for CancelEntry {
     }
 }
 
+impl CancelEntry {
+    /// Sets what `SHOW PROCESSLIST` shows.
+    fn show_command(&mut self, command: &str, state: &str, info: Option<String>) {
+        self.command.clear();
+        self.command.push_str(command);
+        self.state.clear();
+        self.state.push_str(state);
+        self.info = info;
+        self.state_since = Instant::now();
+    }
+
+    /// `KILL QUERY`. As in MySQL, nothing happens to a connection that runs no command.
+    fn interrupt_command(&self) {
+        if !self.is_waiting {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Thread-safe registry mapping active `connection_id`s to their cancellation flags, disconnect
 /// handles, and live `SHOW PROCESSLIST` metadata.
 #[derive(Debug, Default, Clone)]
 pub struct CancelRegistry {
     inner: Arc<Mutex<HashMap<u32, CancelEntry>>>,
+    /// Who asked the server to stop, once someone has.
+    shutdown_request: Arc<Mutex<Option<String>>>,
 }
 
 /// RAII guard unregistering a connection's cancellation/processlist entry on disconnect.
@@ -1823,6 +1785,8 @@ pub struct CancelGuard {
     connection_id: u32,
     flag: Arc<AtomicBool>,
     kill_conn_flag: Arc<AtomicBool>,
+    /// Whether a command runs, which only the thread of the connection changes.
+    in_command: Cell<bool>,
 }
 
 impl CancelGuard {
@@ -1834,10 +1798,32 @@ impl CancelGuard {
         self.kill_conn_flag.load(Ordering::Acquire)
     }
 
-    pub fn clear(&self) {
-        if !self.is_killed() {
-            self.flag.store(false, Ordering::Release);
+    /// The next command has arrived. From now on `KILL QUERY` interrupts it.
+    pub fn begin_command(&self) {
+        self.in_command.set(true);
+        let mut entries = (self.registry.inner.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&self.connection_id) {
+            entry.is_waiting = false;
         }
+    }
+
+    /// The command is over, and the current database is `db`. A `KILL QUERY` that comes from now
+    /// on, or that came too late to interrupt it, does not hit the next command.
+    pub fn end_command(&self, db: Option<String>) {
+        self.in_command.set(false);
+        let mut entries = (self.registry.inner.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&self.connection_id) {
+            entry.show_command("Sleep", "", None);
+            entry.db = db;
+            entry.is_waiting = true;
+            if !self.is_killed() {
+                entry.flag.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn is_in_command(&self) -> bool {
+        self.in_command.get()
     }
 
     pub fn set_command(&self, command: &str, state: &str, info: Option<&str>) {
@@ -1852,7 +1838,8 @@ impl CancelGuard {
         no_backslash_escapes: bool,
     ) {
         let sanitized = info.map(|sql| {
-            sanitize_sql_for_processlist_with_mode(sql, no_backslash_escapes).into_owned()
+            let text = sanitize_sql_for_processlist_with_mode(sql, no_backslash_escapes);
+            clip_text(&text, MAX_PROCESSLIST_INFO_BYTES).to_owned()
         });
         let mut guard = self
             .registry
@@ -1860,17 +1847,8 @@ impl CancelGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get_mut(&self.connection_id) {
-            entry.command.clear();
-            entry.command.push_str(command);
-            entry.state.clear();
-            entry.state.push_str(state);
-            entry.info = sanitized;
-            entry.state_since = Instant::now();
+            entry.show_command(command, state, sanitized);
         }
-    }
-
-    pub fn set_idle(&self) {
-        self.set_command("Sleep", "", None);
     }
 
     pub fn set_db(&self, db: Option<String>) {
@@ -1899,6 +1877,13 @@ impl Drop for CancelGuard {
 impl CancelRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn has_connection(&self, connection_id: u32) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&connection_id)
     }
 
     /// Registers `connection_id` with minimal metadata and returns an RAII `CancelGuard`.
@@ -1934,6 +1919,7 @@ impl CancelRegistry {
             connection_id,
             CancelEntry {
                 flag: Arc::clone(&flag),
+                is_waiting: false,
                 kill_conn_flag: Arc::clone(&kill_conn_flag),
                 peer_tcp,
                 username: username.into(),
@@ -1951,7 +1937,91 @@ impl CancelRegistry {
             connection_id,
             flag,
             kill_conn_flag,
+            in_command: Cell::new(true),
         }
+    }
+
+    /// Asks the server to stop (`SHUTDOWN`).
+    pub fn request_shutdown(&self, requested_by: String) {
+        self.shutdown_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(requested_by);
+    }
+
+    pub fn shutdown_requested(&self) -> Option<String> {
+        self.shutdown_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Interrupts the statements that are running and returns how many connections run one.
+    pub fn interrupt_running(&self) -> usize {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut running = 0;
+        for entry in guard.values().filter(|entry| entry.command != "Sleep") {
+            entry.flag.store(true, Ordering::Release);
+            running += 1;
+        }
+        running
+    }
+
+    /// Interrupts every running statement and marks every connection to be closed, for shutdown.
+    pub fn interrupt_all(&self) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in guard.values() {
+            entry.flag.store(true, Ordering::Release);
+            entry.kill_conn_flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Closes the sockets of the connections that are left, to end a blocked read or write.
+    pub fn close_all(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in guard.values_mut() {
+            if let Some(tcp) = entry.peer_tcp.take() {
+                let _ = tcp.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Whether the client of a connection has closed it. Only the thread that serves the
+    /// connection may ask, while it isn't reading: the socket is briefly made non-blocking.
+    pub(crate) fn client_gone(&self, connection_id: u32) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tcp) = guard.get(&connection_id).and_then(|e| e.peer_tcp.as_ref()) else {
+            return false;
+        };
+        if tcp.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let gone = match tcp.peek(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        };
+        // A socket left non-blocking would fail its next read.
+        let restored = tcp.set_nonblocking(false).is_ok();
+        gone || !restored
+    }
+
+    /// The user and the host of the account of a connection.
+    pub(crate) fn account_of(&self, connection_id: u32) -> Option<(String, String)> {
+        let entries = (self.inner.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.get(&connection_id)?;
+        Some((entry.username.clone(), entry.account_host.clone()))
     }
 
     /// Signals query cancellation (`KILL QUERY <id>`) enforcing exact `(user, account_host)`
@@ -1977,7 +2047,7 @@ impl CancelRegistry {
         {
             return Err(SqlError::not_thread_owner(target_conn_id));
         }
-        entry.flag.store(true, Ordering::Release);
+        entry.interrupt_command();
         Ok(())
     }
 
@@ -2072,7 +2142,7 @@ impl CancelRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get(&target_conn_id) {
-            entry.flag.store(true, Ordering::Release);
+            entry.interrupt_command();
             true
         } else {
             false
@@ -2089,7 +2159,11 @@ impl CancelRegistry {
 
 #[cfg(test)]
 mod tests {
+    use crc32fast::Hasher as Crc32Hasher;
+
+    use super::file::{AUTH_FILE_MAGIC, persist_accounts_atomic_versioned, write_len_str};
     use super::*;
+    use crate::ast::PrivilegeKind;
     use crate::protocol::{compute_caching_sha2_scramble, generate_nonce};
 
     #[test]
@@ -2310,6 +2384,17 @@ mod tests {
         // Normal SELECT referencing a column named `password` is preserved untouched.
         let benign = "SELECT id, password FROM accounts WHERE id = 1";
         assert_eq!(sanitize_sql_for_processlist(benign), benign);
+
+        // The text of a PREPARE is kept too, unless it may hold a password.
+        let benign = "PREPARE s FROM 'SELECT 1 /* pass */'";
+        assert_eq!(sanitize_sql_for_processlist(benign), benign);
+        for sql in [
+            "PREPARE s FROM 'CREATE USER u IDENTIFIED BY ''Hidden#1'''",
+            "SELECT 1; prepare s from 'SET PASSWORD = ''Hidden#1'''; EXECUTE s",
+        ] {
+            let redacted = sanitize_sql_for_processlist(sql);
+            assert!(!redacted.contains("Hidden#1"), "leaked: {redacted:?}");
+        }
 
         // Verify CancelGuard::set_command redacts automatically before storing in ProcessInfo!
         let reg = CancelRegistry::new();
@@ -2644,7 +2729,7 @@ mod tests {
         assert_eq!(fs::read(&auth_path).unwrap(), v1_bytes_before);
 
         // Clearing conflicting grants removes ONLY the 3 conflicting entries, never copies
-        // privileges to either table, preserves `orders`, and upgrades on-disk file to V2.
+        // privileges to either table, preserves `orders`, and upgrades on-disk file to V3.
         let cleared = loaded.clear_conflicting_legacy_table_grants(&cat).unwrap();
         assert_eq!(cleared.len(), 3);
         assert_eq!(loaded.format_version(), AUTH_FILE_VERSION);
@@ -2680,5 +2765,670 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trigger_privilege_revoke_and_format_grant_list() {
+        let store = AccountStore::new_in_memory("root", "Root#1234").unwrap();
+        assert!(store.has_privilege("root", DEFAULT_ACCOUNT_HOST, None, None, Privilege::TRIGGER));
+        assert_eq!(
+            (Privilege::ALL_WITH_GRANT).format_grant_list(),
+            "ALL PRIVILEGES"
+        );
+        assert_eq!(
+            (Privilege::ALL_WITH_GRANT | Privilege::SUPER).format_grant_list(),
+            "ALL PRIVILEGES, SUPER"
+        );
+        // Removing TRIGGER from ALL stops printing "ALL PRIVILEGES".
+        let without_trig =
+            (Privilege::from_bits(Privilege::ALL.bits() & !Privilege::TRIGGER.bits()))
+                .format_grant_list();
+        assert!(
+            !without_trig.contains("ALL PRIVILEGES"),
+            "unexpected ALL PRIVILEGES: {without_trig}"
+        );
+        assert!(
+            !without_trig.contains("TRIGGER"),
+            "unexpected TRIGGER: {without_trig}"
+        );
+        // SUPER and ALL_WITH_GRANT without TRIGGER bit do not implicitly grant TRIGGER.
+        store
+            .create_user("sup", Some("%"), "Pass#1234", false, None, None)
+            .unwrap();
+        store
+            .grant(
+                "sup",
+                Some("%"),
+                None,
+                None,
+                Privilege::from_bits(
+                    (Privilege::ALL_WITH_GRANT | Privilege::SUPER).bits()
+                        & !Privilege::TRIGGER.bits(),
+                ),
+                None,
+            )
+            .unwrap();
+        assert!(!store.has_privilege("sup", "%", None, None, Privilege::TRIGGER));
+        // Grant ALL via SQL PrivilegeKind::All includes TRIGGER; revoking TRIGGER clears it cleanly.
+        let all_kind = Privilege::from_kinds(&[PrivilegeKind::All], true);
+        assert!(all_kind.contains(Privilege::TRIGGER));
+        store
+            .grant("sup", Some("%"), None, None, all_kind, None)
+            .unwrap();
+        assert!(store.has_privilege("sup", "%", None, None, Privilege::TRIGGER));
+        store
+            .revoke("sup", Some("%"), None, None, Privilege::TRIGGER, None)
+            .unwrap();
+        assert!(!store.has_privilege("sup", "%", None, None, Privilege::TRIGGER));
+    }
+
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if val.len() < 128 {
+            out.push(val.len() as u8);
+        } else {
+            let len_bytes = val.len().to_be_bytes();
+            let first = len_bytes.iter().position(|&b| b != 0).unwrap();
+            let n = len_bytes.len() - first;
+            out.push(0x80 | (n as u8));
+            out.extend_from_slice(&len_bytes[first..]);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    fn der_atv(oid: &[u8], tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut inner = der_tlv(0x06, oid);
+        inner.extend(der_tlv(tag, val));
+        der_tlv(0x30, &inner)
+    }
+
+    fn der_cert_with_names(
+        version: Option<u8>,
+        issuer_der: &[u8],
+        subject_der: &[u8],
+        sig_unused_bits: u8,
+        extra_tbs: &[u8],
+    ) -> Vec<u8> {
+        let mut tbs = Vec::new();
+        if let Some(v) = version {
+            tbs.extend(der_tlv(0xA0, &der_tlv(0x02, &[v])));
+        }
+        tbs.extend(der_tlv(0x02, &[1])); // serial
+        tbs.extend(der_tlv(0x30, &[])); // sig alg
+        tbs.extend(der_tlv(0x30, issuer_der));
+        tbs.extend(der_tlv(0x30, &[])); // validity
+        tbs.extend(der_tlv(0x30, subject_der));
+        tbs.extend(der_tlv(0x30, &[])); // SPKI
+        tbs.extend_from_slice(extra_tbs);
+        let mut cert = der_tlv(0x30, &tbs);
+        cert.extend(der_tlv(0x30, &[])); // cert sig alg
+        cert.extend(der_tlv(0x03, &[sig_unused_bits, 0x00])); // sig value
+        der_tlv(0x30, &cert)
+    }
+
+    #[test]
+    fn certificates_without_a_subject_and_with_other_attributes_are_read() {
+        let name = |parts: &[(&[u8], u8, &[u8])]| -> Vec<u8> {
+            (parts.iter())
+                .flat_map(|(oid, tag, value)| der_tlv(0x31, &der_atv(oid, *tag, value)))
+                .collect()
+        };
+        let domain_component = [0x09, 0x92, 0x26, 0x89, 0x93, 0xF2, 0x2C, 0x64, 0x01, 0x19];
+        let issuer = name(&[
+            (&domain_component, 0x16, b"example"),
+            (&[0x55, 0x04, 0x05], 0x13, b"42"),
+            (&[0x55, 0x04, 0x04], 0x0C, b"Lee"),
+            (&[0x2A, 0x03, 0x04], 0x1A, b"own"),
+        ]);
+        let parsed =
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(2), &issuer, &[], 0, &[])).unwrap();
+        // The names that `openssl x509 -subject -nameopt compat` shows.
+        assert_eq!(
+            parsed.issuer,
+            "/DC=example/serialNumber=42/SN=Lee/1.2.3.4=own"
+        );
+        // Its holder is named in the alternative names alone: a certificate all the same.
+        assert_eq!(parsed.subject, "");
+        let any = RequireTls::X509 {
+            issuer: None,
+            subject: None,
+        };
+        assert!(any.satisfied_by(true, Some(&parsed)));
+        let named = RequireTls::X509 {
+            issuer: None,
+            subject: Some("/CN=app".to_owned()),
+        };
+        assert!(!named.satisfied_by(true, Some(&parsed)));
+    }
+
+    /// Whether an account that requires `name` lets in who has this certificate, whose issuer and
+    /// subject are the same.
+    fn lets_in(cert: &[u8], name: &str) -> bool {
+        let of_cert = parse_x509_cert_dn_info(cert).unwrap();
+        let [issuer, subject] = [(Some(name), None), (None, Some(name))].map(|(i, s)| {
+            RequireTls::X509 {
+                issuer: i.map(str::to_owned),
+                subject: s.map(str::to_owned),
+            }
+            .satisfied_by(true, Some(&of_cert))
+        });
+        assert_eq!(issuer, subject, "{name}");
+        subject
+    }
+
+    /// Before RustSQL knew the names of these attributes, accounts were made with their numbers.
+    #[test]
+    fn names_of_certificates_may_be_required_with_numbers_as_before() {
+        let domain_component = &[0x09, 0x92, 0x26, 0x89, 0x93, 0xF2, 0x2C, 0x64, 0x01, 0x19][..];
+        let email = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01][..];
+        let cert_of = |parts: &[(&[u8], &str)]| {
+            let name: Vec<u8> = (parts.iter())
+                .flat_map(|(oid, value)| der_tlv(0x31, &der_atv(oid, 0x0C, value.as_bytes())))
+                .collect();
+            der_cert_with_names(Some(2), &name, &name, 0, &[])
+        };
+        let cert = cert_of(&[
+            (domain_component, "a/b=ü"),
+            (&[0x55, 0x04, 0x05], "77"),
+            (&[0x55, 0x04, 0x0A], "o"),
+            (email, "x@y"),
+            (&[0x55, 0x04, 0x03], "app"),
+        ]);
+        for name in [
+            r"/0.9.2342.19200300.100.1.25=a\/b\=ü/2.5.4.5=77/O=o/emailAddress=x@y/CN=app",
+            r"/DC=a\/b\=ü/serialNumber=77/O=o/emailAddress=x@y/CN=app",
+            r"/DC=a\/b=\xC3\xBC/serialNumber=77/O=o/emailAddress=x@y/CN=app",
+        ] {
+            assert!(lets_in(&cert, name), "{name}");
+        }
+        for name in [
+            // No version has written these.
+            r"/0.9.2342.19200300.100.1.25=a\/b=\xC3\xBC/2.5.4.5=77/O=o/emailAddress=x@y/CN=app",
+            r"/DC=a\/b\=ü/2.5.4.5=77/O=o/emailAddress=x@y/CN=app",
+            r"/0.9.2342.19200300.100.1.25=a\/b\=ü/2.5.4.5=77/2.5.4.10=o/emailAddress=x@y/2.5.4.3=app",
+            r"/0.9.2342.19200300.100.1.25=a\/b\=ü/2.5.4.5=78/O=o/emailAddress=x@y/CN=app",
+            r"/2.5.4.5=77/O=o/emailAddress=x@y/CN=app",
+        ] {
+            assert!(!lets_in(&cert, name), "{name}");
+        }
+        // A value cannot pass for the number of an attribute.
+        let common_name = cert_of(&[(&[0x55, 0x04, 0x03], "app/2.5.4.5=77")]);
+        assert!(!lets_in(&common_name, "/CN=app/2.5.4.5=77"));
+        assert!(!lets_in(&common_name, "/CN=app/serialNumber=77"));
+        assert!(lets_in(&common_name, r"/CN=app\/2.5.4.5\=77"));
+    }
+
+    /// MySQL 8.4.10 compares with what OpenSSL's `X509_NAME_oneline` writes, which is also what
+    /// `openssl x509 -subject -nameopt compat` shows. The expected names come from there.
+    #[test]
+    fn names_of_certificates_may_be_required_as_openssl_writes_them() {
+        let bmp: Vec<u8> = "Mü Ā".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for (tag, value, openssl, ours) in [
+            (0x0C, "Müller".as_bytes(), r"M\xC3\xBCller", "Müller"),
+            (0x0C, "Ф €~".as_bytes(), r"\xD0\xA4 \xE2\x82\xAC~", "Ф €~"),
+            (0x1E, &bmp, r"\x00M\x00\xFC\x00 \x01\x00", "Mü Ā"),
+            (0x0C, b"a=b", "a=b", r"a\=b"),
+            (0x13, b"a/b+c", r"a\/b\+c", r"a\/b\+c"),
+            (0x0C, br"a\b", r"a\b", r"a\\b"),
+        ] {
+            let mut name = der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x0A], tag, value));
+            name.extend(der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x03], 0x0C, b"app")));
+            let cert = der_cert_with_names(Some(2), &name, &name, 0, &[]);
+            for value in [openssl, ours] {
+                assert!(lets_in(&cert, &format!("/O={value}/CN=app")), "{value}");
+            }
+            assert!(!lets_in(&cert, "/O=Muller/CN=app"));
+            assert!(!lets_in(&cert, "/O=a/b+c/CN=app"));
+            assert!(!lets_in(&cert, r"/O=M\xc3\xbcller/CN=app"));
+        }
+
+        // These would look like other names: O=a/CN=app, O=ü, O=a=b and O=\xC3 with a byte more.
+        for (value, openssl, ours) in [
+            (&br"a\"[..], r"/O=a\/CN=app", r"/O=a\\/CN=app"),
+            (br"\xC3\xBC", r"/O=\xC3\xBC/CN=app", r"/O=\\xC3\\xBC/CN=app"),
+            (br"a\=b", r"/O=a\=b/CN=app", r"/O=a\\\=b/CN=app"),
+            (r"\ü".as_bytes(), r"/O=\\xC3\xBC/CN=app", r"/O=\\ü/CN=app"),
+        ] {
+            let mut name = der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x0A], 0x0C, value));
+            name.extend(der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x03], 0x0C, b"app")));
+            let cert = der_cert_with_names(Some(2), &name, &name, 0, &[]);
+            assert!(!lets_in(&cert, openssl), "{openssl}");
+            assert!(lets_in(&cert, ours), "{ours}");
+        }
+    }
+
+    #[test]
+    fn kill_query_interrupts_one_command_and_nothing_between_two() {
+        let registry = CancelRegistry::new();
+        let guard = registry.register(7, "app");
+        let kill = || {
+            (registry.cancel_query(7, Some("app"), DEFAULT_ACCOUNT_HOST, false)).unwrap();
+            assert!(registry.cancel_direct(7));
+            guard.flag().load(Ordering::Acquire)
+        };
+        // Whoever does not say when a command begins and ends can always be interrupted.
+        assert!(kill());
+        guard.end_command(None);
+        assert!(
+            !guard.flag().load(Ordering::Acquire),
+            "it was for the last command"
+        );
+        assert!(!kill());
+        guard.begin_command();
+        assert!(!guard.flag().load(Ordering::Acquire));
+        assert!(kill());
+        guard.set_command("Query", "executing", Some("SELECT 1"));
+        assert!(
+            guard.flag().load(Ordering::Acquire),
+            "it came while the command began"
+        );
+        guard.end_command(Some("app".to_owned()));
+        assert!(!kill());
+
+        // The end of the connection is not forgotten.
+        (registry.kill_connection(7, 8, None, "", true)).unwrap();
+        guard.end_command(None);
+        assert!(guard.is_killed() && guard.flag().load(Ordering::Acquire));
+    }
+
+    /// The time of a login must not tell which names exist or how their passwords are stored.
+    #[test]
+    fn a_wrong_password_takes_as_long_for_any_name() {
+        let store = AccountStore::new_in_memory("root", "pw").unwrap();
+        store
+            .create_user_with_require_tls("salted", None, "pw", &RequireTls::Ssl, false, None, None)
+            .unwrap();
+        let time = |username: &str| {
+            let request = LoginRequest {
+                username,
+                peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                nonce: &[7; 20],
+                response: &[1; 32],
+                tls_active: true,
+                client_cert: None,
+            };
+            let start = Instant::now();
+            let LoginStep::SendPassword(login) = store.check_login(&request) else {
+                panic!("{username}: not asked for the password");
+            };
+            assert!(store.check_password(&login, &request, "bad").is_none());
+            start.elapsed()
+        };
+        // The fastest of some runs is hardly disturbed by what else the machine does.
+        let mut fastest = [std::time::Duration::MAX; 3];
+        for _ in 0..5 {
+            for (best, name) in fastest.iter_mut().zip(["salted", "root", "nobody"]) {
+                *best = time(name).min(*best);
+            }
+        }
+        let (low, high) = (fastest.iter().min().unwrap(), fastest.iter().max().unwrap());
+        assert!(*high < *low * 2, "{fastest:?}");
+    }
+
+    #[test]
+    fn the_first_account_is_also_made_for_the_address_of_the_server() {
+        let create = |store: &AccountStore, address: &str| {
+            let address = address.parse().unwrap();
+            store
+                .ensure_bootstrap_host("root", "pw", address, Privilege::ALL_WITH_GRANT)
+                .unwrap()
+        };
+        let store = AccountStore::new_in_memory("root", "pw").unwrap();
+        for (address, host) in [
+            ("::1", "::1"),
+            ("::ffff:192.0.2.7", "192.0.2.7"),
+            ("2001:DB8:0::5", "2001:db8::5"),
+        ] {
+            assert!(create(&store, address));
+            assert!(!create(&store, address), "it is there now");
+            assert!(store.has_privilege("root", host, None, None, Privilege::ALL_WITH_GRANT));
+            assert!(store.is_bootstrap("root", host));
+        }
+        assert!(!create(&store, "127.0.0.1"));
+        assert!(!store.is_bootstrap("root", "192.0.2.8"));
+
+        // Whoever fits already is enough, and gains nothing.
+        for host in [
+            "%",
+            "192.0.2.%",
+            "192.0.2.0/24",
+            "192.0.2.7",
+            "::ffff:192.0.2.7",
+        ] {
+            let store = AccountStore::new_in_memory("root", "pw").unwrap();
+            (store.create_user("root", Some(host), "own", false, None, None)).unwrap();
+            assert!(!create(&store, "192.0.2.7"), "{host}");
+            assert!(!store.is_bootstrap("root", host), "{host}");
+            assert!(!store.has_privilege("root", host, None, None, Privilege::SELECT));
+            assert!(create(&store, "198.51.100.1") != (host == "%"), "{host}");
+        }
+    }
+
+    #[test]
+    fn round1_audit_x509_dn_injection_multivalued_rdn_and_strict_der() {
+        let oid_o = [0x55, 0x04, 0x0A];
+        let oid_ou = [0x55, 0x04, 0x0B];
+        let oid_cn = [0x55, 0x04, 0x03];
+
+        // 1. Slash/equals/plus/backslash injection in attribute value is escaped, never spoofed!
+        let rdn_inj = der_tlv(0x31, &der_atv(&oid_o, 0x0C, b"Acme/CN=primary+x\\y"));
+        let cert_inj = der_cert_with_names(Some(2), &rdn_inj, &rdn_inj, 0, &[]);
+        let parsed = parse_x509_cert_dn_info(&cert_inj).unwrap();
+        assert_eq!(parsed.subject, "/O=Acme\\/CN\\=primary\\+x\\\\y");
+        assert_ne!(parsed.subject, "/O=Acme/CN=primary");
+
+        // 2. Multi-valued RDN SET uses `+`, never flattened to `/`.
+        let mut multi_inner = der_atv(&oid_cn, 0x0C, b"alice");
+        multi_inner.extend(der_atv(&oid_ou, 0x0C, b"eng"));
+        let rdn_multi = der_tlv(0x31, &multi_inner);
+        let cert_multi = der_cert_with_names(Some(2), &rdn_inj, &rdn_multi, 0, &[]);
+        let parsed_multi = parse_x509_cert_dn_info(&cert_multi).unwrap();
+        assert_eq!(parsed_multi.subject, "/CN=alice+OU=eng");
+        assert_ne!(parsed_multi.subject, "/CN=alice/OU=eng");
+
+        // 3. Empty RDN SET rejected.
+        let rdn_empty = der_tlv(0x31, &[]);
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(2), &rdn_empty, &rdn_inj, 0, &[]))
+                .is_none()
+        );
+
+        // 4. Control characters (\r, \n, \0) rejected.
+        for bad in [&b"a\rb"[..], &b"a\nb"[..], &b"a\0b"[..]] {
+            let rdn_bad = der_tlv(0x31, &der_atv(&oid_cn, 0x0C, bad));
+            assert!(
+                parse_x509_cert_dn_info(&der_cert_with_names(Some(2), &rdn_inj, &rdn_bad, 0, &[]))
+                    .is_none()
+            );
+        }
+
+        // 5. Invalid [0] version integers (v1 explicit 0 or v4 = 3) rejected; omitted v1 accepted.
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(0), &rdn_inj, &rdn_inj, 0, &[]))
+                .is_none()
+        );
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(3), &rdn_inj, &rdn_inj, 0, &[]))
+                .is_none()
+        );
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(None, &rdn_inj, &rdn_inj, 0, &[]))
+                .is_some()
+        );
+
+        // 6. Invalid signature unused-bits byte (> 7) and junk trailing TBS field rejected.
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(2), &rdn_inj, &rdn_inj, 8, &[]))
+                .is_none()
+        );
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(
+                Some(2),
+                &rdn_inj,
+                &rdn_inj,
+                0,
+                &der_tlv(0x05, &[])
+            ))
+            .is_none()
+        );
+
+        // 7. Base-128 OID decoding accepts 2.999.1 and u128::MAX, and rejects leading 0x80 and >u128::MAX.
+        assert_eq!(
+            format_der_oid(&[0x88, 0x37, 0x01]).as_deref(),
+            Some("2.999.1")
+        );
+        assert!(format_der_oid(&[0x80, 0x01]).is_none());
+        assert!(format_der_oid(&[0x55, 0x80, 0x01]).is_none());
+        let mut max_u128_subid = vec![0x83u8];
+        max_u128_subid.extend(std::iter::repeat_n(0xFFu8, 17));
+        max_u128_subid.push(0x7F);
+        let mut pos = 0usize;
+        assert_eq!(decode_oid_subid(&max_u128_subid, &mut pos), Some(u128::MAX));
+        assert_eq!(pos, max_u128_subid.len());
+        let mut over_u128_subid = vec![0x84u8];
+        over_u128_subid.extend(std::iter::repeat_n(0x80u8, 17));
+        over_u128_subid.push(0x00);
+        assert!(decode_oid_subid(&over_u128_subid, &mut 0).is_none());
+        assert!(format_der_oid(&over_u128_subid).is_none());
+        let mut over_second = vec![0x55u8];
+        over_second.extend(std::iter::repeat_n(0x81u8, 19));
+        over_second.push(0x00);
+        assert!(format_der_oid(&over_second).is_none());
+
+        // 8. signatureValue BIT STRING unused-bits validation (DER X.690 §8.6.2 / §11.2.1).
+        let der_cert_with_sig = |sig_val: &[u8]| -> Vec<u8> {
+            let mut tbs = der_tlv(0xA0, &der_tlv(0x02, &[2]));
+            tbs.extend(der_tlv(0x02, &[1]));
+            tbs.extend(der_tlv(0x30, &[]));
+            tbs.extend(der_tlv(0x30, &rdn_inj));
+            tbs.extend(der_tlv(0x30, &[]));
+            tbs.extend(der_tlv(0x30, &rdn_inj));
+            tbs.extend(der_tlv(0x30, &[]));
+            let mut cert = der_tlv(0x30, &tbs);
+            cert.extend(der_tlv(0x30, &[]));
+            cert.extend(der_tlv(0x03, sig_val));
+            der_tlv(0x30, &cert)
+        };
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[])).is_none());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[1])).is_none());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[0])).is_some());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[3, 0x01])).is_none());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[3, 0xF8])).is_some());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[7, 0x40])).is_none());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[7, 0x80])).is_some());
+    }
+
+    #[test]
+    fn round1_audit_auth_v3_validation_downgrade_cidr_escaping_and_repl_ip() {
+        fn wrap_auth_frame(version: u32, body: &[u8]) -> Vec<u8> {
+            let mut crc = Crc32Hasher::new();
+            crc.update(body);
+            let mut out = Vec::with_capacity(20 + body.len());
+            out.extend_from_slice(AUTH_FILE_MAGIC);
+            out.extend_from_slice(&version.to_le_bytes());
+            out.extend_from_slice(&crc.finalize().to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        // 1. V3 -> V2 header rewrite fails closed (trailing RequireTls rejected in V2).
+        let mut accts = BTreeMap::new();
+        let a = Account::new_with_require_tls(
+            "tls",
+            "10.0.0.0/8",
+            "pw",
+            Privilege::REPLICATION_SLAVE,
+            RequireTls::Ssl,
+        )
+        .unwrap();
+        accts.insert((a.username.clone(), a.host.clone()), a);
+        let mut v3_bytes = encode_accounts_versioned(&accts, AUTH_FILE_VERSION_V3);
+        assert!(decode_accounts(&v3_bytes).is_ok());
+        v3_bytes[8..12].copy_from_slice(&AUTH_FILE_VERSION_V2.to_le_bytes());
+        assert_eq!(
+            decode_accounts(&v3_bytes).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 2. Untrusted count = u32::MAX rejected without OOM.
+        let huge = wrap_auth_frame(AUTH_FILE_VERSION_V3, &u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_accounts(&huge).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 3. Unknown privilege bit (bit 14) rejected in V3. Bit 13 is `SHUTDOWN`.
+        let mut bad_priv_body = Vec::new();
+        bad_priv_body.extend_from_slice(&1u32.to_le_bytes());
+        write_len_str(&mut bad_priv_body, "u");
+        write_len_str(&mut bad_priv_body, "%");
+        bad_priv_body.extend_from_slice(&[0u8; 32]);
+        bad_priv_body.extend_from_slice(&(1u32 << 14).to_le_bytes());
+        bad_priv_body.extend_from_slice(&0u32.to_le_bytes()); // db_count
+        bad_priv_body.extend_from_slice(&0u32.to_le_bytes()); // tbl_count
+        bad_priv_body.extend_from_slice(&1u32.to_le_bytes()); // tls_count
+        bad_priv_body.push(0); // None
+        assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION_V3, &bad_priv_body)).is_err());
+
+        // 4. Duplicate account key rejected in V2/V3; duplicate db_privs & table_privs rejected in V3.
+        let mut dup_acct = Vec::new();
+        dup_acct.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            write_len_str(&mut dup_acct, "u");
+            write_len_str(&mut dup_acct, "%");
+            dup_acct.extend_from_slice(&[0u8; 32]);
+            dup_acct.extend_from_slice(&0u32.to_le_bytes());
+            dup_acct.extend_from_slice(&0u32.to_le_bytes());
+            dup_acct.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION_V2, &dup_acct)).is_err());
+        dup_acct.extend_from_slice(&2u32.to_le_bytes());
+        dup_acct.extend_from_slice(&[0, 0]);
+        assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION_V3, &dup_acct)).is_err());
+
+        let mut dup_db = Vec::new();
+        dup_db.extend_from_slice(&1u32.to_le_bytes());
+        write_len_str(&mut dup_db, "u");
+        write_len_str(&mut dup_db, "%");
+        dup_db.extend_from_slice(&[0u8; 32]);
+        dup_db.extend_from_slice(&0u32.to_le_bytes());
+        dup_db.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            write_len_str(&mut dup_db, "app");
+            dup_db.extend_from_slice(&1u32.to_le_bytes());
+        }
+        dup_db.extend_from_slice(&0u32.to_le_bytes());
+        dup_db.extend_from_slice(&1u32.to_le_bytes());
+        dup_db.push(0);
+        assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION_V3, &dup_db)).is_err());
+
+        // 5. Empty, control-char, and >MAX_DN_LEN DNs rejected in V3.
+        for bad_dn in [
+            "",
+            "/CN=a\rb",
+            "/CN=a\nb",
+            "/CN=a\0b",
+            &"x".repeat(MAX_DN_LEN + 1),
+        ] {
+            let mut b = Vec::new();
+            b.extend_from_slice(&1u32.to_le_bytes());
+            write_len_str(&mut b, "u");
+            write_len_str(&mut b, "%");
+            b.extend_from_slice(&[0u8; 32]);
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.push(2); // X509
+            b.push(0x01); // issuer only
+            write_len_str(&mut b, bad_dn);
+            assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION_V3, &b)).is_err());
+        }
+
+        // 6. open_or_init seeding bootstrap admin upgrades a genuine V2 file.
+        let dir = std::env::temp_dir().join(format!(
+            "rustsql_auth_v2_seed_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rustsql.auth");
+        let v2_bytes = encode_accounts_versioned(&accts, AUTH_FILE_VERSION_V2);
+        fs::write(&path, &v2_bytes).unwrap();
+        let upgraded = AccountStore::open_or_init(&path, "root", "rootpw").unwrap();
+        assert_eq!(upgraded.format_version(), AUTH_FILE_VERSION);
+        assert_eq!(
+            AccountStore::open_existing(&path).unwrap().format_version(),
+            AUTH_FILE_VERSION
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // 7. IPv4-mapped IPv6 CIDR uses effective IPv4 prefix (0..=32) and leading-zero CIDRs fail.
+        let peer_v4: IpAddr = "10.0.0.5".parse().unwrap();
+        let p_v4 = host_match_precedence("10.0.0.5/32", peer_v4).unwrap();
+        let p_mapped = host_match_precedence("::ffff:0.0.0.0/96", peer_v4).unwrap();
+        assert!(
+            p_v4 > p_mapped,
+            "10.0.0.5/32 ({p_v4:?}) must beat ::ffff:0.0.0.0/96 ({p_mapped:?})"
+        );
+        assert!(validate_host_pattern("10.0.0.0/08").is_err());
+        assert!(validate_host_pattern("::1/064").is_err());
+        assert!(validate_host_pattern("10.0.0.0/0").is_ok());
+
+        // 8. format_grant_list() is the list for `*.*` for 0xFF / 0x1FF.
+        for bits in [0xFFu32, 0x1FFu32] {
+            let p = Privilege::from_bits(bits);
+            assert_eq!(
+                p.format_grant_list(),
+                p.format_grant_list_at(GrantLevel::Global)
+            );
+            assert!(!p.format_grant_list().contains("ALL PRIVILEGES"));
+        }
+
+        // 9. SHOW GRANTS escapes backticks in names, and the strings of REQUIRE.
+        let mut esc_acct = Account::new_with_require_tls(
+            "a'b\\c\nd",
+            "127.0.0.1",
+            "pw",
+            Privilege::NONE,
+            RequireTls::X509 {
+                issuer: Some("/CN=i'\\\r\n".to_owned()),
+                subject: None,
+            },
+        )
+        .unwrap();
+        esc_acct
+            .table_privs
+            .insert(("d`b".to_owned(), "t`1".to_owned()), Privilege::SELECT);
+        let rendered = esc_acct.render_grants();
+        assert_eq!(
+            rendered[0],
+            "GRANT USAGE ON *.* TO `a'b\\c\nd`@`127.0.0.1` REQUIRE ISSUER '/CN=i\\'\\\\\\r\\n'"
+        );
+        assert_eq!(
+            rendered[1],
+            "GRANT SELECT ON `d``b`.`t``1` TO `a'b\\c\nd`@`127.0.0.1`"
+        );
+
+        // 10. verify_replication_unchanged kicks active replica when a more-specific denying account is added.
+        let store = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        store
+            .create_user("repl", Some("10.0.0.0/8"), "rpw", false, None, None)
+            .unwrap();
+        store
+            .grant(
+                "repl",
+                Some("10.0.0.0/8"),
+                None,
+                None,
+                Privilege::REPLICATION_SLAVE,
+                None,
+            )
+            .unwrap();
+        let s2 = compute_password_stage2("rpw");
+        assert!(store.verify_replication_unchanged(
+            "repl",
+            "10.0.0.0/8",
+            Some(peer_v4),
+            &s2,
+            false,
+            None
+        ));
+        store
+            .create_user("repl", Some("10.0.0.5"), "otherpw", false, None, None)
+            .unwrap();
+        assert!(!store.verify_replication_unchanged(
+            "repl",
+            "10.0.0.0/8",
+            Some(peer_v4),
+            &s2,
+            false,
+            None
+        ));
     }
 }

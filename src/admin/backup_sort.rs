@@ -203,16 +203,17 @@ fn sorted<'a>(
     Ok((result?, sorter.columns))
 }
 
-pub(super) fn check_fk(
+/// The number of child rows whose key is not among those of the parent.
+pub(super) fn count_orphans(
     store: &mut PersistentStore,
     dir: &Path,
     cancel: BackupCancel<'_>,
     parent: (&str, &[usize]),
     child: (&str, &[usize]),
-    name: &str,
-) -> Result<(), SqlError> {
+) -> Result<u64, SqlError> {
     let (pr, pc) = sorted(store, parent.0, dir, cancel, "parent", Some(parent.1))?;
     let (cr, cc) = sorted(store, child.0, dir, cancel, "child", Some(child.1))?;
+    let mut orphans = 0;
     {
         let mut parents = Rows::open(&pr)?;
         let mut children = Rows::open(&cr)?;
@@ -224,16 +225,13 @@ pub(super) fn check_fk(
                 current = parents.next(&pc)?;
             }
             if current.as_ref() != Some(&key) {
-                return Err(SqlError::storage(format!(
-                    "hot backup failed foreign key integrity check: {}.{name}",
-                    child.0
-                )));
+                orphans += 1;
             }
         }
     }
     fs::remove_file(pr.path).map_err(StorageError::from)?;
     fs::remove_file(cr.path).map_err(StorageError::from)?;
-    Ok(())
+    Ok(orphans)
 }
 
 pub(super) fn digests(

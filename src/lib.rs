@@ -6,14 +6,21 @@ pub mod ast;
 pub mod auth;
 pub mod binary_proto;
 pub mod catalog;
+mod charset;
 pub mod collation;
+pub mod decimal;
+mod dump_text;
 pub mod error;
 pub mod exec;
 pub mod explain;
+mod fast_hash;
+pub mod fulltext;
 pub mod hash_join;
 pub mod json;
 pub mod lexer;
 pub mod load_data;
+mod log;
+pub mod memory;
 pub mod metrics_http;
 pub mod observability;
 pub mod parser;
@@ -21,32 +28,41 @@ pub mod perf_schema;
 pub mod protocol;
 pub mod regex;
 pub mod replication;
+mod row_stream;
 pub mod runtime_config;
 pub mod server;
 pub mod session;
+mod sorted_runs;
 pub mod spill;
+mod statement_digest;
 pub mod stats;
+mod stmt_env;
 pub mod storage;
+pub mod temporal;
 pub mod types;
+pub mod user_vars;
 
 pub use admin::{
     ArchiveDisableReport, BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE, BackupManifest,
-    DiagnosticSeverity, DoctorFinding, DoctorReport, DuplicateIndexFinding, ForeignKeyViolation,
-    HotBackupReport, ImportPrecheck, ImportReport, IntegrityReport, LockRisk, MigrationPreview,
-    PitrRestoreOptions, PitrRestoreReport, RestoreReport, StatusReport, TableDigest,
-    TableStatusSummary, UnsupportedClause, archive_live_wal_snapshot, backup_data_dir,
-    backup_data_dir_with_wal_archive, check_import_sql, compute_table_digests,
-    disable_wal_archiving, doctor_report, doctor_report_with_backup, export_logical_sql,
-    export_logical_sql_from_dir, hot_backup_shared_catalog, import_logical_sql, integrity_check,
-    open_locked_readonly_catalog, open_readonly_catalog, parse_pitr_timestamp_utc, preview_alter,
-    preview_alter_data_dir, prune_wal_archive_dir, redact_secrets, restore_backup,
-    restore_backup_pitr, seed_replica_from_backup, status_report, verify_backup,
-    verify_foreign_keys, verify_wal_archive_dir,
+    BrokenForeignKey, DiagnosticSeverity, DoctorFinding, DoctorReport, DuplicateIndexFinding,
+    ForeignKeyViolation, HotBackupReport, ImportPrecheck, ImportReport, IntegrityReport, LockRisk,
+    MigrationPreview, PitrRestoreOptions, PitrRestoreReport, RestoreReport, StatusReport,
+    TableDigest, TableStatusSummary, UnsupportedClause, archive_live_wal_snapshot, backup_data_dir,
+    backup_data_dir_with_report, backup_data_dir_with_wal_archive, check_import_sql,
+    compute_table_digests, disable_wal_archiving, doctor_report, doctor_report_with_backup,
+    export_logical_sql, export_logical_sql_from_dir, export_logical_sql_with_warnings,
+    hot_backup_shared_catalog, import_logical_sql, integrity_check, open_locked_readonly_catalog,
+    open_readonly_catalog, parse_pitr_timestamp_utc, preview_alter, preview_alter_data_dir,
+    prune_wal_archive_dir, redact_secrets, restore_backup, restore_backup_pitr,
+    seed_replica_from_backup, status_report, verify_backup, verify_foreign_keys,
+    verify_wal_archive_dir, verify_wal_archive_for, write_private_file,
 };
 pub use auth::{
-    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Account, AccountStore, AuthenticatedUser, CancelGuard,
-    CancelRegistry, DEFAULT_ACCOUNT_HOST, LegacyTableGrantConflict, Privilege, ProcessInfo,
-    compute_password_stage2, verify_stage2_scramble,
+    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, AUTH_FILE_VERSION_V2, AUTH_FILE_VERSION_V3, Account,
+    AccountStore, AuthenticatedUser, CancelGuard, CancelRegistry, ClientCertInfo,
+    DEFAULT_ACCOUNT_HOST, LegacyTableGrantConflict, Privilege, ProcessInfo, ReplicationAuthError,
+    RequireTls, compute_password_stage2, host_match_precedence, normalize_ip,
+    parse_x509_cert_dn_info, validate_host_pattern, verify_stage2_scramble,
 };
 pub use binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
@@ -59,8 +75,10 @@ pub use catalog::{
 pub use collation::{
     ALL_COLLATIONS, Coercibility, Collation, DerivedCollation, resolve_binary_collation,
 };
+pub use dump_text::sql_text_from_bytes;
 pub use error::{ErrorCategory, Span, SqlError};
-pub use lexer::{split_statements, take_next_statement, take_next_statement_for_exec};
+pub use lexer::{QuoteRules, split_statements, take_next_statement, take_next_statement_for_exec};
+pub use log::LogLevel;
 pub use metrics_http::MetricsHttpServer;
 pub use observability::{
     DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_LONG_QUERY_TIME_US, DEFAULT_MAX_SLOW_LOG_BYTES,
@@ -78,7 +96,8 @@ pub use replication::{
     ConnectedReplicaInfo, DEFAULT_MAX_REPLICAS, PromoteReport, REPL_MAGIC, REPL_PROTO_VERSION,
     ReplErrorCode, ReplicaConfig, ReplicaController, ReplicaRole, ReplicaStatusSnapshot,
     ReplicationMetrics, ReplicationMetricsSnapshot, ReplicationServer,
-    load_tls_client_config_from_ca_pem, promote_replica_offline,
+    load_tls_client_config_from_ca_pem, load_tls_client_config_with_ca_and_client_auth,
+    promote_replica_offline,
 };
 pub use server::{DEFAULT_MAX_CONNECTIONS, LoopbackServer, ServerConfig};
 pub use session::{
@@ -88,7 +107,8 @@ pub use storage::btree::BTreeStats;
 pub use storage::format::StorageError;
 pub use storage::lock_mgr::{
     AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, DEFAULT_MAX_LOCKS_PER_TX, LockKey,
-    LockManagerMetrics, LockMode, RowLockManager, TryLockResult,
+    LockManagerMetrics, LockMode, RowLockManager, TableLockKey, TableLockManager, TableLockMode,
+    TryLockResult,
 };
 pub use storage::mvcc::{DEFAULT_MAX_UNDO_BYTES, IsolationLevel, MvccMetrics, MvccVersionStore};
 pub use storage::pager::PagerMetrics;

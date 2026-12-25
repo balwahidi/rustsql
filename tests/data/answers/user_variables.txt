@@ -1,0 +1,120 @@
+# A user variable keeps the type, digits and collation of its value.
+SET timestamp = 1704164645.5
+SET @t=TIME'10:00:00.100', @d=TIMESTAMP'2024-01-02 03:04:05.120000', @dd=DATE'2024-01-02', @y=CAST(2024 AS YEAR), @b=_binary'é', @h=0x41, @bi=b'1000001', @n=1.50, @f=1.5e0, @i=5, @s='abc', @j=JSON_OBJECT('a',1)
+SELECT @t,@d,@dd,@y,@b,@h,@bi,@n,@f,@i,@s,@j
+= 10:00:00.100 | 2024-01-02 03:04:05.120000 | 2024-01-02 | 2024 | é | A | A | 1.50 | 1.5 | 5 | abc | {"a": 1}
+SELECT COERCIBILITY(@t),COERCIBILITY(@b),COERCIBILITY(@n),COERCIBILITY(@nope),COERCIBILITY(@s)
+= 2 | 2 | 2 | 2 | 2
+SELECT @t+0,@d+0,@dd+0,@y+0,@h+0,@bi+0,@b+0,@j+0
+= 10 | 2024 | 2024 | 2024 | 0 | 0 | 0 | 0
+SELECT @t>TIME'9:00:00', @dd=DATE'2024-01-02', @d='2024-01-02 03:04:05.12', @t='10:00:00.1', @h=65, @bi=65
+= 1 | 1 | 0 | 0 | 0 | 0
+SELECT JSON_EXTRACT(@j,'$.a'), JSON_ARRAY(@t,@d,@dd,@y,@h,@n,@j,@b)
+= 1 | ["10:00:00.100", "2024-01-02 03:04:05.120000", "2024-01-02", 2024, "base64:type250:QQ==", 1.50, "{\"a\": 1}", "base64:type250:w6k="]
+SELECT HOUR(@t), MICROSECOND(@d), DATE_ADD(@dd, INTERVAL 1 DAY), DATE_ADD(@d, INTERVAL 1 SECOND), @t + INTERVAL 1 SECOND, ADDTIME(@t,'1:0:0'), SEC_TO_TIME(@t)
+= 10 | 120000 | 2024-01-03 | 2024-01-02 03:04:06.120000 | NULL | 11:00:00.100000 | 00:00:10.000000
+SELECT @v:=TIME'10:00:00.10', @v, @w:=DATE'2024-01-02', @w
+= 10:00:00.10 | 10:00:00.10 | 2024-01-02 | 2024-01-02
+CREATE TABLE q SELECT @t a,@d b,@dd c,@y d,@b e,@h f,@n g,@f h,@i i,@s j,@j k
+CREATE TABLE tt(a TIME(3), b DATETIME(2), c TIME, d ENUM('x','y'), e SET('a','b'), f BIT(8), g TINYINT UNSIGNED ZEROFILL, h INT(5) ZEROFILL)
+INSERT INTO tt VALUES ('10:00:00.120','2024-01-01 00:00:00.10','1:2:3','y','a,b',b'11',7,42)
+SELECT a,b,c,d,e,f,g,h INTO @a,@b2,@c,@d2,@e,@f2,@g,@h2 FROM tt
+SELECT @a,@b2,@c,@d2,@e,@f2,@g,@h2,@d2+0,@f2+0
+= 10:00:00.120 | 2024-01-01 00:00:00.10 | 01:02:03 | y | a,b | 3 | 7 | 42 | 0 | 3
+SELECT IF(1,@t,1), COALESCE(@t,1), MAX(@t), GREATEST(@t,'1')
+= 10:00:00.100 | 10:00:00.100 | 10:00:00.100 | 10:00:00.100
+CREATE TABLE u(g VARCHAR(10) COLLATE utf8mb4_general_ci, b VARCHAR(10) COLLATE utf8mb4_bin, v VARBINARY(10))
+INSERT INTO u VALUES('a','a','a'),('A','A','A')
+SET @s='A'
+SELECT COUNT(*) FROM u WHERE b=@s
+= 1
+SELECT COUNT(*) FROM u WHERE v=@s
+= 1
+SELECT CONCAT(g,@s) FROM u
+= aA
+= AA
+SELECT COLLATION(CONCAT(b,@s)) FROM u
+= utf8mb4_bin
+= utf8mb4_bin
+SET @t=TIME'10:00:00'
+SELECT COLLATION(IF(1,@s,1)), COLLATION(UPPER(@s)), COERCIBILITY(UPPER(@s)), COLLATION(@nope), COLLATION(CONCAT('a',@nope))
+= utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci | 2 | binary | utf8mb4_0900_ai_ci
+SELECT @s=NULL, @nope='a', @nope IS NULL, CONCAT(@nope,g) FROM u
+= NULL | NULL | 1 | NULL
+= NULL | NULL | 1 | NULL
+PREPARE p FROM 'SELECT COUNT(*) FROM u WHERE g=?'
+EXECUTE p USING @s
+= 2
+SET @a=7,@b=NULL
+SET @a=1, @b=@a
+SELECT @a,@b
+= 1 | 7
+SET @a=2, @b=(SELECT @a+1), @c=CONCAT(@a,'x')
+SELECT @a,@b,@c
+= 2 | 2 | 1x
+SET @a=3, @b=(SELECT 1 UNION SELECT 2)
+! 1242 21000 Subquery returns more than 1 row
+SELECT @a,@b
+= 2 | 2
+SET @a=4, @@session.nosuch=5
+! 1193 HY000 Unknown system variable 'nosuch'
+SELECT @a
+= 2
+SET @a=5, sql_mode='nosuch'
+! 1231 42000 Variable 'sql_mode' can't be set to the value of 'nosuch'
+SELECT @a
+= 2
+SET @a=b'11'
+SELECT @a, COLLATION(@a)
+= x'03' | binary
+DROP TABLE IF EXISTS tt
+CREATE TABLE tt(f BIT(8), z INT(5) ZEROFILL)
+INSERT INTO tt VALUES(b'11',7)
+SET @a=(SELECT f FROM tt), @b=(SELECT z FROM tt)
+SELECT @a,@b
+= 3 | 7
+SELECT IF(1,f,NULL) INTO @r FROM tt
+SELECT @r
+= 3
+SET @nb=CAST('a' AS BINARY)
+PREPARE p FROM 'SELECT COLLATION(?), CHAR_LENGTH(CONCAT(?,''é'')), ?'
+EXECUTE p USING @nb,@nb,@nb
+= utf8mb4_0900_ai_ci | 2 | a
+SET @t=TIME'10:00:00.50', @n=1.50, @y=CAST(2024 AS YEAR)
+EXECUTE p USING @t,@n,@y
+= utf8mb4_0900_ai_ci | 5 | 2024
+PREPARE p FROM 'SELECT ?=?, ?+0, HOUR(?)'
+EXECUTE p USING @t,@t,@t,@t
+= 1 | 10 | 10
+CREATE TABLE n(s VARCHAR(10), t TIME(2))
+INSERT INTO n VALUES('a','1:2:3.45'),('b','2:3:4.5')
+SELECT @nope, COLLATION(@nope), @nope2:=s, @nope2 FROM n
+= NULL | binary | a | a
+= NULL | binary | b | b
+SELECT @nope2
+= b
+SELECT @p, @p:=s FROM n
+= NULL | a
+= a | b
+SELECT @p, @p:=s FROM n
+= b | a
+= a | b
+SELECT @pt, @pt:=t FROM n
+= NULL | 01:02:03.45
+= 01:02:03.45 | 02:03:04.50
+SET @x=NULL
+SET @x=NULL
+SELECT @x, IFNULL(@x,'a'), @x:=s FROM n
+= NULL | a | a
+= a | a | b
+SELECT @r:=@r+1, s FROM n
+= 4 | a
+= 5 | b
+SELECT GROUP_CONCAT(@g:=CONCAT(IFNULL(@g,''),s)) FROM n
+= 7a,7ab
+SELECT @g
+= 7ab
+SET @x=1
+SELECT t INTO @o FROM n LIMIT 1
+SELECT @f:=1.5, @f:=2, @f
+= 1.5 | 2 | 2

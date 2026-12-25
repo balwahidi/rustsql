@@ -1,18 +1,24 @@
 //! Pure-Rust, zero-dependency RFC 8259 JSON parser, MySQL 8.4 canonical serializer,
 //! total-order comparator, JSONPath engine, and JSON SQL function helpers.
 
+mod text_path;
+pub use self::text_path::{cached_json_path, text_at_path, texts_at_path};
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::error::{ErrorCategory, Span, SqlError};
-use crate::types::{DecimalVal, normalize_f64};
+use crate::types::{DecimalVal, format_f64, normalize_f64};
 
 /// Maximum nesting depth permitted for JSON documents (matching MySQL 8.4's limit of 100).
 pub const MAX_JSON_DEPTH: usize = 100;
 
-/// Maximum evaluation steps allowed across a single JSONPath evaluation call (`SEC_0003`).
+/// Maximum evaluation steps of a JSONPath evaluation call with a `**` (`SEC_0003`).
 pub const MAX_PATH_EVAL_STEPS: usize = 65_536;
+
+/// The same without a `**`, where no value is visited twice for a leg. An array can be long.
+const MAX_PLAIN_PATH_STEPS: usize = 1 << 28;
 
 /// MySQL 8.4 JSON object key ordered first by UTF-8 byte length, then lexicographically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,8 +116,7 @@ impl JsonValue {
                 let _ = write!(out, "{n}");
             }
             Self::Double(f) => {
-                let norm = normalize_f64(*f);
-                let s = format!("{norm}");
+                let s = format_f64(*f);
                 out.push_str(&s);
                 if !s.contains('.') && !s.contains('e') && !s.contains('E') {
                     out.push_str(".0");
@@ -177,6 +182,8 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     reject_duplicates: bool,
+    /// Whether [`JsonValue::to_canonical_string`] wrote the text.
+    written: bool,
 }
 
 impl<'a> JsonParser<'a> {
@@ -186,6 +193,7 @@ impl<'a> JsonParser<'a> {
             bytes: src.as_bytes(),
             pos: 0,
             reject_duplicates: false,
+            written: false,
         }
     }
 
@@ -214,15 +222,6 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize, span: Option<Span>) -> Result<JsonValue, SqlError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(SqlError::new(
-                ErrorCategory::TypeError,
-                3157,
-                "22032",
-                "The JSON document exceeds the maximum depth.",
-                span,
-            ));
-        }
         self.skip_ws();
         let Some(b) = self.peek() else {
             return Err(self.err("The document is empty.", span));
@@ -232,6 +231,14 @@ impl<'a> JsonParser<'a> {
             b't' => self.parse_true(span),
             b'f' => self.parse_false(span),
             b'"' => self.parse_string(span).map(JsonValue::String),
+            // MySQL 8.4 allows 100 arrays/objects inside each other; an empty one counts.
+            b'[' | b'{' if depth >= MAX_JSON_DEPTH => Err(SqlError::new(
+                ErrorCategory::TypeError,
+                3157,
+                "22032",
+                "The JSON document exceeds the maximum depth.",
+                span,
+            )),
             b'[' => self.parse_array(depth + 1, span),
             b'{' => self.parse_object(depth + 1, span),
             b'-' | b'0'..=b'9' => self.parse_number(span),
@@ -350,17 +357,15 @@ impl<'a> JsonParser<'a> {
                 0x00..=0x1F => {
                     return Err(self.err("Invalid encoding in string.", span));
                 }
-                _ if b < 0x80 => {
-                    out.push(b as char);
-                    self.pos += 1;
-                }
                 _ => {
-                    let ch = self.src[self.pos..]
-                        .chars()
-                        .next()
-                        .ok_or_else(|| self.err("Invalid UTF-8 in string.", span))?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    // Everything up to the next character that means something else.
+                    let rest = &self.bytes[self.pos..];
+                    let len = rest
+                        .iter()
+                        .position(|&b| matches!(b, b'"' | b'\\' | 0x00..=0x1F))
+                        .unwrap_or(rest.len());
+                    out.push_str(&self.src[self.pos..self.pos + len]);
+                    self.pos += len;
                 }
             }
         }
@@ -432,6 +437,13 @@ impl<'a> JsonParser<'a> {
             .map_err(|_| self.err("Number too big.", span))?;
         if !f.is_finite() {
             return Err(self.err("Number too big.", span));
+        }
+        if self.written
+            && !raw.contains(['e', 'E'])
+            && was_decimal(raw, f)
+            && let Ok(d) = DecimalVal::parse_str(raw)
+        {
+            return Ok(JsonValue::Decimal(d));
         }
         Ok(JsonValue::Double(normalize_f64(f)))
     }
@@ -510,12 +522,14 @@ fn parse_json_inner(
     raw: &str,
     span: Option<Span>,
     reject_duplicates: bool,
+    written: bool,
 ) -> Result<JsonValue, SqlError> {
     let mut parser = JsonParser {
         src: raw,
         bytes: raw.as_bytes(),
         pos: 0,
         reject_duplicates,
+        written,
     };
     let val = parser.parse_value(0, span)?;
     parser.skip_ws();
@@ -530,12 +544,32 @@ fn parse_json_inner(
 
 /// Strictly parses RFC 8259 JSON text, rejecting trailing characters and excess depth.
 pub fn parse_json(raw: &str, span: Option<Span>) -> Result<JsonValue, SqlError> {
-    parse_json_inner(raw, span, false)
+    parse_json_inner(raw, span, false, false)
+}
+
+/// Reads the text of a value of type `JSON`. In text that was written for a document, a number that
+/// is not written like a `DOUBLE` is a `DECIMAL`: `1.50`, or one with more digits than a `DOUBLE`
+/// has. A `DECIMAL` that a `DOUBLE` would be written like is read as one.
+pub fn parse_document(text: &str, span: Option<Span>) -> Result<JsonValue, SqlError> {
+    parse_json_inner(text, span, false, true)
+}
+
+/// Whether the number `raw` without an exponent, which is `f` as a `DOUBLE`, was a `DECIMAL`.
+fn was_decimal(raw: &str, f: f64) -> bool {
+    let digits = raw
+        .trim_start_matches(['-', '0', '.'])
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .count();
+    if digits <= 15 {
+        return raw.ends_with('0') && !raw.ends_with(".0");
+    }
+    JsonValue::Double(f).to_canonical_string() != raw
 }
 
 /// Strictly parses RFC 8259 JSON text while rejecting duplicate keys in every object.
 pub fn parse_json_no_duplicates(raw: &str) -> Result<JsonValue, String> {
-    parse_json_inner(raw, None, true).map_err(|e| e.message)
+    parse_json_inner(raw, None, true, false).map_err(|e| e.message)
 }
 
 /// Parses a single JSON string literal (starting and ending with `"`), returning the unescaped string.
@@ -728,7 +762,7 @@ pub fn json_compare(a: &JsonValue, b: &JsonValue) -> Ordering {
 
 /// Compares two canonical JSON strings using MySQL 8.4 JSON ordering semantics.
 pub fn json_compare_str(a: &str, b: &str) -> Ordering {
-    match (parse_json(a, None), parse_json(b, None)) {
+    match (parse_document(a, None), parse_document(b, None)) {
         (Ok(va), Ok(vb)) => json_compare(&va, &vb),
         _ => a.cmp(b),
     }
@@ -768,7 +802,7 @@ impl ArrayIndex {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathLeg {
-    Member(String),
+    Member(JsonKey),
     MemberWildcard,
     ArrayIndex(ArrayIndex),
     ArrayRange(ArrayIndex, ArrayIndex),
@@ -865,6 +899,7 @@ impl<'a> PathParser<'a> {
             bytes: self.bytes,
             pos: self.pos,
             reject_duplicates: false,
+            written: false,
         };
         let s = jp.parse_string(span).map_err(|_| self.err(span))?;
         self.pos = jp.pos;
@@ -915,11 +950,11 @@ impl<'a> PathParser<'a> {
                         }
                         Some(b'"') => {
                             let name = self.parse_quoted_member(span)?;
-                            legs.push(PathLeg::Member(name));
+                            legs.push(PathLeg::Member(JsonKey(name)));
                         }
                         Some(_) => {
                             let name = self.parse_unquoted_member(span)?;
-                            legs.push(PathLeg::Member(name));
+                            legs.push(PathLeg::Member(JsonKey(name)));
                         }
                         None => return Err(self.err(span)),
                     }
@@ -1008,9 +1043,9 @@ pub fn require_single_target_path(path: &JsonPath, span: Option<Span>) -> Result
 
 /// Evaluates `path` against `doc`, pushing references to all matched nodes into `out`.
 ///
-/// Uses an explicit heap work stack (zero call-stack recursion), per-path `(node_ptr, leg_idx)`
-/// memoization, and a strict `MAX_PATH_EVAL_STEPS` work budget so recursive-descent paths (`**`)
-/// cannot trigger exponential backtracking or stack overflow (`SEC_0003`).
+/// Uses an explicit heap work stack (zero call-stack recursion), and for recursive-descent paths
+/// (`**`) per-path `(node_ptr, leg_idx)` memoization and a strict `MAX_PATH_EVAL_STEPS` work budget,
+/// so that they cannot trigger exponential backtracking or stack overflow (`SEC_0003`).
 pub fn eval_path<'a>(
     doc: &'a JsonValue,
     path: &JsonPath,
@@ -1030,17 +1065,21 @@ fn eval_path_legs<'a>(
     steps: &mut usize,
     span: Option<Span>,
 ) -> Result<(), SqlError> {
+    let descends = legs.contains(&PathLeg::DoubleAsterisk);
+    let max_steps = if descends {
+        MAX_PATH_EVAL_STEPS
+    } else {
+        MAX_PLAIN_PATH_STEPS
+    };
     let mut stack: Vec<(&'a JsonValue, usize)> = vec![(root, 0)];
     while let Some((val, leg_idx)) = stack.pop() {
-        if !visited.insert((std::ptr::from_ref(val) as usize, leg_idx)) {
+        if descends && !visited.insert((std::ptr::from_ref(val) as usize, leg_idx)) {
             continue;
         }
         *steps = steps.saturating_add(1);
-        if *steps > MAX_PATH_EVAL_STEPS {
+        if *steps > max_steps {
             return Err(SqlError::limit_exceeded(
-                format!(
-                    "JSON path evaluation exceeded maximum step budget of {MAX_PATH_EVAL_STEPS}"
-                ),
+                format!("JSON path evaluation exceeded maximum step budget of {max_steps}"),
                 span,
             ));
         }
@@ -1052,7 +1091,7 @@ fn eval_path_legs<'a>(
         match first {
             PathLeg::Member(name) => {
                 if let JsonValue::Object(map) = val
-                    && let Some(child) = map.get(&JsonKey(name.clone()))
+                    && let Some(child) = map.get(name)
                 {
                     stack.push((child, next_idx));
                 }
@@ -1186,99 +1225,109 @@ pub fn json_modify(doc: &mut JsonValue, path: &JsonPath, new_val: JsonValue, mod
     json_modify_legs(doc, &path.legs, new_val, mode);
 }
 
+/// Follows existing members and elements along `legs`. A loop, not recursion: a path from a
+/// statement or a bound parameter can be very long, and `[0]` on a scalar matches the scalar
+/// itself, so its length is not bounded by the document.
+fn json_descend<'a>(mut cur: &'a mut JsonValue, legs: &[PathLeg]) -> Option<&'a mut JsonValue> {
+    for leg in legs {
+        cur = match leg {
+            PathLeg::Member(name) => match cur {
+                JsonValue::Object(map) => map.get_mut(name)?,
+                _ => return None,
+            },
+            PathLeg::ArrayIndex(idx) => match cur {
+                JsonValue::Array(items) => {
+                    let pos = idx.resolve_in_bounds(items.len())?;
+                    &mut items[pos]
+                }
+                other => {
+                    idx.resolve_in_bounds(1)?;
+                    other
+                }
+            },
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
 fn json_modify_legs(
-    cur: &mut JsonValue,
+    root: &mut JsonValue,
     legs: &[PathLeg],
     new_val: JsonValue,
     mode: JsonModifyMode,
 ) {
-    let Some((first, rest)) = legs.split_first() else {
+    let Some((last, parents)) = legs.split_last() else {
         return;
     };
-    if rest.is_empty() {
-        match first {
-            PathLeg::Member(name) => {
-                if let JsonValue::Object(map) = cur {
-                    let key = JsonKey(name.clone());
-                    let exists = map.contains_key(&key);
-                    match mode {
-                        JsonModifyMode::Set => {
+    let Some(cur) = json_descend(root, parents) else {
+        return;
+    };
+    match last {
+        PathLeg::Member(name) => {
+            if let JsonValue::Object(map) = cur {
+                let key = name.clone();
+                let exists = map.contains_key(&key);
+                match mode {
+                    JsonModifyMode::Set => {
+                        map.insert(key, new_val);
+                    }
+                    JsonModifyMode::Insert => {
+                        if !exists {
                             map.insert(key, new_val);
                         }
-                        JsonModifyMode::Insert => {
-                            if !exists {
-                                map.insert(key, new_val);
-                            }
-                        }
-                        JsonModifyMode::Replace => {
-                            if exists {
-                                map.insert(key, new_val);
-                            }
+                    }
+                    JsonModifyMode::Replace => {
+                        if exists {
+                            map.insert(key, new_val);
                         }
                     }
                 }
-            }
-            PathLeg::ArrayIndex(idx) => match cur {
-                JsonValue::Array(items) => {
-                    let len = items.len();
-                    match idx.resolve(len) {
-                        Some(pos) if pos < len => {
-                            if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Replace) {
-                                items[pos] = new_val;
-                            }
-                        }
-                        Some(_) => {
-                            // Past end of array: append for SET / INSERT, no-op for REPLACE.
-                            if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
-                                items.push(new_val);
-                            }
-                        }
-                        None => {
-                            // e.g. `last` on an empty array or `last - k` underflow: no-op.
-                        }
-                    }
-                }
-                other => {
-                    // MySQL auto-wraps non-array parent as `[other]` for `[0]` or `[>0]`:
-                    match idx.resolve(1) {
-                        Some(0) => {
-                            if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Replace) {
-                                *other = new_val;
-                            }
-                        }
-                        Some(_) => {
-                            if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
-                                let prev = std::mem::replace(other, JsonValue::Null);
-                                *other = JsonValue::Array(vec![prev, new_val]);
-                            }
-                        }
-                        None => {}
-                    }
-                }
-            },
-            _ => {}
-        }
-        return;
-    }
-
-    // Intermediate navigation leg: must already exist.
-    match first {
-        PathLeg::Member(name) => {
-            if let JsonValue::Object(map) = cur
-                && let Some(child) = map.get_mut(&JsonKey(name.clone()))
-            {
-                json_modify_legs(child, rest, new_val, mode);
             }
         }
         PathLeg::ArrayIndex(idx) => match cur {
             JsonValue::Array(items) => {
-                if let Some(pos) = idx.resolve_in_bounds(items.len()) {
-                    json_modify_legs(&mut items[pos], rest, new_val, mode);
+                let len = items.len();
+                match idx.resolve(len) {
+                    Some(pos) if pos < len => {
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Replace) {
+                            items[pos] = new_val;
+                        }
+                    }
+                    Some(_) => {
+                        // Past end of array: append for SET / INSERT, no-op for REPLACE.
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
+                            items.push(new_val);
+                        }
+                    }
+                    // `last - k` before the first element, or `last` in an empty array.
+                    None => {
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
+                            items.insert(0, new_val);
+                        }
+                    }
                 }
             }
             other => {
-                if idx.resolve_in_bounds(1) == Some(0) {
-                    json_modify_legs(other, rest, new_val, mode);
+                // MySQL auto-wraps non-array parent as `[other]` for `[0]` or `[>0]`:
+                match idx.resolve(1) {
+                    Some(0) => {
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Replace) {
+                            *other = new_val;
+                        }
+                    }
+                    Some(_) => {
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
+                            let prev = std::mem::replace(other, JsonValue::Null);
+                            *other = JsonValue::Array(vec![prev, new_val]);
+                        }
+                    }
+                    None => {
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
+                            let prev = std::mem::replace(other, JsonValue::Null);
+                            *other = JsonValue::Array(vec![new_val, prev]);
+                        }
+                    }
                 }
             }
         },
@@ -1306,48 +1355,26 @@ pub fn json_remove(
     Ok(())
 }
 
-fn json_remove_legs(cur: &mut JsonValue, legs: &[PathLeg]) {
-    let Some((first, rest)) = legs.split_first() else {
+fn json_remove_legs(root: &mut JsonValue, legs: &[PathLeg]) {
+    let Some((last, parents)) = legs.split_last() else {
         return;
     };
-    if rest.is_empty() {
-        match first {
-            PathLeg::Member(name) => {
-                if let JsonValue::Object(map) = cur {
-                    map.remove(&JsonKey(name.clone()));
-                }
-            }
-            PathLeg::ArrayIndex(idx) => {
-                if let JsonValue::Array(items) = cur
-                    && let Some(pos) = idx.resolve_in_bounds(items.len())
-                {
-                    items.remove(pos);
-                }
-            }
-            _ => {}
-        }
+    let Some(cur) = json_descend(root, parents) else {
         return;
-    }
-    match first {
+    };
+    match last {
         PathLeg::Member(name) => {
-            if let JsonValue::Object(map) = cur
-                && let Some(child) = map.get_mut(&JsonKey(name.clone()))
-            {
-                json_remove_legs(child, rest);
+            if let JsonValue::Object(map) = cur {
+                map.remove(name);
             }
         }
-        PathLeg::ArrayIndex(idx) => match cur {
-            JsonValue::Array(items) => {
-                if let Some(pos) = idx.resolve_in_bounds(items.len()) {
-                    json_remove_legs(&mut items[pos], rest);
-                }
+        PathLeg::ArrayIndex(idx) => {
+            if let JsonValue::Array(items) = cur
+                && let Some(pos) = idx.resolve_in_bounds(items.len())
+            {
+                items.remove(pos);
             }
-            other => {
-                if idx.resolve_in_bounds(1) == Some(0) {
-                    json_remove_legs(other, rest);
-                }
-            }
-        },
+        }
         _ => {}
     }
 }

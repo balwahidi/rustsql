@@ -1,0 +1,178 @@
+# ON DUPLICATE KEY UPDATE that gives NULL to a key or, beside a trigger, to a required column.
+# A foreign key of a key that comes before the shared one is checked first.
+CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, k INT UNIQUE, n INT NOT NULL)
+INSERT INTO a VALUES (9,1,1)
+INSERT INTO a VALUES (5,1,1) ON DUPLICATE KEY UPDATE id = NULL
+SELECT * FROM a
+= 0 | 1 | 1
+DELETE FROM a
+INSERT INTO a VALUES (9,1,1)
+INSERT INTO a (k,n) VALUES (1,1) ON DUPLICATE KEY UPDATE id = NULL
+SELECT * FROM a
+= 0 | 1 | 1
+UPDATE a SET id=9
+INSERT INTO a (k,n) SELECT 1,1 ON DUPLICATE KEY UPDATE id = NULLIF(1,1), n = 5
+SELECT * FROM a
+= 0 | 1 | 5
+UPDATE a SET id=9
+INSERT INTO a (k,n) VALUES (1,1) ON DUPLICATE KEY UPDATE id = (SELECT NULL)
+SELECT * FROM a
+= 0 | 1 | 5
+UPDATE a SET id = NULL
+! 1048 23000 Column 'id' cannot be null
+UPDATE a SET id = 9
+CREATE TRIGGER at BEFORE UPDATE ON a FOR EACH ROW SET @x = CONCAT(IFNULL(NEW.id,'null'), '/', NEW.n)
+INSERT INTO a (k,n) VALUES (1,1) ON DUPLICATE KEY UPDATE id = NULL
+SELECT @x
+= 0/5
+SELECT * FROM a
+= 0 | 1 | 5
+CREATE TABLE r (id INT PRIMARY KEY, up INT, w INT, UNIQUE KEY rw (w), FOREIGN KEY (up) REFERENCES r (id) ON DELETE CASCADE)
+INSERT INTO r VALUES (4,NULL,1),(11,4,3)
+REPLACE INTO r (id, w) VALUES (4,3)
+SELECT * FROM r
+= 4 | NULL | 3
+CREATE TRIGGER rt AFTER DELETE ON r FOR EACH ROW SET @y = OLD.id
+DELETE FROM r
+INSERT INTO r VALUES (4,NULL,1),(11,4,3)
+REPLACE INTO r (id, w) VALUES (4,3)
+SELECT @y
+= 4
+SELECT * FROM r
+= 4 | NULL | 3
+CREATE TABLE cc (id INT PRIMARY KEY, v INT NOT NULL, p INT, s VARCHAR(5) UNIQUE)
+CREATE TRIGGER ct BEFORE UPDATE ON cc FOR EACH ROW SET NEW.v = LEAST(NEW.v, 5)
+INSERT INTO cc VALUES (9, 1, 1, 'a')
+INSERT IGNORE INTO cc VALUES (9, -3, NULL, 'zz') ON DUPLICATE KEY UPDATE v = VALUES(p), p = VALUES(p)
+SELECT * FROM cc
+= 9 | 1 | 1 | a
+INSERT IGNORE INTO cc VALUES (9, -3, NULL, 'zz') ON DUPLICATE KEY UPDATE v = VALUES(p)
+SELECT * FROM cc
+= 9 | 1 | 1 | a
+INSERT IGNORE INTO cc VALUES (9, -3, NULL, 'zz') ON DUPLICATE KEY UPDATE v = VALUES(p), p = 7
+SELECT * FROM cc
+= 9 | 1 | 1 | a
+SET sql_mode=''
+INSERT INTO cc VALUES (9, -3, NULL, 'zz') ON DUPLICATE KEY UPDATE v = VALUES(p), p = 7
+! 1048 23000 Column 'v' cannot be null
+SELECT * FROM cc
+= 9 | 1 | 1 | a
+INSERT INTO cc VALUES (9, -3, 1, 'zz'),(9, -3, NULL, 'zz'),(9,2,2,'q') ON DUPLICATE KEY UPDATE v = VALUES(p), p = p+1
+! 1048 23000 Column 'v' cannot be null
+SELECT * FROM cc
+= 9 | 1 | 1 | a
+INSERT INTO cc SELECT 9, -3, NULL, 'zz' ON DUPLICATE KEY UPDATE v = VALUES(p), p = p+1
+! 1048 23000 Column 'v' cannot be null
+INSERT IGNORE INTO cc SELECT 9, -3, NULL, 'zz' ON DUPLICATE KEY UPDATE v = VALUES(p), p = p+1
+INSERT IGNORE INTO cc VALUES (9, -3, 1, 'zz'),(9, -3, NULL, 'zz'),(9,2,2,'q') ON DUPLICATE KEY UPDATE v = VALUES(p), p = p+1
+SELECT * FROM cc
+= 9 | 1 | 2 | a
+DROP TRIGGER ct
+INSERT INTO cc VALUES (9, -3, 1, 'zz'),(9, -3, NULL, 'zz'),(9,2,2,'q') ON DUPLICATE KEY UPDATE v = VALUES(p), p = p+1
+SELECT * FROM cc
+= 9 | 2 | 5 | a
+SET sql_mode=DEFAULT
+DROP TABLE cc, r, a
+CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, s INT)
+CREATE VIEW w AS SELECT id, s FROM t
+INSERT INTO w VALUES (1,1)
+! 1423 HY000 Field of view 'answers.w' underlying table doesn't have a default value
+INSERT INTO w SELECT 2, 2
+! 1423 HY000 Field of view 'answers.w' underlying table doesn't have a default value
+CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW SET NEW.v = IFNULL(NEW.v, 6)
+INSERT INTO w VALUES (3,1)
+INSERT INTO w SELECT 4, 2
+INSERT IGNORE INTO w SELECT 5, 2
+SELECT * FROM t
+= 3 | 6 | 1
+= 4 | 6 | 2
+= 5 | 6 | 2
+DROP TRIGGER t_bi
+CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW SET NEW.s = 9
+INSERT INTO w VALUES (6,1)
+! 1423 HY000 Field of view 'answers.w' underlying table doesn't have a default value
+INSERT INTO w SELECT 7, 2
+! 1423 HY000 Field of view 'answers.w' underlying table doesn't have a default value
+INSERT INTO t (id) VALUES (8)
+! 1364 HY000 Field 'v' doesn't have a default value
+SELECT * FROM t
+= 3 | 6 | 1
+= 4 | 6 | 2
+= 5 | 6 | 2
+CREATE TABLE p (id INT PRIMARY KEY)
+INSERT INTO p VALUES (1)
+CREATE TABLE c (id INT PRIMARY KEY, pid INT, v INT, g INT, UNIQUE (pid, v), UNIQUE (g), FOREIGN KEY (pid) REFERENCES p (id))
+CREATE TABLE d (id INT PRIMARY KEY, pid INT, v INT, g INT, UNIQUE (g), UNIQUE (pid, v), FOREIGN KEY (pid) REFERENCES p (id))
+INSERT INTO c VALUES (1,1,1,1)
+INSERT INTO d VALUES (1,1,1,1)
+INSERT INTO c VALUES (2,7,1,1) ON DUPLICATE KEY UPDATE v = 5
+! 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`answers`.`c`, CONSTRAINT `c_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+INSERT INTO d VALUES (2,7,1,1) ON DUPLICATE KEY UPDATE v = 5
+CREATE TRIGGER c_ai AFTER UPDATE ON c FOR EACH ROW SET @x = 1
+CREATE TRIGGER d_ai AFTER UPDATE ON d FOR EACH ROW SET @x = 1
+INSERT INTO c VALUES (2,7,1,1) ON DUPLICATE KEY UPDATE v = 5
+! 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`answers`.`c`, CONSTRAINT `c_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+INSERT INTO d VALUES (2,7,1,1) ON DUPLICATE KEY UPDATE v = 6
+INSERT IGNORE INTO c VALUES (2,7,1,1) ON DUPLICATE KEY UPDATE v = 5
+INSERT INTO c VALUES (1,7,1,1) ON DUPLICATE KEY UPDATE v = 8
+REPLACE INTO c VALUES (2,7,1,1)
+! 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`answers`.`c`, CONSTRAINT `c_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+REPLACE INTO d VALUES (2,7,1,1)
+! 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`answers`.`d`, CONSTRAINT `d_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+SELECT * FROM c
+= 1 | 1 | 8 | 1
+SELECT * FROM d
+= 1 | 1 | 6 | 1
+DROP VIEW w
+DROP TABLE t, c, d, p
+CREATE TABLE r (id INT PRIMARY KEY, w INT)
+CREATE TABLE c (id INT PRIMARY KEY, v INT)
+INSERT INTO r VALUES (1,1),(2,2)
+INSERT INTO c VALUES (1,1)
+CREATE TRIGGER c_BU BEFORE UPDATE ON c FOR EACH ROW UPDATE r SET w = w + 1 WHERE id = NEW.id
+INSERT INTO c VALUES (3, (SELECT MIN(w) FROM r)) ON DUPLICATE KEY UPDATE v = 1
+INSERT INTO c SELECT id+5, w FROM r ON DUPLICATE KEY UPDATE v = 1
+INSERT INTO c VALUES (7, 1) ON DUPLICATE KEY UPDATE v = (SELECT MIN(w) FROM r)
+! 1442 HY000 Can't update table 'r' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.
+INSERT INTO c VALUES (8, (SELECT MIN(w) FROM r))
+UPDATE c SET v = (SELECT MIN(w) FROM r)
+! 1442 HY000 Can't update table 'r' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.
+UPDATE c SET v = 1 WHERE v = (SELECT MIN(w) FROM r)
+! 1442 HY000 Can't update table 'r' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.
+DROP TRIGGER c_BU
+CREATE TRIGGER c_BD BEFORE DELETE ON c FOR EACH ROW UPDATE r SET w = w + 1 WHERE id = OLD.id
+REPLACE INTO c VALUES (3, (SELECT MIN(w) FROM r))
+! 1442 HY000 Can't update table 'r' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.
+REPLACE INTO c SELECT id+5, w FROM r
+! 1442 HY000 Can't update table 'r' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.
+INSERT INTO c SELECT id+15, w FROM r
+INSERT INTO c SELECT id+15, w FROM r ON DUPLICATE KEY UPDATE v = 7
+SELECT * FROM c
+= 1 | 1
+= 3 | 1
+= 6 | 1
+= 7 | 2
+= 8 | 1
+= 16 | 7
+= 17 | 7
+SELECT * FROM r
+= 1 | 1
+= 2 | 2
+DROP TRIGGER c_BD
+CREATE TABLE q (a INT NOT NULL, b INT NOT NULL, x INT UNIQUE, PRIMARY KEY (a,b), FOREIGN KEY (a) REFERENCES r (id))
+INSERT INTO q VALUES (1,1,1),(2,2,2)
+INSERT INTO q VALUES (9,1,1) ON DUPLICATE KEY UPDATE x = 5
+! 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`answers`.`q`, CONSTRAINT `q_ibfk_1` FOREIGN KEY (`a`) REFERENCES `r` (`id`))
+INSERT IGNORE INTO q VALUES (9,1,1) ON DUPLICATE KEY UPDATE x = 5
+CREATE TRIGGER q_ai AFTER INSERT ON q FOR EACH ROW SET @x = 1
+INSERT INTO q VALUES (9,1,1) ON DUPLICATE KEY UPDATE x = 5
+! 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`answers`.`q`, CONSTRAINT `q_ibfk_1` FOREIGN KEY (`a`) REFERENCES `r` (`id`))
+INSERT IGNORE INTO q VALUES (9,1,1) ON DUPLICATE KEY UPDATE x = 5
+INSERT IGNORE INTO q VALUES (9,1,1),(1,3,2) ON DUPLICATE KEY UPDATE x = 6
+SET foreign_key_checks=0
+INSERT INTO q VALUES (9,1,1) ON DUPLICATE KEY UPDATE x = 7
+SELECT * FROM q ORDER BY a, b
+= 1 | 1 | 7
+= 2 | 2 | 6
+CREATE VIEW vq AS SELECT a, b, x FROM q
+CREATE VIEW vz AS SELECT a AS i, b AS j, x AS k FROM q

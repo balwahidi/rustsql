@@ -230,34 +230,27 @@ fn collation_sort_key_matches_cmp_str_and_semantics() {
 
     // LIKE & LOCATE.
     assert!(Collation::Utf8mb40900AiCi.like_match("Café au Lait", "CAFE%LAIT", None));
-    assert!(Collation::Utf8mb40900AiCi.like_match("Straße", "STRASSE", None));
+    assert!(!Collation::Utf8mb40900AiCi.like_match("Straße", "STRASSE", None));
     assert!(!Collation::Utf8mb4Bin.like_match("Café", "cafe", None));
     assert_eq!(
-        Collation::Utf8mb40900AiCi.locate_char_pos("héllo wörld", "WOR", 1),
+        Collation::Utf8mb40900AiCi.locate_char_pos("héllo wörld", "WÖR", 1),
         7
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AiCi.locate_char_pos("héllo wörld", "WOR", 1),
+        0,
+        "MySQL compares pieces with as many bytes as the needle"
     );
 
     // Coercibility resolution.
-    let exp_ai = DerivedCollation {
-        collation: Collation::Utf8mb40900AiCi,
-        coercibility: Coercibility::Explicit,
-    };
-    let exp_bin = DerivedCollation {
-        collation: Collation::Utf8mb4Bin,
-        coercibility: Coercibility::Explicit,
-    };
+    let exp_ai = DerivedCollation::new(Collation::Utf8mb40900AiCi, Coercibility::Explicit);
+    let exp_bin = DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Explicit);
     let err = resolve_binary_collation(exp_ai, exp_bin, None).unwrap_err();
     assert_eq!(err.errno, 1267);
     assert_eq!(err.sqlstate, "HY000");
 
-    let imp_ai = DerivedCollation {
-        collation: Collation::Utf8mb40900AiCi,
-        coercibility: Coercibility::Implicit,
-    };
-    let imp_bin_raw = DerivedCollation {
-        collation: Collation::Binary,
-        coercibility: Coercibility::Implicit,
-    };
+    let imp_ai = DerivedCollation::new(Collation::Utf8mb40900AiCi, Coercibility::Implicit);
+    let imp_bin_raw = DerivedCollation::new(Collation::Binary, Coercibility::Implicit);
     assert_eq!(
         resolve_binary_collation(imp_ai, imp_bin_raw, None)
             .unwrap()
@@ -294,21 +287,22 @@ fn run_collation_sql_suite(session: &mut Session) {
     );
     assert_eq!(sch, vec![vec![Value::Text("utf8mb4_0900_ai_ci".into())]]);
 
-    assert_eq!(query_rows(session, "SHOW COLLATION").len(), 7);
-    assert_eq!(query_rows(session, "SHOW CHARACTER SET").len(), 2);
+    // Every collation and character set that the server accepts, as MySQL 8.4 lists its own.
+    assert_eq!(query_rows(session, "SHOW COLLATION").len(), 16);
+    assert_eq!(query_rows(session, "SHOW CHARACTER SET").len(), 5);
     assert_eq!(
         query_scalar(
             session,
             "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLLATIONS"
         ),
-        Value::BigInt(7)
+        Value::BigInt(16)
     );
     assert_eq!(
         query_scalar(
             session,
             "SELECT COUNT(*) FROM INFORMATION_SCHEMA.CHARACTER_SETS"
         ),
-        Value::BigInt(2)
+        Value::BigInt(5)
     );
 
     // Non-binary text PK preserves original casing via RowId layout!
@@ -388,8 +382,12 @@ fn run_collation_sql_suite(session: &mut Session) {
         ),
         Vec::<Vec<Value>>::new()
     );
-    // Illegal mix of collations -> 1267.
-    assert_err_code(session, "SELECT code = note FROM users", 1267);
+    // `_bin` wins over `_ci`, as in MySQL 8.4.
+    assert_eq!(
+        query_rows(session, "SELECT code = note FROM users"),
+        vec![vec![Value::BigInt(0)], vec![Value::BigInt(0)]]
+    );
+    // Two explicit collations are an illegal mix -> 1267.
     assert_err_code(
         session,
         "SELECT 'a' COLLATE utf8mb4_bin = 'A' COLLATE utf8mb4_0900_ai_ci",
@@ -487,9 +485,16 @@ fn run_collation_sql_suite(session: &mut Session) {
     assert_eq!(
         query_scalar(
             session,
-            "SELECT LOCATE('WOR', 'héllo wörld' COLLATE utf8mb4_0900_ai_ci)"
+            "SELECT LOCATE('WÖR', 'héllo wörld' COLLATE utf8mb4_0900_ai_ci)"
         ),
         Value::BigInt(7)
+    );
+    assert_eq!(
+        query_scalar(
+            session,
+            "SELECT LOCATE('WOR', 'héllo wörld' COLLATE utf8mb4_0900_ai_ci)"
+        ),
+        Value::BigInt(0)
     );
     assert_eq!(
         query_scalar(
@@ -812,11 +817,11 @@ fn remaining_mysql84_types_end_to_end() {
         );
         assert_eq!(
             query_scalar(&mut s, "SELECT ADDTIME('01:00:00', '00:30:15')"),
-            Value::Time(5_415_000_000)
+            Value::Text("01:30:15".into())
         );
         assert_eq!(
             query_scalar(&mut s, "SELECT SUBTIME('01:00:00', '00:30:15')"),
-            Value::Time(1_785_000_000)
+            Value::Text("00:29:45".into())
         );
         assert!(matches!(
             query_scalar(&mut s, "SELECT CURTIME(3)"),
@@ -836,7 +841,7 @@ fn remaining_mysql84_types_end_to_end() {
         assert_err_code(
             &mut s,
             "INSERT INTO all_types (tm) VALUES ('839:00:00')",
-            1264,
+            1292,
         );
         assert_err_code(
             &mut s,
@@ -1383,10 +1388,13 @@ fn legacy_v7_catalog_upgrade_preserves_utf8mb4_bin_and_digests() {
         let mut hdr = PageHeader::decode(&cat_page, cat_pid).unwrap();
         let old_len = hdr.aux0 as usize;
         let payload = &cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 10);
-        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes());
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 12);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // ext_tlv_sections = 0
+        // Strip V11 trailing empty ext_tlv_sections count (4B) -> V10 payload.
+        let v10_len = old_len - 4;
+        assert_eq!(&payload[v10_len - 4..v10_len], &0u32.to_le_bytes());
         // Strip V10 trailing empty view_check_options count (4B) -> V9 payload.
-        let v9_len = old_len - 4;
+        let v9_len = v10_len - 4;
         assert_eq!(&payload[v9_len - 4..v9_len], &0u32.to_le_bytes());
         // Strip V9 trailing empty table_stats count (4B) -> V8 payload.
         let v8_len = v9_len - 4;
@@ -1667,12 +1675,15 @@ fn round1_b2_in_subquery_collation_and_1267() {
         ),
         vec![vec![Value::Text("Charlie".into())]]
     );
-    // Conflicting implicit collations -> 1267
-    assert_err_code(
-        &mut s,
-        "SELECT s FROM b2_a WHERE s IN (SELECT s FROM b2_bin)",
-        1267,
+    // `_bin` wins over `_ci` as in MySQL 8.4, so 'Alice' does not match 'ALICE'.
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT s FROM b2_a WHERE s IN (SELECT s FROM b2_bin)"
+        ),
+        Vec::<Vec<Value>>::new()
     );
+    // Conflicting explicit collations -> 1267
     assert_err_code(
         &mut s,
         "SELECT 'a' COLLATE utf8mb4_0900_ai_ci IN (SELECT 'a' COLLATE utf8mb4_bin)",
@@ -1736,8 +1747,11 @@ fn round1_b4_b5_union_collation_and_type_preservation() {
         ),
         vec![vec![Value::Text("a".into())]]
     );
-    // Conflicting implicit/explicit collations in UNION -> 1267!
-    assert_err_code(&mut s, "SELECT s FROM u_ai UNION SELECT s FROM u_bin", 1267);
+    // `_bin` wins over `_ci` as in MySQL 8.4; only two explicit collations are illegal.
+    assert_eq!(
+        query_rows(&mut s, "SELECT s FROM u_ai UNION SELECT s FROM u_bin"),
+        vec![vec![Value::Text("a".into())], vec![Value::Text("A".into())]]
+    );
     assert_err_code(
         &mut s,
         "SELECT 'a' COLLATE utf8mb4_0900_ai_ci UNION SELECT 'a' COLLATE utf8mb4_bin",
@@ -1783,13 +1797,23 @@ fn round1_b6_b7_b8_null_1267_fk_collated_update_and_in_mem_info_schema() {
         "CREATE TABLE b6_t (a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, b VARCHAR(16) COLLATE utf8mb4_bin)",
     );
     exec_ok(&mut s, "INSERT INTO b6_t VALUES (NULL, NULL)");
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a = b", 1267);
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a LIKE b", 1267);
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a REGEXP b", 1267);
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a BETWEEN b AND 'z'", 1267);
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a IN (b)", 1267);
+    // `_bin` wins over `_ci`, so these are legal as in MySQL 8.4.
+    for predicate in [
+        "a = b",
+        "a LIKE b",
+        "a REGEXP b",
+        "a BETWEEN b AND 'z'",
+        "a IN (b)",
+    ] {
+        assert_eq!(
+            query_rows(&mut s, &format!("SELECT * FROM b6_t WHERE {predicate}")),
+            Vec::<Vec<Value>>::new(),
+            "{predicate}"
+        );
+    }
 
-    // [B-7]: ON UPDATE SET NULL / CASCADE must NOT fire on collation-equal PK update 'Alice' -> 'ALICE'
+    // [B-7]: ON UPDATE SET NULL / CASCADE also fire if 'Alice' becomes 'ALICE', which is equal in the
+    // collation (MySQL 8.4.10).
     exec_ok(
         &mut s,
         "CREATE TABLE fk_p (k VARCHAR(32) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY)",
@@ -1808,11 +1832,11 @@ fn round1_b6_b7_b8_null_1267_fk_collated_update_and_in_mem_info_schema() {
     exec_ok(&mut s, "UPDATE fk_p SET k = 'ALICE' WHERE k = 'Alice'");
     assert_eq!(
         query_scalar(&mut s, "SELECT pk FROM fk_c_null WHERE id = 1"),
-        Value::Text("Alice".into())
+        Value::Null
     );
     assert_eq!(
         query_scalar(&mut s, "SELECT pk FROM fk_c_casc WHERE id = 1"),
-        Value::Text("Alice".into())
+        Value::Text("ALICE".into())
     );
 
     // [B-8]: In-memory DML reading INFORMATION_SCHEMA.SCHEMATA reflects non-default collation!
@@ -1914,16 +1938,22 @@ fn round1_c3_c5_c6_c7_c8_c10_c11_c12_c13_parser_ddl_and_dump() {
     let mut s_big = Session::with_config(cfg);
     assert_err_code(&mut s_big, &big_enum_sql, 1064);
 
-    // [C-5]: FLOAT/DOUBLE/REAL UNSIGNED/ZEROFILL rejected
-    assert_err_code(&mut s, "CREATE TABLE f1 (a FLOAT UNSIGNED)", 1235);
+    // [C-5]: FLOAT/DOUBLE/REAL UNSIGNED accepted as MySQL 8.4 does, ZEROFILL rejected
+    exec_ok(&mut s, "CREATE TABLE f1 (a FLOAT UNSIGNED)");
     assert_err_code(&mut s, "CREATE TABLE f2 (a FLOAT ZEROFILL)", 1235);
-    assert_err_code(&mut s, "CREATE TABLE f3 (a DOUBLE UNSIGNED)", 1235);
+    exec_ok(&mut s, "CREATE TABLE f3 (a DOUBLE UNSIGNED)");
     assert_err_code(&mut s, "CREATE TABLE f4 (a REAL ZEROFILL)", 1235);
 
-    // [C-6]: COLLATE ... CHARACTER SET binary mismatch caught regardless of option order
+    // [C-6]: COLLATE ... CHARACTER SET binary mismatch caught regardless of option order. For a
+    // database, MySQL 8.4 sees two character sets then.
     assert_err_code(
         &mut s,
         "CREATE DATABASE bad_cs COLLATE utf8mb4_0900_ai_ci CHARACTER SET binary",
+        1302,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE DATABASE bad_cs CHARACTER SET binary COLLATE utf8mb4_0900_ai_ci",
         1253,
     );
     assert_err_code(
@@ -1987,7 +2017,7 @@ fn round1_c3_c5_c6_c7_c8_c10_c11_c12_c13_parser_ddl_and_dump() {
     import_logical_sql(&mut s_dst, &sql_dump).unwrap();
     assert_eq!(
         s_dst.with_catalog(|c| c.database_collation("default")),
-        Collation::Utf8mb40900AiCi
+        Collation::Utf8mb40900AiCi.into()
     );
 }
 
@@ -2012,14 +2042,14 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
         1690,
     );
 
-    // [B-12]: DATE '0001-01-01' -> YEAR out of range; '900:00:00' -> TIME 1264
+    // [B-12]: DATE '0001-01-01' -> YEAR out of range; '900:00:00' -> TIME 1292
     exec_ok(&mut s, "CREATE TABLE yr_tm (y YEAR, t TIME)");
     assert_err_code(
         &mut s,
         "INSERT INTO yr_tm (y) VALUES (CAST('0001-01-01' AS DATE))",
         1264,
     );
-    assert_err_code(&mut s, "INSERT INTO yr_tm (t) VALUES ('900:00:00')", 1264);
+    assert_err_code(&mut s, "INSERT INTO yr_tm (t) VALUES ('900:00:00')", 1292);
     assert_err_code(&mut s, "INSERT INTO yr_tm (t) VALUES ('12:60:00')", 1292);
 
     // [A-6]: Greek tonos+dialytika ('ΐ' U+0390, 'ΰ' U+03B0) distinct from dialytika-only under as_cs
@@ -2028,7 +2058,7 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
         std::cmp::Ordering::Equal
     );
     assert_eq!(
-        Collation::Utf8mb40900AsCs.cmp_str("ΐ", "ι\u{0301}\u{0308}"),
+        Collation::Utf8mb40900AsCs.cmp_str("ΐ", "ι\u{0308}\u{0301}"),
         std::cmp::Ordering::Equal
     );
     assert_ne!(
@@ -2043,16 +2073,24 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
     // [A-7]: locate_char_pos large input + combining-mark needle
     let big = "a".repeat(20_000) + "é" + &"b".repeat(100);
     assert_eq!(
-        Collation::Utf8mb40900AiCi.locate_char_pos(&big, "e\u{0301}", 1),
+        Collation::Utf8mb40900AiCi.locate_char_pos(&big, "é", 1),
         20_001
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AiCi.locate_char_pos(&big, "e\u{0301}", 1),
+        0
     );
     assert_eq!(
         Collation::Utf8mb40900AiCi.locate_char_pos("abc", "\u{0301}", 1),
-        1
+        0
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AsCs.locate_char_pos(&big, "é", 1),
+        20_001
     );
     assert_eq!(
         Collation::Utf8mb40900AsCs.locate_char_pos(&big, "e\u{0301}", 1),
-        20_001
+        0
     );
     assert_eq!(
         Collation::Utf8mb40900AsCs.locate_char_pos("abc", "\u{0301}", 1),
@@ -2088,8 +2126,7 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
         let store = c.persistent_store_mut().unwrap();
         let mut ov = store.begin_overlay().unwrap();
         let mut entry = store.get_entry("fk_wc").unwrap().clone();
-        entry
-            .schema
+        std::sync::Arc::make_mut(&mut entry.schema)
             .foreign_keys
             .push(rustsql::catalog::ForeignKeyDef {
                 name: "fk_cross_int".to_owned(),
@@ -2100,8 +2137,7 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
                 on_delete: rustsql::catalog::OnDeleteAction::Restrict,
                 on_update: rustsql::catalog::OnDeleteAction::Restrict,
             });
-        entry
-            .schema
+        std::sync::Arc::make_mut(&mut entry.schema)
             .foreign_keys
             .push(rustsql::catalog::ForeignKeyDef {
                 name: "fk_cross_dec".to_owned(),
@@ -2120,7 +2156,14 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
             .collect();
         let next_ai = entry.next_auto_inc;
         store
-            .alter_table_rebuild_in_tx(&mut ov, "fk_wc", entry.schema, rows, next_ai, None)
+            .alter_table_rebuild_in_tx(
+                &mut ov,
+                "fk_wc",
+                (*entry.schema).clone(),
+                rows,
+                next_ai,
+                None,
+            )
             .unwrap();
         store.commit_overlay_owned(ov).unwrap();
     });
@@ -2471,7 +2514,8 @@ fn round2_b_h2_m3_m4_m5_l7_l8_and_a_l1_regressions() {
     };
     assert_eq!(sub_cols[0].decimals, 3);
     assert_eq!(sub_cols[1].decimals, 3);
-    assert_eq!(sub_cols[2].decimals, 0);
+    // MySQL 8.4 gives TIMEDIFF of a string six digits.
+    assert_eq!(sub_cols[2].decimals, 6);
     assert_eq!(sub_cols[3].decimals, 0);
 
     // [R2B-M5]: TIMEDIFF mixed datetime + time text strings returns NULL
@@ -2596,7 +2640,8 @@ fn unsigned_join_sum_checks_each_operation() {
 #[test]
 fn logical_dump_preserves_set_masks_and_rejects_unsupported_float_scale() {
     let mut s = Session::new();
-    assert_err_code(&mut s, "CREATE TABLE bad (v FLOAT(5,2))", 1235);
+    // MySQL 8.4 accepts `FLOAT(M,D)`; a scale above the precision is still an error.
+    assert_err_code(&mut s, "CREATE TABLE bad (v FLOAT(2,5))", 1064);
     exec_ok(
         &mut s,
         "CREATE TABLE t (id INT PRIMARY KEY, v SET('', 'x', 'a,b'))",
@@ -2636,6 +2681,18 @@ fn logical_dump_preserves_binary_table_in_case_insensitive_database() {
     );
 }
 
+/// Creates `name` as `definition` says without the checks of a statement: an older version did not
+/// compare it with the foreign keys that were waiting for it.
+fn create_as_an_older_version(s: &mut Session, name: &str, definition: &str) {
+    exec_ok(s, &format!("CREATE TABLE unchecked {definition}"));
+    s.with_catalog_mut(|catalog| {
+        let mut schema = catalog.get_schema("unchecked").unwrap().clone();
+        schema.name = name.to_owned();
+        catalog.create_table(schema).unwrap();
+    });
+    exec_ok(s, "DROP TABLE unchecked");
+}
+
 #[test]
 fn verify_rejects_forward_foreign_keys_with_mismatched_collations() {
     let dir = TempDirGuard::new("fk_status");
@@ -2645,10 +2702,9 @@ fn verify_rejects_forward_foreign_keys_with_mismatched_collations() {
         &mut s,
         "CREATE TABLE child (id INT PRIMARY KEY, p VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, FOREIGN KEY(p) REFERENCES parent(id))",
     );
-    exec_ok(
-        &mut s,
-        "CREATE TABLE parent (id VARCHAR(10) COLLATE utf8mb4_bin PRIMARY KEY)",
-    );
+    let definition = "(id VARCHAR(10) COLLATE utf8mb4_bin PRIMARY KEY)";
+    assert_err_code(&mut s, &format!("CREATE TABLE parent {definition}"), 3780);
+    create_as_an_older_version(&mut s, "parent", definition);
     exec_ok(&mut s, "INSERT INTO parent VALUES ('a')");
     exec_ok(&mut s, "INSERT INTO child VALUES (1, 'A')");
     exec_ok(&mut s, "SET foreign_key_checks=1");

@@ -1,0 +1,69 @@
+# The size of the numbers that CREATE TABLE ... SELECT makes of BIT, DECIMAL and integers together.
+CREATE TABLE ty(b8 BIT(8), b1 BIT(1), b64 BIT(64), i INT, ti TINYINT, u INT UNSIGNED, bi BIGINT, bu BIGINT UNSIGNED, y YEAR, d DECIMAL(8,2), si SMALLINT, t TIME(2), dt DATETIME)
+CREATE TABLE c1 SELECT IFNULL(b8,1) a, IFNULL(b8,1000000000) b, IFNULL(b8,i) c, IFNULL(b8,ti) d, COALESCE(b8,1) e, COALESCE(b8,i) f, IF(1,b8,1) g, CASE WHEN 1 THEN b8 ELSE 5 END h, IFNULL(b8,u) k, IFNULL(b8,bi) l, IFNULL(b8,bu) m, IFNULL(b8,y) n, IFNULL(b8,d) o, IFNULL(b64,i) p, GREATEST(b8,1) q, LEAST(b8,i) r FROM ty
+SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'c1' ORDER BY ORDINAL_POSITION
+= a | decimal(8,0)
+= b | decimal(10,0)
+= c | decimal(10,0)
+= d | decimal(8,0)
+= e | decimal(8,0)
+= f | decimal(10,0)
+= g | decimal(8,0)
+= h | decimal(8,0)
+= k | bigint unsigned
+= l | decimal(19,0)
+= m | bigint unsigned
+= n | bigint unsigned
+= o | decimal(10,2)
+= p | decimal(64,0)
+= q | decimal(8,0)
+= r | decimal(10,0)
+CREATE TABLE c2 SELECT IFNULL(d,1) a, IFNULL(d,1000000000) b, IFNULL(d,i) c, IFNULL(d,ti) d, COALESCE(d,1) e, COALESCE(d,i) f, IF(1,d,1) g, CASE WHEN 1 THEN d ELSE 5 END h, IFNULL(d,u) k, IFNULL(d,bi) l, IFNULL(d,bu) m, IFNULL(d,y) n, IFNULL(d,1.5) o, IFNULL(1.555,1) p, GREATEST(d,1) q, LEAST(d,i) r, IF(1,1.5,2) s, COALESCE(si,1.5) t, IFNULL(d,i+1) v, IFNULL(d,i*2) w, IFNULL(d,LENGTH('a')) x FROM ty
+SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'c2' ORDER BY ORDINAL_POSITION
+= a | decimal(8,2)
+= b | decimal(12,2)
+= c | decimal(12,2)
+= d | decimal(8,2)
+= e | decimal(8,2)
+= f | decimal(12,2)
+= g | decimal(8,2)
+= h | decimal(8,2)
+= k | decimal(12,2)
+= l | decimal(21,2)
+= m | decimal(22,2)
+= n | decimal(8,2)
+= o | decimal(8,2)
+= p | decimal(4,3)
+= q | decimal(8,2)
+= r | decimal(12,2)
+= s | decimal(2,1)
+= t | decimal(6,1)
+= v | decimal(13,2)
+= w | decimal(13,2)
+= x | decimal(11,2)
+CREATE TABLE c3 SELECT d FROM ty UNION SELECT 1
+CREATE TABLE c4 SELECT b8 a FROM ty UNION SELECT 1
+CREATE TABLE c5 SELECT b8 a FROM ty UNION ALL SELECT i FROM ty
+SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('c3','c4','c5') ORDER BY 1, ORDINAL_POSITION
+= c3 | d | decimal(8,2)
+= c4 | a | decimal(8,0)
+= c5 | a | decimal(10,0)
+CREATE TABLE c6 SELECT SUM(y) a, AVG(y) b, SUM(IFNULL(b8,1)) c, AVG(b8) d, SUM(IF(1,ti,1)) e, SUM(1) f, SUM(IFNULL(d,1)) g, IFNULL(b8,1)+1 h, IFNULL(d,1)*2 k, SUM(i+1) l, SUM(IF(1,i,1)) m, IF(1,i,1)/3 n, IFNULL(d,1)/3 o, COALESCE(d,1)+1.5 p, SUM(t) q, AVG(dt) r FROM ty GROUP BY b8,d,i
+SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'c6' ORDER BY ORDINAL_POSITION
+= a | decimal(26,0)
+= b | decimal(8,4)
+= c | decimal(30,0)
+= d | decimal(12,4)
+= e | decimal(25,0)
+= f | decimal(23,0)
+= g | decimal(30,2)
+= h | decimal(9,0)
+= k | decimal(9,2)
+= l | decimal(33,0)
+= m | decimal(32,0)
+= n | decimal(14,4)
+= o | decimal(12,6)
+= p | decimal(9,2)
+= q | decimal(31,2)
+= r | decimal(18,4)
+DROP TABLE ty,c1,c2,c3,c4,c5,c6

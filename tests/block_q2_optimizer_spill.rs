@@ -458,14 +458,14 @@ fn cbo_index_vs_full_scan_and_selective_index_choice() {
 
         let (_, low_card) = query_rows(s, "EXPLAIN SELECT payload FROM orders WHERE status = 1");
         assert_eq!(
-            val_to_string(&low_card[0][3]),
+            val_to_string(&low_card[0][4]),
             "ALL",
             "{backend}: low-cardinality non-covering index should lose to FullScan, got {low_card:?}"
         );
 
         let (_, high_card) = query_rows(s, "EXPLAIN SELECT payload FROM orders WHERE region = 7");
-        assert_eq!(val_to_string(&high_card[0][3]), "ref", "{backend}");
-        assert_eq!(val_to_string(&high_card[0][5]), "idx_region", "{backend}");
+        assert_eq!(val_to_string(&high_card[0][4]), "ref", "{backend}");
+        assert_eq!(val_to_string(&high_card[0][6]), "idx_region", "{backend}");
 
         // Competing indexes: must prefer idx_region (NDV=100) over idx_status (NDV=2).
         let (_, both) = query_rows(
@@ -473,7 +473,7 @@ fn cbo_index_vs_full_scan_and_selective_index_choice() {
             "EXPLAIN SELECT payload FROM orders WHERE status = 1 AND region = 7",
         );
         assert_eq!(
-            val_to_string(&both[0][5]),
+            val_to_string(&both[0][6]),
             "idx_region",
             "{backend}: expected more selective idx_region, got {both:?}"
         );
@@ -535,7 +535,7 @@ fn cbo_multi_table_inner_join_reordering_and_barriers() {
         "3-table should drive from tiny: {exp3:?}"
     );
     assert!(
-        val_to_string(&exp3[0][9]).contains("Join reorder"),
+        val_to_string(&exp3[0][11]).contains("Join reorder"),
         "{exp3:?}"
     );
 
@@ -599,7 +599,7 @@ fn cbo_multi_table_inner_join_reordering_and_barriers() {
     let sql4 = "SELECT huge.id, mid.id, tiny.id, micro.tag FROM huge JOIN mid ON huge.k = mid.k JOIN tiny ON mid.k = tiny.k JOIN micro ON mid.m = micro.m WHERE tiny.flag = 1 AND micro.id IN (SELECT id FROM micro WHERE tag = 'a') ORDER BY huge.id, mid.id, tiny.id";
     let (_, exp4) = query_rows(&mut s, &format!("EXPLAIN {sql4}"));
     assert!(
-        val_to_string(&exp4[0][9]).contains("Join reorder"),
+        val_to_string(&exp4[0][11]).contains("Join reorder"),
         "{exp4:?}"
     );
     let (_, got4) = query_rows(&mut s, sql4);
@@ -615,28 +615,28 @@ fn cbo_multi_table_inner_join_reordering_and_barriers() {
         "EXPLAIN SELECT huge.id FROM huge LEFT JOIN tiny ON huge.k = tiny.k",
     );
     assert_eq!(val_to_string(&exp_left[0][2]), "huge");
-    assert!(!val_to_string(&exp_left[0][9]).contains("Join reorder"));
+    assert!(!val_to_string(&exp_left[0][11]).contains("Join reorder"));
 
     let (_, exp_right) = query_rows(
         &mut s,
         "EXPLAIN SELECT huge.id FROM huge RIGHT JOIN tiny ON huge.k = tiny.k",
     );
     assert_eq!(val_to_string(&exp_right[0][2]), "huge");
-    assert!(!val_to_string(&exp_right[0][9]).contains("Join reorder"));
+    assert!(!val_to_string(&exp_right[0][11]).contains("Join reorder"));
 
     let (_, exp_lat) = query_rows(
         &mut s,
         "EXPLAIN SELECT huge.id, l.k FROM huge JOIN LATERAL (SELECT tiny.k FROM tiny WHERE tiny.k = huge.k) AS l ON TRUE",
     );
     assert_eq!(val_to_string(&exp_lat[0][2]), "huge");
-    assert!(!val_to_string(&exp_lat[0][9]).contains("Join reorder"));
+    assert!(!val_to_string(&exp_lat[0][11]).contains("Join reorder"));
 
     let (_, exp_var) = query_rows(
         &mut s,
         "EXPLAIN SELECT huge.id FROM huge JOIN tiny ON huge.k = tiny.k WHERE (@seen := huge.id) > 0",
     );
     assert_eq!(val_to_string(&exp_var[0][2]), "huge");
-    assert!(!val_to_string(&exp_var[0][9]).contains("Join reorder"));
+    assert!(!val_to_string(&exp_var[0][11]).contains("Join reorder"));
 
     cfg_off.force_full_scan = false;
     let _ = cfg_off;
@@ -997,14 +997,14 @@ fn audit_r1_histogram_skew_cbo_and_analyze_view_and_owned_rename_case_db() {
 
     let (_, ex_wide) = query_rows(&mut s, "EXPLAIN SELECT * FROM skew_t WHERE grp <= 1");
     assert_eq!(
-        ex_wide[0][3],
+        ex_wide[0][4],
         Value::Text("ALL".to_owned()),
         "90%-matching range should pick FullScan, got {:?}",
         ex_wide[0]
     );
     let (_, ex_narrow) = query_rows(&mut s, "EXPLAIN SELECT * FROM skew_t WHERE grp > 1");
     assert_eq!(
-        ex_narrow[0][3],
+        ex_narrow[0][4],
         Value::Text("range".to_owned()),
         "10%-matching range should pick range index scan, got {:?}",
         ex_narrow[0]
@@ -1132,16 +1132,13 @@ fn audit_r1_plan_cache_prepare_db_and_reorder_barriers_and_explain() {
         "expected small_t reordered first, got {ex_trad:?}"
     );
     assert!(
-        val_to_string(&ex_trad[0][9]).contains("Join reorder"),
+        val_to_string(&ex_trad[0][11]).contains("Join reorder"),
         "expected Join reorder extra: {:?}",
         ex_trad[0]
     );
-    assert!(
-        val_to_string(&ex_trad[1][9]).contains("hash join")
-            || val_to_string(&ex_trad[1][9]).contains("reordered"),
-        "expected join method extra: {:?}",
-        ex_trad[1]
-    );
+    // The few rows of small_t are looked up in big_t.
+    assert_eq!(ex_trad[1][4], Value::Text("eq_ref".to_owned()));
+    assert_eq!(ex_trad[1][6], Value::Text("PRIMARY".to_owned()));
 
     let (_, ex_tree) = query_rows(&mut s, &format!("EXPLAIN FORMAT=TREE {base_join}"));
     let tree_txt = val_to_string(&ex_tree[0][0]);
@@ -1205,7 +1202,7 @@ fn audit_r1_distinct_ordered_spill_skew_crosstype_errors_cancel_and_union_ea() {
                 } else {
                     format!("'K{:02}'", i % 10)
                 };
-                format!("({i}, {k}, '{}')", "p".repeat(80))
+                format!("({i}, {k}, '{}')", "p".repeat(110))
             })
             .collect();
         for chunk in rows.chunks(20) {
@@ -1372,7 +1369,7 @@ fn audit_r1_distinct_ordered_spill_skew_crosstype_errors_cancel_and_union_ea() {
     // [B-7] Residual non-equi ON error must NOT be masked by 1038.
     let err_on = c_sp
         .execute_one(
-            "SELECT sk1.id FROM sk1 JOIN sk2 ON sk1.k = sk2.kb AND CAST('bad' AS DECIMAL(5,2)) > 0",
+            "SELECT sk1.id FROM sk1 JOIN sk2 ON sk1.k = sk2.kb AND sk1.id + 9223372036854775807 > 0",
         )
         .expect_err("expected ON eval error");
     assert_ne!(err_on.errno, 1038, "ON error masked by 1038: {err_on:?}");
@@ -1383,7 +1380,7 @@ fn audit_r1_distinct_ordered_spill_skew_crosstype_errors_cancel_and_union_ea() {
         "EXPLAIN SELECT sk1.id FROM sk1 JOIN sk2 ON sk1.k = sk2.kb AND (@u := sk1.id) > 0",
     );
     assert!(
-        !val_to_string(&ex_hj_bar[1][9]).contains("hash join"),
+        !val_to_string(&ex_hj_bar[1][11]).contains("hash join"),
         "@user_var := must disable hash join flip: {ex_hj_bar:?}"
     );
 
@@ -1450,12 +1447,11 @@ fn audit_r1_sysvars_ordering_and_live_tcp_plan_cache() {
     let mut s = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
     s.set_observability(obs.clone());
 
-    // Sysvars: SET SESSION, GLOBAL 1228, bounds, DEFAULT, @@..., SHOW VARIABLES, reset_connection().
+    // Sysvars: SET SESSION, SET GLOBAL, bounds, DEFAULT, @@..., SHOW VARIABLES, reset_connection().
     for var in ["sort_buffer_size", "tmp_table_size", "max_heap_table_size"] {
-        let g_err = s
-            .execute_one(&format!("SET GLOBAL {var} = 65536"))
-            .expect_err("expected 1228 for session-only var");
-        assert_eq!(g_err.errno, 1228, "var={var}, err={g_err:?}");
+        // These have a global value in MySQL; this session keeps its own.
+        exec_ok(&mut s, &format!("SET GLOBAL {var} = 131072"));
+        exec_ok(&mut s, &format!("SET GLOBAL {var} = DEFAULT"));
         exec_ok(&mut s, &format!("SET SESSION {var} = 65536"));
         let (_, v) = query_rows(&mut s, &format!("SELECT @@{var}"));
         assert_eq!(v[0][0], Value::BigInt(65536));
@@ -1685,18 +1681,20 @@ fn analyze_wide_index_reopens_with_all_prefixes() {
             dir.path(),
         )
         .unwrap();
-        exec_ok(
-            &mut s,
-            &format!(
-                "CREATE TABLE wide (id INT PRIMARY KEY,{definitions}, INDEX wide_idx ({}))",
-                cols.join(",")
-            ),
-        );
+        // An index has at most 16 columns, as in MySQL.
+        let create = |parts: usize| {
+            let parts = cols[..parts].join(",");
+            format!(
+                "CREATE TABLE wide (id INT PRIMARY KEY,{definitions}, INDEX wide_idx ({parts}))"
+            )
+        };
+        assert_eq!(s.execute_one(&create(17)).unwrap_err().errno, 1070);
+        exec_ok(&mut s, &create(16));
         exec_ok(&mut s, "INSERT INTO wide(id) VALUES (1)");
         query_rows(&mut s, "ANALYZE TABLE wide");
     }
     let mut s = Session::open(dir.path()).unwrap();
-    assert_eq!(query_rows(&mut s, "SHOW INDEX FROM wide").1.len(), 258);
+    assert_eq!(query_rows(&mut s, "SHOW INDEX FROM wide").1.len(), 17);
 }
 
 #[test]

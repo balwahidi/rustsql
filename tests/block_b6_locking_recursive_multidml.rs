@@ -406,7 +406,10 @@ fn run_with_recursive_suite(s: &mut Session) {
                 SELECT n + 1 FROM seq WHERE n < 10\
              ) SELECT SUM(n), COUNT(*) FROM seq"
         ),
-        vec![vec![Value::BigInt(55), Value::BigInt(10)]]
+        vec![vec![
+            Value::Decimal(rustsql::DecimalVal::new(55, 0)),
+            Value::BigInt(10)
+        ]]
     );
 
     // Org chart / tree traversal with path & depth
@@ -521,7 +524,7 @@ fn run_with_recursive_suite(s: &mut Session) {
     assert_eq!(aff, 6);
     assert_eq!(
         query_scalar(s, "SELECT SUM(n) FROM nums"),
-        Value::BigInt(21)
+        Value::Decimal(rustsql::DecimalVal::new(21, 0))
     );
 
     // EXPLAIN WITH RECURSIVE
@@ -613,7 +616,7 @@ fn block_b6_with_recursive_ctes_all_backends() {
     let mut reopened = Session::open(dir.path()).expect("reopen persistent");
     assert_eq!(
         query_scalar(&mut reopened, "SELECT SUM(n) FROM nums"),
-        Value::BigInt(21)
+        Value::Decimal(rustsql::DecimalVal::new(21, 0))
     );
 
     // Concurrent SharedCatalog
@@ -702,18 +705,19 @@ fn run_multi_dml_suite(s: &mut Session) {
         vec![vec![Value::Text("Z".into()), Value::Int(406)]]
     );
 
-    // Atomic PK swap via multi-table UPDATE!
+    // MySQL changes row by row, so a swap of two keys meets the second one.
     exec_ok(s, "CREATE TABLE sw (id INT PRIMARY KEY, v VARCHAR(8))");
     exec_ok(s, "INSERT INTO sw VALUES (1, 'one'), (2, 'two')");
-    exec_ok(
+    assert_err_code(
         s,
         "UPDATE sw a JOIN sw b ON a.id + b.id = 3 SET a.id = 3 - a.id",
+        1062,
     );
     assert_eq!(
         query_rows(s, "SELECT id, v FROM sw ORDER BY id"),
         vec![
-            vec![Value::Int(1), Value::Text("two".into())],
-            vec![Value::Int(2), Value::Text("one".into())],
+            vec![Value::Int(1), Value::Text("one".into())],
+            vec![Value::Int(2), Value::Text("two".into())],
         ]
     );
 
@@ -740,7 +744,7 @@ fn run_multi_dml_suite(s: &mut Session) {
         s,
         "CREATE TABLE emp (\
             id INT PRIMARY KEY, \
-            dept_id INT NOT NULL REFERENCES dept(id) ON DELETE RESTRICT, \
+            dept_id INT NOT NULL, FOREIGN KEY (dept_id) REFERENCES dept(id) ON DELETE RESTRICT, \
             ename VARCHAR(16)\
         )",
     );
@@ -748,7 +752,7 @@ fn run_multi_dml_suite(s: &mut Session) {
         s,
         "CREATE TABLE audit_log (\
             id INT PRIMARY KEY, \
-            emp_id INT NOT NULL REFERENCES emp(id) ON DELETE CASCADE\
+            emp_id INT NOT NULL, FOREIGN KEY (emp_id) REFERENCES emp(id) ON DELETE CASCADE\
         )",
     );
     exec_ok(s, "INSERT INTO dept VALUES (10, 'Eng'), (20, 'Ops')");
@@ -963,11 +967,11 @@ fn block_b6_multi_table_dml_all_backends_and_privileges() {
         query_scalar(&mut worker, "SELECT v FROM t_rw WHERE id = 1"),
         Value::Int(15)
     );
-    // Denied (1142): UPDATE t_ro (only SELECT granted)
+    // Denied (1143, as in MySQL): UPDATE t_ro (only SELECT granted)
     assert_err_code(
         &mut worker,
         "UPDATE t_rw a JOIN t_ro b ON a.id = b.id SET b.v = 0",
-        1142,
+        1143,
     );
     // Denied (1142): reading t_secret without SELECT
     assert_err_code(
@@ -1106,7 +1110,7 @@ fn block_b6_executable_comments_regex_and_user_vars() {
         Value::Null
     );
     // Invalid regex & invalid match_type return 3685 / HY000
-    assert_err_code(&mut s, "SELECT 'abc' REGEXP '[unclosed'", 3685);
+    assert_err_code(&mut s, "SELECT 'abc' REGEXP '[unclosed'", 3696);
     assert_err_code(&mut s, "SELECT REGEXP_LIKE('abc', 'a', 'z')", 3685);
     // ReDoS linear-time immunity check!
     let t0 = Instant::now();
@@ -1482,9 +1486,8 @@ fn block_b6_live_tcp_processlist_kill_reset_and_prepared() {
     let _ = read_pkt(&mut admin); // col def
     let (_, bin_row) = read_pkt(&mut admin);
     assert_eq!(bin_row[0], 0x00);
-    // 0x00 + 1-byte null bitmap + i64 LE
-    let sum_val = i64::from_le_bytes(bin_row[2..10].try_into().unwrap());
-    assert_eq!(sum_val, 15);
+    // 0x00 + 1-byte null bitmap + DECIMAL (`SUM` of integers) as a length-encoded string
+    assert_eq!(&bin_row[2..], b"\x0215");
     let (_, eof_pkt) = read_pkt(&mut admin);
     assert_eq!(eof_pkt[0], 0xFE);
 
@@ -2162,7 +2165,7 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
         assert_eq!(rows, vec![vec![Value::BigInt(1), Value::Int(100)]]);
 
         // Prove t1 locked r_tbl(1), AND now Case 2b: t2 runs the same query while r_tbl(1) is
-        // contended -> skips row 1 and returns lock-free outer-join row (2, NULL) without hanging!
+        // contended -> as in MySQL, r_tbl(1) counts as absent and row 1 comes with NULL.
         exec_ok(&mut t2, "BEGIN");
         assert_err_code(
             &mut t2,
@@ -2175,7 +2178,7 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
              SELECT ids.id, r.v FROM ids LEFT JOIN r_tbl r ON ids.id = r.id \
              ORDER BY ids.id LIMIT 1 FOR UPDATE SKIP LOCKED",
         );
-        assert_eq!(skipped, vec![vec![Value::BigInt(2), Value::Null]]);
+        assert_eq!(skipped, vec![vec![Value::BigInt(1), Value::Null]]);
 
         exec_ok(&mut t2, "ROLLBACK");
         exec_ok(&mut t1, "ROLLBACK");

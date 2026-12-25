@@ -504,10 +504,21 @@ fn block_b1_union_and_cast_convert_semantics() {
         ]]
     );
 
-    // Strict mode invalid cast (1292) & out-of-range UNSIGNED (1264).
-    assert_err_code(&mut s, "SELECT CAST('not_a_number' AS SIGNED)", 1292);
-    assert_err_code(&mut s, "SELECT CAST('2026-02-30' AS DATE)", 1292);
-    assert_err_code(&mut s, "SELECT CAST(-1 AS UNSIGNED)", 1264);
+    // A string that is no number is 0 with a warning, as in MySQL 8.4.
+    assert_eq!(
+        query_scalar(&mut s, "SELECT CAST('not_a_number' AS SIGNED)"),
+        Value::BigInt(0)
+    );
+    // As in MySQL 8.4, a date that cannot be read is NULL with a warning, and a negative integer
+    // is read as its two's complement.
+    assert_eq!(
+        query_scalar(&mut s, "SELECT CAST('2026-02-30' AS DATE)"),
+        Value::Null
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT CAST(-1 AS UNSIGNED) = 18446744073709551615"),
+        Value::BigInt(1)
+    );
 }
 
 // ============================================================================
@@ -561,7 +572,7 @@ fn block_b1_composite_pk_drop_truncate_persistence() {
             &mut s,
             "EXPLAIN SELECT tenant_id, user_id, role FROM memberships WHERE tenant_id = 1",
         );
-        assert_eq!(explain_prefix[0][5], Value::Text("PRIMARY".to_owned()));
+        assert_eq!(explain_prefix[0][6], Value::Text("PRIMARY".to_owned()));
         let indexed = query_rows(
             &mut s,
             "SELECT tenant_id, user_id, role FROM memberships WHERE tenant_id = 1 ORDER BY user_id",
@@ -724,10 +735,6 @@ fn block_b1_orm_introspection_and_privileges() {
         &mut root,
         "CREATE USER 'reader'@'127.0.0.1' IDENTIFIED BY 'readpw'",
     );
-    exec_ok(
-        &mut root,
-        "GRANT SELECT, UPDATE ON appdb.public_items TO 'reader'@'127.0.0.1'",
-    );
 
     exec_ok(
         &mut root,
@@ -754,6 +761,10 @@ fn block_b1_orm_introspection_and_privileges() {
             vault_id INT NOT NULL,
             CONSTRAINT fk_note_vault FOREIGN KEY (vault_id) REFERENCES secret_vault (id) ON DELETE CASCADE
         )",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT, UPDATE ON appdb.public_items TO 'reader'@'127.0.0.1'",
     );
     exec_ok(
         &mut root,

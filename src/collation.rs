@@ -1,11 +1,16 @@
-//! Pure-Rust Unicode collation engine supporting MySQL 8.4 `utf8mb4_*` and `binary` collations.
+//! MySQL 8.4's `utf8mb4_*` and `binary` collations.
 //!
-//! Zero external dependencies; preserves strict equivalence between [`Collation::cmp_str`] and
-//! lexicographic comparison of [`Collation::sort_key`] across all supported collations.
+//! The weights of the characters are those of MySQL, see [`weights`]. [`Collation::cmp_str`] and the
+//! order of [`Collation::sort_key`] are always the same.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
+mod weights;
+
+use weights::{General, Uca, general, uca_0900, uca_unicode};
+
+use crate::catalog::NamedCollation;
 use crate::error::{ErrorCategory, Span, SqlError};
 
 /// Supported character set collations with MySQL 8.4 wire protocol collation IDs.
@@ -138,54 +143,128 @@ impl Collation {
         matches!(self, Self::Utf8mb4Bin | Self::Binary)
     }
 
-    /// Returns the sort key byte sequence such that for ALL `a, b: &str`,
-    /// `self.cmp_str(a, b) == self.sort_key(a).cmp(&self.sort_key(b))`.
-    ///
-    /// Note on `PAD SPACE` collations (`utf8mb4_unicode_ci`, `utf8mb4_general_ci`): trailing ASCII
-    /// spaces (`0x20`) are stripped so `'a' == 'a '` holds consistently in comparisons and variable-
-    /// length B+ tree index keys; control characters `< 0x20` following a shorter string therefore
-    /// sort after the shorter string rather than before a conceptual trailing `0x20` pad, while
-    /// keeping `cmp_str(a, b) == sort_key(a).cmp(&sort_key(b))` exact for all inputs.
-    pub fn sort_key<'a>(&self, s: &'a str) -> Cow<'a, [u8]> {
+    fn table(self) -> Table {
         match self {
-            Self::Utf8mb4Bin | Self::Utf8mb40900Bin | Self::Binary => Cow::Borrowed(s.as_bytes()),
-            Self::Utf8mb40900AiCi => fold_ci_ai_bytes(s, false),
-            Self::Utf8mb4UnicodeCi => fold_ci_ai_bytes(s.trim_end_matches(' '), false),
-            Self::Utf8mb4GeneralCi => fold_ci_ai_bytes(s.trim_end_matches(' '), true),
-            Self::Utf8mb40900AsCs => Cow::Owned(encode_as_cs_sort_key(s)),
+            Self::Utf8mb4Bin | Self::Utf8mb40900Bin | Self::Binary => Table::Bytes,
+            Self::Utf8mb40900AiCi | Self::Utf8mb40900AsCs => Table::Uca(uca_0900()),
+            Self::Utf8mb4UnicodeCi => Table::Uca(uca_unicode()),
+            Self::Utf8mb4GeneralCi => Table::General(general()),
         }
     }
 
+    /// Bytes that compare like the strings: `a.cmp_str(b) == sort_key(a).cmp(sort_key(b))`.
+    pub fn sort_key<'a>(&self, s: &'a str) -> Cow<'a, [u8]> {
+        if self.is_binary() {
+            return Cow::Borrowed(s.as_bytes());
+        }
+        let mut out = Vec::with_capacity(s.len() + 2);
+        self.push_sort_key(s, &mut out);
+        Cow::Owned(out)
+    }
+
+    /// Appends the [`Self::sort_key`].
+    pub fn push_sort_key(&self, s: &str, out: &mut Vec<u8>) {
+        let table = self.table();
+        if self.is_pad_space() {
+            push_padded(table, s, out);
+            return;
+        }
+        table.push_text(s, out);
+        if let (Self::Utf8mb40900AsCs, Table::Uca(uca)) = (self, table) {
+            uca.push_accents(s, out);
+        }
+    }
+
+    /// The bytes that the [`Self::sort_key`] of every string starts with whose first characters are
+    /// equal to `prefix` one by one.
+    pub fn prefix_key<'a>(&self, prefix: &'a str) -> Cow<'a, [u8]> {
+        if self.is_binary() {
+            return Cow::Borrowed(prefix.as_bytes());
+        }
+        let table = self.table();
+        let mut out = Vec::with_capacity(prefix.len());
+        if !self.is_pad_space() {
+            table.push_text(prefix, &mut out);
+            return Cow::Owned(out);
+        }
+        // How a space is written with padding depends on what follows it.
+        let space = table.space();
+        let mut at_space = false;
+        for c in prefix.chars() {
+            table.weights(c, &mut |weight| {
+                at_space |= weight == space;
+                if !at_space {
+                    table.push(weight, &mut out);
+                }
+            });
+        }
+        Cow::Owned(out)
+    }
+
+    /// The text with the same character in place of all that are equal in a `_ci` collation: the lower
+    /// case letter for those of ASCII letters.
+    pub fn fold(&self, s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match self.table() {
+                Table::Bytes => out.push(c),
+                Table::General(general) => {
+                    let upper = char::from_u32(general.weight(c).into()).unwrap_or(c);
+                    out.push(upper.to_ascii_lowercase());
+                }
+                Table::Uca(uca) => {
+                    uca.primaries(c, &mut |weight| out.push(uca.character(c, weight)));
+                }
+            }
+        }
+        out
+    }
+
+    /// The bytes of MySQL's `WEIGHT_STRING`.
+    pub fn weight_string(&self, s: &str) -> Vec<u8> {
+        let mut weights = Vec::with_capacity(s.len());
+        match (self, self.table()) {
+            (Self::Utf8mb4Bin, _) => {
+                return s
+                    .chars()
+                    .flat_map(|c| u32::from(c).to_be_bytes().into_iter().skip(1))
+                    .collect();
+            }
+            (_, Table::Bytes) => return s.as_bytes().to_vec(),
+            (_, Table::General(general)) => {
+                weights.extend(s.chars().map(|c| general.weight(c)));
+            }
+            (_, Table::Uca(uca)) => {
+                let levels = if *self == Self::Utf8mb40900AsCs { 3 } else { 1 };
+                uca.weight_string(s, levels, &mut weights);
+            }
+        }
+        weights.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
     /// Compares two strings according to this collation.
-    ///
-    /// Strictly matches `self.sort_key(a).cmp(&self.sort_key(b))`.
     pub fn cmp_str(&self, a: &str, b: &str) -> Ordering {
-        match self {
-            Self::Utf8mb4Bin | Self::Utf8mb40900Bin | Self::Binary => {
-                a.as_bytes().cmp(b.as_bytes())
+        let table = match self.table() {
+            Table::Bytes => return a.as_bytes().cmp(b.as_bytes()),
+            table => table,
+        };
+        let first = cmp_ascii(table, self.is_pad_space(), a.as_bytes(), b.as_bytes());
+        match (self, table, first) {
+            (Self::Utf8mb40900AsCs, Table::Uca(uca), Some(Ordering::Equal)) => {
+                // Without a difference between ASCII letters but their case.
+                a.bytes()
+                    .zip(b.bytes())
+                    .find(|(x, y)| x != y)
+                    .map_or(Ordering::Equal, |(x, y)| {
+                        uca.ascii_case(x).cmp(&uca.ascii_case(y))
+                    })
             }
-            Self::Utf8mb40900AiCi => {
-                if a.is_ascii() && b.is_ascii() {
-                    cmp_ascii_ci(a.as_bytes(), b.as_bytes())
-                } else {
-                    self.sort_key(a).cmp(&self.sort_key(b))
-                }
-            }
-            Self::Utf8mb4UnicodeCi | Self::Utf8mb4GeneralCi => {
-                let ta = a.trim_end_matches(' ');
-                let tb = b.trim_end_matches(' ');
-                if ta.is_ascii() && tb.is_ascii() {
-                    cmp_ascii_ci(ta.as_bytes(), tb.as_bytes())
-                } else {
-                    self.sort_key(a).cmp(&self.sort_key(b))
-                }
-            }
-            Self::Utf8mb40900AsCs => {
-                if a.is_ascii() && b.is_ascii() {
-                    cmp_ascii_as_cs(a.as_bytes(), b.as_bytes())
-                } else {
-                    self.sort_key(a).cmp(&self.sort_key(b))
-                }
+            (_, _, Some(order)) => order,
+            _ => {
+                let (mut x, mut y) = (Vec::new(), Vec::new());
+                self.push_sort_key(a, &mut x);
+                self.push_sort_key(b, &mut y);
+                x.cmp(&y)
             }
         }
     }
@@ -193,211 +272,128 @@ impl Collation {
     /// Tests equality of two strings under this collation.
     #[inline]
     pub fn eq_str(&self, a: &str, b: &str) -> bool {
-        self.cmp_str(a, b) == Ordering::Equal
+        a == b || self.cmp_str(a, b) == Ordering::Equal
     }
 
     /// Evaluates SQL `LIKE` matching under this collation (`%` matches 0+ units, `_` matches 1 unit).
     ///
     /// Note: MySQL `LIKE` compares character-by-character without `PAD SPACE` trailing space stripping.
     pub fn like_match(&self, text: &str, pattern: &str, escape: Option<char>) -> bool {
-        match self {
+        self.like_pattern(pattern, escape).matches(text)
+    }
+
+    /// Prepares a `LIKE` pattern that is matched against many strings.
+    pub fn like_pattern(&self, pattern: &str, escape: Option<char>) -> LikePattern {
+        let folds_ascii_case = !self.is_binary() && *self != Self::Utf8mb40900AsCs;
+        let tokens = match self {
             Self::Utf8mb4Bin | Self::Utf8mb40900Bin | Self::Binary => {
-                like_match_chars(text.chars(), pattern.chars(), escape, |a, b| a == b)
+                LikeTokens::Exact(parse_like_pattern_chars(pattern, escape))
             }
-            Self::Utf8mb40900AiCi | Self::Utf8mb4UnicodeCi | Self::Utf8mb4GeneralCi => {
-                let general = matches!(self, Self::Utf8mb4GeneralCi);
-                let t_chars = like_chars_ci_ai(text, general);
-                let p_chars = parse_like_pattern_chars_ci_ai(pattern, escape, general);
-                like_match_pat_chars(&t_chars, &p_chars)
+            _ => {
+                let chars = LikeChars {
+                    table: self.table(),
+                    cased: matches!(self, Self::Utf8mb40900AsCs),
+                };
+                let tokens = parse_like_pattern_chars(pattern, escape)
+                    .into_iter()
+                    .map(|token| match token {
+                        LikeToken::Percent => LikeToken::Percent,
+                        LikeToken::Underscore => LikeToken::Underscore,
+                        LikeToken::Literal(ch) => LikeToken::Literal(chars.of(ch)),
+                    })
+                    .collect();
+                LikeTokens::Folded { chars, tokens }
             }
-            Self::Utf8mb40900AsCs => {
-                let t_units = like_units_as_cs(text);
-                let p_units = parse_like_pattern_units_as_cs(pattern, escape);
-                like_match_units(&t_units, &p_units)
-            }
+        };
+        LikePattern {
+            ascii: pattern
+                .is_ascii()
+                .then(|| AsciiLike::new(pattern, escape, folds_ascii_case)),
+            tokens,
         }
+    }
+
+    /// Equality without the padding of [`Self::eq_str`]: `'a'` and `'a '` differ in all collations.
+    pub fn eq_unpadded(&self, a: &str, b: &str) -> bool {
+        if !self.is_pad_space() || a == b {
+            return self.eq_str(a, b);
+        }
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        self.table().push_text(a, &mut x);
+        self.table().push_text(b, &mut y);
+        x == y
     }
 
     /// Finds the 1-based character position of `needle` in `haystack` starting at `start_1based`
     /// (returns `0` if not found; empty `needle` returns `start_1based` if in range else `0` per MySQL).
+    ///
+    /// Like MySQL, this compares `needle` with as many bytes of `haystack` as it has itself, so
+    /// `'é'` is not found in `'ae'`. A character that those bytes cut off does not count, except
+    /// in `utf8mb4_general_ci`, where nothing equals it.
     pub fn locate_char_pos(&self, haystack: &str, needle: &str, start_1based: usize) -> usize {
-        if start_1based == 0 {
+        let Some(skipped) = start_1based.checked_sub(1) else {
             return 0;
-        }
-        let h_chars: Vec<char> = haystack.chars().collect();
-        let start_idx = start_1based - 1;
+        };
         if needle.is_empty() {
-            return if start_idx <= h_chars.len() {
+            return if skipped <= haystack.chars().count() {
                 start_1based
             } else {
                 0
             };
         }
-        if start_idx >= h_chars.len() {
+        if needle.len() > haystack.len() {
             return 0;
         }
+        let Some((from, _)) = haystack.char_indices().nth(skipped) else {
+            return 0;
+        };
         if self.is_binary() {
-            let n_chars: Vec<char> = needle.chars().collect();
-            if n_chars.len() > h_chars.len() - start_idx {
-                return 0;
-            }
-            for i in start_idx..=(h_chars.len() - n_chars.len()) {
-                if h_chars[i..i + n_chars.len()] == n_chars[..] {
-                    return i + 1;
-                }
-            }
-            return 0;
+            return haystack[from..].find(needle).map_or(0, |at| {
+                start_1based + haystack[from..from + at].chars().count()
+            });
+        }
+        let table = self.table();
+        let cased = matches!(self, Self::Utf8mb40900AsCs);
+        if !cased && let (Some(text), Some(needle)) = (table.ascii(haystack), table.ascii(needle)) {
+            return text[from..]
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .map_or(0, |at| start_1based + at);
         }
 
-        if matches!(self, Self::Utf8mb40900AsCs) {
-            return locate_char_pos_as_cs(haystack, needle, start_1based);
+        let general = matches!(self, Self::Utf8mb4GeneralCi);
+        let mut key = Vec::new();
+        // Each character by itself, as the key of a letter can depend on the one before it.
+        for ch in needle.chars() {
+            table.push_text(ch.encode_utf8(&mut [0; 4]), &mut key);
         }
-
-        // Pre-fold haystack once into contiguous cluster-aligned folded bytes so matching runs in
-        // O(N + M) typical / O(N*M) worst case with zero per-position re-folding allocations.
-        let general_ci = matches!(self, Self::Utf8mb4GeneralCi);
-        let n_key = fold_ci_ai_bytes(needle, general_ci);
-        if n_key.is_empty() {
-            // Combining-mark-only needle carries zero weight under accent-insensitive collations.
-            return start_1based;
+        // Where each character starts in the string and in the weights.
+        let mut folded: Vec<u8> = Vec::with_capacity(haystack.len());
+        let mut starts: Vec<(usize, usize)> = Vec::with_capacity(haystack.len() + 1);
+        for (at, ch) in haystack.char_indices() {
+            starts.push((at, folded.len()));
+            table.push_text(ch.encode_utf8(&mut [0; 4]), &mut folded);
         }
-        let mut h_folded: Vec<u8> = Vec::with_capacity(haystack.len());
-        let mut cluster_starts: Vec<(usize, usize)> = Vec::with_capacity(h_chars.len() + 1);
-        for (idx, &ch) in h_chars.iter().enumerate() {
-            if is_combining_mark(ch) {
-                continue;
-            }
-            cluster_starts.push((idx + 1, h_folded.len()));
-            let (base, _, _) = decompose_char(ch, general_ci);
-            h_folded.extend_from_slice(base.as_bytes());
-        }
-        let total_folded = h_folded.len();
-        if n_key.len() > total_folded || cluster_starts.is_empty() {
-            return 0;
-        }
-        let mut is_boundary = vec![false; total_folded + 1];
-        for &(_, off) in &cluster_starts {
-            is_boundary[off] = true;
-        }
-        is_boundary[total_folded] = true;
-
-        let n_bytes = n_key.as_ref();
-        for &(char_pos_1based, b_start) in &cluster_starts {
-            if char_pos_1based < start_1based {
-                continue;
-            }
-            let Some(b_end) = b_start.checked_add(n_bytes.len()) else {
-                break;
-            };
-            if b_end > total_folded {
+        starts.push((haystack.len(), folded.len()));
+        let mut end = skipped;
+        for (index, &(at, folded_at)) in starts.iter().enumerate().skip(skipped) {
+            let cut = at + needle.len();
+            if cut > haystack.len() {
                 break;
             }
-            if is_boundary[b_end] && &h_folded[b_start..b_end] == n_bytes {
-                return char_pos_1based;
+            while starts.get(end + 1).is_some_and(|next| next.0 <= cut) {
+                end += 1;
+            }
+            let (whole, folded_end) = starts[end];
+            if folded[folded_at..folded_end] == key[..]
+                && (whole == cut || !general)
+                && (!cased || self.eq_str(&haystack[at..whole], needle))
+            {
+                return index + 1;
             }
         }
         0
     }
-}
-
-struct AsCsClusters {
-    char_pos_1based: Vec<usize>,
-    l1_starts: Vec<usize>,
-    l2_starts: Vec<usize>,
-    l1: Vec<u8>,
-    l2: Vec<u8>,
-    l3: Vec<u8>,
-}
-
-fn build_as_cs_clusters(s: &str) -> AsCsClusters {
-    let mut char_pos_1based = Vec::new();
-    let mut l1_starts = Vec::new();
-    let mut l2_starts = Vec::new();
-    let mut l1 = Vec::with_capacity(s.len());
-    let mut l2 = Vec::with_capacity(s.len());
-    let mut l3 = Vec::new();
-    let mut accents: Vec<u16> = Vec::new();
-    let mut chars = s.chars().enumerate().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        char_pos_1based.push(idx + 1);
-        l1_starts.push(l1.len());
-        l2_starts.push(l2.len());
-        if is_combining_mark(ch) {
-            accents.clear();
-            accents.push(ch as u16);
-            while let Some(&(_, next)) = chars.peek() {
-                if is_combining_mark(next) {
-                    accents.push(next as u16);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            accents.sort_unstable();
-            push_accents_l2(&mut l2, &accents);
-            l3.push(0x01);
-            continue;
-        }
-        let (base, acc, is_upper) = decompose_char(ch, false);
-        for &b in base.as_bytes() {
-            push_escaped_byte(&mut l1, b);
-        }
-        accents.clear();
-        if acc != 0 {
-            accents.push(acc);
-        }
-        if let Some(extra) = extra_combining_accent(ch) {
-            accents.push(extra);
-        }
-        while let Some(&(_, next)) = chars.peek() {
-            if is_combining_mark(next) {
-                accents.push(next as u16);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        accents.sort_unstable();
-        push_accents_l2(&mut l2, &accents);
-        l3.push(if is_upper { 0x02 } else { 0x01 });
-    }
-    l1_starts.push(l1.len());
-    l2_starts.push(l2.len());
-    AsCsClusters {
-        char_pos_1based,
-        l1_starts,
-        l2_starts,
-        l1,
-        l2,
-        l3,
-    }
-}
-
-fn locate_char_pos_as_cs(haystack: &str, needle: &str, start_1based: usize) -> usize {
-    let n = build_as_cs_clusters(needle);
-    let n_count = n.l3.len();
-    if n_count == 0 {
-        return start_1based;
-    }
-    let h = build_as_cs_clusters(haystack);
-    let h_count = h.l3.len();
-    if n_count > h_count {
-        return 0;
-    }
-    for i in 0..=(h_count - n_count) {
-        let pos_1based = h.char_pos_1based[i];
-        if pos_1based < start_1based {
-            continue;
-        }
-        let j = i + n_count;
-        if h.l1[h.l1_starts[i]..h.l1_starts[j]] == n.l1[..]
-            && h.l2[h.l2_starts[i]..h.l2_starts[j]] == n.l2[..]
-            && h.l3[i..j] == n.l3[..]
-        {
-            return pos_1based;
-        }
-    }
-    0
 }
 
 /// MySQL expression collation coercibility levels (lower value wins).
@@ -409,8 +405,41 @@ pub enum Coercibility {
     Implicit = 2,
     SysConst = 3,
     Coercible = 4,
-    Numeric = 5,
-    Ignorable = 6,
+    /// A `BIT` column: a number next to numbers, a binary string next to strings.
+    Bits = 5,
+    Numeric = 6,
+    Ignorable = 7,
+}
+
+impl Coercibility {
+    /// The value of `COERCIBILITY()`.
+    pub const fn level(self) -> u8 {
+        match self {
+            Self::Explicit => 0,
+            Self::None => 1,
+            Self::Implicit | Self::Bits => 2,
+            Self::SysConst => 3,
+            Self::Coercible => 4,
+            Self::Numeric => 5,
+            Self::Ignorable => 6,
+        }
+    }
+
+    /// Whether the value is a string wherever it stands.
+    pub const fn is_string(self) -> bool {
+        !matches!(self, Self::Bits | Self::Numeric | Self::Ignorable)
+    }
+}
+
+/// The character set of a text, next to the collation that it compares with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextCharset {
+    /// The one that the collation belongs to: `utf8mb4` or `binary`.
+    OfCollation,
+    /// `utf8mb3`, `ascii` or `latin1`, by the name of the collation.
+    Legacy(&'static str),
+    /// Nothing tells it here, as for a column outside of its query.
+    Unknown,
 }
 
 /// Derived collation attached to an expression during semantic analysis.
@@ -418,6 +447,7 @@ pub enum Coercibility {
 pub struct DerivedCollation {
     pub collation: Collation,
     pub coercibility: Coercibility,
+    pub charset: TextCharset,
 }
 
 impl DerivedCollation {
@@ -425,28 +455,98 @@ impl DerivedCollation {
         Self {
             collation,
             coercibility,
+            charset: TextCharset::OfCollation,
+        }
+    }
+
+    pub fn named(collation: NamedCollation, coercibility: Coercibility) -> Self {
+        Self {
+            collation: collation.compares,
+            coercibility,
+            charset: match collation.legacy {
+                Some(legacy) => TextCharset::Legacy(legacy),
+                None => TextCharset::OfCollation,
+            },
+        }
+    }
+
+    /// That of a `BIT` column.
+    pub const fn bits() -> Self {
+        Self::new(Collation::Binary, Coercibility::Bits)
+    }
+
+    /// A `BIT` column as the binary string that it is next to a string.
+    pub const fn of_bytes(self) -> Self {
+        match self.coercibility {
+            Coercibility::Bits => Self::new(Collation::Binary, Coercibility::Implicit),
+            _ => self,
         }
     }
 
     pub const fn numeric() -> Self {
-        Self {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Numeric,
-        }
+        Self::new(Collation::Binary, Coercibility::Numeric)
     }
 
     pub const fn ignorable() -> Self {
-        Self {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Ignorable,
+        Self::new(Collation::Binary, Coercibility::Ignorable)
+    }
+
+    pub fn as_named(self) -> NamedCollation {
+        NamedCollation {
+            compares: self.collation,
+            legacy: match self.charset {
+                TextCharset::Legacy(legacy) => Some(legacy),
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether the texts of `other` can become texts of the character set of `self`, as MySQL
+    /// decides it from the character sets alone.
+    fn takes_in(self, other: Self) -> bool {
+        let (own, of) = (
+            self.as_named().charset_name(),
+            other.as_named().charset_name(),
+        );
+        let is_equal = match self.coercibility.cmp(&other.coercibility) {
+            Ordering::Less => false,
+            Ordering::Equal => self.coercibility != Coercibility::Explicit,
+            Ordering::Greater => return false,
+        };
+        let is_first = self.coercibility < other.coercibility;
+        let is_wider = match own {
+            "utf8mb4" => true,
+            "utf8mb3" => of != "utf8mb4",
+            _ => false,
+        };
+        let is_unicode = own.starts_with("utf8");
+        (is_unicode && is_first) || (is_equal && is_wider) || {
+            of == "ascii" && (is_first || (is_equal && own != "ascii"))
         }
     }
 }
 
-/// Resolves the collation for a binary comparison or string operation between two operands,
-/// raising MySQL `1267 / HY000` ("Illegal mix of collations") on conflicting explicit or implicit
-/// `utf8mb4_*` collations.
-pub fn resolve_binary_collation(
+/// [`aggregate_collations`] of texts in two character sets: one is converted to the other, or
+/// there is no common collation.
+fn aggregate_charsets(a: DerivedCollation, b: DerivedCollation) -> DerivedCollation {
+    // A literal is converted, whatever is in it.
+    let gives_way = |x: DerivedCollation, y: DerivedCollation| {
+        x.coercibility < y.coercibility && y.coercibility >= Coercibility::SysConst
+    };
+    if a.takes_in(b) || gives_way(a, b) {
+        a
+    } else if b.takes_in(a) || gives_way(b, a) {
+        b
+    } else {
+        DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::None)
+    }
+}
+
+/// MySQL's collation aggregation of two operands of a string expression. The lower coercibility
+/// wins; at equal coercibility a binary string, then a `_bin` collation, wins. Two other implicit
+/// collations give `utf8mb4_bin` with no derivation ([`Coercibility::None`]), which a string
+/// function may return but a comparison rejects. Two explicit ones raise `1267 / HY000`.
+pub fn aggregate_collations(
     a: DerivedCollation,
     b: DerivedCollation,
     span: Option<Span>,
@@ -457,48 +557,58 @@ pub fn resolve_binary_collation(
     if b.coercibility == Coercibility::Ignorable {
         return Ok(a);
     }
-    if a.coercibility == Coercibility::Numeric && b.coercibility == Coercibility::Numeric {
+    if b.coercibility == Coercibility::Numeric {
         return Ok(a);
     }
     if a.coercibility == Coercibility::Numeric {
         return Ok(b);
     }
-    if b.coercibility == Coercibility::Numeric {
+    if a.coercibility == Coercibility::Bits && b.coercibility == Coercibility::Bits {
         return Ok(a);
+    }
+    let (a, b) = (a.of_bytes(), b.of_bytes());
+
+    let is_known =
+        |d: DerivedCollation| d.charset != TextCharset::Unknown && d.collation != Collation::Binary;
+    let (own, other) = (a.as_named(), b.as_named());
+    if (own.legacy.is_some() || other.legacy.is_some())
+        && is_known(a)
+        && is_known(b)
+        && own.charset_name() != other.charset_name()
+    {
+        let common = aggregate_charsets(a, b);
+        let is_explicit = |d: DerivedCollation| d.coercibility == Coercibility::Explicit;
+        if common.coercibility == Coercibility::None && is_explicit(a) && is_explicit(b) {
+            return Err(illegal_mix(a, b, span));
+        }
+        return Ok(common);
     }
 
     match a.coercibility.cmp(&b.coercibility) {
         Ordering::Less => Ok(a),
         Ordering::Greater => Ok(b),
         Ordering::Equal => {
-            if a.collation == b.collation {
+            if a.collation == b.collation && (own == other || !is_known(a) || !is_known(b)) {
                 return Ok(a);
             }
-            // Binary wins over utf8mb4_* when coercibility >= Implicit (e.g. BINARY expr = 'abc').
-            if a.coercibility >= Coercibility::Implicit {
-                if a.collation == Collation::Binary {
-                    return Ok(a);
-                }
-                if b.collation == Collation::Binary {
-                    return Ok(b);
-                }
+            if a.coercibility == Coercibility::Explicit {
+                return Err(illegal_mix(a, b, span));
             }
-            // Equal coercibility with differing collations: Explicit (0), None (1), Implicit (2)
-            // are illegal mixes per MySQL 8.4.
+            if a.collation == Collation::Binary {
+                return Ok(a);
+            }
+            if b.collation == Collation::Binary {
+                return Ok(b);
+            }
+            if a.collation.is_binary() {
+                return Ok(a);
+            }
+            if b.collation.is_binary() {
+                return Ok(b);
+            }
             if a.coercibility <= Coercibility::Implicit {
-                return Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1267,
-                    "HY000",
-                    format!(
-                        "Illegal mix of collations ({},{}) and ({},{}) for operation",
-                        a.collation.name(),
-                        coercibility_name(a.coercibility),
-                        b.collation.name(),
-                        coercibility_name(b.coercibility),
-                    ),
-                    span,
-                ));
+                let bin = NamedCollation::bin_of(own.charset_name());
+                return Ok(DerivedCollation::named(bin, Coercibility::None));
             }
             // SysConst/Coercible tie: keep left deterministically.
             Ok(a)
@@ -506,11 +616,44 @@ pub fn resolve_binary_collation(
     }
 }
 
+/// Resolves the collation for a comparison (or any operation that needs one collation) between two
+/// operands, raising MySQL `1267 / HY000` ("Illegal mix of collations") when there is none.
+pub fn resolve_binary_collation(
+    a: DerivedCollation,
+    b: DerivedCollation,
+    span: Option<Span>,
+) -> Result<DerivedCollation, SqlError> {
+    let result = aggregate_collations(a, b, span)?;
+    if result.coercibility == Coercibility::None
+        && a.coercibility != Coercibility::Numeric
+        && b.coercibility != Coercibility::Numeric
+    {
+        return Err(illegal_mix(a, b, span));
+    }
+    Ok(result)
+}
+
+fn illegal_mix(a: DerivedCollation, b: DerivedCollation, span: Option<Span>) -> SqlError {
+    SqlError::new(
+        ErrorCategory::TypeError,
+        1267,
+        "HY000",
+        format!(
+            "Illegal mix of collations ({},{}) and ({},{}) for operation",
+            a.as_named().name(),
+            coercibility_name(a.coercibility),
+            b.as_named().name(),
+            coercibility_name(b.coercibility),
+        ),
+        span,
+    )
+}
+
 const fn coercibility_name(c: Coercibility) -> &'static str {
     match c {
         Coercibility::Explicit => "EXPLICIT",
         Coercibility::None => "NONE",
-        Coercibility::Implicit => "IMPLICIT",
+        Coercibility::Implicit | Coercibility::Bits => "IMPLICIT",
         Coercibility::SysConst => "SYSCONST",
         Coercibility::Coercible => "COERCIBLE",
         Coercibility::Numeric => "NUMERIC",
@@ -518,741 +661,366 @@ const fn coercibility_name(c: Coercibility) -> &'static str {
     }
 }
 
-// ============================================================================
-// Pure-Rust ASCII fast paths
-// ============================================================================
-
-#[inline]
-fn cmp_ascii_ci(a: &[u8], b: &[u8]) -> Ordering {
-    let min_len = a.len().min(b.len());
-    for i in 0..min_len {
-        let ord = a[i].to_ascii_lowercase().cmp(&b[i].to_ascii_lowercase());
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    a.len().cmp(&b.len())
+/// Where a collation has its weights from.
+#[derive(Debug, Clone, Copy)]
+enum Table {
+    Bytes,
+    Uca(&'static Uca),
+    General(&'static General),
 }
 
-#[inline]
-fn cmp_ascii_as_cs(a: &[u8], b: &[u8]) -> Ordering {
-    // Matches `encode_as_cs_sort_key` strictly for pure ASCII strings:
-    // L1: ASCII lowercased bytes, L2: all 0x01 (same length as L1), L3: 'a' for non-upper / 'A' for upper.
-    match cmp_ascii_ci(a, b) {
-        Ordering::Equal => {
-            for (&ba, &bb) in a.iter().zip(b.iter()) {
-                let ca = u8::from(ba.is_ascii_uppercase());
-                let cb = u8::from(bb.is_ascii_uppercase());
-                match ca.cmp(&cb) {
-                    Ordering::Equal => continue,
-                    ord => return ord,
+impl Table {
+    /// Appends the weights of the first level as key bytes.
+    fn push_text(self, text: &str, out: &mut Vec<u8>) {
+        match self {
+            Self::Bytes => out.extend_from_slice(text.as_bytes()),
+            Self::Uca(uca) => uca.push_text(text, out),
+            Self::General(_) if text.is_ascii() => {
+                out.extend(text.bytes().map(|b| b.to_ascii_uppercase()));
+            }
+            Self::General(general) => {
+                for c in text.chars() {
+                    General::push(general.weight(c), out);
                 }
             }
-            Ordering::Equal
         }
-        ord => ord,
+    }
+
+    /// Calls `each` with the weights of the first level.
+    #[inline]
+    fn weights(self, c: char, each: &mut impl FnMut(u32)) {
+        match self {
+            Self::Bytes => each(c.into()),
+            Self::Uca(uca) => uca.primaries(c, each),
+            Self::General(general) => each(general.weight(c).into()),
+        }
+    }
+
+    /// Appends the key bytes of a weight.
+    #[inline]
+    fn push(self, weight: u32, out: &mut Vec<u8>) {
+        match self {
+            Self::Bytes => out.push(weight as u8),
+            Self::Uca(uca) => uca.push(weight, out),
+            Self::General(_) => General::push(weight as u16, out),
+        }
+    }
+
+    fn space(self) -> u32 {
+        let mut space = 0;
+        self.weights(' ', &mut |weight| space = weight);
+        space
+    }
+
+    /// The key byte of an ASCII character, or `None` if it is ignored.
+    #[inline]
+    fn ascii_byte(self, byte: u8) -> Option<u8> {
+        match self {
+            Self::Bytes => Some(byte),
+            Self::Uca(uca) => match uca.ascii[usize::from(byte)] {
+                0 => None,
+                key => Some(key),
+            },
+            Self::General(_) => Some(byte.to_ascii_uppercase()),
+        }
+    }
+
+    /// The key bytes of a string in which each character is an ASCII one with a weight.
+    fn ascii(self, text: &str) -> Option<Vec<u8>> {
+        if !text.is_ascii() {
+            return None;
+        }
+        text.bytes().map(|b| self.ascii_byte(b)).collect()
     }
 }
 
-// ============================================================================
-// Unicode accent stripping, case folding & ligature tables
-// ============================================================================
-
+/// Compares the first level of two strings, whose padding counts for nothing if `pad`. `None` where
+/// that needs more than a look at ASCII characters.
 #[inline]
-fn is_combining_mark(ch: char) -> bool {
-    matches!(ch, '\u{0300}'..='\u{036F}')
+fn cmp_ascii(table: Table, pad: bool, a: &[u8], b: &[u8]) -> Option<Ordering> {
+    match table {
+        Table::Bytes => Some(a.cmp(b)),
+        Table::Uca(uca) => cmp_ascii_by(|x| uca.ascii[usize::from(x)], pad, a, b),
+        // NUL has a weight there. No other character has one below that of a space.
+        Table::General(_) => cmp_ascii_by(|x| x.to_ascii_uppercase().wrapping_add(1), pad, a, b),
+    }
 }
 
-/// Returns `(base_str, accent_code, is_upper)` for a single character.
-///
-/// `accent_code == 0` means no diacritic; non-zero values identify distinct accents for `as_cs`.
-fn decompose_char(ch: char, general_ci: bool) -> (Cow<'static, str>, u16, bool) {
-    if ch.is_ascii() {
-        let upper = ch.is_ascii_uppercase();
-        let lower = ch.to_ascii_lowercase();
-        let s: &'static str = ASCII_LOWER_STR[lower as usize];
-        return (Cow::Borrowed(s), 0, upper);
-    }
-
-    // German sharp s & ligatures.
-    match ch {
-        'ß' => {
-            return (Cow::Borrowed(if general_ci { "s" } else { "ss" }), 0, false);
-        }
-        'ẞ' => {
-            return (Cow::Borrowed(if general_ci { "s" } else { "ss" }), 0, true);
-        }
-        'Æ' => return (Cow::Borrowed("ae"), 0, true),
-        'æ' => return (Cow::Borrowed("ae"), 0, false),
-        'Œ' => return (Cow::Borrowed("oe"), 0, true),
-        'œ' => return (Cow::Borrowed("oe"), 0, false),
-        'Ĳ' => return (Cow::Borrowed("ij"), 0, true),
-        'ĳ' => return (Cow::Borrowed("ij"), 0, false),
-        'ﬀ' => return (Cow::Borrowed("ff"), 0, false),
-        'ﬁ' => return (Cow::Borrowed("fi"), 0, false),
-        'ﬂ' => return (Cow::Borrowed("fl"), 0, false),
-        'ﬃ' => return (Cow::Borrowed("ffi"), 0, false),
-        'ﬄ' => return (Cow::Borrowed("ffl"), 0, false),
-        // Cyrillic Yo -> Ye (Russian ё / Ё sort with е).
-        'Ё' => return (Cow::Borrowed("е"), 0x0308, true),
-        'ё' => return (Cow::Borrowed("е"), 0x0308, false),
-        _ => {}
-    }
-
-    // Latin-1 Supplement (U+00C0..=U+00FF)
-    if let Some((base, acc, upper)) = latin1_decompose(ch) {
-        return (Cow::Borrowed(base), acc, upper);
-    }
-    // Latin Extended-A (U+0100..=U+017F)
-    if let Some((base, acc, upper)) = latin_ext_a_decompose(ch) {
-        return (Cow::Borrowed(base), acc, upper);
-    }
-    // Common Latin Extended-B (U+0180..=U+024F)
-    if let Some((base, acc, upper)) = latin_ext_b_decompose(ch) {
-        return (Cow::Borrowed(base), acc, upper);
-    }
-    // Greek monotonic accents (U+0386..=U+03CE)
-    if let Some((base, acc, upper)) = greek_decompose(ch) {
-        return (Cow::Borrowed(base), acc, upper);
-    }
-
-    let is_upper = ch.is_uppercase();
-    if is_upper {
-        let mut lower_iter = ch.to_lowercase();
-        let first = lower_iter.next().unwrap_or(ch);
-        if lower_iter.next().is_none() {
-            let mut s = String::with_capacity(first.len_utf8());
-            s.push(first);
-            return (Cow::Owned(s), 0, true);
-        }
-        let s: String = ch.to_lowercase().collect();
-        return (Cow::Owned(s), 0, true);
-    }
-
-    let mut s = String::with_capacity(ch.len_utf8());
-    s.push(ch);
-    (Cow::Owned(s), 0, false)
-}
-
-const ASCII_LOWER_STR: [&str; 128] = [
-    "\x00", "\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07", "\x08", "\t", "\n", "\x0b",
-    "\x0c", "\r", "\x0e", "\x0f", "\x10", "\x11", "\x12", "\x13", "\x14", "\x15", "\x16", "\x17",
-    "\x18", "\x19", "\x1a", "\x1b", "\x1c", "\x1d", "\x1e", "\x1f", " ", "!", "\"", "#", "$", "%",
-    "&", "'", "(", ")", "*", "+", ",", "-", ".", "/", "0", "1", "2", "3", "4", "5", "6", "7", "8",
-    "9", ":", ";", "<", "=", ">", "?", "@", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k",
-    "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "[", "\\", "]", "^",
-    "_", "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
-    "r", "s", "t", "u", "v", "w", "x", "y", "z", "{", "|", "}", "~", "\x7f",
-];
-
-fn latin1_decompose(ch: char) -> Option<(&'static str, u16, bool)> {
-    // Accent tags match Unicode combining mark codepoints for canonical equivalence.
-    Some(match ch {
-        'À' => ("a", 0x0300, true),
-        'Á' => ("a", 0x0301, true),
-        'Â' => ("a", 0x0302, true),
-        'Ã' => ("a", 0x0303, true),
-        'Ä' => ("a", 0x0308, true),
-        'Å' => ("a", 0x030A, true),
-        'Ç' => ("c", 0x0327, true),
-        'È' => ("e", 0x0300, true),
-        'É' => ("e", 0x0301, true),
-        'Ê' => ("e", 0x0302, true),
-        'Ë' => ("e", 0x0308, true),
-        'Ì' => ("i", 0x0300, true),
-        'Í' => ("i", 0x0301, true),
-        'Î' => ("i", 0x0302, true),
-        'Ï' => ("i", 0x0308, true),
-        'Ð' => ("d", 0x0335, true),
-        'Ñ' => ("n", 0x0303, true),
-        'Ò' => ("o", 0x0300, true),
-        'Ó' => ("o", 0x0301, true),
-        'Ô' => ("o", 0x0302, true),
-        'Õ' => ("o", 0x0303, true),
-        'Ö' => ("o", 0x0308, true),
-        'Ø' => ("o", 0x0338, true),
-        'Ù' => ("u", 0x0300, true),
-        'Ú' => ("u", 0x0301, true),
-        'Û' => ("u", 0x0302, true),
-        'Ü' => ("u", 0x0308, true),
-        'Ý' => ("y", 0x0301, true),
-        'Þ' => ("th", 0, true),
-        'à' => ("a", 0x0300, false),
-        'á' => ("a", 0x0301, false),
-        'â' => ("a", 0x0302, false),
-        'ã' => ("a", 0x0303, false),
-        'ä' => ("a", 0x0308, false),
-        'å' => ("a", 0x030A, false),
-        'ç' => ("c", 0x0327, false),
-        'è' => ("e", 0x0300, false),
-        'é' => ("e", 0x0301, false),
-        'ê' => ("e", 0x0302, false),
-        'ë' => ("e", 0x0308, false),
-        'ì' => ("i", 0x0300, false),
-        'í' => ("i", 0x0301, false),
-        'î' => ("i", 0x0302, false),
-        'ï' => ("i", 0x0308, false),
-        'ð' => ("d", 0x0335, false),
-        'ñ' => ("n", 0x0303, false),
-        'ò' => ("o", 0x0300, false),
-        'ó' => ("o", 0x0301, false),
-        'ô' => ("o", 0x0302, false),
-        'õ' => ("o", 0x0303, false),
-        'ö' => ("o", 0x0308, false),
-        'ø' => ("o", 0x0338, false),
-        'ù' => ("u", 0x0300, false),
-        'ú' => ("u", 0x0301, false),
-        'û' => ("u", 0x0302, false),
-        'ü' => ("u", 0x0308, false),
-        'ý' => ("y", 0x0301, false),
-        'þ' => ("th", 0, false),
-        'ÿ' => ("y", 0x0308, false),
-        _ => return None,
-    })
-}
-
-fn latin_ext_a_decompose(ch: char) -> Option<(&'static str, u16, bool)> {
-    Some(match ch {
-        'Ā' => ("a", 0x0304, true),
-        'ā' => ("a", 0x0304, false),
-        'Ă' => ("a", 0x0306, true),
-        'ă' => ("a", 0x0306, false),
-        'Ą' => ("a", 0x0328, true),
-        'ą' => ("a", 0x0328, false),
-        'Ć' => ("c", 0x0301, true),
-        'ć' => ("c", 0x0301, false),
-        'Ĉ' => ("c", 0x0302, true),
-        'ĉ' => ("c", 0x0302, false),
-        'Ċ' => ("c", 0x0307, true),
-        'ċ' => ("c", 0x0307, false),
-        'Č' => ("c", 0x030C, true),
-        'č' => ("c", 0x030C, false),
-        'Ď' => ("d", 0x030C, true),
-        'ď' => ("d", 0x030C, false),
-        'Đ' => ("d", 0x0335, true),
-        'đ' => ("d", 0x0335, false),
-        'Ē' => ("e", 0x0304, true),
-        'ē' => ("e", 0x0304, false),
-        'Ĕ' => ("e", 0x0306, true),
-        'ĕ' => ("e", 0x0306, false),
-        'Ė' => ("e", 0x0307, true),
-        'ė' => ("e", 0x0307, false),
-        'Ę' => ("e", 0x0328, true),
-        'ę' => ("e", 0x0328, false),
-        'Ě' => ("e", 0x030C, true),
-        'ě' => ("e", 0x030C, false),
-        'Ĝ' => ("g", 0x0302, true),
-        'ĝ' => ("g", 0x0302, false),
-        'Ğ' => ("g", 0x0306, true),
-        'ğ' => ("g", 0x0306, false),
-        'Ġ' => ("g", 0x0307, true),
-        'ġ' => ("g", 0x0307, false),
-        'Ģ' => ("g", 0x0327, true),
-        'ģ' => ("g", 0x0327, false),
-        'Ĥ' => ("h", 0x0302, true),
-        'ĥ' => ("h", 0x0302, false),
-        'Ħ' => ("h", 0x0335, true),
-        'ħ' => ("h", 0x0335, false),
-        'Ĩ' => ("i", 0x0303, true),
-        'ĩ' => ("i", 0x0303, false),
-        'Ī' => ("i", 0x0304, true),
-        'ī' => ("i", 0x0304, false),
-        'Ĭ' => ("i", 0x0306, true),
-        'ĭ' => ("i", 0x0306, false),
-        'Į' => ("i", 0x0328, true),
-        'į' => ("i", 0x0328, false),
-        'İ' => ("i", 0x0307, true),
-        'ı' => ("i", 0, false),
-        'Ĵ' => ("j", 0x0302, true),
-        'ĵ' => ("j", 0x0302, false),
-        'Ķ' => ("k", 0x0327, true),
-        'ķ' => ("k", 0x0327, false),
-        'Ĺ' => ("l", 0x0301, true),
-        'ĺ' => ("l", 0x0301, false),
-        'Ļ' => ("l", 0x0327, true),
-        'ļ' => ("l", 0x0327, false),
-        'Ľ' => ("l", 0x030C, true),
-        'ľ' => ("l", 0x030C, false),
-        'Ŀ' => ("l", 0x00B7, true),
-        'ŀ' => ("l", 0x00B7, false),
-        'Ł' => ("l", 0x0338, true),
-        'ł' => ("l", 0x0338, false),
-        'Ń' => ("n", 0x0301, true),
-        'ń' => ("n", 0x0301, false),
-        'Ņ' => ("n", 0x0327, true),
-        'ņ' => ("n", 0x0327, false),
-        'Ň' => ("n", 0x030C, true),
-        'ň' => ("n", 0x030C, false),
-        'Ō' => ("o", 0x0304, true),
-        'ō' => ("o", 0x0304, false),
-        'Ŏ' => ("o", 0x0306, true),
-        'ŏ' => ("o", 0x0306, false),
-        'Ő' => ("o", 0x030B, true),
-        'ő' => ("o", 0x030B, false),
-        'Ŕ' => ("r", 0x0301, true),
-        'ŕ' => ("r", 0x0301, false),
-        'Ŗ' => ("r", 0x0327, true),
-        'ŗ' => ("r", 0x0327, false),
-        'Ř' => ("r", 0x030C, true),
-        'ř' => ("r", 0x030C, false),
-        'Ś' => ("s", 0x0301, true),
-        'ś' => ("s", 0x0301, false),
-        'Ŝ' => ("s", 0x0302, true),
-        'ŝ' => ("s", 0x0302, false),
-        'Ş' => ("s", 0x0327, true),
-        'ş' => ("s", 0x0327, false),
-        'Š' => ("s", 0x030C, true),
-        'š' => ("s", 0x030C, false),
-        'Ţ' => ("t", 0x0327, true),
-        'ţ' => ("t", 0x0327, false),
-        'Ť' => ("t", 0x030C, true),
-        'ť' => ("t", 0x030C, false),
-        'Ŧ' => ("t", 0x0335, true),
-        'ŧ' => ("t", 0x0335, false),
-        'Ũ' => ("u", 0x0303, true),
-        'ũ' => ("u", 0x0303, false),
-        'Ū' => ("u", 0x0304, true),
-        'ū' => ("u", 0x0304, false),
-        'Ŭ' => ("u", 0x0306, true),
-        'ŭ' => ("u", 0x0306, false),
-        'Ů' => ("u", 0x030A, true),
-        'ů' => ("u", 0x030A, false),
-        'Ű' => ("u", 0x030B, true),
-        'ű' => ("u", 0x030B, false),
-        'Ų' => ("u", 0x0328, true),
-        'ų' => ("u", 0x0328, false),
-        'Ŵ' => ("w", 0x0302, true),
-        'ŵ' => ("w", 0x0302, false),
-        'Ŷ' => ("y", 0x0302, true),
-        'ŷ' => ("y", 0x0302, false),
-        'Ÿ' => ("y", 0x0308, true),
-        'Ź' => ("z", 0x0301, true),
-        'ź' => ("z", 0x0301, false),
-        'Ż' => ("z", 0x0307, true),
-        'ż' => ("z", 0x0307, false),
-        'Ž' => ("z", 0x030C, true),
-        'ž' => ("z", 0x030C, false),
-        _ => return None,
-    })
-}
-
-fn latin_ext_b_decompose(ch: char) -> Option<(&'static str, u16, bool)> {
-    Some(match ch {
-        'Ǎ' => ("a", 0x030C, true),
-        'ǎ' => ("a", 0x030C, false),
-        'Ǐ' => ("i", 0x030C, true),
-        'ǐ' => ("i", 0x030C, false),
-        'Ǒ' => ("o", 0x030C, true),
-        'ǒ' => ("o", 0x030C, false),
-        'Ǔ' => ("u", 0x030C, true),
-        'ǔ' => ("u", 0x030C, false),
-        'Ș' => ("s", 0x0326, true),
-        'ș' => ("s", 0x0326, false),
-        'Ț' => ("t", 0x0326, true),
-        'ț' => ("t", 0x0326, false),
-        'Ǻ' => ("a", 0x030A, true),
-        'ǻ' => ("a", 0x030A, false),
-        'Ǽ' => ("ae", 0x0301, true),
-        'ǽ' => ("ae", 0x0301, false),
-        'Ǿ' => ("o", 0x0338, true),
-        'ǿ' => ("o", 0x0338, false),
-        _ => return None,
-    })
-}
-
+/// `key` is 0 for an ignored character.
 #[inline]
-const fn extra_combining_accent(ch: char) -> Option<u16> {
-    // Greek vowels with both dialytika (U+0308) and tonos (U+0301).
-    match ch {
-        'ΐ' | 'ΰ' => Some(0x0301),
-        _ => None,
-    }
-}
-
-fn greek_decompose(ch: char) -> Option<(&'static str, u16, bool)> {
-    Some(match ch {
-        'Ά' => ("α", 0x0301, true),
-        'Έ' => ("ε", 0x0301, true),
-        'Ή' => ("η", 0x0301, true),
-        'Ί' => ("ι", 0x0301, true),
-        'Ό' => ("ο", 0x0301, true),
-        'Ύ' => ("υ", 0x0301, true),
-        'Ώ' => ("ω", 0x0301, true),
-        'Ϊ' => ("ι", 0x0308, true),
-        'Ϋ' => ("υ", 0x0308, true),
-        'ά' => ("α", 0x0301, false),
-        'έ' => ("ε", 0x0301, false),
-        'ή' => ("η", 0x0301, false),
-        'ί' => ("ι", 0x0301, false),
-        'ό' => ("ο", 0x0301, false),
-        'ύ' => ("υ", 0x0301, false),
-        'ώ' => ("ω", 0x0301, false),
-        'ϊ' => ("ι", 0x0308, false),
-        'ϋ' => ("υ", 0x0308, false),
-        'ΐ' => ("ι", 0x0308, false),
-        'ΰ' => ("υ", 0x0308, false),
-        'ς' => ("σ", 0, false),
-        _ => return None,
-    })
-}
-
-fn fold_ci_ai_bytes<'a>(s: &'a str, general_ci: bool) -> Cow<'a, [u8]> {
-    if s.is_ascii() {
-        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
-            return Cow::Borrowed(s.as_bytes());
-        }
-        let mut out = Vec::with_capacity(s.len());
-        for b in s.bytes() {
-            out.push(b.to_ascii_lowercase());
-        }
-        return Cow::Owned(out);
-    }
-
-    let mut out = Vec::with_capacity(s.len());
-    for ch in s.chars() {
-        if is_combining_mark(ch) {
+fn cmp_ascii_by(key: impl Fn(u8) -> u8, pad: bool, a: &[u8], b: &[u8]) -> Option<Ordering> {
+    let common = a.len().min(b.len());
+    for (&x, &y) in a.iter().zip(b) {
+        // The same characters have the same weights, whatever they are.
+        if x == y {
             continue;
         }
-        let (base, _, _) = decompose_char(ch, general_ci);
-        out.extend_from_slice(base.as_bytes());
+        if !x.is_ascii() || !y.is_ascii() {
+            return None;
+        }
+        let (x, y) = (key(x), key(y));
+        if x == 0 || y == 0 {
+            return None;
+        }
+        if x != y {
+            return Some(x.cmp(&y));
+        }
     }
-    Cow::Owned(out)
-}
-
-#[inline]
-fn push_escaped_byte(out: &mut Vec<u8>, b: u8) {
-    if b == 0x00 {
-        out.push(0x00);
-        out.push(0x01);
+    let (rest, order) = if a.len() > common {
+        (&a[common..], Ordering::Greater)
     } else {
-        out.push(b);
+        (&b[common..], Ordering::Less)
+    };
+    for &x in rest {
+        if !x.is_ascii() || key(x) == 0 {
+            return None;
+        }
+        if !pad {
+            return Some(order);
+        }
+        match key(x).cmp(&key(b' ')) {
+            Ordering::Equal => {}
+            Ordering::Greater => return Some(order),
+            Ordering::Less => return Some(order.reverse()),
+        }
+    }
+    Some(Ordering::Equal)
+}
+
+/// What follows the weight of a space in the key of a collation that pads the shorter string with
+/// spaces: the end of the string, of which the spaces before it are part, or how the first other
+/// weight compares with a space.
+const SPACE_THEN_LESS: u8 = 1;
+const SPACE_THEN_END: u8 = 2;
+const SPACE_THEN_MORE: u8 = 3;
+
+fn push_padded(table: Table, s: &str, out: &mut Vec<u8>) {
+    let s = s.trim_end_matches(' ');
+    match table {
+        Table::Uca(uca) if s.is_ascii() => {
+            let key = |b: u8| uca.ascii[usize::from(b & 0x7F)];
+            push_padded_ascii(s, key(b' '), key, out);
+        }
+        Table::General(_) if s.is_ascii() => {
+            // No character is ignored.
+            push_padded_ascii(s, b' ', |b| b.to_ascii_uppercase(), out);
+        }
+        _ => push_padded_text(table, s, out),
     }
 }
 
-/// Encodes a multi-level `utf8mb4_0900_as_cs` sort key:
-/// - Level 1: base folded bytes (`0x00` escaped as `0x00 0x01`), terminated by `0x00 0x00`.
-/// - Level 2: canonical sorted combining mark codes per base cluster (`0x01` cluster terminator,
-///   marks encoded as non-zero bytes `(code - 0x02FE)` or `(hi, lo)` shifted +2), terminated by
-///   `0x00 0x00`.
-/// - Level 3: case bits per base cluster (`0x01` = lower/caseless, `0x02` = upper).
-fn encode_as_cs_sort_key(s: &str) -> Vec<u8> {
-    if s.is_ascii() {
-        let mut out = Vec::with_capacity(s.len() * 3 + 4);
-        for b in s.bytes() {
-            push_escaped_byte(&mut out, b.to_ascii_lowercase());
-        }
-        out.push(0x00);
-        out.push(0x00);
-        out.resize(out.len() + s.len(), 0x01);
-        out.push(0x00);
-        out.push(0x00);
-        for b in s.bytes() {
-            out.push(if b.is_ascii_uppercase() { 0x02 } else { 0x01 });
-        }
-        return out;
-    }
-
-    let mut l1 = Vec::with_capacity(s.len());
-    let mut l2 = Vec::with_capacity(s.len());
-    let mut l3 = Vec::with_capacity(s.len());
-
-    let mut chars = s.chars().peekable();
-    let mut accents: Vec<u16> = Vec::new();
-    while let Some(ch) = chars.next() {
-        if is_combining_mark(ch) {
-            // Orphan leading combining mark: emit empty base cluster with mark only.
-            accents.clear();
-            accents.push(ch as u16);
-            while let Some(&next) = chars.peek() {
-                if is_combining_mark(next) {
-                    accents.push(next as u16);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            accents.sort_unstable();
-            push_accents_l2(&mut l2, &accents);
-            l3.push(0x01);
+/// `key` gives the key byte of a character.
+#[inline]
+fn push_padded_ascii(s: &str, space: u8, key: impl Fn(u8) -> u8, out: &mut Vec<u8>) {
+    let mut spaces = 0;
+    for b in s.bytes() {
+        let key = key(b);
+        if key == space {
+            spaces += 1;
             continue;
         }
-        let (base, acc, is_upper) = decompose_char(ch, false);
-        for &b in base.as_bytes() {
-            push_escaped_byte(&mut l1, b);
+        // In `utf8mb4_general_ci` that is the weight of NUL, and elsewhere an ignored character.
+        if key == 0 && space != b' ' {
+            continue;
         }
-        accents.clear();
-        if acc != 0 {
-            accents.push(acc);
+        if spaces > 0 {
+            push_spaces(&[space], key < space, &mut spaces, out);
         }
-        if let Some(extra) = extra_combining_accent(ch) {
-            accents.push(extra);
-        }
-        while let Some(&next) = chars.peek() {
-            if is_combining_mark(next) {
-                accents.push(next as u16);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        accents.sort_unstable();
-        push_accents_l2(&mut l2, &accents);
-        l3.push(if is_upper { 0x02 } else { 0x01 });
+        out.push(key);
     }
-
-    let mut out = Vec::with_capacity(l1.len() + l2.len() + l3.len() + 4);
-    out.extend_from_slice(&l1);
-    out.push(0x00);
-    out.push(0x00);
-    out.extend_from_slice(&l2);
-    out.push(0x00);
-    out.push(0x00);
-    out.extend_from_slice(&l3);
-    out
+    out.extend_from_slice(&[space, SPACE_THEN_END]);
 }
 
-#[inline]
-fn push_accents_l2(l2: &mut Vec<u8>, accents: &[u16]) {
-    for &mark in accents {
-        // Encode mark codepoint as two non-zero bytes strictly >= 0x02 so 0x01 (no accent / end of
-        // cluster) always sorts strictly before any combining mark.
-        let hi = ((mark >> 8) as u8).saturating_add(2);
-        let lo = (mark as u8).saturating_add(2);
-        l2.push(hi);
-        l2.push(lo);
+fn push_spaces(space: &[u8], is_less: bool, spaces: &mut usize, out: &mut Vec<u8>) {
+    for _ in 0..std::mem::take(spaces) {
+        out.extend_from_slice(space);
+        out.push(if is_less {
+            SPACE_THEN_LESS
+        } else {
+            SPACE_THEN_MORE
+        });
     }
-    l2.push(0x01);
+}
+
+fn push_padded_text(table: Table, s: &str, out: &mut Vec<u8>) {
+    let space = table.space();
+    let mut space_key = Vec::new();
+    table.push(space, &mut space_key);
+    let mut spaces = 0;
+    for c in s.chars() {
+        table.weights(c, &mut |weight| {
+            // Other characters can have the weight of a space.
+            if weight == space {
+                spaces += 1;
+                return;
+            }
+            push_spaces(&space_key, weight < space, &mut spaces, out);
+            table.push(weight, out);
+        });
+    }
+    out.extend_from_slice(&space_key);
+    out.push(SPACE_THEN_END);
 }
 
 // ============================================================================
 // LIKE matching helpers
 // ============================================================================
 
-fn like_match_chars<I, J, F>(text: I, pattern: J, escape: Option<char>, mut eq: F) -> bool
-where
-    I: Iterator<Item = char>,
-    J: Iterator<Item = char>,
-    F: FnMut(char, char) -> bool,
-{
-    let t: Vec<char> = text.collect();
-    let esc = escape;
-    let p_raw: Vec<char> = pattern.collect();
-    let mut p_items: Vec<(bool, char)> = Vec::with_capacity(p_raw.len());
-    // Encodes pattern tokens as: (true, '%') = wildcard %, (true, '_') = wildcard _, (false, ch) = literal.
-    let mut idx = 0usize;
-    while idx < p_raw.len() {
-        let ch = p_raw[idx];
-        if Some(ch) == esc && idx + 1 < p_raw.len() {
-            p_items.push((false, p_raw[idx + 1]));
-            idx += 2;
-        } else if ch == '%' || ch == '_' {
-            p_items.push((true, ch));
-            idx += 1;
-        } else {
-            p_items.push((false, ch));
-            idx += 1;
-        }
-    }
-
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p_items.len() && p_items[pi] == (true, '%') {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < p_items.len() && (p_items[pi] == (true, '_') || eq(t[ti], p_items[pi].1)) {
-            ti += 1;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < p_items.len() && p_items[pi] == (true, '%') {
-        pi += 1;
-    }
-    pi == p_items.len()
+/// A parsed `LIKE` pattern, see [`Collation::like_pattern`].
+#[derive(Debug, Clone)]
+pub struct LikePattern {
+    /// Matches ASCII strings byte by byte. `None` if the pattern has other characters.
+    ascii: Option<AsciiLike>,
+    tokens: LikeTokens,
 }
 
+#[derive(Debug, Clone)]
+enum LikeTokens {
+    Exact(Vec<LikeToken<char>>),
+    Folded {
+        chars: LikeChars,
+        tokens: Vec<LikeToken<LikeChar>>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LikeToken<T> {
+    Percent,
+    Underscore,
+    Literal(T),
+}
+
+/// What a character compares as. MySQL matches a pattern character by character, so `'ß'` is not
+/// `LIKE 'ss'` although the two strings are equal, and a combining mark is a character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LikePatChar {
-    Percent,
-    Underscore,
-    Literal(char),
+struct LikeChar(u32);
+
+#[derive(Debug, Clone, Copy)]
+struct LikeChars {
+    table: Table,
+    cased: bool,
 }
 
-fn like_chars_ci_ai(s: &str, general_ci: bool) -> Vec<char> {
-    let mut out = Vec::with_capacity(s.len());
-    for ch in s.chars() {
-        if is_combining_mark(ch) {
-            continue;
-        }
-        let (base, _, _) = decompose_char(ch, general_ci);
-        out.extend(base.chars());
+impl LikeChars {
+    fn of(self, ch: char) -> LikeChar {
+        LikeChar(match self.table {
+            Table::Bytes => ch.into(),
+            Table::Uca(uca) => uca.class(ch, self.cased),
+            Table::General(general) => general.weight(ch).into(),
+        })
     }
-    out
 }
 
-fn parse_like_pattern_chars_ci_ai(
-    pattern: &str,
-    escape: Option<char>,
-    general_ci: bool,
-) -> Vec<LikePatChar> {
-    let p_raw: Vec<char> = pattern.chars().collect();
-    let mut out = Vec::with_capacity(p_raw.len());
-    let mut idx = 0usize;
-    while idx < p_raw.len() {
-        let ch = p_raw[idx];
-        if Some(ch) == escape && idx + 1 < p_raw.len() {
-            let next = p_raw[idx + 1];
-            idx += 2;
-            if is_combining_mark(next) {
-                continue;
-            }
-            let (base, _, _) = decompose_char(next, general_ci);
-            for bch in base.chars() {
-                out.push(LikePatChar::Literal(bch));
-            }
-        } else if ch == '%' {
-            out.push(LikePatChar::Percent);
-            idx += 1;
-        } else if ch == '_' {
-            out.push(LikePatChar::Underscore);
-            idx += 1;
-        } else if is_combining_mark(ch) {
-            idx += 1;
-        } else {
-            let (base, _, _) = decompose_char(ch, general_ci);
-            for bch in base.chars() {
-                out.push(LikePatChar::Literal(bch));
-            }
-            idx += 1;
-        }
-    }
-    out
-}
-
-fn like_match_pat_chars(text: &[char], pattern: &[LikePatChar]) -> bool {
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < text.len() {
-        if pi < pattern.len() && matches!(pattern[pi], LikePatChar::Percent) {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < pattern.len()
-            && match pattern[pi] {
-                LikePatChar::Underscore => true,
-                LikePatChar::Literal(lit) => text[ti] == lit,
-                LikePatChar::Percent => false,
-            }
+impl LikePattern {
+    pub fn matches(&self, text: &str) -> bool {
+        if let Some(ascii) = &self.ascii
+            && text.is_ascii()
         {
-            ti += 1;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
+            return ascii.matches(text.as_bytes());
+        }
+        match &self.tokens {
+            LikeTokens::Exact(tokens) => like_match(&text.chars().collect::<Vec<_>>(), tokens),
+            LikeTokens::Folded { chars, tokens } => {
+                let text: Vec<LikeChar> = text.chars().map(|ch| chars.of(ch)).collect();
+                like_match(&text, tokens)
+            }
+        }
+    }
+}
+
+/// An ASCII `LIKE` pattern cut at its `%` wildcards. In a part, `None` stands for `_`.
+#[derive(Debug, Clone)]
+struct AsciiLike {
+    parts: Vec<Vec<Option<u8>>>,
+    ignore_case: bool,
+}
+
+impl AsciiLike {
+    fn new(pattern: &str, escape: Option<char>, ignore_case: bool) -> Self {
+        let mut parts = vec![Vec::new()];
+        for token in parse_like_pattern_chars(pattern, escape) {
+            let part = parts.last_mut().expect("never empty");
+            match token {
+                LikeToken::Percent => parts.push(Vec::new()),
+                LikeToken::Underscore => part.push(None),
+                LikeToken::Literal(ch) => {
+                    let byte = ch as u8;
+                    part.push(Some(if ignore_case {
+                        byte.to_ascii_lowercase()
+                    } else {
+                        byte
+                    }));
+                }
+            }
+        }
+        Self { parts, ignore_case }
+    }
+
+    #[inline]
+    fn part_matches(&self, text: &[u8], part: &[Option<u8>]) -> bool {
+        text.iter().zip(part).all(|(&t, p)| match p {
+            None => true,
+            Some(p) if self.ignore_case => t.to_ascii_lowercase() == *p,
+            Some(p) => t == *p,
+        })
+    }
+
+    fn matches(&self, text: &[u8]) -> bool {
+        let (first, rest) = self.parts.split_first().expect("never empty");
+        let Some((last, middle)) = rest.split_last() else {
+            return text.len() == first.len() && self.part_matches(text, first);
+        };
+        if text.len() < first.len() + last.len() || !self.part_matches(text, first) {
             return false;
         }
-    }
-    while pi < pattern.len() && matches!(pattern[pi], LikePatChar::Percent) {
-        pi += 1;
-    }
-    pi == pattern.len()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LikePatUnit {
-    Percent,
-    Underscore,
-    Literal(Vec<u8>),
-}
-
-fn like_units_as_cs(s: &str) -> Vec<Vec<u8>> {
-    let mut units = Vec::new();
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let mut cluster = String::new();
-        cluster.push(ch);
-        while let Some(&next) = chars.peek() {
-            if is_combining_mark(next) {
-                cluster.push(next);
-                chars.next();
-            } else {
-                break;
-            }
+        let end = text.len() - last.len();
+        let mut pos = first.len();
+        for part in middle {
+            // The leftmost match leaves the most text for the parts that follow.
+            let Some(found) = (pos..=end)
+                .take_while(|p| p + part.len() <= end)
+                .find(|&p| self.part_matches(&text[p..], part))
+            else {
+                return false;
+            };
+            pos = found + part.len();
         }
-        units.push(encode_as_cs_sort_key(&cluster));
+        self.part_matches(&text[end..], last)
     }
-    units
 }
 
-fn parse_like_pattern_units_as_cs(pattern: &str, escape: Option<char>) -> Vec<LikePatUnit> {
-    let mut out = Vec::new();
+fn parse_like_pattern_chars(pattern: &str, escape: Option<char>) -> Vec<LikeToken<char>> {
+    let mut out = Vec::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
-        if Some(ch) == escape
-            && let Some(next) = chars.next()
-        {
-            let mut cluster = String::new();
-            cluster.push(next);
-            while let Some(&m) = chars.peek() {
-                if is_combining_mark(m) {
-                    cluster.push(m);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            out.push(LikePatUnit::Literal(encode_as_cs_sort_key(&cluster)));
-            continue;
-        }
-        if ch == '%' {
-            out.push(LikePatUnit::Percent);
+        out.push(if Some(ch) == escape && chars.peek().is_some() {
+            LikeToken::Literal(chars.next().expect("peeked"))
+        } else if ch == '%' {
+            LikeToken::Percent
         } else if ch == '_' {
-            out.push(LikePatUnit::Underscore);
+            LikeToken::Underscore
         } else {
-            let mut cluster = String::new();
-            cluster.push(ch);
-            while let Some(&m) = chars.peek() {
-                if is_combining_mark(m) {
-                    cluster.push(m);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            out.push(LikePatUnit::Literal(encode_as_cs_sort_key(&cluster)));
-        }
+            LikeToken::Literal(ch)
+        });
     }
     out
 }
 
-fn like_match_units(text: &[Vec<u8>], pattern: &[LikePatUnit]) -> bool {
+fn like_match<T: PartialEq>(text: &[T], pattern: &[LikeToken<T>]) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
     while ti < text.len() {
-        if pi < pattern.len() && matches!(pattern[pi], LikePatUnit::Percent) {
+        if pi < pattern.len() && matches!(pattern[pi], LikeToken::Percent) {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
         } else if pi < pattern.len()
             && match &pattern[pi] {
-                LikePatUnit::Underscore => true,
-                LikePatUnit::Literal(lit) => text[ti] == *lit,
-                LikePatUnit::Percent => false,
+                LikeToken::Underscore => true,
+                LikeToken::Literal(lit) => text[ti] == *lit,
+                LikeToken::Percent => false,
             }
         {
             ti += 1;
@@ -1265,7 +1033,7 @@ fn like_match_units(text: &[Vec<u8>], pattern: &[LikePatUnit]) -> bool {
             return false;
         }
     }
-    while pi < pattern.len() && matches!(pattern[pi], LikePatUnit::Percent) {
+    while pi < pattern.len() && matches!(pattern[pi], LikeToken::Percent) {
         pi += 1;
     }
     pi == pattern.len()
@@ -1274,6 +1042,41 @@ fn like_match_units(text: &[Vec<u8>], pattern: &[LikePatUnit]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_like_matches_like_the_general_matcher() {
+        let texts = [
+            "", "a", "A", "ab", "aB", "abc", "aabab", "a%b", "a_b", "x\\y", "ba", "abab ab", "  ",
+        ];
+        let patterns = [
+            "", "%", "_", "%%", "a", "A%", "%b", "%aB%", "a%b", "_b%", "%a_a%", "a\\%b", "a\\_b",
+            "%ab%ab%", "ab%b", "%\\", "x\\\\y", "|%", "a|%b", "%_%_%", "ab ab", " %",
+        ];
+        for coll in [
+            Collation::Utf8mb4Bin,
+            Collation::Utf8mb40900AiCi,
+            Collation::Utf8mb4GeneralCi,
+            Collation::Utf8mb4UnicodeCi,
+            Collation::Utf8mb40900AsCs,
+        ] {
+            for escape in [Some('\\'), Some('|'), None] {
+                for pattern in patterns {
+                    let fast = coll.like_pattern(pattern, escape);
+                    let general = LikePattern {
+                        ascii: None,
+                        ..fast.clone()
+                    };
+                    for text in texts {
+                        assert_eq!(
+                            fast.matches(text),
+                            general.matches(text),
+                            "{coll:?} {text:?} LIKE {pattern:?} ESCAPE {escape:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn cmp_str_matches_sort_key_across_all_collations() {
@@ -1375,14 +1178,17 @@ mod tests {
     #[test]
     fn like_and_locate_and_coercibility() {
         assert!(Collation::Utf8mb40900AiCi.like_match("Café Latte", "%fe%", None));
-        assert!(Collation::Utf8mb40900AiCi.like_match("Straße", "%ss%", None));
+        // `LIKE` compares single characters.
+        assert!(!Collation::Utf8mb40900AiCi.like_match("Straße", "%ss%", None));
+        assert!(Collation::Utf8mb40900AiCi.like_match("Straße", "%\u{1e9e}%", None));
         assert!(!Collation::Utf8mb40900AiCi.like_match("a", "a ", None));
         assert!(!Collation::Utf8mb4UnicodeCi.like_match("a", "a ", None));
-        assert!(Collation::Utf8mb40900AsCs.like_match("café", "cafe\u{0301}", None));
+        assert!(!Collation::Utf8mb40900AsCs.like_match("café", "cafe\u{0301}", None));
         assert!(!Collation::Utf8mb40900AsCs.like_match("café", "cafe", None));
         assert_eq!(
             Collation::Utf8mb40900AiCi.locate_char_pos("Café", "FE", 1),
-            3
+            0,
+            "MySQL compares pieces with as many bytes as the needle"
         );
         assert_eq!(
             Collation::Utf8mb40900AiCi.locate_char_pos("Straße", "SS", 1),
@@ -1392,8 +1198,20 @@ mod tests {
 
         let a = DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit);
         let b = DerivedCollation::new(Collation::Utf8mb40900AiCi, Coercibility::Implicit);
+        // As in MySQL, `_bin` wins over `_ci`; two different `_ci` collations do not mix.
+        assert_eq!(resolve_binary_collation(a, b, None).unwrap(), a);
+        assert_eq!(resolve_binary_collation(b, a, None).unwrap(), a);
+        let general = DerivedCollation::new(Collation::Utf8mb4GeneralCi, Coercibility::Implicit);
         assert_eq!(
-            resolve_binary_collation(a, b, None).unwrap_err().errno,
+            resolve_binary_collation(general, b, None)
+                .unwrap_err()
+                .errno,
+            1267
+        );
+        let none = aggregate_collations(general, b, None).unwrap();
+        assert_eq!(none.coercibility, Coercibility::None);
+        assert_eq!(
+            resolve_binary_collation(none, a, None).unwrap_err().errno,
             1267
         );
 

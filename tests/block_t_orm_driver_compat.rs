@@ -722,7 +722,7 @@ fn block_t_sqlalchemy_handshake_reflection_and_orm_flows() {
                 ("age", "int"),
                 ("balance", "decimal(12,2)"),
                 ("is_active", "tinyint(1)"),
-                ("avatar", "blob"),
+                ("avatar", "tinyblob"),
             ],
             "[{backend}] DESCRIBE sa_users mismatch"
         );
@@ -1018,7 +1018,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
 
         // EXPLAIN / EXPLAIN FORMAT=TREE / EXPLAIN FORMAT=JSON / EXPLAIN ANALYZE on exact LATERAL query.
         let (exp_cols, exp_rows) = query_cols_and_rows(s, &format!("EXPLAIN {drizzle_sql}"));
-        assert_eq!(exp_cols.len(), 10, "[{backend}] EXPLAIN 10 columns");
+        assert_eq!(exp_cols.len(), 12, "[{backend}] EXPLAIN 12 columns");
         assert!(
             exp_rows
                 .iter()
@@ -1028,7 +1028,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
         assert!(
             exp_rows
                 .iter()
-                .any(|r| r[9].as_str().is_some_and(|e| e.contains("Rematerialize"))),
+                .any(|r| r[11].as_str().is_some_and(|e| e.contains("Rematerialize"))),
             "[{backend}] EXPLAIN missing Rematerialize: {exp_rows:?}"
         );
 
@@ -1183,7 +1183,7 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
             query_rows(s, "SELECT @@socket, @@max_allowed_packet, @@wait_timeout"),
             vec![vec![
                 Value::Text(String::new()),
-                Value::BigInt(1_048_576),
+                Value::BigInt(67_108_864),
                 Value::BigInt(28_800),
             ]],
             "[{backend}]"
@@ -1480,6 +1480,14 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
                     Value::BigInt(0),
                     Value::BigInt(1),
                 ],
+                // The index of the foreign key.
+                vec![
+                    Value::Text("Post".to_owned()),
+                    Value::Text("Post_authorId_fkey".to_owned()),
+                    Value::Text("authorId".to_owned()),
+                    Value::BigInt(1),
+                    Value::BigInt(1),
+                ],
                 vec![
                     Value::Text("User".to_owned()),
                     Value::Text("PRIMARY".to_owned()),
@@ -1518,7 +1526,7 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
         );
         assert_err_code(
             s,
-            "CREATE TABLE bad_charset (id INT PRIMARY KEY) DEFAULT CHARSET=latin1",
+            "CREATE TABLE bad_charset (id INT PRIMARY KEY) DEFAULT CHARSET=koi8r",
             1115,
         );
         assert_err_code(
@@ -1697,7 +1705,7 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
 
         // 3. Multi-assignment SET mixing @var and sysvars atomically + rollback on error.
         exec_ok(s, "SET @x = 42");
-        assert_err(s, "SET @x = 999, sql_mode = ''", 1231, "42000");
+        assert_err(s, "SET @x = 999, sql_mode = 'BOGUS'", 1231, "42000");
         assert_eq!(
             query_scalar(s, "SELECT @x"),
             Value::BigInt(42),
@@ -1778,10 +1786,10 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
         exec_ok(s, "COMMIT");
 
         // 7. Strict-mode safety invariant: versioned comment sql_mode weakening -> 1231 / 42000; SET GLOBAL of session vars -> 1228.
-        assert_err(s, "/*!40100 SET @@SQL_MODE='' */", 1231, "42000");
+        assert_err(s, "/*!40100 SET @@SQL_MODE='BOGUS' */", 1231, "42000");
         assert_err(
             s,
-            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */",
+            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='PAD_CHAR_TO_FULL_LENGTH' */",
             1231,
             "42000",
         );
@@ -1790,11 +1798,22 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
             Value::Null,
             "[{backend}] failed multi-SET must not populate @OLD_SQL_MODE"
         );
+        // Every mysqldump file starts with this. It turns strict mode off, as in MySQL.
+        exec_ok(
+            s,
+            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */",
+        );
+        assert_eq!(
+            query_scalar(s, "SELECT @@SQL_MODE"),
+            Value::Text("NO_AUTO_VALUE_ON_ZERO".to_owned()),
+            "[{backend}]"
+        );
+        exec_ok(s, "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */");
         // Block O: SET GLOBAL is supported for global-scope sysvars; session-only variables
         // now fail precisely with 1228 / HY000 instead of the blanket 1235.
-        assert_err_code(s, "SET GLOBAL autocommit = 1", 1228);
-        assert_err_code(s, "SET @@GLOBAL.sql_mode = ''", 1228);
-        assert_err_code(s, "SET @a = 1, GLOBAL foreign_key_checks = 0", 1228);
+        exec_ok(s, "SET GLOBAL autocommit = 1");
+        assert_err_code(s, "SET @@GLOBAL.sql_mode = 'BOGUS'", 1231);
+        assert_err_code(s, "SET @a = 1, GLOBAL sql_log_bin = 0", 1228);
     });
 
     // 8. Eager MVCC snapshot proof for `START TRANSACTION WITH CONSISTENT SNAPSHOT` on BOTH concurrent backends!
@@ -2004,8 +2023,15 @@ fn block_t_live_tcp_wire_protocol_and_privileges() {
     root.exec_ok("CREATE USER 'reader'@'%' IDENTIFIED BY 'reader-pw'");
     root.exec_ok("GRANT SELECT ON appdb.pub_t TO 'reader'@'%'");
 
-    // 3a. User without SELECT / UPDATE / ALTER is denied (1142) on LOCK TABLES & ALTER TABLE DISABLE KEYS.
+    // 3a. User without SELECT / ALTER is denied (1142) on LOCK TABLES & ALTER TABLE DISABLE KEYS.
+    // As in MySQL, LOCK TABLES also needs that right on the database (1044).
     let mut no_sel = WireClient::connect(port, "no_sel", "no-sel-pw", "appdb");
+    assert!(matches!(
+        no_sel.query("LOCK TABLES pub_t READ"),
+        WireReply::Err { errno: 1044, .. }
+    ));
+    root.exec_ok("GRANT LOCK TABLES ON appdb.* TO 'no_sel'@'%'");
+    root.exec_ok("GRANT LOCK TABLES ON appdb.* TO 'reader'@'%'");
     for denied_sql in [
         "LOCK TABLES pub_t READ",
         "LOCK TABLES pub_t WRITE",
@@ -2028,16 +2054,17 @@ fn block_t_live_tcp_wire_protocol_and_privileges() {
 
     // 3b. User with only SELECT on pub_t:
     // - LOCK TABLES pub_t READ succeeds
-    // - LOCK TABLES pub_t WRITE denied (1142 - lacks UPDATE)
+    // - LOCK TABLES pub_t WRITE succeeds too, as in MySQL
     // - LOCK TABLES secret_t READ denied (1142 - lacks SELECT)
     // - ALTER TABLE pub_t DISABLE/ENABLE KEYS denied (1142 - lacks ALTER)
     // - SHOW TABLE STATUS hides unauthorized tables & views!
     let mut reader = WireClient::connect(port, "reader", "reader-pw", "appdb");
     reader.exec_ok("LOCK TABLES pub_t READ");
     reader.exec_ok("UNLOCK TABLES");
+    reader.exec_ok("LOCK TABLES pub_t WRITE");
+    reader.exec_ok("UNLOCK TABLES");
 
     for denied_sql in [
-        "LOCK TABLES pub_t WRITE",
         "LOCK TABLES secret_t READ",
         "ALTER TABLE pub_t DISABLE KEYS",
         "ALTER TABLE pub_t ENABLE KEYS",
@@ -2090,6 +2117,18 @@ fn block_t_live_tcp_wire_protocol_and_privileges() {
 // 5. Adversarial Block T Review Regressions (Findings #1–#7)
 // ============================================================================
 
+/// Creates `name` as `definition` says without the checks of a statement: an older version did not
+/// compare it with the foreign keys that were waiting for it.
+fn create_as_an_older_version(s: &mut Session, name: &str, definition: &str) {
+    exec_ok(s, &format!("CREATE TABLE unchecked {definition}"));
+    s.with_catalog_mut(|catalog| {
+        let mut schema = catalog.get_schema("unchecked").unwrap().clone();
+        schema.name = name.to_owned();
+        catalog.create_table(schema).unwrap();
+    });
+    exec_ok(s, "DROP TABLE unchecked");
+}
+
 #[test]
 fn block_t_adversarial_review_regressions() {
     // Findings #1, #2, #4, #5, #6 across ALL 4 backends (owned in-memory, owned persistent,
@@ -2097,7 +2136,8 @@ fn block_t_adversarial_review_regressions() {
     run_on_all_backends("adv_regressions", |s, backend| {
         // ------------------------------------------------------------------
         // Finding #1 (HIGH): Forward mismatched-type FK created under
-        // FOREIGN_KEY_CHECKS = 0 must NEVER return StorageError::CorruptPage (1030)!
+        // FOREIGN_KEY_CHECKS = 0 must NEVER return StorageError::CorruptPage (1030)! As in MySQL,
+        // the parent is refused now, but an older version could make one.
         // ------------------------------------------------------------------
         exec_ok(s, "SET FOREIGN_KEY_CHECKS = 0");
         exec_ok(
@@ -2108,7 +2148,9 @@ fn block_t_adversarial_review_regressions() {
                 FOREIGN KEY (pid) REFERENCES adv_parent(id) \
              )",
         );
-        exec_ok(s, "CREATE TABLE adv_parent (id INT PRIMARY KEY)");
+        let definition = "(id INT PRIMARY KEY)";
+        assert_err_code(s, &format!("CREATE TABLE adv_parent {definition}"), 3780);
+        create_as_an_older_version(s, "adv_parent", definition);
         exec_ok(s, "INSERT INTO adv_parent VALUES (1)");
         exec_ok(s, "INSERT INTO adv_child VALUES (1, 'seed')");
 
@@ -2122,10 +2164,9 @@ fn block_t_adversarial_review_regressions() {
                 FOREIGN KEY (a, b) REFERENCES adv_cparent(a, b) \
              )",
         );
-        exec_ok(
-            s,
-            "CREATE TABLE adv_cparent (a INT, b INT, PRIMARY KEY (a, b))",
-        );
+        let definition = "(a INT, b INT, PRIMARY KEY (a, b))";
+        assert_err_code(s, &format!("CREATE TABLE adv_cparent {definition}"), 3780);
+        create_as_an_older_version(s, "adv_cparent", definition);
         exec_ok(s, "INSERT INTO adv_cparent VALUES (1, 2)");
 
         // Matching-type forward FK to verify parent DELETE still enforces 1451.
@@ -2172,7 +2213,7 @@ fn block_t_adversarial_review_regressions() {
         // user-variable mutations on ANY error path!
         // ------------------------------------------------------------------
         exec_ok(s, "SET @leak = 0");
-        assert_err_code(s, "SET @a = (@leak := 999), sql_mode = ''", 1231);
+        assert_err_code(s, "SET @a = (@leak := 999), sql_mode = 'BOGUS'", 1231);
         assert_eq!(
             query_rows(s, "SELECT @leak, @a"),
             vec![vec![Value::BigInt(0), Value::Null]],
@@ -2315,7 +2356,7 @@ fn block_t_adversarial_review_regressions() {
         );
     }
     // Grant ALTER on db2.t2 -> now chained rename succeeds!
-    root.exec_ok("GRANT ALTER ON db2.t2 TO 'renamer'@'%'");
+    root.exec_ok("GRANT ALTER, CREATE ON db2.t2 TO 'renamer'@'%'");
     renamer.exec_ok("ALTER TABLE db1.t1 RENAME TO db2.t2, RENAME TO db3.t3");
     renamer.quit();
 
@@ -2393,8 +2434,8 @@ fn block_t_adversarial_review_regressions() {
     let p2 = preview_alter(
         &mut cat,
         "ALTER TABLE t ADD COLUMN score INT DEFAULT 10, ADD INDEX idx_score (score), \
-         ADD CONSTRAINT chk_s CHECK (score >= 0), RENAME COLUMN score TO pts, \
-         MODIFY COLUMN pts BIGINT NOT NULL",
+         ADD CONSTRAINT chk_s CHECK (score >= 0), RENAME COLUMN name TO label, \
+         ADD INDEX idx_label (label, score)",
     )
     .expect("preview chained dependent multi-action ALTER");
     assert!(
@@ -2403,6 +2444,14 @@ fn block_t_adversarial_review_regressions() {
         p2.precheck_errors
     );
     assert!(p2.precheck_errors.is_empty());
+
+    // MySQL finds the columns to rename and to modify in the table as it was before the statement,
+    // and so does the statement itself here.
+    let chained = "ALTER TABLE t ADD COLUMN score INT DEFAULT 10, RENAME COLUMN score TO pts, \
+                   MODIFY COLUMN pts BIGINT NOT NULL";
+    let p3 = preview_alter(&mut cat, chained).expect("preview RENAME of a new column");
+    assert!(!p3.safe_to_execute);
+    assert_eq!(p3.precheck_errors, ["Unknown column 'score' in 't'"]);
 
     // Negative check: duplicate UNIQUE backfill value across 2 existing rows MUST still be caught!
     let p_dup = preview_alter(
@@ -2803,7 +2852,7 @@ fn pr12_bug0002_temporal_fsp_ddl_introspection_validation_and_persistence() {
             "[{backend}] expected bare datetime with DEFAULT CURRENT_TIMESTAMP, got:\n{ddl}"
         );
         assert!(
-            ddl.contains("`plain_dt3` datetime(3),") || ddl.contains("`plain_dt3` datetime(3)\n"),
+            ddl.contains("`plain_dt3` datetime(3) DEFAULT NULL"),
             "[{backend}] expected nullable datetime(3), got:\n{ddl}"
         );
         assert!(

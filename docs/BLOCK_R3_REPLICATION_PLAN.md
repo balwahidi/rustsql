@@ -45,6 +45,18 @@ apply a `PageDelta` onto a torn page after consecutive crashes.
   3. Refuse `--wal-archive-dir` (or archive-bound data directories) at startup.
   4. Force `super_read_only = ON` and `read_only = ON` regardless of `rustsql.auto.cnf`.
 
+## Replica Identity, History, and Retention
+
+- `rustsql.standby` marks a replica directory (timeline, WAL generation, and what the directory
+  held then: the last applied commit, or the seed's backup time). While it names the timeline on
+  Page 0, a writable open without `standby_mode` fails; offline promotion requires it and removes it.
+- `ClientAuth` ends with an optional history claim (tag, kind, LSN, commit timestamp). The primary
+  refuses a replica that is ahead of it, or whose last commit is not the primary's commit at or
+  before the replica's position (`HistoryDiverged`). Replicas without a claim are accepted.
+- Completed generations are written to `rustsql.replwal/` (segments up to `--wal-keep-bytes`, and a
+  one-line history entry per generation that outlives the segment).
+- The standby appends, syncs, and publishes all complete transactions of a received chunk at once.
+
 ## Promotion
 
 - Online `PROMOTE REPLICA` (requires global `SUPER`, rejected inside an active transaction or on

@@ -8,19 +8,20 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
+use crate::decimal::WIDE_BYTES;
 use crate::error::{ErrorCategory, SqlError};
 use crate::hash_join::{HashJoinKey, HashJoinKeyPart};
 use crate::storage::format::MAX_VALUE_BYTES;
-use crate::types::{DecimalVal, MAX_DECIMAL_SCALE, Value, normalize_f32, normalize_f64};
+use crate::types::{DecimalVal, MAX_DECIMAL_VALUE_SCALE, Value, normalize_f32, normalize_f64};
 
-/// Default per-query spill byte cap (`256 MiB`).
-pub const DEFAULT_MAX_SPILL_BYTES: u64 = 256 * 1024 * 1024;
+/// Default per-query spill byte cap (`4 GiB`). It bounds temporary files; MySQL has only the disk.
+pub const DEFAULT_MAX_SPILL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Default `sort_buffer_size` (`256 KiB`).
 pub const DEFAULT_SORT_BUFFER_SIZE: usize = 262_144;
@@ -33,13 +34,22 @@ pub const MIN_TMP_TABLE_SIZE: usize = 1_024;
 pub const MAX_TMP_TABLE_SIZE: usize = 1_073_741_824;
 
 /// Maximum number of sorted runs merged in a single k-way merge pass.
-const MAX_MERGE_FAN_IN: usize = 64;
+pub const MAX_MERGE_FAN_IN: usize = 64;
 
 /// Default number of partitions for Grace hash join.
 pub const DEFAULT_GRACE_PARTITIONS: usize = 16;
 
 /// Maximum recursive re-partitioning depth for skewed Grace hash joins.
 pub const MAX_GRACE_DEPTH: usize = 4;
+
+/// Most memory for a query that may use `max_spill_bytes` of disk: a session with a small budget
+/// for temporary files does not make up for it in memory.
+pub(crate) fn memory_for_spill_limit(max_spill_bytes: u64) -> u64 {
+    if max_spill_bytes >= DEFAULT_MAX_SPILL_BYTES {
+        return u64::MAX;
+    }
+    max_spill_bytes.saturating_mul(4).max(16 * 1024 * 1024)
+}
 
 /// Buffered I/O wrapper size for spill files.
 const SPILL_IO_BUF_BYTES: usize = 16 * 1024;
@@ -70,6 +80,7 @@ const TV_SET: u8 = 15;
 const TV_TEXT: u8 = 16;
 const TV_JSON: u8 = 17;
 const TV_BYTES: u8 = 18;
+const TV_LONG_DECIMAL: u8 = 19;
 
 fn out_of_sort_memory(msg: String) -> SqlError {
     SqlError::new(ErrorCategory::LimitExceeded, 1038, "HY001", msg, None)
@@ -244,21 +255,24 @@ pub struct SpillStatsSnapshot {
 /// Private per-query spill directory created lazily on first disk spill and removed on drop.
 #[derive(Debug)]
 pub struct SpillArena {
-    budget: SpillBudget,
+    budget: Arc<SpillBudget>,
     dir: OnceLock<PathBuf>,
+    /// Locked for as long as `dir` is in use; see [`remove_abandoned_spill_dirs`].
+    owner: OnceLock<File>,
     next_file_id: AtomicU64,
 }
 
 impl SpillArena {
     pub fn new(max_bytes: u64) -> Self {
         Self {
-            budget: SpillBudget::new(max_bytes),
+            budget: Arc::new(SpillBudget::new(max_bytes)),
             dir: OnceLock::new(),
+            owner: OnceLock::new(),
             next_file_id: AtomicU64::new(1),
         }
     }
 
-    pub fn budget(&self) -> &SpillBudget {
+    pub fn budget(&self) -> &Arc<SpillBudget> {
         &self.budget
     }
 
@@ -290,13 +304,20 @@ impl SpillArena {
                 spill_io_err(format!("failed to generate spill directory nonce: {e}"))
             })?;
             let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-            let candidate = base.join(format!("rustsql_spill_{pid}_{id}_{hex}"));
+            let candidate = base.join(format!("{SPILL_DIR_PREFIX}{pid}_{id}_{hex}"));
             match create_private_dir(&candidate) {
                 Ok(()) => {
+                    let owner = lock_owner_file(&candidate).map_err(|e| {
+                        let _ = fs::remove_dir_all(&candidate);
+                        spill_io_err(format!("failed to lock spill directory: {e}"))
+                    })?;
                     if let Err(unused) = self.dir.set(candidate) {
-                        fs::remove_dir(unused).map_err(|e| {
+                        drop(owner);
+                        fs::remove_dir_all(unused).map_err(|e| {
                             spill_io_err(format!("failed to remove unused spill directory: {e}"))
                         })?;
+                    } else {
+                        let _ = self.owner.set(owner);
                     }
                     return Ok(self.dir.get().expect("dir just set").as_path());
                 }
@@ -357,12 +378,120 @@ fn remove_run(arena: &SpillArena, path: &Path, bytes: u64) {
     }
 }
 
+/// Bytes on disk that come out in the order in which they went in.
+#[derive(Debug)]
+pub(crate) struct SpillQueue {
+    file: File,
+    read: u64,
+    written: u64,
+    /// The directory of the file, and the limit of its size.
+    arena: SpillArena,
+}
+
+impl SpillQueue {
+    pub(crate) fn new(max_bytes: u64) -> Result<Self, SqlError> {
+        let arena = SpillArena::new(max_bytes);
+        let path = arena.ensure_dir()?.join("queue.tmp");
+        let file = create_private_file(&path)
+            .map_err(|e| spill_io_err(format!("failed to create spill file: {e}")))?;
+        Ok(Self {
+            file,
+            read: 0,
+            written: 0,
+            arena,
+        })
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.written - self.read
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), SqlError> {
+        self.arena.budget.reserve(bytes.len() as u64)?;
+        (self.file.seek(SeekFrom::Start(self.written)))
+            .and_then(|_| self.file.write_all(bytes))
+            .map_err(|e| spill_io_err(format!("failed to write spill file: {e}")))?;
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Takes out up to `max` bytes and appends them to `out`.
+    pub(crate) fn pop(&mut self, max: usize, out: &mut Vec<u8>) -> std::io::Result<()> {
+        let bytes = self.len().min(max as u64);
+        self.file.seek(SeekFrom::Start(self.read))?;
+        let read = (&self.file).take(bytes).read_to_end(out)?;
+        if read as u64 != bytes {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.read += bytes;
+        if self.len() == 0 {
+            self.file.set_len(0)?;
+            self.arena.budget.release(self.written);
+            (self.read, self.written) = (0, 0);
+        }
+        Ok(())
+    }
+}
+
 impl Drop for SpillArena {
     fn drop(&mut self) {
+        // Windows cannot remove a file that is still open.
+        drop(self.owner.take());
         if let Some(dir) = self.dir.get() {
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+const SPILL_DIR_PREFIX: &str = "rustsql_spill_";
+const OWNER_LOCK_FILE: &str = "owner.lock";
+
+/// Creates the file whose lock says that the directory is in use. It gets its name only once it
+/// is locked, so that a later server never finds it unlocked while its process lives.
+fn lock_owner_file(dir: &Path) -> std::io::Result<File> {
+    let unnamed = dir.join("owner.new");
+    let file = create_private_file(&unnamed)?;
+    // On a file system without locks, spill anyway: a later server cannot lock the file either, so
+    // it leaves the directory alone.
+    let _ = file.lock();
+    fs::rename(unnamed, dir.join(OWNER_LOCK_FILE))?;
+    Ok(file)
+}
+
+/// Removes the spill directories under `base` that dead processes left behind: those whose owner
+/// file can be locked. The operating system releases the lock of a process that ends in any way.
+/// Returns how many were removed.
+pub(crate) fn remove_abandoned_spill_dirs(base: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(base) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(SPILL_DIR_PREFIX)
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(owner) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join(OWNER_LOCK_FILE))
+        else {
+            continue;
+        };
+        if owner.try_lock().is_err() {
+            continue;
+        }
+        drop(owner);
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
@@ -461,9 +590,30 @@ impl<'a> SpillFile<'a> {
         })
     }
 
-    /// Flushes and closes the writer, transitioning into an RAII [`SpillReader`].
-    pub fn finish_for_read(self) -> Result<SpillReader<'a>, SqlError> {
-        self.finish_closed()?.open()
+    /// Where the next record will start. See [`SpillReader::seek_record`].
+    pub fn position(&self) -> u64 {
+        self.bytes_written
+    }
+
+    /// Flushes the writer and reads the file from its start through the same handle.
+    pub fn finish_for_read(mut self) -> Result<SpillReader<'a>, SqlError> {
+        let writer = self.file.take().expect("spill file open");
+        // On an error, `SpillFile::drop` deletes the file and releases its charge.
+        let file = writer
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)
+            .and_then(|mut file| file.seek(SeekFrom::Start(0)).map(|_| file))
+            .map_err(|err| spill_io_err(format!("spill flush failed: {err}")))?;
+        self.removed = true;
+        Ok(SpillReader {
+            path: std::mem::take(&mut self.path),
+            reader: Some(BufReader::with_capacity(SPILL_IO_BUF_BYTES, file)),
+            bytes_charged: self.bytes_written,
+            file_len: self.bytes_written,
+            bytes_read: 0,
+            removed: false,
+            arena: self.arena,
+        })
     }
 }
 
@@ -550,6 +700,23 @@ pub struct SpillReader<'a> {
 }
 
 impl SpillReader<'_> {
+    /// Makes the record that starts at `position` the next one to read.
+    pub fn seek_record(&mut self, position: u64) -> Result<(), SqlError> {
+        if position == self.bytes_read {
+            return Ok(());
+        }
+        let r = self.reader.as_mut().expect("spill reader open");
+        r.seek(SeekFrom::Start(position))
+            .map_err(|err| spill_io_err(format!("spill seek failed: {err}")))?;
+        self.bytes_read = position;
+        Ok(())
+    }
+
+    /// Where the next record starts.
+    pub fn position(&self) -> u64 {
+        self.bytes_read
+    }
+
     /// Reads and CRC32-verifies the next framed record, returning `Ok(None)` at clean EOF.
     pub fn read_record(&mut self) -> Result<Option<Vec<u8>>, SqlError> {
         let remaining = self.file_len.saturating_sub(self.bytes_read);
@@ -672,14 +839,21 @@ pub fn encode_spill_row(out: &mut Vec<u8>, row: &[Value]) -> Result<(), SqlError
             }
             Value::Decimal(d) => {
                 let scale = d.scale();
-                if scale > MAX_DECIMAL_SCALE {
+                if scale > MAX_DECIMAL_VALUE_SCALE {
                     return Err(spill_io_err(format!(
                         "invalid decimal scale {scale} in spill row"
                     )));
                 }
-                out.push(TV_DECIMAL);
-                out.push(scale);
-                out.extend_from_slice(&d.unscaled().to_le_bytes());
+                match d.small() {
+                    Some(n) => {
+                        out.extend_from_slice(&[TV_DECIMAL, scale, d.shown_scale()]);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    None => {
+                        out.extend_from_slice(&[TV_LONG_DECIMAL, scale, d.shown_scale()]);
+                        out.extend_from_slice(&d.to_wide_bytes());
+                    }
+                }
             }
             Value::Date(d) => {
                 out.push(TV_DATE);
@@ -830,15 +1004,25 @@ pub fn decode_spill_row(bytes: &[u8], pos: &mut usize) -> Result<Vec<Value>, Sql
                 let b: [u8; 8] = s_read(bytes, pos, 8)?.try_into().expect("len 8");
                 Value::Float(normalize_f64(f64::from_le_bytes(b)))
             }
-            TV_DECIMAL => {
+            TV_DECIMAL | TV_LONG_DECIMAL => {
                 let scale = s_read(bytes, pos, 1)?[0];
-                if scale > MAX_DECIMAL_SCALE {
+                let shown = s_read(bytes, pos, 1)?[0];
+                if scale > MAX_DECIMAL_VALUE_SCALE || shown > scale {
                     return Err(spill_io_err(format!(
                         "invalid decimal scale {scale} in spill payload"
                     )));
                 }
-                let b: [u8; 16] = s_read(bytes, pos, 16)?.try_into().expect("len 16");
-                Value::Decimal(DecimalVal::new(i128::from_le_bytes(b), scale))
+                Value::Decimal(if tag == TV_DECIMAL {
+                    let b: [u8; 16] = s_read(bytes, pos, 16)?.try_into().expect("len 16");
+                    DecimalVal::with_shown(i128::from_le_bytes(b), scale, shown)
+                } else {
+                    let b = s_read(bytes, pos, WIDE_BYTES)?
+                        .try_into()
+                        .expect("its length");
+                    DecimalVal::from_wide_bytes(b, scale, shown).ok_or_else(|| {
+                        spill_io_err("invalid decimal in spill payload".to_owned())
+                    })?
+                })
             }
             TV_DATE => Value::Date(s_read_u32(bytes, pos)? as i32),
             TV_DATETIME => {
@@ -1298,9 +1482,9 @@ pub fn hash_join_key_u64(key: &HashJoinKey, depth: usize) -> u64 {
             mix_bytes(&[1]);
             mix_bytes(&v.to_le_bytes());
         }
-        HashJoinKeyPart::Decimal { mantissa, scale } => {
-            mix_bytes(&[2, *scale]);
-            mix_bytes(&mantissa.to_le_bytes());
+        HashJoinKeyPart::Decimal(number) => {
+            mix_bytes(&[2, number.scale()]);
+            mix_bytes(&number.to_wide_bytes());
         }
         HashJoinKeyPart::Float(bits) => {
             mix_bytes(&[3]);
@@ -1342,16 +1526,176 @@ pub fn hash_join_key_u64(key: &HashJoinKey, depth: usize) -> u64 {
     h
 }
 
+/// One level of Grace hash partitioning: the build rows are written first, then probe rows
+/// one at a time, both split by key hash into `DEFAULT_GRACE_PARTITIONS` spill files.
+pub struct GracePartitions<'a> {
+    arena: &'a SpillArena,
+    depth: usize,
+    build: Vec<Option<SpillRunRef<'a>>>,
+    build_bytes: Vec<usize>,
+    multi_hash: Vec<bool>,
+    probe: Vec<Option<SpillFile<'a>>>,
+    next: usize,
+}
+
+/// A build partition loaded back into memory, with the probe rows that hash to it.
+pub struct GracePartition<'a> {
+    pub build_rows: Vec<Vec<Value>>,
+    /// `None` when no probe row hashed to this partition.
+    pub probe: Option<SpillReader<'a>>,
+    /// The build side is over the memory budget and another level can split it.
+    pub can_split: bool,
+}
+
+impl<'a> GracePartitions<'a> {
+    /// Partitions `build_rows`. Rows without a key go to `no_key`.
+    pub fn new(
+        arena: &'a SpillArena,
+        build_rows: impl IntoIterator<Item = Vec<Value>>,
+        depth: usize,
+        build_key: &dyn Fn(&[Value]) -> Option<HashJoinKey>,
+        no_key: &mut dyn FnMut(Vec<Value>) -> Result<(), SqlError>,
+        check_cancelled: &mut dyn FnMut() -> Result<(), SqlError>,
+    ) -> Result<Self, SqlError> {
+        if depth == 0 {
+            arena.budget.record_tmp_disk_table();
+            arena.budget.record_spill_op();
+        }
+        let k = DEFAULT_GRACE_PARTITIONS;
+        let mut parts: Vec<Option<SpillFile<'a>>> = (0..k).map(|_| None).collect();
+        let mut build_bytes = vec![0usize; k];
+        let mut hashes: Vec<Option<u64>> = vec![None; k];
+        let mut multi_hash = vec![false; k];
+
+        for (idx, row) in build_rows.into_iter().enumerate() {
+            if (idx & 0xFF) == 0 {
+                check_cancelled()?;
+            }
+            if let Some(key) = build_key(&row) {
+                let h = hash_join_key_u64(&key, depth);
+                let p = (h as usize) % k;
+                if parts[p].is_none() {
+                    parts[p] = Some(arena.create_file("ghj_b")?);
+                    arena.budget.record_run();
+                }
+                if let Some(prev_h) = hashes[p] {
+                    if prev_h != h {
+                        multi_hash[p] = true;
+                    }
+                } else {
+                    hashes[p] = Some(h);
+                }
+                build_bytes[p] = build_bytes[p].saturating_add(estimate_row_bytes(&row));
+                parts[p].as_mut().expect("created").write_row(&row)?;
+            } else {
+                no_key(row)?;
+            }
+        }
+
+        // Close all build partition writers immediately before opening probe writers or
+        // recursing, keeping peak open FDs strictly `<= DEFAULT_GRACE_PARTITIONS` per level.
+        let mut build = Vec::with_capacity(k);
+        for bf in parts {
+            build.push(match bf {
+                Some(f) => Some(f.finish_closed()?),
+                None => None,
+            });
+        }
+        Ok(Self {
+            arena,
+            depth,
+            build,
+            build_bytes,
+            multi_hash,
+            probe: (0..k).map(|_| None).collect(),
+            next: 0,
+        })
+    }
+
+    /// Stores one probe row. Returns `false` when no build row can match it (no key, or an
+    /// empty build partition); the row is then not stored.
+    pub fn push_probe(
+        &mut self,
+        row: &[Value],
+        key: Option<HashJoinKey>,
+    ) -> Result<bool, SqlError> {
+        let Some(key) = key else {
+            return Ok(false);
+        };
+        let p = (hash_join_key_u64(&key, self.depth) as usize) % DEFAULT_GRACE_PARTITIONS;
+        if self.build[p].is_none() {
+            return Ok(false);
+        }
+        if self.probe[p].is_none() {
+            self.probe[p] = Some(self.arena.create_file("ghj_p")?);
+        }
+        self.probe[p].as_mut().expect("created").write_row(row)?;
+        Ok(true)
+    }
+
+    /// Loads the next non-empty build partition. Call after the last `push_probe`.
+    pub fn next_partition(
+        &mut self,
+        mem_budget_bytes: usize,
+        check_cancelled: &mut dyn FnMut() -> Result<(), SqlError>,
+    ) -> Result<Option<GracePartition<'a>>, SqlError> {
+        while self.next < DEFAULT_GRACE_PARTITIONS {
+            let p = self.next;
+            self.next += 1;
+            check_cancelled()?;
+            let probe_file = self.probe[p].take();
+            let Some(b_ref) = self.build[p].take() else {
+                continue;
+            };
+            let probe_ref = match probe_file {
+                Some(f) => Some(f.finish_closed()?),
+                None => None,
+            };
+            let build_disk_bytes = b_ref.bytes_charged();
+            let can_split = self.build_bytes[p] > mem_budget_bytes
+                && self.multi_hash[p]
+                && self.depth < MAX_GRACE_DEPTH;
+            // Check on-disk partition byte cap before loading the build rows into RAM.
+            // Single-hash skewed partitions cannot split further by re-hashing; allow them to
+            // proceed when their actual encoded size fits within `arena.budget.max_bytes()`.
+            if !can_split && build_disk_bytes > self.arena.budget.max_bytes() {
+                return Err(out_of_sort_memory(format!(
+                    "Out of sort memory; skewed Grace hash partition ({build_disk_bytes} bytes) exceeds spill budget ({} bytes)",
+                    self.arena.budget.max_bytes()
+                )));
+            }
+            let mut br = b_ref.open()?;
+            let mut build_rows = Vec::new();
+            while let Some(r) = br.read_row()? {
+                if (build_rows.len() & 0xFF) == 0 {
+                    check_cancelled()?;
+                }
+                build_rows.push(r);
+            }
+            drop(br);
+            let probe = match probe_ref {
+                Some(r) => Some(r.open()?),
+                None => None,
+            };
+            return Ok(Some(GracePartition {
+                build_rows,
+                probe,
+                can_split,
+            }));
+        }
+        Ok(None)
+    }
+}
+
 /// Partitioned Grace hash join driver.
 ///
-/// Splits `build_rows` and `probe_rows` into `DEFAULT_GRACE_PARTITIONS` CRC32-framed spill
-/// files keyed by canonical `HashJoinKey` hash, preserving `NULL`/unmatched rows in dedicated
-/// files so `INNER`, `LEFT`, `LEFT ANTI`, and `RIGHT` semantics match in-memory execution
+/// Splits `build_rows` and `probe_rows` with [`GracePartitions`], preserving `NULL`/unmatched
+/// rows so `INNER`, `LEFT`, `LEFT ANTI`, and `RIGHT` semantics match in-memory execution
 /// exactly. Re-partitions recursively up to `MAX_GRACE_DEPTH` when a build partition exceeds
 /// `mem_budget_bytes`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_grace_hash_join<'a, KB, KP, JP, UP, UB, FC>(
-    arena: &'a SpillArena,
+pub fn run_grace_hash_join<KB, KP, JP, UP, UB, FC>(
+    arena: &SpillArena,
     mem_budget_bytes: usize,
     build_rows: Vec<Vec<Value>>,
     probe_rows: Vec<Vec<Value>>,
@@ -1373,122 +1717,31 @@ where
     UB: FnMut(Vec<Value>) -> Result<(), SqlError>,
     FC: FnMut() -> Result<(), SqlError>,
 {
-    if depth == 0 {
-        arena.budget.record_tmp_disk_table();
-        arena.budget.record_spill_op();
-    }
-    let k = DEFAULT_GRACE_PARTITIONS;
-    let mut build_parts: Vec<Option<SpillFile<'a>>> = (0..k).map(|_| None).collect();
-    let mut build_part_bytes = vec![0usize; k];
-    let mut build_part_hashes: Vec<Option<u64>> = vec![None; k];
-    let mut build_part_multi_hash = vec![false; k];
-
-    for (idx, row) in build_rows.into_iter().enumerate() {
-        if (idx & 0xFF) == 0 {
-            check_cancelled()?;
-        }
-        if let Some(key) = build_key(&row) {
-            let h = hash_join_key_u64(&key, depth);
-            let p = (h as usize) % k;
-            if build_parts[p].is_none() {
-                build_parts[p] = Some(arena.create_file("ghj_b")?);
-                arena.budget.record_run();
+    let mut parts = GracePartitions::new(
+        arena,
+        build_rows,
+        depth,
+        build_key,
+        &mut |row| {
+            if keep_unmatched_build {
+                emit_unmatched_build(row)?;
             }
-            if let Some(prev_h) = build_part_hashes[p] {
-                if prev_h != h {
-                    build_part_multi_hash[p] = true;
-                }
-            } else {
-                build_part_hashes[p] = Some(h);
-            }
-            build_part_bytes[p] = build_part_bytes[p].saturating_add(estimate_row_bytes(&row));
-            build_parts[p].as_mut().expect("created").write_row(&row)?;
-        } else if keep_unmatched_build {
-            emit_unmatched_build(row)?;
-        }
-    }
-
-    // Close all build partition writers immediately before opening probe writers or recursing,
-    // keeping peak open FDs strictly `<= DEFAULT_GRACE_PARTITIONS` across all recursion depths.
-    let mut build_refs: Vec<Option<SpillRunRef<'a>>> = Vec::with_capacity(k);
-    for bf in build_parts {
-        build_refs.push(match bf {
-            Some(f) => Some(f.finish_closed()?),
-            None => None,
-        });
-    }
-
-    let mut probe_parts: Vec<Option<SpillFile<'a>>> = (0..k).map(|_| None).collect();
+            Ok(())
+        },
+        check_cancelled,
+    )?;
     for (idx, row) in probe_rows.into_iter().enumerate() {
         if (idx & 0xFF) == 0 {
             check_cancelled()?;
         }
-        if let Some(key) = probe_key(&row) {
-            let h = hash_join_key_u64(&key, depth);
-            let p = (h as usize) % k;
-            if build_refs[p].is_none() {
-                // No build row can match this partition.
-                if keep_unmatched_probe {
-                    emit_unmatched_probe(row)?;
-                }
-                continue;
-            }
-            if probe_parts[p].is_none() {
-                probe_parts[p] = Some(arena.create_file("ghj_p")?);
-            }
-            probe_parts[p].as_mut().expect("created").write_row(&row)?;
-        } else if keep_unmatched_probe {
+        if !parts.push_probe(&row, probe_key(&row))? && keep_unmatched_probe {
             emit_unmatched_probe(row)?;
         }
     }
-
-    let mut probe_refs: Vec<Option<SpillRunRef<'a>>> = Vec::with_capacity(k);
-    for pf in probe_parts {
-        probe_refs.push(match pf {
-            Some(f) => Some(f.finish_closed()?),
-            None => None,
-        });
-    }
-
-    for p in 0..k {
-        check_cancelled()?;
-        let Some(b_ref) = build_refs[p].take() else {
-            probe_refs[p] = None;
-            continue;
-        };
-        let p_ref_opt = probe_refs[p].take();
-        if p_ref_opt.is_none() && !keep_unmatched_build {
-            drop(b_ref);
-            continue;
-        }
-        let build_disk_bytes = b_ref.bytes_charged();
-        let can_recurse = build_part_bytes[p] > mem_budget_bytes
-            && build_part_multi_hash[p]
-            && depth < MAX_GRACE_DEPTH;
-        // Check on-disk partition byte cap before loading `b_rows` / `p_rows` into RAM.
-        // Single-hash skewed partitions cannot split further by re-hashing; allow them to
-        // proceed when their actual encoded on-disk size fits within `arena.budget.max_bytes()`.
-        if !can_recurse && build_disk_bytes > arena.budget.max_bytes() {
-            return Err(out_of_sort_memory(format!(
-                "Out of sort memory; skewed Grace hash partition ({build_disk_bytes} bytes) exceeds spill budget ({} bytes)",
-                arena.budget.max_bytes()
-            )));
-        }
-        let mut br = b_ref.open()?;
-        let mut b_rows = Vec::new();
-        let mut b_read = 0usize;
-        while let Some(r) = br.read_row()? {
-            if (b_read & 0xFF) == 0 {
-                check_cancelled()?;
-            }
-            b_read = b_read.wrapping_add(1);
-            b_rows.push(r);
-        }
-        drop(br);
-
-        let Some(p_ref) = p_ref_opt else {
+    while let Some(part) = parts.next_partition(mem_budget_bytes, check_cancelled)? {
+        let Some(mut reader) = part.probe else {
             if keep_unmatched_build {
-                for (i, r) in b_rows.into_iter().enumerate() {
+                for (i, r) in part.build_rows.into_iter().enumerate() {
                     if (i & 0xFF) == 0 {
                         check_cancelled()?;
                     }
@@ -1497,23 +1750,20 @@ where
             }
             continue;
         };
-        let mut pr = p_ref.open()?;
         let mut p_rows = Vec::new();
-        let mut p_read = 0usize;
-        while let Some(r) = pr.read_row()? {
-            if (p_read & 0xFF) == 0 {
+        while let Some(r) = reader.read_row()? {
+            if (p_rows.len() & 0xFF) == 0 {
                 check_cancelled()?;
             }
-            p_read = p_read.wrapping_add(1);
             p_rows.push(r);
         }
-        drop(pr);
+        drop(reader);
 
-        if can_recurse {
+        if part.can_split {
             run_grace_hash_join(
                 arena,
                 mem_budget_bytes,
-                b_rows,
+                part.build_rows,
                 p_rows,
                 keep_unmatched_probe,
                 keep_unmatched_build,
@@ -1526,7 +1776,7 @@ where
                 check_cancelled,
             )?;
         } else {
-            join_partition(b_rows, p_rows)?;
+            join_partition(part.build_rows, p_rows)?;
         }
     }
     Ok(())
@@ -1537,7 +1787,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spill_codec_round_trips_all_19_value_variants() {
+    fn a_directory_in_use_is_not_taken_for_an_abandoned_one() {
+        let arena = SpillArena::new(1 << 20);
+        let dir = arena.ensure_dir().unwrap().to_path_buf();
+        let owner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(OWNER_LOCK_FILE))
+            .unwrap();
+        assert!(owner.try_lock().is_err(), "the arena holds the lock");
+        drop(owner);
+        drop(arena);
+        assert!(!dir.exists(), "dropping the arena removes its directory");
+    }
+
+    #[test]
+    fn spill_codec_round_trips_all_value_variants() {
         let row = vec![
             Value::Null,
             Value::TinyInt(-12),
@@ -1548,6 +1813,7 @@ mod tests {
             Value::Float32(3.25),
             Value::Float(-0.0),
             Value::Decimal(DecimalVal::new(-123456, 3)),
+            Value::Decimal(DecimalVal::most(65, 30, true)),
             Value::Date(19500),
             Value::DateTime(1_700_000_000_000_123),
             Value::Time(-3_600_000_000),
@@ -1574,13 +1840,13 @@ mod tests {
         let mut pos = 0;
         let decoded = decode_spill_row(&buf, &mut pos).unwrap();
         assert_eq!(pos, buf.len());
-        assert_eq!(decoded.len(), 19);
+        assert_eq!(decoded.len(), 20);
         assert_eq!(decoded, row);
         // Verify Enum/Set labels preserved explicitly!
         assert!(
-            matches!(&decoded[14], Value::Enum { idx: 2, label } if label.as_ref() == "medium")
+            matches!(&decoded[15], Value::Enum { idx: 2, label } if label.as_ref() == "medium")
         );
-        assert!(matches!(&decoded[15], Value::Set { bits: 5, label } if label.as_ref() == "a,c"));
+        assert!(matches!(&decoded[16], Value::Set { bits: 5, label } if label.as_ref() == "a,c"));
     }
 
     #[test]
@@ -1613,6 +1879,33 @@ mod tests {
             !dir_path.exists(),
             "spill temp dir must be cleaned up on drop"
         );
+    }
+
+    #[test]
+    fn sweep_removes_only_abandoned_spill_dirs() {
+        let base = std::env::temp_dir().join(format!("rustsql_sweep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let make = |name: &str| {
+            let p = base.join(name);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("sort_1.run"), b"rows").unwrap();
+            p
+        };
+        let abandoned = make("rustsql_spill_1_1_aa");
+        fs::write(abandoned.join(OWNER_LOCK_FILE), b"").unwrap();
+        let live = make("rustsql_spill_2_1_bb");
+        let owner = lock_owner_file(&live).unwrap();
+        let unmarked = make("rustsql_spill_3_1_cc");
+        let unrelated = make("other");
+        fs::write(unrelated.join(OWNER_LOCK_FILE), b"").unwrap();
+
+        assert_eq!(remove_abandoned_spill_dirs(&base), 1);
+        assert!(!abandoned.exists());
+        assert!(live.join("sort_1.run").exists() && unmarked.exists() && unrelated.exists());
+        drop(owner);
+        assert_eq!(remove_abandoned_spill_dirs(&base), 1);
+        assert!(!live.exists(), "abandoned once its owner is gone");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -1756,7 +2049,10 @@ mod tests {
         assert!(
             encode_spill_row(
                 &mut buf,
-                &[Value::Decimal(DecimalVal::new(1, MAX_DECIMAL_SCALE + 1))]
+                &[Value::Decimal(DecimalVal::new(
+                    1,
+                    MAX_DECIMAL_VALUE_SCALE + 1
+                ))]
             )
             .is_err()
         );
@@ -1770,7 +2066,7 @@ mod tests {
             0,
             0,
             TV_DECIMAL,
-            MAX_DECIMAL_SCALE + 1,
+            MAX_DECIMAL_VALUE_SCALE + 1,
             0,
             0,
             0,

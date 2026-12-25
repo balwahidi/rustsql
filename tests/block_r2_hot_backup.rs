@@ -100,7 +100,7 @@ fn query_i64(session: &mut Session, sql: &str) -> i64 {
         Value::Int(n) => i64::from(*n),
         Value::BigInt(n) => *n,
         Value::Decimal(d) if d.scale() == 0 => {
-            i64::try_from(d.unscaled()).expect("decimal fits i64")
+            i64::try_from(d.to_i128_exact().unwrap()).expect("decimal fits i64")
         }
         other => panic!("expected integer for `{sql}`, got {other:?}"),
     }
@@ -164,7 +164,7 @@ fn hot_backup_basic_api_and_sql_verify_restore() {
 
     // 1. Hot backup via LoopbackServer::hot_backup with uncheckpointed WAL commits!
     let rpt1 = server.hot_backup(&bkp1).expect("server.hot_backup");
-    assert_eq!(rpt1.manifest.format_version, 3);
+    assert_eq!(rpt1.manifest.format_version, 4);
     assert!(!rpt1.manifest.verified);
     assert!(rpt1.manifest.backup_lsn.is_some());
     assert!(rpt1.manifest.wal_generation.is_some());
@@ -911,8 +911,8 @@ fn hot_backup_validation_privileges_cancel_digest_and_edge_cases() {
     for sql in [
         "GRANT SUPER ON *.* TO 'grant_admin'@'127.0.0.1'",
         "GRANT SUPER ON *.* TO 'reader'@'127.0.0.1'",
-        "ALTER USER 'admin' IDENTIFIED BY 'changed'",
-        "DROP USER 'admin'",
+        "ALTER USER 'admin'@'127.0.0.1' IDENTIFIED BY 'changed'",
+        "DROP USER 'admin'@'127.0.0.1'",
     ] {
         assert_eq!(
             grant_admin_s.execute_one(sql).unwrap_err().errno,
@@ -1061,6 +1061,8 @@ fn hot_backup_validation_privileges_cancel_digest_and_edge_cases() {
     exec_ok(&mut admin_s, "CREATE TABLE drop_me (id INT PRIMARY KEY)");
     exec_ok(&mut admin_s, "INSERT INTO drop_me VALUES (1)");
     {
+        // As every statement that changes the schema.
+        let _schema = server.catalog().schema_lock().write();
         let mut cat = server.catalog().lock();
         let key = cat
             .table_names()
@@ -1893,8 +1895,20 @@ fn hot_backup_rejects_replaced_root_and_preserves_readonly_auth() {
     assert!(!moved.join("redirect").exists());
 }
 
+/// Creates `name` as `definition` says without the checks of a statement: an older version did not
+/// compare it with the foreign keys that were waiting for it.
+fn create_as_an_older_version(s: &mut Session, name: &str, definition: &str) {
+    exec_ok(s, &format!("CREATE TABLE unchecked {definition}"));
+    s.with_catalog_mut(|catalog| {
+        let mut schema = catalog.get_schema("unchecked").unwrap().clone();
+        schema.name = name.to_owned();
+        catalog.create_table(schema).unwrap();
+    });
+    exec_ok(s, "DROP TABLE unchecked");
+}
+
 #[test]
-fn hot_backup_rejects_incompatible_forward_fk_even_with_identical_index_bytes() {
+fn hot_backup_reports_incompatible_forward_fk_even_with_identical_index_bytes() {
     let root = TempDirGuard::new("incompatible_fk");
     let data = root.path().join("data");
     let backup = root.path().join("snapshot");
@@ -1907,16 +1921,21 @@ fn hot_backup_rejects_incompatible_forward_fk_even_with_identical_index_bytes() 
         &mut s,
         "CREATE TABLE child (id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES parent(id))",
     );
-    exec_ok(&mut s, "CREATE TABLE parent (id DATE PRIMARY KEY)");
+    let definition = "(id DATE PRIMARY KEY)";
+    let refused = s.execute_one(&format!("CREATE TABLE parent {definition}"));
+    assert_eq!(refused.unwrap_err().errno, 3780);
+    create_as_an_older_version(&mut s, "parent", definition);
     // DATE encodes Unix epoch day zero just like INT 0.
     exec_ok(&mut s, "INSERT INTO parent VALUES ('1970-01-01')");
     exec_ok(&mut s, "INSERT INTO child VALUES (1,0)");
     exec_ok(&mut s, "SET foreign_key_checks = 1");
-    let err = server
-        .hot_backup(&backup)
-        .expect_err("foreign key type mismatch");
-    assert!(err.message.contains("foreign key"), "{err}");
-    assert!(!backup.exists());
+    let report = server.hot_backup(&backup).unwrap();
+    let [key] = &report.broken_foreign_keys[..] else {
+        panic!("{:?}", report.broken_foreign_keys);
+    };
+    assert_eq!(key.child_table, "child");
+    assert_eq!(key.problem, Some("the columns have incompatible types"));
+    assert!(verify_backup(&backup).unwrap().verified);
 }
 
 #[test]

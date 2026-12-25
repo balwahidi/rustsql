@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Lock-free pager telemetry counters, shared outside the pager mutex hierarchy so metrics
 /// scrapes never need storage locks.
@@ -192,7 +193,273 @@ pub trait PageStore: Send {
 
     /// Truncates the backing store to exactly `page_count` pages.
     fn truncate_pages(&mut self, page_count: u32) -> Result<(), StorageError>;
+
+    /// Returns an already verified, shared image of `page_id` if this store keeps pages in memory.
+    /// `None` makes the `Pager` fall back to `read_page` plus checksum verification.
+    fn read_page_shared(&mut self, _page_id: u32) -> Option<Result<PageRef, StorageError>> {
+        None
+    }
+
+    /// Opens a second way to write the same pages, for use while others use this store. `None`
+    /// when the store has only one, as those for tests.
+    fn page_writer(&self) -> Result<Option<Box<dyn PageWriter>>, StorageError> {
+        Ok(None)
+    }
 }
+
+/// Writes pages of a [`PageStore`] next to it.
+pub trait PageWriter: Send {
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError>;
+    fn sync(&mut self) -> Result<(), StorageError>;
+}
+
+struct FilePageWriter {
+    db_file: File,
+}
+
+impl PageWriter for FilePageWriter {
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        let offset = u64::from(page_id) * PAGE_SIZE as u64;
+        self.db_file.seek(SeekFrom::Start(offset))?;
+        self.db_file.write_all(buf)?;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.db_file.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Dirty pages on their way to the store without the lock on the [`Pager`]: see
+/// [`Pager::start_flush`].
+pub struct PageFlush {
+    pages: Vec<(u32, PageRef)>,
+    page0: Option<Box<[u8; PAGE_SIZE]>>,
+    writer: Box<dyn PageWriter>,
+    /// What Page 0 was before `page0` was made, and whether it had to be written.
+    before: Option<(Superblock, bool)>,
+}
+
+impl PageFlush {
+    /// Writes the pages in ascending order, then Page 0, and syncs them.
+    ///
+    /// [`StorageError::DiskFull`]: there was no room for one of the pages. Page 0 is as before and the
+    /// log still has all of them, so this can be tried again after [`Pager::cancel_flush`].
+    pub fn write(&mut self) -> Result<(), StorageError> {
+        for (page_id, page) in &self.pages {
+            self.writer
+                .write_page(*page_id, page)
+                .map_err(|err| match err {
+                    StorageError::Io(err) if is_disk_full(&err) => {
+                        StorageError::DiskFull(err.to_string())
+                    }
+                    err => err,
+                })?;
+        }
+        if let Some(page0) = &self.page0 {
+            self.writer.write_page(0, page0)?;
+        }
+        self.writer.sync()
+    }
+}
+
+fn is_disk_full(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
+/// Immutable reference-counted page image shared between the page cache and read views.
+/// A cached page is never modified in place: publishing a commit installs a new image.
+pub type PageRef = Arc<[u8; PAGE_SIZE]>;
+
+/// Page image replaced by a commit but still needed by a running read view.
+#[derive(Debug)]
+struct RetainedPage {
+    /// The image was current for epochs `since..until`.
+    since: u64,
+    until: u64,
+    /// `None` when the old image could not be read back (the read view then gets an error).
+    data: Option<PageRef>,
+}
+
+#[derive(Debug, Default)]
+struct PageVersionState {
+    /// Reference-counted epochs of the open read views.
+    active: BTreeMap<u64, usize>,
+    /// Replaced images per page, ascending by `until`.
+    retained: HashMap<u32, Vec<RetainedPage>>,
+}
+
+/// Old page images kept alive for open read views.
+///
+/// Leaf lock: never acquire another lock while holding it. Views are registered under `L2`, the
+/// same lock under which pages are published, so the set of open views can only shrink while a
+/// commit is being published.
+#[derive(Debug, Default)]
+pub struct PageVersions {
+    state: Mutex<PageVersionState>,
+}
+
+impl PageVersions {
+    fn lock(&self) -> MutexGuard<'_, PageVersionState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn register(&self, epoch: u64) {
+        *self.lock().active.entry(epoch).or_insert(0) += 1;
+    }
+
+    /// Closes one read view opened at `epoch` and frees the images only it needed.
+    pub fn release(&self, epoch: u64) {
+        // Freed images are dropped after the lock is released.
+        let mut freed: Vec<RetainedPage> = Vec::new();
+        let mut freed_map = HashMap::new();
+        let mut st = self.lock();
+        let was_oldest = st.active.keys().next() == Some(&epoch);
+        let Some(count) = st.active.get_mut(&epoch) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        st.active.remove(&epoch);
+        match st.active.keys().next().copied() {
+            None => freed_map = std::mem::take(&mut st.retained),
+            Some(oldest) if was_oldest && !st.retained.is_empty() => {
+                st.retained.retain(|_, versions| {
+                    let keep_from = versions.partition_point(|v| v.until <= oldest);
+                    freed.extend(versions.drain(..keep_from));
+                    !versions.is_empty()
+                });
+            }
+            Some(_) => {}
+        }
+        drop(st);
+        drop(freed);
+        drop(freed_map);
+    }
+
+    /// Lowest epoch with an open read view.
+    fn oldest_active(&self) -> Option<u64> {
+        self.lock().active.keys().next().copied()
+    }
+
+    /// Highest epoch with an open read view.
+    fn newest_active(&self) -> Option<u64> {
+        self.lock().active.keys().next_back().copied()
+    }
+
+    fn retain(&self, page_id: u32, page: RetainedPage) {
+        let mut st = self.lock();
+        let PageVersionState { active, retained } = &mut *st;
+        let versions = retained.entry(page_id).or_default();
+        // Keeps the list of a frequently updated page as short as the number of open views.
+        versions.retain(|v| active.range(v.since..v.until).next().is_some());
+        versions.push(page);
+    }
+
+    /// Image of `page_id` at `epoch`, or `None` when the current image is still the right one.
+    fn image_at(&self, page_id: u32, epoch: u64) -> Option<Option<PageRef>> {
+        let st = self.lock();
+        let versions = st.retained.get(&page_id)?;
+        let idx = versions.partition_point(|v| v.until <= epoch);
+        versions.get(idx).map(|v| v.data.clone())
+    }
+
+    /// `(open read views, retained old page images)`.
+    pub fn metrics(&self) -> (usize, usize) {
+        let st = self.lock();
+        (
+            st.active.values().sum(),
+            st.retained.values().map(Vec::len).sum(),
+        )
+    }
+}
+
+/// Hashes a page id (one multiply instead of SipHash).
+#[derive(Default)]
+pub struct PageIdHasher(u64);
+
+pub type PageMap<T> = HashMap<u32, T, BuildHasherDefault<PageIdHasher>>;
+pub type PageSet = HashSet<u32, BuildHasherDefault<PageIdHasher>>;
+
+impl Hasher for PageIdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// `page_id -> frame_index + 1` lookup (`0` = not cached).
+enum PageSlots {
+    /// Direct-indexed table for the main cache; bounded by `total_pages`.
+    Dense(Vec<u32>),
+    /// Read views touch few pages, so opening one must not cost memory per database page.
+    Sparse(PageMap<u32>),
+}
+
+impl PageSlots {
+    #[inline]
+    fn get(&self, page_id: u32) -> u32 {
+        match self {
+            Self::Dense(slots) => slots.get(page_id as usize).copied().unwrap_or(0),
+            Self::Sparse(slots) => slots.get(&page_id).copied().unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, page_id: u32, raw: u32) {
+        match self {
+            Self::Dense(slots) => {
+                let pid = page_id as usize;
+                if pid >= slots.len() {
+                    slots.resize(pid + 1, 0);
+                }
+                slots[pid] = raw;
+            }
+            Self::Sparse(slots) => {
+                slots.insert(page_id, raw);
+            }
+        }
+    }
+
+    fn clear_slot(&mut self, page_id: u32) {
+        match self {
+            Self::Dense(slots) => {
+                if let Some(slot) = slots.get_mut(page_id as usize) {
+                    *slot = 0;
+                }
+            }
+            Self::Sparse(slots) => {
+                slots.remove(&page_id);
+            }
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Dense(slots) => slots.len() * std::mem::size_of::<u32>(),
+            Self::Sparse(slots) => slots.capacity() * std::mem::size_of::<(u32, u32)>(),
+        }
+    }
+}
+
+/// Page cache bound of a single read view (`1024 * 8 KiB = 8 MiB`; images are shared with the main
+/// cache, so this only limits how many pages one statement can keep alive).
+const READ_VIEW_CACHED_PAGES: usize = 1024;
 
 /// Page-level read/write/alloc/free interface shared by committed `Pager` and transaction
 /// `OverlayPager` so `BTree` and catalog codecs operate identically inside and outside transactions
@@ -202,8 +469,45 @@ pub trait PageAccess {
     fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError>;
     fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError>;
     fn write_page(&mut self, page_id: u32, data: Box<[u8; PAGE_SIZE]>) -> Result<(), StorageError>;
+    /// The page to change in place, as if it had been written back. `None` where pages are only
+    /// replaced as a whole, with [`PageAccess::write_page`].
+    fn page_mut(&mut self, _page_id: u32) -> Result<Option<&mut [u8; PAGE_SIZE]>, StorageError> {
+        Ok(None)
+    }
     fn alloc_page(&mut self) -> Result<u32, StorageError>;
     fn free_page(&mut self, page_id: u32) -> Result<(), StorageError>;
+}
+
+/// Creates `dir` and what is missing above it, for the server's own account only.
+fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Opens or creates a file that holds table data. Only the server's account may open a new one,
+/// and one from before that rule loses the rights of all other accounts.
+pub(super) fn open_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = options.mode(0o600).open(path)?;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o007 != 0 {
+            // Fails if the file belongs to someone else, who then decides about its mode.
+            let _ = file.set_permissions(fs::Permissions::from_mode(mode & 0o770));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    options.open(path)
 }
 
 /// Real file-backed `PageStore` owning `<data_dir>/rustsql.db` and an OS-enforced exclusive lock
@@ -228,15 +532,10 @@ impl FilePageStore {
     /// already holds the lock.
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let dir = data_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        create_private_dir_all(&dir)?;
 
         let lock_path = dir.join(LOCK_FILE_NAME);
-        let mut lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let mut lock_file = open_private_file(&lock_path)?;
 
         match lock_file.try_lock() {
             Ok(()) => {}
@@ -261,12 +560,7 @@ impl FilePageStore {
 
         let db_path = dir.join(DB_FILE_NAME);
         let db_existed = db_path.exists();
-        let db_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&db_path)?;
+        let db_file = open_private_file(&db_path)?;
         #[cfg(unix)]
         if !db_existed {
             File::open(&dir)?.sync_all()?;
@@ -294,6 +588,17 @@ impl Drop for FilePageStore {
     }
 }
 
+/// Fills `buf` from the bytes at `offset`, with one system call where the system has it.
+fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(file, buf, offset);
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
+    }
+}
+
 impl PageStore for FilePageStore {
     fn page_count(&self) -> Result<u32, StorageError> {
         let len = self.db_file.metadata()?.len();
@@ -318,17 +623,15 @@ impl PageStore for FilePageStore {
 
     fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
         let offset = u64::from(page_id) * PAGE_SIZE as u64;
-        let end = offset + PAGE_SIZE as u64;
-        let file_len = self.db_file.metadata()?.len();
-        if end > file_len {
-            return Err(StorageError::TruncatedFile {
-                actual_bytes: file_len,
-                expected_min_bytes: end,
-            });
+        match read_exact_at(&mut self.db_file, buf, offset) {
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(StorageError::TruncatedFile {
+                    actual_bytes: self.db_file.metadata()?.len(),
+                    expected_min_bytes: offset + PAGE_SIZE as u64,
+                })
+            }
+            read => Ok(read?),
         }
-        self.db_file.seek(SeekFrom::Start(offset))?;
-        self.db_file.read_exact(buf)?;
-        Ok(())
     }
 
     fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
@@ -347,6 +650,14 @@ impl PageStore for FilePageStore {
         let target = u64::from(page_count) * PAGE_SIZE as u64;
         self.db_file.set_len(target)?;
         Ok(())
+    }
+
+    fn page_writer(&self) -> Result<Option<Box<dyn PageWriter>>, StorageError> {
+        // Not a duplicate of the handle, which would share its position in the file.
+        let db_file = File::options()
+            .write(true)
+            .open(self.data_dir.join(DB_FILE_NAME))?;
+        Ok(Some(Box::new(FilePageWriter { db_file })))
     }
 }
 
@@ -418,7 +729,9 @@ impl PageStore for MemPageStore {
 
 struct CachedFrame {
     page_id: u32,
-    data: Box<[u8; PAGE_SIZE]>,
+    data: PageRef,
+    /// Publish epoch that installed this image (`0` = unknown, loaded from the store).
+    since_epoch: u64,
     dirty: bool,
     ref_bit: bool,
 }
@@ -429,16 +742,19 @@ pub struct Pager {
     superblock: Superblock,
     superblock_dirty: bool,
     frames: Vec<CachedFrame>,
-    /// Direct-indexed `page_id -> frame_index + 1` lookup table (`0` = not cached).
-    /// Eliminates `HashMap` hashing on every B+ tree page read while remaining bounded by `total_pages`.
-    page_slots: Vec<u32>,
+    page_slots: PageSlots,
     clock_hand: usize,
     max_cached_pages: usize,
     flush_on_drop: bool,
     /// Exact count of dirty data frames (mirrored into `stats.dirty_pages` on transitions).
     dirty_count: usize,
+    /// A [`PageFlush`] is being written, so no dirty page may be written past it.
+    flushing: bool,
     /// Lock-free telemetry shared with observability scrapes (no `L2` needed).
     stats: Arc<PagerStats>,
+    /// Incremented by every publish; a read view opened now sees exactly this epoch.
+    epoch: u64,
+    versions: Arc<PageVersions>,
 }
 
 impl fmt::Debug for Pager {
@@ -487,15 +803,103 @@ impl Pager {
             superblock,
             superblock_dirty: false,
             frames: Vec::with_capacity(capacity.min(64)),
-            page_slots: vec![0u32; init_slots],
+            page_slots: PageSlots::Dense(vec![0u32; init_slots]),
             clock_hand: 0,
             max_cached_pages: capacity,
             flush_on_drop: true,
             dirty_count: 0,
+            flushing: false,
             stats,
+            epoch: 1,
+            versions: Arc::new(PageVersions::default()),
         };
         pager.publish_cache_gauges();
         Ok(pager)
+    }
+
+    /// Epoch of the last publish.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Epoch of the oldest open read view.
+    pub fn oldest_read_view(&self) -> Option<u64> {
+        self.versions.oldest_active()
+    }
+
+    /// Opens a read view of the pages as they are now. The caller must hold `L2` and must arrange
+    /// for [`PageVersions::release`] to be called with the returned epoch.
+    pub fn register_read_view(&self) -> (u64, Arc<PageVersions>) {
+        self.versions.register(self.epoch);
+        (self.epoch, Arc::clone(&self.versions))
+    }
+
+    /// Builds the private read-only pager of a read view. `store` must serve every page as of the
+    /// epoch at which `superblock` was captured.
+    pub fn for_read_view(store: Box<dyn PageStore>, superblock: Superblock) -> Self {
+        Self {
+            store,
+            superblock,
+            superblock_dirty: false,
+            frames: Vec::new(),
+            page_slots: PageSlots::Sparse(HashMap::default()),
+            clock_hand: 0,
+            max_cached_pages: READ_VIEW_CACHED_PAGES,
+            flush_on_drop: false,
+            dirty_count: 0,
+            flushing: false,
+            stats: Arc::new(PagerStats::default()),
+            epoch: 0,
+            versions: Arc::new(PageVersions::default()),
+        }
+    }
+
+    /// Returns the image of `page_id` as of `epoch` for an open read view (caller holds `L2`).
+    pub fn read_page_at(&mut self, page_id: u32, epoch: u64) -> Result<PageRef, StorageError> {
+        if epoch < self.epoch
+            && let Some(old) = self.versions.image_at(page_id, epoch)
+        {
+            return old.ok_or_else(|| StorageError::CorruptPage {
+                page_id,
+                reason: "previous page image could not be read for an open read view".to_owned(),
+            });
+        }
+        self.read_page(page_id)?;
+        let idx = self
+            .slot_index(page_id)
+            .expect("read_page caches the page it returns");
+        Ok(Arc::clone(&self.frames[idx].data))
+    }
+
+    /// Keeps the image of `page_id` that a publish is about to replace if a read view needs it.
+    /// `newest_view` is the newest open view; every open view is at or before the current epoch.
+    fn retain_replaced_page(&mut self, page_id: u32, newest_view: u64) {
+        let (since, data) = match self.slot_index(page_id) {
+            Some(idx) => {
+                let frame = &self.frames[idx];
+                if newest_view < frame.since_epoch {
+                    return;
+                }
+                (frame.since_epoch, Some(Arc::clone(&frame.data)))
+            }
+            None => {
+                // Evicted pages are clean, so the store still holds the old image.
+                let mut buf = Box::new([0u8; PAGE_SIZE]);
+                let read = self
+                    .store
+                    .read_page(page_id, &mut buf)
+                    .and_then(|()| verify_page(&buf, page_id));
+                (0, read.ok().map(|_| PageRef::from(buf)))
+            }
+        };
+        self.versions.retain(
+            page_id,
+            RetainedPage {
+                since,
+                until: self.epoch + 1,
+                data,
+            },
+        );
     }
 
     /// Lock-free telemetry handle (read without any storage lock).
@@ -523,7 +927,7 @@ impl Pager {
 
     #[inline]
     fn slot_index(&self, page_id: u32) -> Option<usize> {
-        let raw = *self.page_slots.get(page_id as usize)?;
+        let raw = self.page_slots.get(page_id);
         if raw == 0 {
             None
         } else {
@@ -533,11 +937,7 @@ impl Pager {
 
     #[inline]
     fn set_slot(&mut self, page_id: u32, frame_idx: usize) {
-        let pid = page_id as usize;
-        if pid >= self.page_slots.len() {
-            self.page_slots.resize(pid + 1, 0);
-        }
-        self.page_slots[pid] = (frame_idx + 1) as u32;
+        self.page_slots.set(page_id, (frame_idx + 1) as u32);
     }
 
     /// Controls whether `Drop` automatically flushes dirty pages to `PageStore`.
@@ -574,33 +974,41 @@ impl Pager {
 
     pub fn estimated_memory_bytes(&self) -> usize {
         self.frames.len() * (PAGE_SIZE + std::mem::size_of::<CachedFrame>())
-            + self.page_slots.len() * std::mem::size_of::<u32>()
+            + self.page_slots.memory_bytes()
+    }
+
+    fn push_frame(&mut self, page_id: u32, data: PageRef, since_epoch: u64, dirty: bool) -> usize {
+        let idx = self.frames.len();
+        self.frames.push(CachedFrame {
+            page_id,
+            data,
+            since_epoch,
+            dirty,
+            ref_bit: true,
+        });
+        if dirty {
+            self.dirty_count += 1;
+        }
+        self.set_slot(page_id, idx);
+        self.publish_cache_gauges();
+        idx
     }
 
     /// Inserts a newly loaded or written page into a free frame or evicts a CLOCK victim in-place.
     fn insert_frame(
         &mut self,
         page_id: u32,
-        data: Box<[u8; PAGE_SIZE]>,
+        data: PageRef,
+        since_epoch: u64,
         dirty: bool,
     ) -> Result<usize, StorageError> {
         if self.frames.len() < self.max_cached_pages {
-            let idx = self.frames.len();
-            self.frames.push(CachedFrame {
-                page_id,
-                data,
-                dirty,
-                ref_bit: true,
-            });
-            if dirty {
-                self.dirty_count += 1;
-            }
-            self.set_slot(page_id, idx);
-            self.publish_cache_gauges();
-            return Ok(idx);
+            return Ok(self.push_frame(page_id, data, since_epoch, dirty));
         }
 
         debug_assert!(!self.frames.is_empty());
+        let mut is_full = false;
+        let mut spared = 0;
         loop {
             if self.clock_hand >= self.frames.len() {
                 self.clock_hand = 0;
@@ -613,19 +1021,34 @@ impl Pager {
             }
 
             let old_pid = self.frames[h].page_id;
+            if self.frames[h].dirty && !self.flushing && !is_full {
+                match self.store.write_page(old_pid, &self.frames[h].data) {
+                    Ok(()) => {
+                        self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+                        self.stats.dirty_evictions.fetch_add(1, Ordering::Relaxed);
+                        self.frames[h].dirty = false;
+                        self.dirty_count -= 1;
+                    }
+                    Err(StorageError::Io(err)) if is_disk_full(&err) => is_full = true,
+                    Err(err) => return Err(err),
+                }
+            }
             if self.frames[h].dirty {
-                self.store.write_page(old_pid, &self.frames[h].data)?;
-                self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
-                self.stats.dirty_evictions.fetch_add(1, Ordering::Relaxed);
-                self.dirty_count -= 1;
+                spared += 1;
+                self.clock_hand = (h + 1) % self.frames.len();
+                if spared > self.frames.len() {
+                    // Nothing else is left: keep more pages than usual until the flush is over, or
+                    // until there is room on the disk.
+                    return Ok(self.push_frame(page_id, data, since_epoch, dirty));
+                }
+                continue;
             }
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-            if (old_pid as usize) < self.page_slots.len() {
-                self.page_slots[old_pid as usize] = 0;
-            }
+            self.page_slots.clear_slot(old_pid);
             self.frames[h] = CachedFrame {
                 page_id,
                 data,
+                since_epoch,
                 dirty,
                 ref_bit: true,
             };
@@ -659,12 +1082,21 @@ impl Pager {
         }
 
         self.stats.cache_misses.fetch_add(1, Ordering::Relaxed);
-        let mut buf = Box::new([0u8; PAGE_SIZE]);
-        self.store.read_page(page_id, &mut buf)?;
-        self.stats.disk_reads.fetch_add(1, Ordering::Relaxed);
-        verify_page(&buf, page_id)?;
+        let page = if let Some(shared) = self.store.read_page_shared(page_id) {
+            shared?
+        } else {
+            let mut page = PageRef::new([0u8; PAGE_SIZE]);
+            let buf = Arc::get_mut(&mut page).expect("nobody else has it yet");
+            self.store
+                .read_page(page_id, buf)
+                .inspect_err(|err| crate::log::storage_error(&err.to_string()))?;
+            self.stats.disk_reads.fetch_add(1, Ordering::Relaxed);
+            verify_page(buf, page_id)
+                .inspect_err(|err| crate::log::storage_error(&err.to_string()))?;
+            page
+        };
 
-        let idx = self.insert_frame(page_id, buf, false)?;
+        let idx = self.insert_frame(page_id, page, 0, false)?;
         Ok(&self.frames[idx].data)
     }
 
@@ -708,10 +1140,15 @@ impl Pager {
             });
         }
         stamp_page_checksum(&mut data);
+        if let Some(newest_view) = self.versions.newest_active() {
+            self.retain_replaced_page(page_id, newest_view);
+        }
+        self.epoch += 1;
 
         if let Some(idx) = self.slot_index(page_id) {
             let entry = &mut self.frames[idx];
-            entry.data = data;
+            entry.data = PageRef::from(data);
+            entry.since_epoch = self.epoch;
             if !entry.dirty {
                 self.dirty_count += 1;
                 self.stats
@@ -723,7 +1160,7 @@ impl Pager {
             return Ok(());
         }
 
-        let _ = self.insert_frame(page_id, data, true)?;
+        let _ = self.insert_frame(page_id, PageRef::from(data), self.epoch, true)?;
         Ok(())
     }
 
@@ -978,15 +1415,41 @@ impl Pager {
         Ok(())
     }
 
+    /// Marks in the database file that its accounts are in a file next to it. Page 0 stays as the
+    /// last checkpoint left it otherwise, and only its first sector changes, so that a crash cannot
+    /// tear it.
+    pub(crate) fn note_accounts(&mut self) -> Result<(), StorageError> {
+        if self.superblock.has_accounts {
+            return Ok(());
+        }
+        self.superblock.has_accounts = true;
+        if self.flushing {
+            // Page 0 is being written. The next checkpoint writes the mark.
+            self.superblock_dirty = true;
+            return Ok(());
+        }
+        let mut page0 = Box::new([0u8; PAGE_SIZE]);
+        self.store.read_page(0, &mut page0)?;
+        Superblock::decode_without_size_check(&page0)?;
+        Superblock::mark_accounts(&mut page0);
+        self.store.write_page(0, &page0)?;
+        self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+        self.store.sync_all()
+    }
+
     /// Publishes an already WAL-synced transaction's dirty pages and updated Superblock into
     /// `Pager` frames. Every page image must already be stamped with `commit_lsn` and CRC32.
     pub fn apply_committed_batch(
         &mut self,
-        dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+        dirty_pages: Vec<(u32, impl Into<PageRef>)>,
         superblock: Option<Superblock>,
     ) -> Result<(), StorageError> {
+        let old_total_pages = self.superblock.total_pages;
+        let newest_view = self.versions.newest_active();
         if let Some(sb) = superblock {
-            self.superblock = sb;
+            // The mark can be younger than the transaction.
+            let has_accounts = self.superblock.has_accounts || sb.has_accounts;
+            self.superblock = Superblock { has_accounts, ..sb };
             self.superblock_dirty = true;
             self.stats
                 .total_pages
@@ -1006,9 +1469,17 @@ impl Pager {
                     ),
                 });
             }
+            if let Some(newest_view) = newest_view
+                && page_id < old_total_pages
+            {
+                self.retain_replaced_page(page_id, newest_view);
+            }
+            let data = data.into();
+            let since_epoch = self.epoch + 1;
             if let Some(idx) = self.slot_index(page_id) {
                 let entry = &mut self.frames[idx];
                 entry.data = data;
+                entry.since_epoch = since_epoch;
                 if !entry.dirty {
                     self.dirty_count += 1;
                 }
@@ -1018,10 +1489,93 @@ impl Pager {
                     .dirty_pages
                     .store(self.dirty_count as u64, Ordering::Relaxed);
             } else {
-                let _ = self.insert_frame(page_id, data, true)?;
+                let _ = self.insert_frame(page_id, data, since_epoch, true)?;
             }
         }
+        self.epoch += 1;
         Ok(())
+    }
+
+    /// Hands out the dirty pages to be written without the lock on this pager, which then has to
+    /// learn of the outcome through [`Self::finish_flush`]. With `checkpoint_lsn`, Page 0 follows
+    /// them as in [`Self::checkpoint_flush`]; nothing may be published meanwhile. `None` when the
+    /// store cannot do this.
+    pub fn start_flush(
+        &mut self,
+        checkpoint_lsn: Option<u64>,
+    ) -> Result<Option<PageFlush>, StorageError> {
+        debug_assert!(!self.flushing, "two flushes at a time");
+        // For want of a file handle too, the pages can still be written through the store.
+        let Ok(Some(writer)) = self.store.page_writer() else {
+            return Ok(None);
+        };
+        let mut pages: Vec<(u32, PageRef)> = self
+            .frames
+            .iter()
+            .filter(|frame| frame.dirty)
+            .map(|frame| (frame.page_id, Arc::clone(&frame.data)))
+            .collect();
+        pages.sort_unstable_by_key(|(pid, _)| *pid);
+        let before = checkpoint_lsn.map(|_| (self.superblock, self.superblock_dirty));
+        let page0 = checkpoint_lsn.and_then(|lsn| self.next_page0(lsn, !pages.is_empty()));
+        self.flushing = true;
+        Ok(Some(PageFlush {
+            pages,
+            page0,
+            writer,
+            before,
+        }))
+    }
+
+    /// Ends what [`Self::start_flush`] began. Pages that changed meanwhile stay dirty.
+    pub fn finish_flush(&mut self, flush: &PageFlush) {
+        self.flushing = false;
+        for (page_id, written) in &flush.pages {
+            if let Some(idx) = self.slot_index(*page_id)
+                && self.frames[idx].dirty
+                && Arc::ptr_eq(&self.frames[idx].data, written)
+            {
+                self.frames[idx].dirty = false;
+                self.dirty_count -= 1;
+            }
+        }
+        while self.frames.len() > self.max_cached_pages
+            && let Some(last) = self.frames.pop_if(|frame| !frame.dirty)
+        {
+            self.page_slots.clear_slot(last.page_id);
+        }
+        self.clock_hand %= self.frames.len().max(1);
+        let written = flush.pages.len() as u64 + u64::from(flush.page0.is_some());
+        self.stats.disk_writes.fetch_add(written, Ordering::Relaxed);
+        self.publish_cache_gauges();
+    }
+
+    /// Takes back what [`Self::start_flush`] began, after a [`StorageError::DiskFull`]. All pages stay
+    /// dirty. Nothing may have been published since then if Page 0 was to follow them.
+    pub fn cancel_flush(&mut self, flush: &PageFlush) {
+        self.flushing = false;
+        if let Some((superblock, dirty)) = flush.before {
+            self.superblock = superblock;
+            self.superblock_dirty = dirty;
+        }
+    }
+
+    /// Page 0 as a checkpoint at `checkpoint_lsn` writes it, or `None` when it stays as it is.
+    fn next_page0(
+        &mut self,
+        checkpoint_lsn: u64,
+        had_dirty_pages: bool,
+    ) -> Option<Box<[u8; PAGE_SIZE]>> {
+        let cp_advanced = checkpoint_lsn > self.superblock.checkpoint_lsn;
+        if cp_advanced {
+            self.superblock.checkpoint_lsn = checkpoint_lsn;
+        }
+        if !(self.superblock_dirty || had_dirty_pages || cp_advanced) {
+            return None;
+        }
+        self.superblock.generation = self.superblock.generation.saturating_add(1);
+        self.superblock_dirty = false;
+        Some(Box::new(self.superblock.encode_page()))
     }
 
     /// Flushes all committed dirty pages and updates Page 0 (`checkpoint_lsn`, `generation += 1`),
@@ -1047,16 +1601,9 @@ impl Pager {
                 .store(self.dirty_count as u64, Ordering::Relaxed);
         }
 
-        let cp_advanced = checkpoint_lsn > self.superblock.checkpoint_lsn;
-        if cp_advanced {
-            self.superblock.checkpoint_lsn = checkpoint_lsn;
-        }
-        if self.superblock_dirty || had_dirty_pages || cp_advanced {
-            self.superblock.generation = self.superblock.generation.saturating_add(1);
-            let page0 = self.superblock.encode_page();
+        if let Some(page0) = self.next_page0(checkpoint_lsn, had_dirty_pages) {
             self.store.write_page(0, &page0)?;
             self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
-            self.superblock_dirty = false;
         }
 
         self.store.sync_all()?;

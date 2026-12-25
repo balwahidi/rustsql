@@ -1439,7 +1439,12 @@ fn block_b4_admin_backup_dump_and_v5_legacy_compat() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len, "single-page catalog expected");
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        // Verify it is currently V10 (version=10) and downgrade V10 -> V9 -> V8 -> V7 -> V5 cleanly!
+        // Verify it is currently V12 (version=12) and downgrade V12 -> V10 -> V9 -> V8 -> V7 -> V5 cleanly!
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 12);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // ext_tlv_sections = 0
+        payload[0..4].copy_from_slice(&10u32.to_le_bytes());
+        let old_len = old_len - 4;
+        let payload = &mut payload[..old_len];
         assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 10);
         assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // view_check_options = 0
         payload[0..4].copy_from_slice(&9u32.to_le_bytes());
@@ -1980,6 +1985,12 @@ fn block_b4_pr9_v5_pending_drops_recovery_and_script_runner_db_adoption() {
         let mut chdr = PageHeader::decode(&cat_page, cat_pid).expect("decode cat hdr");
         let old_len = chdr.aux0 as usize;
         let orig = &cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(orig[0..4].try_into().unwrap()), 12);
+        assert_eq!(&orig[old_len - 4..old_len], &0u32.to_le_bytes()); // ext_tlv_sections = 0
+        let mut v10_buf = orig[..old_len - 4].to_vec();
+        v10_buf[0..4].copy_from_slice(&10u32.to_le_bytes());
+        let old_len = v10_buf.len();
+        let orig = &v10_buf[..];
         assert_eq!(u32::from_le_bytes(orig[0..4].try_into().unwrap()), 10);
         assert_eq!(&orig[old_len - 4..old_len], &0u32.to_le_bytes()); // view_check_options = 0
         let mut v9_buf = orig[..old_len - 4].to_vec();
@@ -2203,12 +2214,12 @@ fn block_b4_pr9_preview_alter_and_colliding_dotted_backup_names() {
             preview_ok.precheck_errors
         );
 
-        // Inline ADD COLUMN ... REFERENCES sales.orders(id) with DEFAULT 10 -> safe!
+        // ADD COLUMN with DEFAULT 10 and a foreign key to sales.orders(id) -> safe!
         let preview_inline_ok = s
             .with_catalog_mut(|c| {
                 preview_alter(
                     c,
-                    "ALTER TABLE audit.events ADD COLUMN oid2 INT DEFAULT 10 REFERENCES sales.orders(id)",
+                    "ALTER TABLE audit.events ADD COLUMN oid2 INT DEFAULT 10, ADD FOREIGN KEY (oid2) REFERENCES sales.orders(id)",
                 )
             })
             .expect("preview inline cross-db fk");
@@ -2470,16 +2481,21 @@ fn block_b4_pr9_case_variant_fk_cascades_wildcards_and_security_privs() {
     // SEC_0001: ALL 4 forms of attaching an FK to unauthorized `secret_db.vault` MUST fail 1142!
     for fk_sql in [
         "CREATE TABLE own_db.c1 (id INT PRIMARY KEY, vid INT, FOREIGN KEY (vid) REFERENCES secret_db.vault(id))",
-        "CREATE TABLE own_db.c2 (id INT PRIMARY KEY, vid INT REFERENCES secret_db.vault(id))",
-        "ALTER TABLE own_db.existing ADD COLUMN vid2 INT REFERENCES secret_db.vault(id)",
+        "CREATE TABLE own_db.c2 (id INT PRIMARY KEY, vid INT, FOREIGN KEY (vid) REFERENCES secret_db.vault(id))",
+        "ALTER TABLE own_db.existing ADD COLUMN vid2 INT, ADD FOREIGN KEY (vid2) REFERENCES secret_db.vault(id)",
         "ALTER TABLE own_db.existing ADD FOREIGN KEY (vid) REFERENCES secret_db.vault(id)",
     ] {
         assert_err_code(&mut lim, fk_sql, 1142, "42000");
     }
-    // Grant SELECT on secret_db.vault -> now attaching FK succeeds!
+    // The REFERENCES of a column makes no foreign key, and MySQL asks for no privilege.
+    exec_ok(
+        &mut lim,
+        "CREATE TABLE own_db.c3 (id INT PRIMARY KEY, vid INT REFERENCES secret_db.vault(id))",
+    );
+    // As in MySQL, REFERENCES on secret_db.vault is what an FK to it needs.
     exec_ok(
         &mut root,
-        "GRANT SELECT ON secret_db.vault TO 'limited'@'127.0.0.1'",
+        "GRANT REFERENCES ON secret_db.vault TO 'limited'@'127.0.0.1'",
     );
     exec_ok(
         &mut lim,

@@ -1,0 +1,90 @@
+# Binary columns are read as numbers like strings; only literals are hexadecimal numbers.
+CREATE TABLE b(id INT PRIMARY KEY, x VARBINARY(10), c BINARY(3), l BLOB)
+INSERT INTO b VALUES(1,'7','7','7'),(2,'12abc','12a','12abc'),(3,X'FF31','abc',X'FF31'),(4,NULL,NULL,NULL),(5,'-3.5','-3','-3.5')
+SELECT SUM(x), AVG(x), SUM(l), SUM(c), STD(x) FROM b
+= 15.5 | 3.875 | 15.5 | 16 | 6.024688788642945
+SELECT id, SUM(x) OVER (ORDER BY id) FROM b
+= 1 | 7
+= 2 | 19
+= 3 | 19
+= 4 | 19
+= 5 | 15.5
+SELECT id FROM b WHERE x=7
+= 1
+SELECT id FROM b WHERE x>5
+= 1
+= 2
+SELECT id FROM b WHERE x IN (7,12)
+= 1
+= 2
+SELECT id FROM b WHERE x BETWEEN 5 AND 13
+= 1
+= 2
+SELECT id FROM b WHERE x
+= 1
+= 2
+= 5
+SELECT id, x AND 1, NOT x, IF(x,1,0), x<=>7, CASE x WHEN 7 THEN 'y' ELSE 'n' END FROM b
+= 1 | 1 | 0 | 1 | 1 | y
+= 2 | 1 | 0 | 1 | 0 | n
+= 3 | 0 | 1 | 0 | 0 | n
+= 4 | NULL | NULL | 0 | 0 | n
+= 5 | 1 | 0 | 1 | 0 | n
+SELECT CAST(x AS SIGNED), CAST(x AS UNSIGNED), CAST(x AS DECIMAL(10,2)), CAST(x AS DOUBLE) FROM b
+= 7 | 7 | 7.00 | 7
+= 12 | 12 | 12.00 | 12
+= 0 | 0 | 0.00 | 0
+= NULL | NULL | NULL | NULL
+= -3 | 18446744073709551613 | -3.50 | -3.5
+SELECT X'31'+0, X'0031'+0, _binary'7'+0, CAST('7' AS BINARY)+0, UNHEX('37')+0, X'31' = 49, UNHEX('37')=7, CONCAT(X'37')+0, MOD(UNHEX('37'),4), SUM(X'31') FROM b
+= 49 | 49 | 7 | 7 | 7 | 1 | 1 | 7 | 3 | 245
+CREATE TABLE n(i INT, d DECIMAL(10,2), f DOUBLE)
+INSERT INTO n(i) SELECT x FROM b WHERE id=1
+INSERT INTO n(d) SELECT x FROM b WHERE id=5
+INSERT INTO n(f) SELECT l FROM b WHERE id=5
+INSERT INTO n(i) VALUES(X'31')
+INSERT INTO n(d) VALUES(X'31')
+INSERT INTO n(f) VALUES(X'31')
+INSERT INTO n(f) VALUES(UNHEX('31'))
+INSERT INTO n(i) VALUES(UNHEX('31'))
+SELECT * FROM n
+= 7 | NULL | NULL
+= NULL | -3.50 | NULL
+= NULL | NULL | -3.5
+= 49 | NULL | NULL
+= NULL | 49.00 | NULL
+= NULL | NULL | 49
+= NULL | NULL | 1
+= 1 | NULL | NULL
+SELECT id FROM b ORDER BY x+0
+= 4
+= 5
+= 3
+= 1
+= 2
+SELECT x FROM b GROUP BY x+0 HAVING x+0>1 ORDER BY 1
+= 12abc
+= 7
+SELECT CAST(j.a AS SIGNED) FROM (SELECT MAX(x) a FROM b) j
+= 0
+SELECT q.x+1 FROM (SELECT x FROM b) q
+= 8
+= 13
+= 1
+= NULL
+= -2.5
+SELECT q.x+1 FROM (SELECT x FROM b UNION ALL SELECT l FROM b) q
+= 8
+= 13
+= 1
+= NULL
+= -2.5
+= 8
+= 13
+= 1
+= NULL
+= -2.5
+SELECT id, BIT_AND(x), BIT_OR(x) FROM b WHERE id=1
+= 1 | 7 | 7
+SELECT BIT_OR(x+0) FROM b
+= 18446744073709551615

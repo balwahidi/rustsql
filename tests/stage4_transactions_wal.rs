@@ -19,9 +19,10 @@ use rustsql::protocol::{
 use rustsql::storage::format::{
     PAGE_SIZE, PageHeader, PageType, StorageError, stamp_page_lsn_and_checksum, verify_page,
 };
+use rustsql::storage::pager::FilePageStore;
 use rustsql::storage::wal::{
-    WAL_FRAME_HEADER_SIZE, WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalFrameKind, WalHeader,
-    encode_commit_frame, encode_fpi_frame,
+    FileWalStore, WAL_FRAME_HEADER_SIZE, WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalFrameKind,
+    WalHeader, WalStore, encode_commit_frame, encode_fpi_frame,
 };
 use rustsql::{
     Catalog, ErrorCategory, FaultDiskBackend, LoopbackServer, PersistentStore,
@@ -666,6 +667,42 @@ fn disconnect_auto_rollback_over_loopback_tcp() {
 // 3. Multi-Writer Group Commit Durability & Batching Proof (`syncs_per_commit < 0.5`)
 // ============================================================================
 
+/// The log file on a disk whose syncs take at least 2 ms. Commits can only share a sync if one
+/// lasts long enough for others to arrive, which on a fast disk it does not.
+struct SlowSyncWal(FileWalStore);
+
+impl SlowSyncWal {
+    fn wait() {
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+impl WalStore for SlowSyncWal {
+    fn len(&self) -> Result<u64, StorageError> {
+        self.0.len()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.0.read_at(offset, buf)
+    }
+    fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+        self.0.append(bytes)
+    }
+    fn sync_data(&mut self) -> Result<(), StorageError> {
+        Self::wait();
+        self.0.sync_data()
+    }
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        Self::wait();
+        self.0.sync_all()
+    }
+    fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+        self.0.truncate(new_len)
+    }
+    fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.0.reset(header)
+    }
+}
+
 #[test]
 fn group_commit_multi_writer_durability_and_batching() {
     let dir = TempDir::new("group_commit_8t");
@@ -674,7 +711,12 @@ fn group_commit_multi_writer_durability_and_batching() {
     let hot_inc_per_worker = 15usize;
 
     let metrics = {
-        let shared = SharedCatalog::open(dir.path()).unwrap();
+        let pages = FilePageStore::open(dir.path()).unwrap();
+        let log = SlowSyncWal(FileWalStore::open(dir.path()).unwrap());
+        let config = PersistentStoreConfig::default();
+        let (store, _) =
+            PersistentStore::open_with_stores(Box::new(pages), Box::new(log), config).unwrap();
+        let shared = SharedCatalog::from_catalog(Catalog::from_persistent_store(store));
         {
             let mut setup = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
             seed_stock_table(&mut setup);
@@ -1462,4 +1504,59 @@ fn crash_matrix_10_real_os_process_kill_and_restart_recovery() {
     let mut store = PersistentStore::open(dir.path()).unwrap();
     let stats = store.verify_integrity().unwrap();
     assert_eq!(stats.tables["stock"].entry_count, 50);
+}
+
+#[test]
+fn lost_database_file_is_refused_and_leaves_the_wal_untouched() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("rustsql_lost_db_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let db = dir.join("rustsql.db");
+    let wal = dir.join("rustsql.wal");
+
+    // 1. Before the first checkpoint the WAL holds everything, so the database is rebuilt.
+    {
+        let mut s = rustsql::Session::open(&dir).unwrap();
+        s.execute_one("CREATE TABLE t (a INT PRIMARY KEY)").unwrap();
+        s.execute_one("INSERT INTO t VALUES (1)").unwrap();
+        fs::copy(&wal, dir.join("wal.copy")).unwrap();
+        fs::copy(&db, dir.join("db.copy")).unwrap();
+    }
+    fs::rename(dir.join("wal.copy"), &wal).unwrap();
+    fs::remove_file(&db).unwrap();
+    {
+        let mut s = rustsql::Session::open(&dir).expect("complete WAL rebuilds the database");
+        s.execute_one("INSERT INTO t VALUES (2)").unwrap();
+        s.flush().unwrap();
+    }
+
+    // 2. After a checkpoint a missing or empty file is a loss: refuse, repeatably, and change
+    //    neither file.
+    let saved = fs::read(&db).unwrap();
+    let wal_before = fs::read(&wal).unwrap();
+    for empty in [false, true, true] {
+        if empty {
+            fs::write(&db, b"").unwrap();
+        } else {
+            fs::remove_file(&db).unwrap();
+        }
+        let err = rustsql::Session::open(&dir).expect_err("must refuse");
+        assert!(err.message.contains("missing or empty"), "{err}");
+        assert_eq!(fs::read(&wal).unwrap(), wal_before);
+        assert_eq!(db.exists(), empty);
+    }
+
+    // 3. Accounts without any database file are the same loss.
+    fs::rename(&wal, dir.join("wal.saved")).unwrap();
+    fs::write(dir.join("rustsql.auth"), b"x").unwrap();
+    assert!(rustsql::Session::open(&dir).is_err());
+    fs::remove_file(dir.join("rustsql.auth")).unwrap();
+    fs::rename(dir.join("wal.saved"), &wal).unwrap();
+
+    // 4. Putting the file back restores service.
+    fs::write(&db, saved).unwrap();
+    let mut s = rustsql::Session::open(&dir).unwrap();
+    s.execute_one("INSERT INTO t VALUES (3)").unwrap();
+    drop(s);
+    let _ = fs::remove_dir_all(&dir);
 }

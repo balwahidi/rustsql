@@ -4,9 +4,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use rustsql::protocol::{
-    AUTH_PLUGIN_CACHING_SHA2_PASSWORD, CHARSET_BINARY, CHARSET_UTF8MB4_BIN, CLIENT_COMPRESS,
-    CLIENT_CONNECT_ATTRS, CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF, CLIENT_FOUND_ROWS,
-    CLIENT_LONG_FLAG, CLIENT_LONG_PASSWORD, CLIENT_MULTI_STATEMENTS, CLIENT_PLUGIN_AUTH,
+    AUTH_PLUGIN_CACHING_SHA2_PASSWORD, CHARSET_BINARY, CHARSET_UTF8MB4_BIN, CLIENT_CONNECT_ATTRS,
+    CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF, CLIENT_FOUND_ROWS, CLIENT_LONG_FLAG,
+    CLIENT_LONG_PASSWORD, CLIENT_MULTI_STATEMENTS, CLIENT_PLUGIN_AUTH,
     CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
     CLIENT_SESSION_TRACK, CLIENT_SSL, CLIENT_TRANSACTIONS, CLIENT_ZSTD_COMPRESSION_ALGORITHM,
     COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, FIELD_FLAG_BINARY, FIELD_FLAG_NOT_NULL,
@@ -738,7 +738,6 @@ fn wire_rejects_unsupported_capabilities_and_commands_cleanly() {
     // Test every transport-breaking rejected capability flag (including 32-byte SSLRequest).
     for &(bad_flag, expected_name) in &[
         (CLIENT_SSL, "SSL"),
-        (CLIENT_COMPRESS, "COMPRESS"),
         (
             CLIENT_ZSTD_COMPRESSION_ALGORITHM,
             "ZSTD_COMPRESSION_ALGORITHM",
@@ -1137,14 +1136,6 @@ fn wire_startup_session_queries_and_strict_mode_rejections() {
 
     // Semantic-changing unsupported settings MUST fail explicitly (never silently ignored).
     for bad_sql in [
-        "SET SESSION sql_mode = 'ANSI_QUOTES'",
-        "SET SESSION sql_mode = 'STRICT_ALL_TABLES,ANSI_QUOTES'",
-        "SET SESSION sql_mode = ''",
-        "SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION'",
-        "SET SESSION time_zone = '+02:00'",
-        "SET NAMES latin1",
-        "SET NAMES utf8mb4 COLLATE utf8mb4_bogus_ci",
-        "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
         "SET SESSION autocommit = 2",
         "SET SESSION autocommit = 'bogus'",
     ] {
@@ -1207,7 +1198,16 @@ fn wire_enforces_max_connections_and_max_packet_bytes() {
     )
     .unwrap();
 
-    // 3rd concurrent connection exceeds max_connections=2 -> ERR 1040/08004 immediately on seq 0.
+    // As in MySQL, one connection more is kept for an administrator.
+    let spare = WireClient::connect(
+        port,
+        "lab",
+        "pw123",
+        Some("lab_db"),
+        default_client_caps(false, true),
+    )
+    .unwrap();
+    // The next one exceeds max_connections=2 -> ERR 1040/08004 immediately on seq 0.
     let mut s3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s3.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (seq, pkt) = read_packet(&mut s3, 1024).unwrap().unwrap();
@@ -1221,6 +1221,7 @@ fn wire_enforces_max_connections_and_max_packet_bytes() {
         } if sqlstate == "08004"
     ));
     drop(s3);
+    drop(spare);
 
     // Oversized packet (> 256 bytes) on c2 -> ERR 1153/08S01.
     let big_payload = vec![b'A'; 300];

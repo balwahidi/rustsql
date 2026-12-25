@@ -2,24 +2,30 @@
 //! `COM_STMT_EXECUTE`, `COM_STMT_CLOSE`, `COM_STMT_RESET`), per-connection `PreparedStmtStore`,
 //! binary NULL bitmap & row codecs, and `rustls 0.23.45` (`ring` backend) TLS server config loader.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustls::ServerConfig as RustlsServerConfig;
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig as RustlsServerConfig, ServerConnection};
 use rustls_pemfile::Item;
 use rustls_pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
 
-use crate::error::SqlError;
+use crate::auth::{ClientCertInfo, parse_x509_cert_dn_info};
+
+use crate::error::{ErrorCategory, SqlError};
+use crate::exec::{ParamKind, ParamType, ParamTypes};
 use crate::protocol::{
-    CHARSET_BINARY, encode_column_definition_with_charset, encode_eof_packet,
-    encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int, write_lenenc_str,
-    write_packet,
+    CHARSET_BINARY, FIELD_FLAG_BINARY, FIELD_FLAG_UNSIGNED, encode_column_definition_with_charset,
+    encode_eof_packet, encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int,
+    write_lenenc_str, write_packet,
 };
+use crate::runtime_config::RuntimeConfig;
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, MICROS_PER_DAY, MICROS_PER_SEC, Value, bit_to_be_bytes,
     datetime_to_ymdhms_us, days_to_ymd, format_time_fsp, parse_date_str, parse_datetime_str,
@@ -33,6 +39,7 @@ pub use crate::types::{
 // MySQL binary prepared statement & connection-reset command bytes.
 pub const COM_STMT_PREPARE: u8 = 0x16;
 pub const COM_STMT_EXECUTE: u8 = 0x17;
+pub const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
 pub const COM_STMT_CLOSE: u8 = 0x19;
 pub const COM_STMT_RESET: u8 = 0x1A;
 pub const COM_RESET_CONNECTION: u8 = 0x1F;
@@ -59,8 +66,70 @@ pub const MYSQL_TYPE_LONG_BLOB: u8 = 0xFB;
 pub const MYSQL_TYPE_BLOB: u8 = 0xFC;
 pub const MYSQL_TYPE_STRING: u8 = 0xFE;
 
-/// Default maximum number of live prepared statements per connection.
-pub const DEFAULT_MAX_PREPARED_STMTS: usize = 256;
+/// Default `max_prepared_stmt_count`: the live prepared statements of a whole server.
+pub const DEFAULT_MAX_PREPARED_STMTS: usize = 16_382;
+/// Largest `max_prepared_stmt_count` that MySQL accepts.
+pub const MAX_PREPARED_STMT_COUNT: usize = 4_194_304;
+/// Most statement text that the prepared statements of one server keep. The count alone would
+/// allow 16,382 statements of `max_allowed_packet` bytes each.
+const MAX_PREPARED_SQL_BYTES: usize = 1024 * 1024 * 1024;
+
+/// What the prepared statements of all connections of a server use.
+#[derive(Debug, Default)]
+pub struct PreparedStmtGauge {
+    count: AtomicUsize,
+    sql_bytes: AtomicUsize,
+}
+
+impl PreparedStmtGauge {
+    /// Live prepared statements (`Prepared_stmt_count`).
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        sql_bytes: usize,
+        max_count: usize,
+    ) -> Result<PreparedStmtSlot, SqlError> {
+        let below = |limit: usize, more: usize| {
+            move |used: usize| used.checked_add(more).filter(|&total| total <= limit)
+        };
+        self.count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, below(max_count, 1))
+            .map_err(|_| SqlError::max_prepared_stmts_exceeded(max_count))?;
+        // Dropping the slot gives both back, so it is made before the second reservation.
+        let mut slot = PreparedStmtSlot {
+            gauge: Arc::clone(self),
+            sql_bytes: 0,
+        };
+        self.sql_bytes
+            .fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                below(MAX_PREPARED_SQL_BYTES, sql_bytes),
+            )
+            .map_err(|_| SqlError::prepared_statements_out_of_memory(MAX_PREPARED_SQL_BYTES))?;
+        slot.sql_bytes = sql_bytes;
+        Ok(slot)
+    }
+}
+
+/// One statement's share of the [`PreparedStmtGauge`].
+#[derive(Debug)]
+pub(crate) struct PreparedStmtSlot {
+    gauge: Arc<PreparedStmtGauge>,
+    sql_bytes: usize,
+}
+
+impl Drop for PreparedStmtSlot {
+    fn drop(&mut self) {
+        self.gauge.count.fetch_sub(1, Ordering::AcqRel);
+        self.gauge
+            .sql_bytes
+            .fetch_sub(self.sql_bytes, Ordering::AcqRel);
+    }
+}
 
 /// One prepared statement registered on a single connection.
 #[derive(Debug, Clone)]
@@ -74,7 +143,28 @@ pub struct PreparedStatement {
     pub num_cols: usize,
     /// Cached `(field_type, unsigned_flag)` pairs from the most recent `new_params_bind_flag == 1`.
     pub cached_param_types: Option<Vec<(u8, u8)>>,
+    /// The types that the places of the parameters give them.
+    param_types: ParamTypes,
+    long_data: LongData,
+    _slot: Option<Arc<PreparedStmtSlot>>,
 }
+
+/// Parameter values sent ahead of an execution with `COM_STMT_SEND_LONG_DATA`.
+#[derive(Debug, Clone, Default)]
+struct LongData {
+    params: BTreeMap<u16, Vec<u8>>,
+    /// Reported by every execution until the statement is reset.
+    error: Option<SqlError>,
+}
+
+impl LongData {
+    fn len(&self) -> usize {
+        self.params.values().map(Vec::len).sum()
+    }
+}
+
+/// Most long data one connection may have waiting, over all its statements.
+const MAX_PENDING_LONG_DATA_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Per-connection prepared statement registry with bounded capacity.
 #[derive(Debug)]
@@ -82,6 +172,9 @@ pub struct PreparedStmtStore {
     max_stmts: usize,
     next_id: u32,
     stmts: HashMap<u32, PreparedStatement>,
+    pending_long_data: usize,
+    /// The server's count of statements and where its limit is set.
+    server: Option<(Arc<PreparedStmtGauge>, RuntimeConfig)>,
 }
 
 impl Default for PreparedStmtStore {
@@ -96,7 +189,19 @@ impl PreparedStmtStore {
             max_stmts,
             next_id: 1,
             stmts: HashMap::new(),
+            pending_long_data: 0,
+            server: None,
         }
+    }
+
+    /// Counts the statements against the `max_prepared_stmt_count` of `config` as well.
+    pub(crate) fn counted_in(
+        mut self,
+        gauge: Arc<PreparedStmtGauge>,
+        config: RuntimeConfig,
+    ) -> Self {
+        self.server = Some((gauge, config));
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -126,6 +231,12 @@ impl PreparedStmtStore {
         if self.stmts.len() >= self.max_stmts {
             return Err(SqlError::max_prepared_stmts_exceeded(self.max_stmts));
         }
+        let slot = match &self.server {
+            Some((gauge, config)) => Some(Arc::new(
+                gauge.reserve(sql.len(), config.max_prepared_stmt_count())?,
+            )),
+            None => None,
+        };
         let stmt_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.stmts.insert(
@@ -137,9 +248,18 @@ impl PreparedStmtStore {
                 num_params,
                 num_cols,
                 cached_param_types: None,
+                param_types: ParamTypes::default(),
+                long_data: LongData::default(),
+                _slot: slot,
             },
         );
         Ok(stmt_id)
+    }
+
+    pub(crate) fn set_param_types(&mut self, stmt_id: u32, types: ParamTypes) {
+        if let Some(stmt) = self.stmts.get_mut(&stmt_id) {
+            stmt.param_types = types;
+        }
     }
 
     pub fn get(&self, stmt_id: u32) -> Option<&PreparedStatement> {
@@ -151,7 +271,11 @@ impl PreparedStmtStore {
     }
 
     pub fn remove(&mut self, stmt_id: u32) -> bool {
-        self.stmts.remove(&stmt_id).is_some()
+        let Some(stmt) = self.stmts.remove(&stmt_id) else {
+            return false;
+        };
+        self.pending_long_data -= stmt.long_data.len();
+        true
     }
 
     pub fn reset_stmt(&mut self, stmt_id: u32) -> Result<(), SqlError> {
@@ -160,11 +284,59 @@ impl PreparedStmtStore {
             .get_mut(&stmt_id)
             .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
         stmt.cached_param_types = None;
+        self.pending_long_data -= std::mem::take(&mut stmt.long_data).len();
         Ok(())
     }
 
     pub fn clear(&mut self) {
         self.stmts.clear();
+        self.pending_long_data = 0;
+    }
+
+    /// Handles a `COM_STMT_SEND_LONG_DATA` body. There is no reply: an unknown statement is
+    /// ignored and any other problem is reported by the next execution.
+    pub fn send_long_data(&mut self, body: &[u8], max_allowed_packet: usize) {
+        let Some((id, rest)) = body.split_first_chunk::<4>() else {
+            return;
+        };
+        let Some((param, data)) = rest.split_first_chunk::<2>() else {
+            return;
+        };
+        let Some(stmt) = self.stmts.get_mut(&u32::from_le_bytes(*id)) else {
+            return;
+        };
+        if stmt.long_data.error.is_some() {
+            return;
+        }
+        let param = u16::from_le_bytes(*param);
+        let error = if usize::from(param) >= stmt.num_params {
+            SqlError::new(
+                ErrorCategory::Protocol,
+                1210,
+                "HY000",
+                "Incorrect arguments to mysql_stmt_precheck",
+                None,
+            )
+        } else {
+            let buffer = stmt.long_data.params.entry(param).or_default();
+            if buffer.len() + data.len() <= max_allowed_packet
+                && self.pending_long_data + data.len() <= MAX_PENDING_LONG_DATA_BYTES
+            {
+                buffer.extend_from_slice(data);
+                self.pending_long_data += data.len();
+                return;
+            }
+            SqlError::new(
+                ErrorCategory::LimitExceeded,
+                1105,
+                "HY000",
+                "Parameter of prepared statement which is set through mysql_send_long_data() is \
+                 longer than 'max_allowed_packet' bytes",
+                None,
+            )
+        };
+        self.pending_long_data -= std::mem::take(&mut stmt.long_data).len();
+        stmt.long_data.error = Some(error);
     }
 }
 
@@ -185,8 +357,31 @@ pub fn encode_stmt_prepare_ok(
     out
 }
 
-/// Encodes a synthetic `ColumnDefinition41` packet describing one `?` parameter placeholder.
-pub fn encode_param_definition() -> Vec<u8> {
+/// Encodes the `ColumnDefinition41` packet of one `?` parameter, as MySQL describes it. Some
+/// clients send a number as an integer only if the parameter has an integer type.
+pub fn encode_param_definition(kind: ParamKind, text_charset: u16) -> Vec<u8> {
+    /// `LONGTEXT` and `LONGBLOB`.
+    const MYSQL_TYPE_LONG_BLOB: u8 = 0xFB;
+    const BINARY: u16 = FIELD_FLAG_BINARY;
+    const UNSIGNED: u16 = FIELD_FLAG_UNSIGNED;
+    let (field_type, length, charset, flags, decimals) = match kind {
+        ParamKind::Integer { unsigned } => {
+            let flags = if unsigned { BINARY | UNSIGNED } else { BINARY };
+            (MYSQL_TYPE_LONGLONG, 21, CHARSET_BINARY, flags, 0)
+        }
+        ParamKind::Decimal => (MYSQL_TYPE_NEWDECIMAL, 67, CHARSET_BINARY, BINARY, 30),
+        ParamKind::Double => (MYSQL_TYPE_DOUBLE, 23, CHARSET_BINARY, BINARY, 31),
+        ParamKind::Year => (MYSQL_TYPE_YEAR, 4, CHARSET_BINARY, BINARY | UNSIGNED, 0),
+        ParamKind::Bit => (MYSQL_TYPE_BIT, 64, CHARSET_BINARY, UNSIGNED, 0),
+        ParamKind::Binary => (MYSQL_TYPE_VAR_STRING, 65_535, CHARSET_BINARY, BINARY, 31),
+        ParamKind::LongBinary => (MYSQL_TYPE_LONG_BLOB, u32::MAX, CHARSET_BINARY, BINARY, 31),
+        ParamKind::Text => (MYSQL_TYPE_VAR_STRING, 65_532, text_charset, 0, 31),
+        ParamKind::LongText => (MYSQL_TYPE_LONG_BLOB, u32::MAX, text_charset, 0, 31),
+        ParamKind::Json => (MYSQL_TYPE_JSON, u32::MAX - 3, text_charset, BINARY, 31),
+        ParamKind::DateTime => (MYSQL_TYPE_DATETIME, 104, text_charset, 0, 6),
+        ParamKind::Date => (MYSQL_TYPE_DATE, 40, text_charset, 0, 0),
+        ParamKind::Time => (MYSQL_TYPE_TIME, 68, text_charset, 0, 6),
+    };
     let mut buf = Vec::with_capacity(32);
     write_lenenc_str(&mut buf, b"def"); // catalog
     write_lenenc_str(&mut buf, b""); // schema
@@ -195,11 +390,11 @@ pub fn encode_param_definition() -> Vec<u8> {
     write_lenenc_str(&mut buf, b"?"); // name
     write_lenenc_str(&mut buf, b""); // org_name
     buf.push(0x0C); // fixed fields length
-    buf.extend_from_slice(&CHARSET_BINARY.to_le_bytes()); // charset
-    buf.extend_from_slice(&0u32.to_le_bytes()); // column_length
-    buf.push(MYSQL_TYPE_VAR_STRING); // type (253)
-    buf.extend_from_slice(&0u16.to_le_bytes()); // flags
-    buf.push(0); // decimals
+    buf.extend_from_slice(&charset.to_le_bytes());
+    buf.extend_from_slice(&u32::to_le_bytes(length)); // column_length
+    buf.push(field_type);
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.push(decimals);
     buf.extend_from_slice(&[0, 0]); // filler
     buf
 }
@@ -213,6 +408,8 @@ pub fn write_stmt_prepare_response<W: Write>(
     mut seq: u8,
     stmt_id: u32,
     num_params: usize,
+    param_types: &[Option<ParamType>],
+    collation_id: u16,
     columns: &[ColumnMeta],
     schema: &str,
     deprecate_eof: bool,
@@ -225,8 +422,15 @@ pub fn write_stmt_prepare_response<W: Write>(
     seq = write_packet(writer, seq, &ok)?;
 
     if num_params > 0 {
-        let param_def = encode_param_definition();
-        for _ in 0..num_params {
+        for index in 0..num_params {
+            let kind = param_types.get(index).copied().flatten();
+            let kind = kind.map_or(ParamKind::Text, |param_type| param_type.kind);
+            let text_charset = if binary_results {
+                CHARSET_BINARY
+            } else {
+                collation_id
+            };
+            let param_def = encode_param_definition(kind, text_charset);
             seq = write_packet(writer, seq, &param_def)?;
         }
         if !deprecate_eof {
@@ -253,10 +457,12 @@ pub fn write_stmt_prepare_response<W: Write>(
 /// values, and per-parameter non-UTF-8 string-wire metadata.
 #[derive(Debug, Clone)]
 pub struct DecodedStmtExecute {
+    pub stmt_id: u32,
     pub sql: String,
     pub prepare_db: Option<String>,
     pub params: Vec<Value>,
     pub string_wire_raw: Vec<bool>,
+    pub param_types: ParamTypes,
 }
 
 /// Parses a `COM_STMT_EXECUTE` payload, updates cached parameter types when
@@ -310,15 +516,27 @@ pub fn decode_stmt_execute_full(
         .get_mut(stmt_id)
         .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
 
+    if let Some(err) = &stmt.long_data.error {
+        return Err(err.clone());
+    }
+    let mut long_data = std::mem::take(&mut stmt.long_data.params);
+    store.pending_long_data -= long_data.values().map(Vec::len).sum::<usize>();
+    let stmt = store
+        .get_mut(stmt_id)
+        .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
+
     let sql = stmt.sql.clone();
     let prepare_db = stmt.prepare_db.clone();
     let num_params = stmt.num_params;
+    let types_of_places = stmt.param_types.clone();
     if num_params == 0 {
         return Ok(DecodedStmtExecute {
+            stmt_id,
             sql,
             prepare_db,
             params: Vec::new(),
             string_wire_raw: Vec::new(),
+            param_types: types_of_places,
         });
     }
 
@@ -379,13 +597,6 @@ pub fn decode_stmt_execute_full(
     let mut params = Vec::with_capacity(num_params);
     let mut string_wire_raw = Vec::with_capacity(num_params);
     for (idx, &(field_type, unsigned_flag)) in param_types.iter().enumerate() {
-        let is_null = (null_bitmap[idx / 8] & (1u8 << (idx % 8))) != 0;
-        if is_null || field_type == MYSQL_TYPE_NULL {
-            params.push(Value::Null);
-            string_wire_raw.push(false);
-            continue;
-        }
-        let is_unsigned = (unsigned_flag & 0x80) != 0;
         let is_string_wire = matches!(
             field_type,
             MYSQL_TYPE_VAR_STRING
@@ -394,6 +605,20 @@ pub fn decode_stmt_execute_full(
                 | MYSQL_TYPE_ENUM
                 | MYSQL_TYPE_SET
         );
+        // Data sent ahead takes the place of the value, which is then not in this packet.
+        if let Some(data) = u16::try_from(idx).ok().and_then(|i| long_data.remove(&i)) {
+            let val = long_data_value(data, field_type)?;
+            string_wire_raw.push(is_string_wire && matches!(val, Value::Bytes(_)));
+            params.push(val);
+            continue;
+        }
+        let is_null = (null_bitmap[idx / 8] & (1u8 << (idx % 8))) != 0;
+        if is_null || field_type == MYSQL_TYPE_NULL {
+            params.push(Value::Null);
+            string_wire_raw.push(false);
+            continue;
+        }
+        let is_unsigned = (unsigned_flag & 0x80) != 0;
         let val = decode_binary_param(body, &mut pos, field_type, is_unsigned)?;
         let from_string_wire_non_utf8 = is_string_wire && matches!(val, Value::Bytes(_));
         params.push(val);
@@ -401,11 +626,44 @@ pub fn decode_stmt_execute_full(
     }
 
     Ok(DecodedStmtExecute {
+        stmt_id,
         sql,
         prepare_db,
         params,
         string_wire_raw,
+        param_types: types_of_places,
     })
+}
+
+/// The value of a parameter that arrived with `COM_STMT_SEND_LONG_DATA`.
+fn long_data_value(data: Vec<u8>, field_type: u8) -> Result<Value, SqlError> {
+    match field_type {
+        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB => {
+            Ok(Value::Bytes(data.into_boxed_slice()))
+        }
+        MYSQL_TYPE_VAR_STRING
+        | MYSQL_TYPE_STRING
+        | MYSQL_TYPE_VARCHAR
+        | MYSQL_TYPE_ENUM
+        | MYSQL_TYPE_SET => Ok(match String::from_utf8(data) {
+            Ok(s) => Value::Text(s),
+            Err(e) => Value::Bytes(e.into_bytes().into_boxed_slice()),
+        }),
+        MYSQL_TYPE_JSON => {
+            let s = std::str::from_utf8(&data).map_err(|_| {
+                SqlError::invalid_json_text("Invalid UTF-8 in JSON parameter", None)
+            })?;
+            let canonical = crate::json::parse_and_canonicalize(s, None)?;
+            Ok(Value::Json(canonical.into_boxed_str()))
+        }
+        _ => Err(SqlError::new(
+            ErrorCategory::Protocol,
+            1835,
+            "HY000",
+            "Malformed communication packet.",
+            None,
+        )),
+    }
 }
 
 fn decode_binary_param(
@@ -723,7 +981,12 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
         if matches!(val, Value::Null) {
             continue;
         }
-        match col.col_type {
+        // `YEAR()` is computed as an integer but announced as a year, which has two bytes.
+        let col_type = match col.mysql_type {
+            MYSQL_TYPE_YEAR => ColumnType::Year,
+            _ => col.col_type,
+        };
+        match col_type {
             ColumnType::TinyInt => {
                 let v: i8 = val
                     .as_i128()
@@ -1014,6 +1277,108 @@ pub fn write_binary_resultset<W: Write>(
 // TLS Server Configuration Loader (`rustls 0.23.45` `ring` backend)
 // ============================================================================
 
+/// Parses PEM-encoded certificate chain and private key bytes (PKCS#8, RSA, or EC).
+pub(crate) fn parse_certs_and_key_pem(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let mut cert_reader = Cursor::new(cert_pem);
+    let mut certs: Vec<CertificateDer<'static>> = Vec::new();
+    while let Some(item) = rustls_pemfile::read_one(&mut cert_reader)? {
+        if let Item::X509Certificate(der) = item {
+            certs.push(CertificateDer::from(der));
+        }
+    }
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No X.509 certificates found in TLS certificate PEM",
+        ));
+    }
+
+    let mut key_reader = Cursor::new(key_pem);
+    let mut private_key: Option<PrivateKeyDer<'static>> = None;
+    while let Some(item) = rustls_pemfile::read_one(&mut key_reader)? {
+        match item {
+            Item::PKCS8Key(der) => {
+                private_key = Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)));
+                break;
+            }
+            Item::RSAKey(der) => {
+                private_key = Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)));
+                break;
+            }
+            Item::ECKey(der) => {
+                private_key = Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let key = private_key.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No private key found in TLS key PEM (expected PKCS#8, RSA, or EC private key)",
+        )
+    })?;
+    Ok((certs, key))
+}
+
+/// Parses PEM-encoded certificate chain and private key files.
+pub(crate) fn parse_certs_and_key_files(
+    cert_path: &Path,
+    key_path: &Path,
+) -> io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let cert_pem = fs::read(cert_path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Failed to read TLS certificate '{}': {err}",
+                cert_path.display()
+            ),
+        )
+    })?;
+    let key_pem = fs::read(key_path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Failed to read TLS private key '{}': {err}",
+                key_path.display()
+            ),
+        )
+    })?;
+    parse_certs_and_key_pem(&cert_pem, &key_pem)
+}
+
+/// Loads a `rustls::RootCertStore` from PEM-encoded CA certificate bytes.
+pub(crate) fn parse_root_cert_store_pem(ca_pem: &[u8]) -> io::Result<RootCertStore> {
+    let mut reader = Cursor::new(ca_pem);
+    let mut roots = RootCertStore::empty();
+    let mut count = 0usize;
+    while let Some(item) = rustls_pemfile::read_one(&mut reader)? {
+        if let Item::X509Certificate(der) = item {
+            roots
+                .add(CertificateDer::from(der))
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No X.509 CA certificates found in TLS CA PEM",
+        ));
+    }
+    Ok(roots)
+}
+
+/// Extracts verified leaf client certificate issuer/subject DNs from a completed `rustls` session.
+/// Call only after reading decrypted application data (required for TLS 1.3 post-handshake certs).
+pub fn extract_peer_client_cert_info(conn: &ServerConnection) -> Option<ClientCertInfo> {
+    let leaf = conn.peer_certificates()?.first()?;
+    parse_x509_cert_dn_info(leaf.as_ref())
+}
+
 /// Helper loading PEM certificate chains and private keys into a `rustls::ServerConfig`.
 pub struct TlsServerConfig;
 
@@ -1022,6 +1387,25 @@ impl TlsServerConfig {
     pub fn from_pem_files(
         cert_path: impl AsRef<Path>,
         key_path: impl AsRef<Path>,
+    ) -> io::Result<Arc<RustlsServerConfig>> {
+        let (certs, key) = parse_certs_and_key_files(cert_path.as_ref(), key_path.as_ref())?;
+        Self::from_certs_and_key(certs, key)
+    }
+
+    /// Loads a TLS server configuration from PEM-encoded certificate chain and private key bytes.
+    pub fn from_pem_bytes(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Arc<RustlsServerConfig>> {
+        let (certs, key) = parse_certs_and_key_pem(cert_pem, key_pem)?;
+        Self::from_certs_and_key(certs, key)
+    }
+
+    /// Loads an mTLS-capable server configuration verifying client certificates against `ca_path`.
+    /// When `require_client_cert` is `false`, unauthenticated clients are still permitted so
+    /// `NONE`, `SSL`, and `X509` accounts can coexist on the same listener.
+    pub fn from_pem_files_with_client_ca(
+        cert_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        ca_path: impl AsRef<Path>,
+        require_client_cert: bool,
     ) -> io::Result<Arc<RustlsServerConfig>> {
         let cert_pem = fs::read(cert_path.as_ref()).map_err(|err| {
             io::Error::new(
@@ -1041,51 +1425,50 @@ impl TlsServerConfig {
                 ),
             )
         })?;
-        Self::from_pem_bytes(&cert_pem, &key_pem)
-    }
-
-    /// Loads a TLS server configuration from PEM-encoded certificate chain and private key bytes.
-    pub fn from_pem_bytes(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Arc<RustlsServerConfig>> {
-        let mut cert_reader = Cursor::new(cert_pem);
-        let mut certs: Vec<CertificateDer<'static>> = Vec::new();
-        while let Some(item) = rustls_pemfile::read_one(&mut cert_reader)? {
-            if let Item::X509Certificate(der) = item {
-                certs.push(CertificateDer::from(der));
-            }
-        }
-        if certs.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "No X.509 certificates found in TLS certificate PEM",
-            ));
-        }
-
-        let mut key_reader = Cursor::new(key_pem);
-        let mut private_key: Option<PrivateKeyDer<'static>> = None;
-        while let Some(item) = rustls_pemfile::read_one(&mut key_reader)? {
-            match item {
-                Item::PKCS8Key(der) => {
-                    private_key = Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)));
-                    break;
-                }
-                Item::RSAKey(der) => {
-                    private_key = Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)));
-                    break;
-                }
-                Item::ECKey(der) => {
-                    private_key = Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)));
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let key = private_key.ok_or_else(|| {
+        let ca_pem = fs::read(ca_path.as_ref()).map_err(|err| {
             io::Error::new(
-                io::ErrorKind::InvalidData,
-                "No private key found in TLS key PEM (expected PKCS#8, RSA, or EC private key)",
+                err.kind(),
+                format!(
+                    "Failed to read TLS client CA '{}': {err}",
+                    ca_path.as_ref().display()
+                ),
             )
         })?;
+        Self::from_pem_bytes_with_client_ca(&cert_pem, &key_pem, &ca_pem, require_client_cert)
+    }
 
+    /// Loads an mTLS-capable server configuration from PEM bytes verifying client certificates
+    /// against `ca_pem`.
+    pub fn from_pem_bytes_with_client_ca(
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        ca_pem: &[u8],
+        require_client_cert: bool,
+    ) -> io::Result<Arc<RustlsServerConfig>> {
+        let (certs, key) = parse_certs_and_key_pem(cert_pem, key_pem)?;
+        let roots = parse_root_cert_store_pem(ca_pem)?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut verifier_builder =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider));
+        if !require_client_cert {
+            verifier_builder = verifier_builder.allow_unauthenticated();
+        }
+        let verifier = verifier_builder
+            .build()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        let cfg = RustlsServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        Ok(Arc::new(cfg))
+    }
+
+    fn from_certs_and_key(
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> io::Result<Arc<RustlsServerConfig>> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = RustlsServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

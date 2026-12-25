@@ -1,0 +1,81 @@
+# The row alias of an insert into a view has the columns of the table, under their names there.
+CREATE TABLE q (a INT NOT NULL, b INT NOT NULL, x INT, PRIMARY KEY (a,b))
+INSERT INTO q VALUES (1,1,1)
+CREATE VIEW vz AS SELECT a AS i, b AS j, x AS k FROM q
+CREATE VIEW sw AS SELECT b AS a, a AS b, x FROM q
+INSERT INTO vz (i,j,k) VALUES (1,1,5) AS new ON DUPLICATE KEY UPDATE k = new.k
+! 1054 42S22 Unknown column 'new.k' in 'field list'
+SELECT * FROM q ORDER BY a, b
+= 1 | 1 | 1
+INSERT INTO vz (i,j,k) VALUES (1,1,6) AS new ON DUPLICATE KEY UPDATE k = new.x
+SELECT * FROM q ORDER BY a, b
+= 1 | 1 | 6
+INSERT INTO vz VALUES (1,1,7) AS new ON DUPLICATE KEY UPDATE k = new.x + new.a
+SELECT * FROM q ORDER BY a, b
+= 1 | 1 | 8
+INSERT INTO vz VALUES (1,1,7) AS new (r,s,t) ON DUPLICATE KEY UPDATE k = new.t + r
+SELECT * FROM q ORDER BY a, b
+= 1 | 1 | 8
+INSERT INTO q VALUES (1,2,3),(2,1,4)
+INSERT INTO sw VALUES (1,2,50) AS new ON DUPLICATE KEY UPDATE x = new.a * 10 + new.b
+SELECT * FROM q ORDER BY a, b
+= 1 | 1 | 8
+= 1 | 2 | 3
+= 2 | 1 | 21
+INSERT INTO vz (k,j,i) VALUES (70,1,1) AS new (r,s,t) ON DUPLICATE KEY UPDATE k = new.r + (SELECT MAX(x) FROM q AS z WHERE z.a = t)
+SELECT * FROM q ORDER BY a, b
+= 1 | 1 | 78
+= 1 | 2 | 3
+= 2 | 1 | 21
+INSERT INTO vz (k,j,i) VALUES (70,1,1) AS new (r,s) ON DUPLICATE KEY UPDATE k = 1
+! 1353 HY000 In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+INSERT INTO vz (k,j,i) VALUES (70,1,1) AS new (i,s,t) ON DUPLICATE KEY UPDATE k = i
+! 1052 23000 Column 'i' in field list is ambiguous
+INSERT INTO vz (k,j,i) VALUES (70,1,1) AS new (a,s,t) ON DUPLICATE KEY UPDATE k = a
+INSERT INTO vz (k,j,i) VALUES (70,1,1) AS new (a,s,t) ON DUPLICATE KEY UPDATE k = new.x
+! 1054 42S22 Unknown column 'new.x' in 'field list'
+SELECT * FROM q ORDER BY a, b
+= 1 | 1 | 70
+= 1 | 2 | 3
+= 2 | 1 | 21
+DROP VIEW vz, sw
+DELETE FROM q
+INSERT INTO q VALUES (1,1,1),(2,2,2)
+CREATE VIEW vq AS SELECT a, b, x FROM q
+CREATE VIEW vz AS SELECT a AS i, b AS j, x AS k FROM q
+INSERT INTO vq (a,b) VALUES (1,1) AS new ON DUPLICATE KEY UPDATE x = new.x
+! 1054 42S22 Unknown column 'new.x' in 'field list'
+INSERT INTO vq (a,b,x) VALUES (1,1,1) AS new ON DUPLICATE KEY UPDATE x = x + 1
+! 1052 23000 Column 'x' in field list is ambiguous
+INSERT INTO vq VALUES (1,1,1) AS new ON DUPLICATE KEY UPDATE x = vq.x + 1
+INSERT INTO vq VALUES (1,1,1) AS new ON DUPLICATE KEY UPDATE x = new.x + 1
+INSERT INTO vq (a,b) VALUES (1,1) AS new ON DUPLICATE KEY UPDATE x = x + 100
+INSERT INTO vq (a,b,x) VALUES (1,1,1) AS new ON DUPLICATE KEY UPDATE a = LAST_INSERT_ID(a), x = (SELECT 3)
+! 1052 23000 Column 'a' in field list is ambiguous
+INSERT INTO vz (i,j) VALUES (1,1) AS new ON DUPLICATE KEY UPDATE k = new.k
+! 1054 42S22 Unknown column 'new.k' in 'field list'
+INSERT INTO vz (i,j) VALUES (1,1) AS new ON DUPLICATE KEY UPDATE k = i
+INSERT INTO vz (i,j) VALUES (1,1) AS new ON DUPLICATE KEY UPDATE k = new.i + 30
+! 1054 42S22 Unknown column 'new.i' in 'field list'
+INSERT INTO vz (i,j) VALUES (1,1) AS new ON DUPLICATE KEY UPDATE k = k + 1
+SELECT * FROM q ORDER BY a, b
+= 1 | 1 | 2
+= 2 | 2 | 2
+CREATE TABLE accts (id INT PRIMARY KEY, vname VARCHAR(32), secret_pin INT)
+INSERT INTO accts VALUES (1, 'alice', 9999)
+CREATE VIEW v_accts AS SELECT id, vname FROM accts ORDER BY id
+INSERT INTO accts (id, vname) VALUES (1, 'NEW') AS accts ON DUPLICATE KEY UPDATE vname = 'x'
+! 1066 42000 Not unique table/alias: 'accts'
+INSERT INTO accts (id, vname) VALUES (7, 'NEW') AS accts
+! 1066 42000 Not unique table/alias: 'accts'
+INSERT INTO v_accts (id, vname) VALUES (1, 'NEW') AS v_accts ON DUPLICATE KEY UPDATE vname = CONCAT(vname, ':', v_accts.vname)
+! 1066 42000 Not unique table/alias: 'v_accts'
+INSERT INTO v_accts (id, vname) VALUES (1, 'NEW') AS v_accts ON DUPLICATE KEY UPDATE vname = 'x'
+! 1066 42000 Not unique table/alias: 'v_accts'
+INSERT INTO v_accts (id, vname) VALUES (8, 'NEW') AS v_accts
+! 1066 42000 Not unique table/alias: 'v_accts'
+INSERT INTO v_accts (id, vname) VALUES (9, 'NEW') AS accts
+INSERT INTO v_accts (id, vname) VALUES (1, 'NEW') AS accts ON DUPLICATE KEY UPDATE vname = CONCAT(v_accts.vname, ':', accts.vname)
+SELECT * FROM accts ORDER BY id
+= 1 | alice:NEW | 9999
+= 9 | NEW | NULL

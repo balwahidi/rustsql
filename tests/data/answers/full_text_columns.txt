@@ -1,0 +1,141 @@
+# The columns that a full-text index takes: all of one collation, and without an order.
+CREATE TABLE a1(id INT, c CHAR(20) COLLATE utf8mb4_bin, v VARCHAR(20) COLLATE utf8mb4_general_ci, FULLTEXT KEY(c,v))
+! 1283 HY000 Column 'v' cannot be part of FULLTEXT index
+CREATE TABLE a1(id INT, c CHAR(20) COLLATE utf8mb4_bin, v VARCHAR(20) COLLATE utf8mb4_general_ci, FULLTEXT KEY(v,c))
+! 1283 HY000 Column 'c' cannot be part of FULLTEXT index
+CREATE TABLE a1(id INT, c CHAR(20) CHARACTER SET latin1, v VARCHAR(20) COLLATE utf8mb4_general_ci, FULLTEXT KEY(c,v))
+! 1283 HY000 Column 'v' cannot be part of FULLTEXT index
+CREATE TABLE a1(id INT, c CHAR(20) CHARACTER SET latin1, v VARCHAR(20) CHARACTER SET utf8mb3, w TEXT CHARACTER SET latin1, FULLTEXT KEY(c,w), FULLTEXT KEY(v))
+CREATE TABLE a2(id INT, c CHAR(20) CHARACTER SET latin1 COLLATE latin1_general_ci, v VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_swedish_ci, FULLTEXT KEY(c,v))
+! 1283 HY000 Column 'v' cannot be part of FULLTEXT index
+CREATE TABLE a3(id INT, c CHAR(20) COLLATE utf8mb4_bin, v VARCHAR(20) COLLATE utf8mb4_general_ci, t TEXT COLLATE utf8mb4_general_ci)
+CREATE FULLTEXT INDEX f1 ON a3(c,v)
+! 1283 HY000 Column 'v' cannot be part of FULLTEXT index
+CREATE FULLTEXT INDEX f1 ON a3(v,t)
+CREATE FULLTEXT INDEX f2 ON a3(v,t,c)
+! 1283 HY000 Column 'c' cannot be part of FULLTEXT index
+CREATE FULLTEXT INDEX f2 ON a3(c)
+ALTER TABLE a3 ADD FULLTEXT KEY f3(c,t)
+! 1283 HY000 Column 't' cannot be part of FULLTEXT index
+ALTER TABLE a3 MODIFY t TEXT COLLATE utf8mb4_bin
+! 1283 HY000 Column 't' cannot be part of FULLTEXT index
+ALTER TABLE a3 MODIFY v VARCHAR(20) COLLATE utf8mb4_bin
+! 1283 HY000 Column 't' cannot be part of FULLTEXT index
+ALTER TABLE a3 MODIFY v VARCHAR(20) COLLATE utf8mb4_bin, MODIFY t TEXT COLLATE utf8mb4_bin
+ALTER TABLE a3 CHANGE v vv VARCHAR(30) COLLATE utf8mb4_general_ci
+! 1283 HY000 Column 't' cannot be part of FULLTEXT index
+ALTER TABLE a3 CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+SELECT COLUMN_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='a3' ORDER BY 1
+= c | utf8mb4_unicode_ci
+= id | NULL
+= t | utf8mb4_unicode_ci
+= v | utf8mb4_unicode_ci
+ALTER TABLE a3 MODIFY v VARCHAR(20) CHARACTER SET latin1
+! 1283 HY000 Column 't' cannot be part of FULLTEXT index
+ALTER TABLE a3 DROP INDEX f1, MODIFY v VARCHAR(20) CHARACTER SET latin1
+ALTER TABLE a3 ADD FULLTEXT KEY f1(t), MODIFY t TEXT CHARACTER SET latin1
+ALTER TABLE a3 ADD FULLTEXT KEY f4(t,v), MODIFY t TEXT CHARACTER SET latin1
+ALTER TABLE a3 ADD FULLTEXT KEY f5(t,v), MODIFY t TEXT CHARACTER SET utf8mb4
+! 1283 HY000 Column 'v' cannot be part of FULLTEXT index
+ALTER TABLE a3 MODIFY t INT
+! 1283 HY000 Column 't' cannot be part of FULLTEXT index
+ALTER TABLE a3 MODIFY t BLOB
+! 1283 HY000 Column 't' cannot be part of FULLTEXT index
+ALTER TABLE a3 MODIFY t JSON
+! 3152 42000 JSON column 't' supports indexing only via generated columns on a specified JSON path.
+ALTER TABLE a3 MODIFY c ENUM('a')
+! 1283 HY000 Column 'c' cannot be part of FULLTEXT index
+CREATE TABLE a4(id INT, a TEXT, b JSON, FULLTEXT KEY(b))
+! 3152 42000 JSON column 'b' supports indexing only via generated columns on a specified JSON path.
+CREATE TABLE a4(id INT, a TEXT, FULLTEXT KEY(a(10)))
+SELECT INDEX_NAME, COLUMN_NAME, SUB_PART, COLLATION, INDEX_TYPE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='a4'
+= a | a | NULL | NULL | FULLTEXT
+CREATE TABLE a5(id INT, v VARCHAR(5), FULLTEXT KEY(v(10)))
+CREATE TABLE a5(id INT, v VARCHAR(5), FULLTEXT KEY(v(0)))
+! 1391 HY000 Key part 'v' length cannot be 0
+CREATE TABLE a5(id INT, v VARCHAR(5), FULLTEXT KEY(v(3)))
+! 1050 42S01 Table 'a5' already exists
+CREATE TABLE a6(id INT, v VARCHAR(5), g VARCHAR(5) AS (v) VIRTUAL, FULLTEXT KEY(g))
+! 3106 HY000 'Fulltext index on virtual generated column' is not supported for generated columns.
+CREATE TABLE a6(id INT, v VARCHAR(5), g VARCHAR(5) AS (v) STORED, FULLTEXT KEY(g))
+CREATE TABLE a7(id INT, v VARCHAR(5), FULLTEXT KEY(id))
+! 1283 HY000 Column 'id' cannot be part of FULLTEXT index
+CREATE TABLE a7(id INT, v VARCHAR(5), FULLTEXT KEY k ((UPPER(v))))
+! 3759 HY000 Fulltext functional index is not supported.
+CREATE TABLE p(id INT PRIMARY KEY, a TEXT)
+CREATE TABLE ds(id INT, a TEXT, FULLTEXT KEY(a DESC))
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE ds(id INT, a TEXT, FULLTEXT KEY(a ASC))
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE ds(id INT, a TEXT, b TEXT, FULLTEXT KEY(a, b DESC))
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE FULLTEXT INDEX i1 ON p(a DESC)
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE FULLTEXT INDEX i1 ON p(a ASC)
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+ALTER TABLE p ADD FULLTEXT i2(a DESC)
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+ALTER TABLE p ADD FULLTEXT i2(a ASC)
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE ds(id INT, a TEXT, FULLTEXT KEY(nosuch DESC))
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE ds(id INT, a TEXT, FULLTEXT KEY(id DESC))
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE ds(id INT, a TEXT, FULLTEXT KEY(a(10)))
+CREATE TABLE ds(id INT, a TEXT, FULLTEXT KEY(a(10) DESC))
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE ds(id INT, a TEXT, FULLTEXT KEY((UPPER(a)) DESC))
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE d2(id INT, a TEXT, FULLTEXT KEY(a, a))
+! 1060 42S21 Duplicate column name 'a'
+CREATE TABLE d3(id INT, a VARBINARY(20), FULLTEXT KEY(a))
+! 1283 HY000 Column 'a' cannot be part of FULLTEXT index
+CREATE TABLE d4(id INT, a BLOB, FULLTEXT KEY(a))
+! 1283 HY000 Column 'a' cannot be part of FULLTEXT index
+CREATE TABLE d5(id INT, a JSON, FULLTEXT KEY(a))
+! 3152 42000 JSON column 'a' supports indexing only via generated columns on a specified JSON path.
+CREATE TABLE d6(id INT, a ENUM('x'), FULLTEXT KEY(a))
+! 1283 HY000 Column 'a' cannot be part of FULLTEXT index
+CREATE TABLE a8(id INT, KEY k (id ASC) USING HASH)
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE a9(id INT, KEY k (id DESC) USING HASH)
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE a9(id INT PRIMARY KEY, KEY k USING HASH (id))
+ALTER TABLE a9 ADD KEY k2 (id ASC) USING HASH
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE INDEX k3 ON a9 (id ASC) USING HASH
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE INDEX k3 USING HASH ON a9 (id ASC)
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE INDEX k3 USING HASH ON a9 (id ASC) USING BTREE
+CREATE INDEX k4 USING BTREE ON a9 (id ASC)
+CREATE TABLE a10(id INT, PRIMARY KEY (id ASC) USING HASH)
+! 1221 HY000 Incorrect usage of spatial/fulltext/hash index and explicit index order
+CREATE TABLE c1(id INT PRIMARY KEY, a VARCHAR(20) COLLATE utf8mb4_bin, b VARCHAR(20) COLLATE utf8mb4_bin, FULLTEXT KEY f(a, b))
+INSERT INTO c1 VALUES (1, 'quick', 'fox'), (2, 'Quick', 'dog')
+ALTER TABLE c1 MODIFY a VARCHAR(20) COLLATE utf8mb4_0900_ai_ci
+! 1283 HY000 Column 'b' cannot be part of FULLTEXT index
+ALTER TABLE c1 MODIFY a VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, MODIFY b VARCHAR(20) COLLATE utf8mb4_0900_ai_ci
+SELECT id FROM c1 WHERE MATCH(a, b) AGAINST('Quick') ORDER BY id
+= 1
+= 2
+ALTER TABLE c1 CHANGE b bb VARCHAR(20) COLLATE utf8mb4_bin
+! 1283 HY000 Column 'bb' cannot be part of FULLTEXT index
+ALTER TABLE c1 CHANGE b bb VARCHAR(20) COLLATE utf8mb4_bin, DROP INDEX f, ADD FULLTEXT KEY f(a)
+ALTER TABLE c1 ADD c VARCHAR(20) COLLATE utf8mb4_bin, ADD FULLTEXT KEY f2(bb, c)
+ALTER TABLE c1 ADD d VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, ADD FULLTEXT KEY f3(bb, d)
+! 1283 HY000 Column 'd' cannot be part of FULLTEXT index
+SELECT INDEX_NAME, SEQ_IN_INDEX, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'c1' AND INDEX_NAME <> 'PRIMARY' ORDER BY 1, 2
+= f | 1 | a
+= f2 | 1 | bb
+= f2 | 2 | c
+CREATE TABLE de(id INT, a TEXT, v VARCHAR(9), n INT, FULLTEXT KEY((UPPER(v))))
+! 3759 HY000 Fulltext functional index is not supported.
+CREATE TABLE de(id INT, a TEXT, v VARCHAR(9), n INT, FULLTEXT KEY((n + 1)))
+! 3759 HY000 Fulltext functional index is not supported.
+CREATE TABLE de(id INT, a TEXT, v VARCHAR(9), n INT, FULLTEXT KEY(a, (UPPER(v))))
+! 3759 HY000 Fulltext functional index is not supported.
+CREATE TABLE de(id INT, a TEXT, v VARCHAR(9), n INT, FULLTEXT KEY((v)))
+! 3762 HY000 Functional index on a column is not supported. Consider using a regular index instead.
+CREATE TABLE de(id INT, a TEXT, v VARCHAR(9), n INT, FULLTEXT KEY((UPPER(a))))
+! 3757 HY000 Cannot create a functional index on an expression that returns a BLOB or TEXT. Please consider using CAST.

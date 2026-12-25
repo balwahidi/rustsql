@@ -1,3 +1,6 @@
+mod keys;
+
+use std::borrow::Cow;
 use std::fmt;
 
 /// Source byte offset and 1-based line/column span for a token or diagnostic.
@@ -50,7 +53,7 @@ pub enum ErrorCategory {
 pub struct SqlError {
     pub category: ErrorCategory,
     pub errno: u16,
-    pub sqlstate: &'static str,
+    pub sqlstate: Cow<'static, str>,
     pub message: String,
     pub span: Option<Span>,
 }
@@ -66,7 +69,7 @@ impl SqlError {
         Self {
             category,
             errno,
-            sqlstate,
+            sqlstate: Cow::Borrowed(sqlstate),
             message: message.into(),
             span,
         }
@@ -78,6 +81,39 @@ impl SqlError {
 
     pub fn limit_exceeded(message: impl Into<String>, span: Option<Span>) -> Self {
         Self::new(ErrorCategory::LimitExceeded, 1064, "42000", message, span)
+    }
+
+    /// MySQL `ER_STACK_OVERRUN_NEED_MORE`: the statement nests deeper than a thread stack allows.
+    pub fn stack_overrun(limit: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            1436,
+            "HY000",
+            format!("Thread stack overrun: statement nests deeper than {limit} levels"),
+            span,
+        )
+    }
+
+    /// MySQL `ER_TOO_MANY_TABLES`.
+    pub fn too_many_tables(limit: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            1116,
+            "HY000",
+            format!("Too many tables; MySQL can only use {limit} tables in a join"),
+            span,
+        )
+    }
+
+    /// MySQL `ER_TOO_HIGH_LEVEL_OF_NESTING_FOR_SELECT`.
+    pub fn select_nesting(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            1473,
+            "HY000",
+            "Too high level of nesting for select",
+            span,
+        )
     }
 
     pub fn unsupported(message: impl Into<String>, span: Option<Span>) -> Self {
@@ -99,8 +135,18 @@ impl SqlError {
             ErrorCategory::TypeError,
             1210,
             "HY000",
-            "Incorrect arguments to LIMIT",
+            "Incorrect arguments to mysqld_stmt_execute",
             span,
+        )
+    }
+
+    pub fn negative_limit(span: Span) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1690,
+            "22003",
+            "signed integer value is out of range in 'mysqld_stmt_execute'",
+            Some(span),
         )
     }
 
@@ -148,6 +194,58 @@ impl SqlError {
         )
     }
 
+    /// `ORDER BY SUM(a)` in a query that is not aggregated otherwise.
+    #[must_use]
+    pub fn aggregate_in_order(position: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3029,
+            "HY000",
+            format!(
+                "Expression #{position} of ORDER BY contains aggregate function and applies to the \
+                 result of a non-aggregated query"
+            ),
+            span,
+        )
+    }
+
+    /// `HAVING` with the alias of an item that has a window function.
+    #[must_use]
+    pub fn alias_of_window(alias: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3594,
+            "HY000",
+            format!(
+                "You cannot use the alias '{alias}' of an expression containing a window function in \
+                 this context.'"
+            ),
+            span,
+        )
+    }
+
+    #[must_use]
+    pub fn cannot_group_on(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1056,
+            "42000",
+            format!("Can't group on '{name}'"),
+            span,
+        )
+    }
+
+    #[must_use]
+    pub fn positional_window_order(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3592,
+            "HY000",
+            "Window '<unnamed window>': ORDER BY or PARTITION BY uses legacy position indication which is not supported, use expression.",
+            span,
+        )
+    }
+
     pub fn ambiguous_column(column: &str, context: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::UnknownColumn,
@@ -155,6 +253,18 @@ impl SqlError {
             "23000",
             format!("Column '{column}' in {context} is ambiguous"),
             span,
+        )
+    }
+
+    /// A command that is not allowed under `LOCK TABLES`.
+    pub fn lock_or_active_transaction() -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1192,
+            "HY000",
+            "Can't execute the given command because you have active locked tables or an active \
+             transaction",
+            None,
         )
     }
 
@@ -180,6 +290,16 @@ impl SqlError {
 
     pub fn scalar_out_of_range(message: impl Into<String>, span: Option<Span>) -> Self {
         Self::new(ErrorCategory::RangeOverflow, 1264, "22003", message, span)
+    }
+
+    pub fn illegal_double(literal: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::RangeOverflow,
+            1367,
+            "22007",
+            format!("Illegal double '{literal}' value found during parsing"),
+            span,
+        )
     }
 
     pub fn unsigned_out_of_range(message: impl Into<String>, span: Option<Span>) -> Self {
@@ -224,6 +344,11 @@ impl SqlError {
             format!("Table '{table}' doesn't exist"),
             span,
         )
+    }
+
+    /// The table of a statement, which MySQL names together with its database.
+    pub fn unknown_table_in(db: &str, table: &str, span: Option<Span>) -> Self {
+        Self::unknown_table(&format!("{db}.{table}"), span)
     }
 
     pub fn unknown_table_drop(table: &str, span: Option<Span>) -> Self {
@@ -357,6 +482,17 @@ impl SqlError {
         )
     }
 
+    /// `REPLACE` through a view whose `WHERE` does not let a row through that is in the way.
+    pub fn replaces_hidden_row() -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3059,
+            "HY000",
+            "REPLACE cannot be executed as it requires deleting rows that are not in the view",
+            None,
+        )
+    }
+
     pub fn view_field_no_default(db: &str, name: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
@@ -437,6 +573,17 @@ impl SqlError {
         )
     }
 
+    /// `SELECT ... INTO` with another number of variables than columns.
+    pub fn subquery_column_count(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1222,
+            "21000",
+            "The used SELECT statements have a different number of columns",
+            span,
+        )
+    }
+
     pub fn column_count_mismatch(row_num: usize) -> Self {
         Self::new(
             ErrorCategory::TypeError,
@@ -472,12 +619,26 @@ impl SqlError {
     }
 
     pub fn access_denied(user: &str, using_password: bool) -> Self {
+        Self::access_denied_for_host(user, "127.0.0.1", using_password)
+    }
+
+    pub fn access_denied_for_host(user: &str, host: &str, using_password: bool) -> Self {
         let pw_flag = if using_password { "YES" } else { "NO" };
         Self::new(
             ErrorCategory::Auth,
             1045,
             "28000",
-            format!("Access denied for user '{user}'@'127.0.0.1' (using password: {pw_flag})"),
+            format!("Access denied for user '{user}'@'{host}' (using password: {pw_flag})"),
+            None,
+        )
+    }
+
+    pub fn secure_transport_required() -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            3159,
+            "HY000",
+            "Connections using insecure transport are prohibited while --require_secure_transport=ON.",
             None,
         )
     }
@@ -554,6 +715,16 @@ impl SqlError {
         )
     }
 
+    pub fn division_by_zero() -> Self {
+        Self::new(
+            ErrorCategory::RangeOverflow,
+            1365,
+            "22012",
+            "Division by 0",
+            None,
+        )
+    }
+
     pub fn unknown_system_variable(name: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::InvalidSetting,
@@ -566,11 +737,74 @@ impl SqlError {
 
     /// MySQL 8.4 `1227 / 42000` — SET GLOBAL without the SUPER privilege.
     pub fn super_privilege_required(span: Option<Span>) -> Self {
+        Self::privilege_required("SUPER", span)
+    }
+
+    /// `SET GLOBAL` and `SET PERSIST`
+    pub fn system_variables_admin_required(span: Option<Span>) -> Self {
+        Self::privilege_required("SUPER or SYSTEM_VARIABLES_ADMIN", span)
+    }
+
+    pub fn privilege_required(privileges: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::InvalidSetting,
             1227,
             "42000",
-            "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
+            format!(
+                "Access denied; you need (at least one of) the {privileges} privilege(s) for this operation"
+            ),
+            span,
+        )
+    }
+
+    pub fn plugin_not_loaded(plugin: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1524,
+            "HY000",
+            format!("Plugin '{plugin}' is not loaded"),
+            span,
+        )
+    }
+
+    pub fn wrong_value(kind: &str, value: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1525,
+            "HY000",
+            format!("Incorrect {kind} value: '{value}'"),
+            span,
+        )
+    }
+
+    /// `EXPLAIN` or `SHOW` of a view whose definition or tables the account may not see.
+    pub fn view_not_explainable() -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1345,
+            "HY000",
+            "EXPLAIN/SHOW can not be issued; lacking privileges for underlying table",
+            None,
+        )
+    }
+
+    pub fn must_change_password() -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1820,
+            "HY000",
+            "You must reset your password using ALTER USER statement before executing this statement.",
+            None,
+        )
+    }
+
+    /// MySQL 8.4 `1227 / 42000` — replication status inspection without `REPLICATION CLIENT` or `SUPER`.
+    pub fn replication_client_privilege_required(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1227,
+            "42000",
+            "Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation",
             span,
         )
     }
@@ -582,6 +816,17 @@ impl SqlError {
             1232,
             "42000",
             format!("Incorrect argument type to variable '{var}'"),
+            span,
+        )
+    }
+
+    /// MySQL 8.4 `1229 / HY000` — `SET SESSION` of a variable that only has a global value.
+    pub fn variable_is_global(var: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1229,
+            "HY000",
+            format!("Variable '{var}' is a GLOBAL variable and should be set with SET GLOBAL"),
             span,
         )
     }
@@ -627,6 +872,26 @@ impl SqlError {
         )
     }
 
+    pub fn packets_out_of_order() -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1156,
+            "08S01",
+            "Got packets out of order",
+            None,
+        )
+    }
+
+    pub fn corrupted_compressed_packet() -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1157,
+            "08S01",
+            "Couldn't uncompress communication packet",
+            None,
+        )
+    }
+
     pub fn too_many_connections() -> Self {
         Self::new(
             ErrorCategory::Protocol,
@@ -661,6 +926,35 @@ impl SqlError {
         )
     }
 
+    /// A definition changed after a statement was planned. The session plans it again, so no client
+    /// sees this error.
+    pub(crate) fn outdated_plan() -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            Self::OUTDATED_PLAN,
+            "HY000",
+            "The definition of a table has changed",
+            None,
+        )
+    }
+
+    const OUTDATED_PLAN: u16 = 1615;
+
+    pub(crate) fn is_outdated_plan(&self) -> bool {
+        self.errno == Self::OUTDATED_PLAN
+    }
+
+    /// A consistent read cannot reach back before a DDL statement on the table.
+    pub fn table_definition_changed() -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1412,
+            "HY000",
+            "Table definition has changed, please retry transaction",
+            None,
+        )
+    }
+
     pub fn lock_table_full() -> Self {
         Self::new(
             ErrorCategory::LimitExceeded,
@@ -671,26 +965,62 @@ impl SqlError {
         )
     }
 
-    pub fn undo_budget_exceeded(retained_bytes: usize, max_bytes: usize) -> Self {
+    /// The history a transaction's snapshot needs was given up to make room for writers. MySQL
+    /// reports `1412` when a consistent snapshot can no longer be read; the message says why.
+    pub fn snapshot_expired() -> Self {
         Self::new(
-            ErrorCategory::Storage,
-            1197,
+            ErrorCategory::Unsupported,
+            1412,
             "HY000",
-            format!(
-                "MVCC undo version store exceeded memory budget ({retained_bytes} bytes > {max_bytes} bytes); commit or roll back old transactions"
-            ),
+            "Snapshot too old: undo memory is full, so this read view was discarded; please retry transaction",
             None,
         )
     }
 
     // Stage 7: privilege / prepared statement / cancellation / account errors.
     pub fn command_denied(command: &str, user: &str, target: &str) -> Self {
+        Self::command_denied_for_host(command, user, "127.0.0.1", target)
+    }
+
+    pub fn command_denied_for_host(command: &str, user: &str, host: &str, target: &str) -> Self {
         let message = if target.is_empty() {
-            format!("{command} command denied to user '{user}'@'127.0.0.1'")
+            format!("{command} command denied to user '{user}'@'{host}'")
         } else {
-            format!("{command} command denied to user '{user}'@'127.0.0.1' for table '{target}'")
+            format!("{command} command denied to user '{user}'@'{host}' for table '{target}'")
         };
         Self::new(ErrorCategory::Auth, 1142, "42000", message, None)
+    }
+
+    pub fn column_denied(command: &str, user: &str, host: &str, column: &str, table: &str) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1143,
+            "42000",
+            format!(
+                "{command} command denied to user '{user}'@'{host}' for column '{column}' in table '{table}'"
+            ),
+            None,
+        )
+    }
+
+    pub fn table_locked_read_only(table: &str) -> Self {
+        Self::new(
+            ErrorCategory::LockTimeout,
+            1099,
+            "HY000",
+            format!("Table '{table}' was locked with a READ lock and can't be updated"),
+            None,
+        )
+    }
+
+    pub fn table_not_locked(table: &str) -> Self {
+        Self::new(
+            ErrorCategory::LockTimeout,
+            1100,
+            "HY000",
+            format!("Table '{table}' was not locked with LOCK TABLES"),
+            None,
+        )
     }
 
     pub fn unknown_stmt_handler(stmt_id: u32) -> Self {
@@ -699,6 +1029,18 @@ impl SqlError {
             1243,
             "HY000",
             format!("Unknown prepared statement handler ({stmt_id}) given to mysqld_stmt_execute"),
+            None,
+        )
+    }
+
+    pub fn prepared_statements_out_of_memory(max_bytes: usize) -> Self {
+        Self::new(
+            ErrorCategory::Storage,
+            1037,
+            "HY001",
+            format!(
+                "Out of memory for prepared statements: their text would exceed {max_bytes} bytes; close some"
+            ),
             None,
         )
     }
@@ -819,6 +1161,19 @@ impl SqlError {
         )
     }
 
+    /// MySQL 8.4 answers 3687 from the 100th nested group on.
+    pub fn regex_too_deep(limit: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            3687,
+            "HY000",
+            format!(
+                "Internal error in the regular expression library: groups nest deeper than {limit}"
+            ),
+            span,
+        )
+    }
+
     pub fn invalid_regex(message: impl Into<String>, span: Option<Span>) -> Self {
         Self::new(ErrorCategory::Syntax, 3685, "HY000", message, span)
     }
@@ -839,6 +1194,17 @@ impl SqlError {
             1288,
             "HY000",
             format!("The target table {table} of the {op} is not updatable"),
+            span,
+        )
+    }
+
+    /// MySQL error 1144.
+    pub fn illegal_grant(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1144,
+            "42000",
+            "Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used",
             span,
         )
     }
@@ -908,34 +1274,6 @@ impl SqlError {
         )
     }
 
-    pub fn cannot_drop_pk_column(column: &str, span: Option<Span>) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            1075,
-            "42000",
-            format!("Cannot drop PRIMARY KEY column '{column}'"),
-            span,
-        )
-    }
-
-    pub fn cannot_drop_fk_column(
-        column: &str,
-        fk_name: &str,
-        referenced_by_other: bool,
-        span: Option<Span>,
-    ) -> Self {
-        let errno = if referenced_by_other { 1828 } else { 1829 };
-        Self::new(
-            ErrorCategory::Constraint,
-            errno,
-            "HY000",
-            format!(
-                "Cannot drop column '{column}': needed in a foreign key constraint '{fk_name}'"
-            ),
-            span,
-        )
-    }
-
     pub fn foreign_key_parent_missing(parent_table: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
@@ -946,73 +1284,22 @@ impl SqlError {
         )
     }
 
-    pub fn foreign_key_ref_column_missing(
-        parent_table: &str,
-        parent_col: &str,
-        span: Option<Span>,
-    ) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            1822,
-            "HY000",
-            format!(
-                "Failed to add the foreign key constraint. Missing referenced column '{parent_col}' in table '{parent_table}'"
-            ),
-            span,
-        )
+    /// `constraint` tells the table and its foreign key.
+    pub fn no_referenced_row(constraint: &str) -> Self {
+        let message = "Cannot add or update a child row: a foreign key constraint fails";
+        let message = format!("{message} ({constraint})");
+        Self::new(ErrorCategory::Constraint, 1452, "23000", message, None)
     }
 
-    pub fn foreign_key_incompatible_types(
-        child_col: &str,
-        parent_table: &str,
-        parent_col: &str,
-        span: Option<Span>,
-    ) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            3780,
-            "HY000",
-            format!(
-                "Referencing column '{child_col}' and referenced column '{parent_table}.{parent_col}' in foreign key constraint are incompatible"
-            ),
-            span,
-        )
+    pub fn row_is_referenced(constraint: &str) -> Self {
+        let message = "Cannot delete or update a parent row: a foreign key constraint fails";
+        let message = format!("{message} ({constraint})");
+        Self::new(ErrorCategory::Constraint, 1451, "23000", message, None)
     }
 
-    pub fn cannot_add_or_update_child_row(
-        child_table: &str,
-        fk_name: &str,
-        child_col: &str,
-        parent_table: &str,
-        parent_col: &str,
-    ) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            1452,
-            "23000",
-            format!(
-                "Cannot add or update a child row: a foreign key constraint fails (`{child_table}`, CONSTRAINT `{fk_name}` FOREIGN KEY (`{child_col}`) REFERENCES `{parent_table}` (`{parent_col}`))"
-            ),
-            None,
-        )
-    }
-
-    pub fn cannot_delete_or_update_parent_row(
-        child_table: &str,
-        fk_name: &str,
-        child_col: &str,
-        parent_table: &str,
-        parent_col: &str,
-    ) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            1451,
-            "23000",
-            format!(
-                "Cannot delete or update a parent row: a foreign key constraint fails (`{child_table}`, CONSTRAINT `{fk_name}` FOREIGN KEY (`{child_col}`) REFERENCES `{parent_table}` (`{parent_col}`))"
-            ),
-            None,
-        )
+    pub fn fk_depth_exceeded() -> Self {
+        let message = "Foreign key cascade delete/update exceeds max depth of 15.";
+        Self::new(ErrorCategory::Constraint, 3008, "HY000", message, None)
     }
 
     // Block B5: JSON, BLOB/VARBINARY, CHECK constraints, extended FKs, Views, and ORM DDL errors.
@@ -1028,12 +1315,25 @@ impl SqlError {
         Self::new(ErrorCategory::TypeError, 3143, "42000", message, span)
     }
 
-    pub fn invalid_json_data_type(span: Option<Span>) -> Self {
+    /// `argument` is its number and the function: `1 to function json_length`.
+    pub fn invalid_json_data_type(argument: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::TypeError,
             3146,
             "22032",
-            "Invalid data type for JSON data in argument to JSON function; a JSON string or JSON type is required.",
+            format!(
+                "Invalid data type for JSON data in argument {argument}; a JSON string or JSON type is required."
+            ),
+            span,
+        )
+    }
+
+    pub fn json_from_binary(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3144,
+            "22032",
+            "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
             span,
         )
     }
@@ -1043,7 +1343,9 @@ impl SqlError {
             ErrorCategory::Constraint,
             3152,
             "42000",
-            format!("JSON column '{column}' cannot be used in key specification."),
+            format!(
+                "JSON column '{column}' supports indexing only via generated columns on a specified JSON path."
+            ),
             span,
         )
     }
@@ -1055,6 +1357,26 @@ impl SqlError {
             "42000",
             format!("BLOB/TEXT column '{column}' used in key specification without a key length"),
             span,
+        )
+    }
+
+    pub fn functional_index_truncated(name: &str) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3751,
+            "01000",
+            format!("Data truncated for functional index '{name}' at row 1"),
+            None,
+        )
+    }
+
+    pub fn functional_index_out_of_range(name: &str) -> Self {
+        Self::new(
+            ErrorCategory::RangeOverflow,
+            3752,
+            "22003",
+            format!("Value is out of range for functional index '{name}' at row 1"),
+            None,
         )
     }
 
@@ -1075,6 +1397,16 @@ impl SqlError {
             "HY000",
             format!("Duplicate check constraint name '{name}'."),
             span,
+        )
+    }
+
+    pub fn duplicate_foreign_key_name(name: &str) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1826,
+            "HY000",
+            format!("Duplicate foreign key constraint name '{name}'"),
+            None,
         )
     }
 
@@ -1100,16 +1432,6 @@ impl SqlError {
             format!(
                 "Check constraint '{check_name}' uses column '{column}', hence column cannot be dropped or renamed."
             ),
-            span,
-        )
-    }
-
-    pub fn check_constraint_disallowed(name: &str, reason: &str, span: Option<Span>) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            3814,
-            "HY000",
-            format!("An expression of a check constraint '{name}' contains disallowed {reason}."),
             span,
         )
     }
@@ -1188,6 +1510,17 @@ impl SqlError {
         )
     }
 
+    /// `DELETE` through a view that joins tables; `view` has its database.
+    pub fn delete_from_join_view(view: &str) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1395,
+            "HY000",
+            format!("Can not delete from join view '{view}'"),
+            None,
+        )
+    }
+
     pub fn non_updatable_view(view_name: &str, op: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
@@ -1257,6 +1590,18 @@ impl SqlError {
             "42000",
             format!("Unknown character set: '{name}'"),
             span,
+        )
+    }
+
+    pub fn conflicting_charsets(first: &str, second: &str, span: Span) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1302,
+            "HY000",
+            format!(
+                "Conflicting declarations: 'CHARACTER SET {first}' and 'CHARACTER SET {second}'"
+            ),
+            Some(span),
         )
     }
 
@@ -1347,7 +1692,7 @@ impl SqlError {
             ErrorCategory::InvalidSetting,
             3615,
             "HY000",
-            format!("Variable '{name}' does not exist"),
+            format!("Variable {name} does not exist in persisted config file"),
             span,
         )
     }
@@ -1356,8 +1701,350 @@ impl SqlError {
         Self::new(ErrorCategory::Storage, 29, "HY000", message, None)
     }
 
+    /// Binary data that has to be text in an expression. As in MySQL, the message has the first six
+    /// bytes.
+    pub fn not_convertible(bytes: &[u8]) -> Self {
+        let mut shown = String::new();
+        for &b in &bytes[..bytes.len().min(6)] {
+            match b {
+                0x20..=0x7E => shown.push(b.into()),
+                b => shown.push_str(&format!("\\x{b:02X}")),
+            }
+        }
+        if bytes.len() > 6 {
+            shown.push_str("...");
+        }
+        Self::new(
+            ErrorCategory::TypeError,
+            3854,
+            "HY000",
+            format!("Cannot convert string '{shown}' from binary to utf8mb4"),
+            None,
+        )
+    }
+
     pub fn invalid_utf8_string(message: impl Into<String>) -> Self {
         Self::new(ErrorCategory::TypeError, 1300, "HY000", message, None)
+    }
+
+    // Block I1 / I2: generated columns, prefix/functional indexes, and FULLTEXT errors.
+    pub fn key_too_long(max_bytes: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1071,
+            "42000",
+            format!("Specified key was too long; max key length is {max_bytes} bytes"),
+            span,
+        )
+    }
+
+    pub fn wrong_sub_part_key(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1089,
+            "HY000",
+            "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+            span,
+        )
+    }
+
+    pub fn no_fulltext_index(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1191,
+            "HY000",
+            "Can't find FULLTEXT index matching the column list",
+            span,
+        )
+    }
+
+    pub fn fulltext_bad_column(column: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1283,
+            "HY000",
+            format!("Column '{column}' cannot be part of FULLTEXT index"),
+            span,
+        )
+    }
+
+    pub fn generated_col_value_not_allowed(column: &str, table: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3105,
+            "HY000",
+            format!(
+                "The value specified for generated column '{column}' in table '{table}' is not allowed."
+            ),
+            span,
+        )
+    }
+
+    pub fn generated_col_unsupported(feature: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3106,
+            "HY000",
+            format!("'{feature}' is not supported for generated columns."),
+            span,
+        )
+    }
+
+    pub fn generated_col_defined_later(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3107,
+            "HY000",
+            "Generated column can refer only to generated columns defined prior to it.",
+            span,
+        )
+    }
+
+    pub fn generated_col_drop_dep(column: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3108,
+            "HY000",
+            format!("Column '{column}' has a generated column dependency."),
+            span,
+        )
+    }
+
+    pub fn generated_col_auto_inc(column: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3109,
+            "HY000",
+            format!("Generated column '{column}' cannot refer to auto-increment column."),
+            span,
+        )
+    }
+
+    pub fn functional_index_auto_inc(index: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3754,
+            "HY000",
+            format!("Functional index '{index}' cannot refer to an auto-increment column."),
+            span,
+        )
+    }
+
+    pub fn functional_index_on_column(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3762,
+            "HY000",
+            "Functional index on a column is not supported. Consider using a regular index \
+             instead.",
+            span,
+        )
+    }
+
+    pub fn functional_index_on_json(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3753,
+            "42000",
+            "Cannot create a functional index on a function that returns a JSON or GEOMETRY value.",
+            span,
+        )
+    }
+
+    pub fn functional_index_on_blob(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3757,
+            "HY000",
+            "Cannot create a functional index on an expression that returns a BLOB or TEXT. \
+             Please consider using CAST.",
+            span,
+        )
+    }
+
+    pub fn drop_column_used_by_functional_index(column: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3837,
+            "HY000",
+            format!(
+                "Column '{column}' has a functional index dependency and cannot be dropped or renamed."
+            ),
+            span,
+        )
+    }
+
+    pub fn sql_error_with_state(
+        errno: u16,
+        sqlstate: impl Into<Cow<'static, str>>,
+        message: impl Into<String>,
+        span: Option<Span>,
+    ) -> Self {
+        Self {
+            category: ErrorCategory::Constraint,
+            errno,
+            sqlstate: sqlstate.into(),
+            message: message.into(),
+            span,
+        }
+    }
+
+    pub fn trigger_already_exists(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1359,
+            "HY000",
+            "Trigger already exists",
+            span,
+        )
+    }
+
+    pub fn trigger_exists_on_other_table(db: &str, name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            4100,
+            "HY000",
+            format!(
+                "Trigger '{db}'.'{name}' already exists on a different table. The 'IF NOT EXISTS' \
+                 clause is only supported for triggers associated with the same table."
+            ),
+            span,
+        )
+    }
+
+    pub fn trigger_does_not_exist(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownTable,
+            1360,
+            "HY000",
+            "Trigger does not exist",
+            span,
+        )
+    }
+
+    pub fn trigger_update_row_disallowed(which: &str, is_after: bool, span: Option<Span>) -> Self {
+        let msg = if is_after {
+            format!("Updating of {which} row is not allowed in after trigger")
+        } else {
+            format!("Updating of {which} row is not allowed in trigger")
+        };
+        Self::new(ErrorCategory::Syntax, 1362, "HY000", msg, span)
+    }
+
+    pub fn trigger_no_row(which: &str, event: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1363,
+            "HY000",
+            format!("There is no {which} row in on {event} trigger"),
+            span,
+        )
+    }
+
+    pub fn commit_not_allowed_in_trigger(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1422,
+            "HY000",
+            "Explicit or implicit commit is not allowed in stored function or trigger.",
+            span,
+        )
+    }
+
+    pub fn result_set_in_trigger(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1415,
+            "0A000",
+            "Not allowed to return a result set from a trigger",
+            span,
+        )
+    }
+
+    pub fn trigger_wrong_schema(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1435,
+            "HY000",
+            "Trigger in wrong schema",
+            span,
+        )
+    }
+
+    pub fn cant_update_used_table_in_trigger(table: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1442,
+            "HY000",
+            format!(
+                "Can't update table '{table}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger."
+            ),
+            span,
+        )
+    }
+
+    pub fn definer_does_not_exist(user: &str, host: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1449,
+            "HY000",
+            format!("The user specified as a definer ('{user}'@'{host}') does not exist"),
+            span,
+        )
+    }
+
+    pub fn referenced_trigger_does_not_exist(other: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownTable,
+            3011,
+            "HY000",
+            format!(
+                "Referenced trigger '{other}' for the given action time and event type does not exist."
+            ),
+            span,
+        )
+    }
+
+    pub fn bad_sqlstate(state: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1407,
+            "42000",
+            format!("Bad SQLSTATE: '{state}'"),
+            span,
+        )
+    }
+
+    pub fn duplicate_condition_item(item: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1641,
+            "42000",
+            format!("Duplicate condition information item '{item}'"),
+            span,
+        )
+    }
+
+    pub fn condition_item_too_long(item: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::RangeOverflow,
+            1648,
+            "HY000",
+            format!("Data too long for condition item '{item}'"),
+            span,
+        )
+    }
+
+    pub fn specific_access_denied(priv_name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1227,
+            "42000",
+            format!(
+                "Access denied; you need (at least one of) the {priv_name} privilege(s) for this operation"
+            ),
+            span,
+        )
     }
 }
 

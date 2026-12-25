@@ -6,11 +6,11 @@
 //! domain.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
 
 use crate::collation::{Coercibility, Collation};
+use crate::fast_hash::{FastMap, FastState};
 use crate::types::{ColumnType, DecimalVal, MICROS_PER_DAY, Value, normalize_f64};
 
 /// Lossless, error-free SQL equality domain shared by both sides of an equi-join key.
@@ -30,6 +30,9 @@ pub enum HashJoinDomain {
     Temporal,
     /// `Time` -> signed microseconds duration.
     Time,
+    /// A string next to a number -> the `DOUBLE` of both. Not lossless: a join compares the rows
+    /// that share a key again.
+    Numeric,
 }
 
 /// Returns the shared lossless [`HashJoinDomain`] for an equi-join predicate
@@ -130,7 +133,7 @@ pub const fn hash_join_domain_with_collations(
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HashJoinKeyPart {
     Int(i128),
-    Decimal { mantissa: i128, scale: u8 },
+    Decimal(DecimalVal),
     Float(u64),
     Text(Vec<u8>),
     Bytes(Vec<u8>),
@@ -148,33 +151,14 @@ pub enum HashJoinKey {
     Composite(Vec<HashJoinKeyPart>),
 }
 
-/// Reduces a [`DecimalVal`] to its canonical `(mantissa, scale)` pair by
-/// stripping trailing fractional zeros and normalizing any zero value to `(0, 0)`.
-///
-/// Two decimals produce the same `(mantissa, scale)` pair if and only if they
-/// compare equal under [`DecimalVal::cmp_numeric`].
-#[inline]
-pub const fn canonicalize_decimal(d: DecimalVal) -> (i128, u8) {
-    let mut mantissa = d.unscaled();
-    let mut scale = d.scale();
-    if mantissa == 0 {
-        return (0, 0);
-    }
-    while scale > 0 && mantissa % 10 == 0 {
-        mantissa /= 10;
-        scale -= 1;
-    }
-    (mantissa, scale)
-}
-
 #[inline]
 fn canonicalize_int(val: &Value) -> Option<i128> {
     val.as_i128()
 }
 
 #[inline]
-fn canonicalize_decimal_value(val: &Value) -> Option<(i128, u8)> {
-    val.as_decimal().map(canonicalize_decimal)
+fn canonicalize_decimal_value(val: &Value) -> Option<DecimalVal> {
+    val.as_decimal().map(DecimalVal::normalized)
 }
 
 #[inline]
@@ -227,8 +211,7 @@ fn canonicalize_time(val: &Value) -> Option<i64> {
 pub fn canonicalize_hash_key_part(domain: HashJoinDomain, val: &Value) -> Option<HashJoinKeyPart> {
     match domain {
         HashJoinDomain::Int => canonicalize_int(val).map(HashJoinKeyPart::Int),
-        HashJoinDomain::Decimal => canonicalize_decimal_value(val)
-            .map(|(mantissa, scale)| HashJoinKeyPart::Decimal { mantissa, scale }),
+        HashJoinDomain::Decimal => canonicalize_decimal_value(val).map(HashJoinKeyPart::Decimal),
         HashJoinDomain::Float => canonicalize_float(val).map(HashJoinKeyPart::Float),
         HashJoinDomain::Text(coll) => {
             canonicalize_text_ref(val).map(|s| HashJoinKeyPart::Text(coll.sort_key(s).into_owned()))
@@ -238,7 +221,33 @@ pub fn canonicalize_hash_key_part(domain: HashJoinDomain, val: &Value) -> Option
         }
         HashJoinDomain::Temporal => canonicalize_temporal(val).map(HashJoinKeyPart::Temporal),
         HashJoinDomain::Time => canonicalize_time(val).map(HashJoinKeyPart::Time),
+        HashJoinDomain::Numeric => canonicalize_numeric(val).map(HashJoinKeyPart::Float),
     }
+}
+
+/// The bits of the `DOUBLE` that a number, or the start of a string, stands for.
+fn canonicalize_numeric(val: &Value) -> Option<u64> {
+    let number = match val {
+        Value::Text(s) => crate::exec::string_as_double(s),
+        Value::Float(f) => *f,
+        Value::Float32(f) => f64::from(*f),
+        Value::Decimal(d) => d.to_f64(),
+        other => other.as_i128()? as f64,
+    };
+    (!number.is_nan()).then(|| normalize_f64(number).to_bits())
+}
+
+/// The domain of a string column joined with a number column.
+pub fn numeric_join_domain(left: ColumnType, right: ColumnType) -> Option<HashJoinDomain> {
+    let text = |t: ColumnType| t.is_text_like() && !matches!(t, ColumnType::Enum | ColumnType::Set);
+    let number = |t: ColumnType| {
+        t.is_integer()
+            || matches!(
+                t,
+                ColumnType::Float | ColumnType::Double | ColumnType::Decimal { .. }
+            )
+    };
+    (text(left) && number(right) || number(left) && text(right)).then_some(HashJoinDomain::Numeric)
 }
 
 /// Builds a canonical [`HashJoinKey`] by projecting `cols` out of `row`.
@@ -316,19 +325,19 @@ impl RowIndexBucket {
 
 #[derive(Debug, Clone)]
 enum InnerMap {
-    Int(HashMap<i128, RowIndexBucket>),
-    Int2(HashMap<(i128, i128), RowIndexBucket>),
-    Decimal(HashMap<(i128, u8), RowIndexBucket>),
-    Float(HashMap<u64, RowIndexBucket>),
-    Text(HashMap<Vec<u8>, RowIndexBucket>),
-    Bytes(HashMap<Vec<u8>, RowIndexBucket>),
-    Temporal(HashMap<i64, RowIndexBucket>),
-    Time(HashMap<i64, RowIndexBucket>),
-    Generic(HashMap<HashJoinKey, RowIndexBucket>),
+    Int(FastMap<i128, RowIndexBucket>),
+    Int2(FastMap<(i128, i128), RowIndexBucket>),
+    Decimal(FastMap<DecimalVal, RowIndexBucket>),
+    Float(FastMap<u64, RowIndexBucket>),
+    Text(FastMap<Vec<u8>, RowIndexBucket>),
+    Bytes(FastMap<Vec<u8>, RowIndexBucket>),
+    Temporal(FastMap<i64, RowIndexBucket>),
+    Time(FastMap<i64, RowIndexBucket>),
+    Generic(FastMap<HashJoinKey, RowIndexBucket>),
 }
 
 #[inline]
-fn insert_bucket<K: Eq + Hash>(map: &mut HashMap<K, RowIndexBucket>, key: K, row_idx: usize) {
+fn insert_bucket<K: Eq + Hash>(map: &mut FastMap<K, RowIndexBucket>, key: K, row_idx: usize) {
     match map.entry(key) {
         Entry::Occupied(mut entry) => entry.get_mut().push(row_idx),
         Entry::Vacant(entry) => {
@@ -456,23 +465,25 @@ pub struct HashJoinTable {
     indexed_rows: usize,
 }
 
+fn fast_map<K>(capacity: usize) -> FastMap<K, RowIndexBucket> {
+    FastMap::with_capacity_and_hasher(capacity, FastState::default())
+}
+
 impl HashJoinTable {
     /// Creates an empty [`HashJoinTable`] pre-sized for `capacity` distinct keys
     /// and specialized for `domains`.
     pub fn with_domains(domains: &[HashJoinDomain], capacity: usize) -> Self {
         let inner = match domains {
-            [HashJoinDomain::Int] => InnerMap::Int(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Int, HashJoinDomain::Int] => {
-                InnerMap::Int2(HashMap::with_capacity(capacity))
-            }
-            [HashJoinDomain::Decimal] => InnerMap::Decimal(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Float] => InnerMap::Float(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Text(_)] => InnerMap::Text(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Bytes] => InnerMap::Bytes(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Temporal] => InnerMap::Temporal(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Time] => InnerMap::Time(HashMap::with_capacity(capacity)),
-            [] => InnerMap::Generic(HashMap::new()),
-            _ => InnerMap::Generic(HashMap::with_capacity(capacity)),
+            [HashJoinDomain::Int] => InnerMap::Int(fast_map(capacity)),
+            [HashJoinDomain::Int, HashJoinDomain::Int] => InnerMap::Int2(fast_map(capacity)),
+            [HashJoinDomain::Decimal] => InnerMap::Decimal(fast_map(capacity)),
+            [HashJoinDomain::Float] => InnerMap::Float(fast_map(capacity)),
+            [HashJoinDomain::Text(_)] => InnerMap::Text(fast_map(capacity)),
+            [HashJoinDomain::Bytes] => InnerMap::Bytes(fast_map(capacity)),
+            [HashJoinDomain::Temporal] => InnerMap::Temporal(fast_map(capacity)),
+            [HashJoinDomain::Time] => InnerMap::Time(fast_map(capacity)),
+            [] => InnerMap::Generic(FastMap::default()),
+            _ => InnerMap::Generic(fast_map(capacity)),
         };
         Self {
             inner,
@@ -889,35 +900,38 @@ mod tests {
     #[test]
     fn canonicalize_decimal_and_cross_numeric_equality() {
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("1.50").unwrap()),
-            (15, 1)
+            DecimalVal::parse_str("1.50").unwrap().normalized(),
+            DecimalVal::new(15, 1)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("1.5").unwrap()),
-            (15, 1)
+            DecimalVal::parse_str("1.5").unwrap().normalized(),
+            DecimalVal::new(15, 1)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("1.000").unwrap()),
-            (1, 0)
+            DecimalVal::parse_str("1.000").unwrap().normalized(),
+            DecimalVal::new(1, 0)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("0.0000").unwrap()),
-            (0, 0)
+            DecimalVal::parse_str("0.0000").unwrap().normalized(),
+            DecimalVal::new(0, 0)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("-0.00").unwrap()),
-            (0, 0)
+            DecimalVal::parse_str("-0.00").unwrap().normalized(),
+            DecimalVal::new(0, 0)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("-2.500").unwrap()),
-            (-25, 1)
+            DecimalVal::parse_str("-2.500").unwrap().normalized(),
+            DecimalVal::new(-25, 1)
         );
         // Trailing integer zeros must not be stripped when scale == 0.
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("1000.00").unwrap()),
-            (1000, 0)
+            DecimalVal::parse_str("1000.00").unwrap().normalized(),
+            DecimalVal::new(1000, 0)
         );
-        assert_eq!(canonicalize_decimal(DecimalVal::from_i128(1000)), (1000, 0));
+        assert_eq!(
+            DecimalVal::from_i128(1000).normalized(),
+            DecimalVal::new(1000, 0)
+        );
 
         assert_eq!(
             canonicalize_hash_key_part(
@@ -1319,7 +1333,7 @@ mod tests {
 
         // Also exercise single-key Generic fallback path directly.
         let mut generic_single = HashJoinTable {
-            inner: InnerMap::Generic(HashMap::with_capacity(4)),
+            inner: InnerMap::Generic(FastMap::default()),
             build_rows: 0,
             indexed_rows: 0,
         };

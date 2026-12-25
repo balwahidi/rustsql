@@ -4,7 +4,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -360,6 +360,8 @@ impl Stage7Client {
         deprecate_eof: bool,
     ) -> Result<Self, (u16, String, String)> {
         let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // `write_packet` writes twice; on Linux the delayed ACK would add 40 ms to every request.
+        tcp.set_nodelay(true).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -409,6 +411,7 @@ impl Stage7Client {
         deprecate_eof: bool,
     ) -> Result<Self, String> {
         let mut tcp = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+        tcp.set_nodelay(true).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -1276,42 +1279,82 @@ fn accounts_grants_privilege_enforcement_and_persistence_across_restart() {
             TextReply::Ok { .. }
         ));
 
-        // Alice connects with zero privileges: CURRENT_USER() works, DML/DDL/USER fail with 1142/42000!
+        // Alice connects with zero privileges: as in MySQL she cannot open the database, and every
+        // statement on it, on accounts or on grants is refused.
+        assert!(matches!(
+            Stage7Client::connect_plain(port, "alice", alice_pw1, "shopdb", true),
+            Err((1044, ref s, _)) if s == "42000"
+        ));
         let mut alice =
-            Stage7Client::connect_plain(port, "alice", alice_pw1, "shopdb", true).unwrap();
+            Stage7Client::connect_plain(port, "alice", alice_pw1, "information_schema", true)
+                .unwrap();
         let TextReply::Rows { rows, .. } = alice.query("SELECT CURRENT_USER()") else {
             panic!("alice CURRENT_USER failed");
         };
         assert_eq!(rows, vec![vec![Some("alice@127.0.0.1".to_owned())]]);
 
-        for denied_sql in [
-            "SELECT * FROM orders",
-            "INSERT INTO orders (id, item) VALUES (2, 'Nope')",
-            "UPDATE orders SET item = 'Hack' WHERE id = 1",
-            "DELETE FROM orders WHERE id = 1",
-            "CREATE TABLE sneaky (id INT PRIMARY KEY)",
-            "CREATE USER 'bob' IDENTIFIED BY 'bob-pw'",
-            "GRANT SELECT ON *.* TO 'alice'@'127.0.0.1'",
+        let command_denied = "command denied to user 'alice'@'127.0.0.1'";
+        let access_denied = "Access denied for user 'alice'@'127.0.0.1'";
+        for (denied_sql, expected, state, text) in [
+            ("SELECT * FROM shopdb.orders", 1142, "42000", command_denied),
+            (
+                "INSERT INTO shopdb.orders (id, item) VALUES (2, 'Nope')",
+                1142,
+                "42000",
+                command_denied,
+            ),
+            (
+                "UPDATE shopdb.orders SET item = 'Hack' WHERE id = 1",
+                1142,
+                "42000",
+                command_denied,
+            ),
+            (
+                "DELETE FROM shopdb.orders WHERE id = 1",
+                1142,
+                "42000",
+                command_denied,
+            ),
+            (
+                "CREATE TABLE shopdb.sneaky (id INT PRIMARY KEY)",
+                1142,
+                "42000",
+                command_denied,
+            ),
+            (
+                "CREATE USER 'bob' IDENTIFIED BY 'bob-pw'",
+                1227,
+                "42000",
+                "CREATE USER",
+            ),
+            (
+                "GRANT SELECT ON *.* TO 'alice'@'127.0.0.1'",
+                1045,
+                "28000",
+                access_denied,
+            ),
+            (
+                "GRANT SELECT ON shopdb.* TO 'alice'@'127.0.0.1'",
+                1044,
+                "42000",
+                access_denied,
+            ),
+            ("USE shopdb", 1044, "42000", access_denied),
+            ("SHOW TABLES FROM shopdb", 1044, "42000", access_denied),
         ] {
             let reply = alice.query(denied_sql);
             assert!(
                 matches!(
                     reply,
                     TextReply::Err {
-                        errno: 1142,
+                        errno,
                         ref sqlstate,
                         ref message,
-                    } if sqlstate == "42000" && message.contains("command denied to user 'alice'@'127.0.0.1'")
+                    } if errno == expected && sqlstate == state && message.contains(text)
                 ),
-                "expected 1142/42000 for `{denied_sql}`, got {reply:?}"
+                "expected {expected}/{state} for `{denied_sql}`, got {reply:?}"
             );
         }
-
-        // SHOW TABLES hides tables when alice has no privileges yet.
-        let TextReply::Rows { rows, .. } = alice.query("SHOW TABLES") else {
-            panic!("alice SHOW TABLES failed");
-        };
-        assert!(rows.is_empty());
 
         // Admin grants SELECT on shopdb.* to alice.
         assert!(matches!(
@@ -1320,6 +1363,7 @@ fn accounts_grants_privilege_enforcement_and_persistence_across_restart() {
         ));
 
         // Alice can now SELECT and see orders in SHOW TABLES and SHOW GRANTS, but INSERT/DELETE/CREATE still fail 1142!
+        assert!(matches!(alice.query("USE shopdb"), TextReply::Ok { .. }));
         let TextReply::Rows { rows, .. } = alice.query("SELECT id, item FROM orders") else {
             panic!("alice SELECT after GRANT failed");
         };
@@ -1339,7 +1383,7 @@ fn accounts_grants_privilege_enforcement_and_persistence_across_restart() {
         assert!(
             rows.iter().any(|r| {
                 r[0].as_deref().is_some_and(|s| {
-                    s.contains("GRANT SELECT ON `shopdb`.* TO 'alice'@'127.0.0.1'")
+                    s.contains("GRANT SELECT ON `shopdb`.* TO `alice`@`127.0.0.1`")
                 })
             }),
             "unexpected SHOW GRANTS rows: {rows:?}"
@@ -1580,6 +1624,104 @@ fn tls_end_to_end_trusted_ca_succeeds_and_untrusted_ca_fails() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Waits until the connection runs a query.
+fn wait_for_query(client: &mut Stage7Client, connection_id: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let id = Some(connection_id.to_string());
+    loop {
+        let reply = client.query("SHOW PROCESSLIST");
+        let TextReply::Rows { rows, .. } = &reply else {
+            panic!("{reply:?}");
+        };
+        if (rows.iter()).any(|row| row[0] == id && row[4].as_deref() == Some("Query")) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the query did not start");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// MySQL 8.4.10 ignores a `KILL QUERY` for a connection that runs nothing. It must not hit the next
+/// statement, least of all one that ends the transaction.
+#[test]
+fn kill_query_does_nothing_to_an_idle_connection() {
+    let server = LoopbackServer::bind(ServerConfig::new(0, "lab", "secret-7", "appdb")).unwrap();
+    let connect =
+        || Stage7Client::connect_plain(server.port(), "lab", "secret-7", "appdb", true).unwrap();
+    let (mut idle, mut killer) = (connect(), connect());
+    let is_ok = |reply: &TextReply| !matches!(reply, TextReply::Err { .. });
+    let create = "CREATE TABLE t (id INT PRIMARY KEY)";
+    assert!(is_ok(&idle.query(create)));
+    let kill = format!("KILL QUERY {}", idle.greeting.connection_id);
+    let PrepareReply::Ok { stmt_id, .. } = idle.prepare("SELECT COUNT(*) FROM t") else {
+        panic!("not prepared");
+    };
+
+    for (sql, is_kept) in [
+        ("ROLLBACK", false),
+        ("COMMIT", true),
+        ("ROLLBACK TO SAVEPOINT s", false),
+        ("INSERT INTO t VALUES (2)", true),
+        ("SELECT * FROM t", true),
+        ("SET @a = 1", true),
+        ("BEGIN", true),
+    ] {
+        for before in [
+            "DELETE FROM t",
+            "BEGIN",
+            "SAVEPOINT s",
+            "INSERT INTO t VALUES (1)",
+        ] {
+            assert!(is_ok(&idle.query(before)), "{before}");
+        }
+        assert!(is_ok(&killer.query(&kill)));
+        let reply = idle.query(sql);
+        assert!(is_ok(&reply), "{sql}: {reply:?}");
+        assert!(is_ok(&killer.query(&kill)));
+        let reply = idle.execute(stmt_id, &[], true);
+        let BinReply::Rows { rows, .. } = reply else {
+            panic!("{sql}: {reply:?}");
+        };
+        let count = 1 + i64::from(sql.starts_with("INSERT"));
+        assert_eq!(
+            rows,
+            [[BinVal::BigInt(if is_kept { count } else { 0 })]],
+            "{sql}"
+        );
+        assert!(is_ok(&idle.query("COMMIT")));
+    }
+
+    // The same for a KILL QUERY that comes when a statement has just ended.
+    let stop = Arc::new(AtomicBool::new(false));
+    let killing = thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            let mut kills = 0;
+            while !stop.load(Ordering::Relaxed) {
+                assert!(is_ok(&killer.query(&kill)));
+                kills += 1;
+            }
+            kills
+        }
+    });
+    for _ in 0..300 {
+        // This one may be interrupted.
+        idle.query("INSERT INTO t VALUES (3)");
+        for sql in [
+            "BEGIN",
+            "SAVEPOINT s",
+            "ROLLBACK TO SAVEPOINT s",
+            "SET @a = 1",
+            "ROLLBACK",
+        ] {
+            let reply = idle.query(sql);
+            assert!(is_ok(&reply), "{sql}: {reply:?}");
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(killing.join().unwrap() > 0);
+}
+
 #[test]
 fn kill_query_and_max_execution_time_cancel_long_queries_cleanly() {
     let server = LoopbackServer::bind(ServerConfig::new(0, "lab", "secret-7", "appdb")).unwrap();
@@ -1636,8 +1778,8 @@ fn kill_query_and_max_execution_time_cancel_long_queries_cleanly() {
         (reply, follow_up)
     });
 
-    // Give the victim thread a brief head start to enter the join loop, then issue KILL QUERY.
-    thread::sleep(Duration::from_millis(15));
+    // A KILL QUERY does nothing before the query is there.
+    wait_for_query(&mut setup, victim_conn_id);
     let killer_reply = setup.query(&format!("KILL QUERY {victim_conn_id}"));
     assert!(
         matches!(killer_reply, TextReply::Ok { .. }),
@@ -1807,7 +1949,7 @@ fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
     };
     assert!(rows.is_empty());
 
-    // Negative LIMIT param -> 1210 / HY000.
+    // Negative LIMIT param -> 1690 / 22003, as in MySQL 8.4.
     assert!(matches!(
         c.execute(
             stmt_id,
@@ -1819,24 +1961,20 @@ fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
             true,
         ),
         BinReply::Err {
-            errno: 1210,
+            errno: 1690,
             ref sqlstate,
             ..
-        } if sqlstate == "HY000"
+        } if sqlstate == "22003"
     ));
 
-    // NULL LIMIT param -> 1210 / HY000.
+    // NULL LIMIT param -> no rows, as in MySQL 8.4.
     assert!(matches!(
         c.execute(
             stmt_id,
             &[BindParam::LongLong(1), BindParam::Null, BindParam::LongLong(0)],
             true,
         ),
-        BinReply::Err {
-            errno: 1210,
-            ref sqlstate,
-            ..
-        } if sqlstate == "HY000"
+        BinReply::Rows { ref rows, .. } if rows.is_empty()
     ));
     c.stmt_close(stmt_id);
 

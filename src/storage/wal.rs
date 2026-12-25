@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 
 use crate::storage::format::{
-    PAGE_SIZE, StorageError, Superblock, format_timeline_id_hex, parse_timeline_id_hex, verify_page,
+    PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
+    format_timeline_id_hex, parse_timeline_id_hex, verify_page,
 };
-use crate::storage::pager::PageStore;
+use crate::storage::pager::{PageStore, PageWriter, open_private_file};
 
 /// WAL file name inside a RustSQL data directory.
 pub const WAL_FILE_NAME: &str = "rustsql.wal";
@@ -116,55 +117,76 @@ impl WalFrameKind {
 /// Adjacent differing runs separated by `<= 4` unchanged bytes are coalesced into a single run to
 /// avoid paying an extra 4-byte run header.
 pub fn encode_page_delta(prev: &[u8; PAGE_SIZE], next: &[u8; PAGE_SIZE]) -> Vec<u8> {
+    const WORD: usize = 8;
+    const BLOCK: usize = 64;
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(&0u16.to_le_bytes()); // placeholder for run_count
     let mut run_count: u16 = 0;
+    let mut run: Option<(usize, usize)> = None;
+    let mut close = |(start, end): (usize, usize)| {
+        out.extend_from_slice(&(start as u16).to_le_bytes());
+        out.extend_from_slice(&((end - start) as u16).to_le_bytes());
+        out.extend_from_slice(&next[start..end]);
+        run_count += 1;
+    };
 
-    let mut i = 0usize;
-    while i < PAGE_SIZE {
-        // Fast-skip identical 64-byte and 8-byte blocks across unchanged page regions.
-        while i + 64 <= PAGE_SIZE && prev[i..i + 64] == next[i..i + 64] {
-            i += 64;
+    let (prev_blocks, next_blocks) = (prev.as_chunks::<BLOCK>().0, next.as_chunks::<BLOCK>().0);
+    for (number, (before, after)) in prev_blocks.iter().zip(next_blocks).enumerate() {
+        // Without a call or a branch for each part of the block: most blocks are equal.
+        let words = before
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .zip(after.as_chunks::<WORD>().0);
+        if words.fold(0, |all, (a, b)| {
+            all | (u64::from_ne_bytes(*a) ^ u64::from_ne_bytes(*b))
+        }) == 0
+        {
+            continue;
         }
-        while i + 8 <= PAGE_SIZE && prev[i..i + 8] == next[i..i + 8] {
-            i += 8;
-        }
-        while i < PAGE_SIZE && prev[i] == next[i] {
-            i += 1;
-        }
-        if i >= PAGE_SIZE {
-            break;
-        }
-
-        let run_start = i;
-        let mut run_end = i + 1;
-        i += 1;
-
-        // Extend run, coalescing unchanged gaps of <= DELTA_COALESCE_GAP (4) bytes.
-        while i < PAGE_SIZE {
-            if prev[i] != next[i] {
-                run_end = i + 1;
-                i += 1;
-            } else {
-                let gap_start = i;
-                while i < PAGE_SIZE && prev[i] == next[i] && (i - gap_start) <= DELTA_COALESCE_GAP {
-                    i += 1;
-                }
-                if i < PAGE_SIZE && prev[i] != next[i] && (i - gap_start) <= DELTA_COALESCE_GAP {
-                    run_end = i + 1;
-                    i += 1;
-                } else {
-                    break;
-                }
+        let block = number * BLOCK;
+        for at in (block..block + BLOCK).step_by(WORD) {
+            let word = |page: &[u8; PAGE_SIZE]| {
+                u64::from_le_bytes(page[at..at + WORD].try_into().expect("eight bytes"))
+            };
+            let mut changed = word(prev) ^ word(next);
+            if changed == 0 {
+                continue;
+            }
+            // The changed bytes of most words are one run, which needs no look at each of them: a
+            // longer gap between two of them has all of the four bytes in the middle.
+            const { assert!(DELTA_COALESCE_GAP == 4) };
+            let first = at + changed.trailing_zeros() as usize / 8;
+            let end = at + WORD - changed.leading_zeros() as usize / 8;
+            if changed & 0x0000_FFFF_FFFF_0000 != 0 || end - first <= DELTA_COALESCE_GAP + 2 {
+                run = match run {
+                    Some((start, before)) if first - before <= DELTA_COALESCE_GAP => {
+                        Some((start, end))
+                    }
+                    open => {
+                        open.into_iter().for_each(&mut close);
+                        Some((first, end))
+                    }
+                };
+                continue;
+            }
+            while changed != 0 {
+                let byte = changed.trailing_zeros() as usize / 8;
+                changed &= !(0xFF << (byte * 8));
+                let byte = at + byte;
+                run = match run {
+                    Some((start, end)) if byte - end <= DELTA_COALESCE_GAP => {
+                        Some((start, byte + 1))
+                    }
+                    open => {
+                        open.into_iter().for_each(&mut close);
+                        Some((byte, byte + 1))
+                    }
+                };
             }
         }
-
-        let run_len = run_end - run_start;
-        out.extend_from_slice(&(run_start as u16).to_le_bytes());
-        out.extend_from_slice(&(run_len as u16).to_le_bytes());
-        out.extend_from_slice(&next[run_start..run_end]);
-        run_count += 1;
     }
+    run.into_iter().for_each(&mut close);
 
     out[0..2].copy_from_slice(&run_count.to_le_bytes());
     out
@@ -664,12 +686,7 @@ impl fmt::Debug for FileWalStore {
 impl FileWalStore {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = data_dir.as_ref().join(WAL_FILE_NAME);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let file = open_private_file(&path)?;
         let file_len = file.metadata()?.len();
         Ok(Self {
             path,
@@ -692,6 +709,44 @@ impl FileWalStore {
             File::open(parent)?.sync_all()?;
         }
         Ok(())
+    }
+
+    /// Puts a new file holding only `header` in place of the log, so that a crash leaves either the
+    /// completed log or the new one. Cutting the log in place can leave an empty file, and that has
+    /// lost its generation number. `false`: no second file could be made (a full disk, say), and
+    /// the log is as it was.
+    fn replace_file(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<bool, StorageError> {
+        // The log itself, where the name in the data directory is a link to it.
+        let path = fs::canonicalize(&self.path)?;
+        let new_path = path.with_extension("wal.new");
+        let made = open_private_file(&new_path).and_then(|mut file| {
+            file.set_len(0)?;
+            file.set_permissions(self.file.metadata()?.permissions())?;
+            file.write_all(header)?;
+            Ok(file)
+        });
+        let Ok(file) = made else {
+            let _ = fs::remove_file(&new_path);
+            return Ok(false);
+        };
+        file.sync_all()?;
+        if fs::rename(&new_path, &path).is_err() {
+            let _ = fs::remove_file(&new_path);
+            return Ok(false);
+        }
+        self.file = file;
+        self.set_only_header();
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(true)
+    }
+
+    fn set_only_header(&mut self) {
+        self.write_pos = WAL_HEADER_SIZE as u64;
+        self.allocated_len = WAL_HEADER_SIZE as u64;
+        self.cursor_at_write_pos = true;
     }
 
     /// Progressively zero-fills and metadata-syncs `rustsql.wal` in geometric chunks so hot
@@ -794,12 +849,13 @@ impl WalStore for FileWalStore {
     }
 
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        if self.replace_file(header)? {
+            return Ok(());
+        }
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(header)?;
-        self.write_pos = WAL_HEADER_SIZE as u64;
-        self.allocated_len = WAL_HEADER_SIZE as u64;
-        self.cursor_at_write_pos = true;
+        self.set_only_header();
         self.sync_all()?;
         Ok(())
     }
@@ -926,6 +982,73 @@ enum FrameParse {
         frame_len: usize,
     },
     InvalidHeader(String),
+}
+
+/// Refuses a data directory whose database was in use but whose log is gone: the commits since the
+/// last checkpoint were only there. A WAL archive does not replace it: it gets a log when that is
+/// complete, and nothing else says whether the lost one had commits, not even after a clean stop. An
+/// empty log is how the operator gives them up.
+///
+/// A crash while the directory was being created can leave a new database without its log. The
+/// settings of an archive and the accounts are written after the log.
+///
+/// Refuses the remains of a restore, too, that was cut before it moved the first file into `dir`:
+/// a start would make a new, empty database there.
+pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
+    let db = dir.join(crate::storage::pager::DB_FILE_NAME);
+    if std::fs::metadata(&db).map_or(0, |meta| meta.len()) == 0
+        && let Ok(entries) = std::fs::read_dir(dir)
+        && let Some(stage) = entries
+            .filter_map(|entry| Some(entry.ok()?.file_name()))
+            .find(|name| {
+                name.to_string_lossy()
+                    .starts_with(".rustsql-restore-stage-")
+            })
+    {
+        return Err(StorageError::CorruptWal(format!(
+            "'{}' holds an interrupted restore ({}); discard it and restore into a fresh directory",
+            dir.display(),
+            stage.to_string_lossy()
+        )));
+    }
+    if dir.join(WAL_FILE_NAME).exists() {
+        return Ok(());
+    }
+    let is_archived = dir.join(WAL_ARCHIVE_CONFIG_FILE).exists();
+    let mut page0 = [0u8; PAGE_SIZE];
+    let superblock = File::open(&db)
+        .and_then(|mut file| file.read_exact(&mut page0))
+        .ok()
+        .and_then(|()| Superblock::decode_without_size_check(&page0).ok());
+    let Some((superblock, _)) = superblock else {
+        return Ok(()); // no database yet, or a damaged one, which its own checks report
+    };
+    if superblock.checkpoint_lsn == 0 && !is_archived && !dir.join("rustsql.auth").exists() {
+        return Ok(());
+    }
+    let remedy = if super::standby::read_standby_marker(dir).is_ok_and(|marker| marker.is_some()) {
+        "set the replica up again with `rustsql replica-init` from a backup of its primary"
+    } else if is_archived {
+        "restore a backup and replay the WAL archive into a new directory (`rustsql restore --backup-dir <DIR> --target-dir <DIR> --wal-archive <DIR>`), which brings back every commit that the archive has"
+    } else {
+        "restore the directory from a backup"
+    };
+    Err(StorageError::CorruptWal(format!(
+        "{WAL_FILE_NAME} is missing in '{}': it held the commits since the last checkpoint. Put it back, or {remedy}. To give those commits up and open the database as of its last checkpoint, create an empty {WAL_FILE_NAME}",
+        dir.display()
+    )))
+}
+
+/// `true` if `wal` is a never-recycled first generation starting at LSN 1, so replaying it onto an
+/// empty database file rebuilds everything ever committed.
+pub(crate) fn holds_complete_history(wal: &[u8]) -> bool {
+    WalHeader::decode_and_verify(wal).is_ok_and(|header| {
+        header.wal_generation == 1
+            && matches!(
+                try_parse_frame(wal, WAL_HEADER_SIZE, 1),
+                FrameParse::Valid(frame) if frame.lsn == 1
+            )
+    })
 }
 
 fn try_parse_frame(wal: &[u8], pos: usize, wal_generation: u64) -> FrameParse {
@@ -1109,6 +1232,111 @@ fn has_valid_frame_after(wal: &[u8], after_pos: usize, wal_generation: u64, min_
     false
 }
 
+/// Whether the damage at `pos` is the last transaction of the log, cut by a power failure. One
+/// commit is written with one sync, and until the sync its sectors reach the disk in any order, so
+/// frames of it (its commit too) can follow a sector that still holds the zeros of an unwritten
+/// log. It was never acknowledged. Frames of any other transaction after the damage may be from a
+/// later write, which was only made once everything before it was durable.
+///
+/// `open_tx` is the transaction with frames but no commit before `pos`.
+fn is_torn_last_transaction(
+    wal: &[u8],
+    pos: usize,
+    wal_generation: u64,
+    prev_lsn: u64,
+    open_tx: Option<u64>,
+    last_tx_id: u64,
+) -> bool {
+    if !holds_unwritten_sector(wal, pos, wal_generation) {
+        return false;
+    }
+    let magic = WAL_FRAME_MAGIC.to_le_bytes();
+    let mut tx = open_tx.or((last_tx_id > 0).then_some(last_tx_id + 1));
+    let mut lsn = prev_lsn;
+    let mut committed = false;
+    let mut at = pos + 1;
+    while at < wal.len() {
+        let frame = match wal[at..].starts_with(&magic) {
+            true => try_parse_frame(wal, at, wal_generation),
+            false => FrameParse::Truncated,
+        };
+        let FrameParse::Valid(frame) = frame else {
+            at += 1;
+            continue;
+        };
+        let is_commit = match frame.kind {
+            WalFrameKind::Commit | WalFrameKind::CommitTimed => true,
+            WalFrameKind::FpiPage | WalFrameKind::PageDelta => false,
+            WalFrameKind::Checkpoint | WalFrameKind::Rollback => return false,
+        };
+        if committed || frame.lsn <= lsn || *tx.get_or_insert(frame.tx_id) != frame.tx_id {
+            return false;
+        }
+        lsn = frame.lsn;
+        committed = is_commit;
+        at += frame.total_len;
+    }
+    true
+}
+
+/// Whether a disk sector of the damaged frame at `pos` was never written: it is all zero, and the
+/// frame needs other bytes there. The free space of a page is zero anyway and shows nothing.
+fn holds_unwritten_sector(wal: &[u8], pos: usize, wal_generation: u64) -> bool {
+    const SECTOR: usize = 512;
+    // Bytes a sector must take from what is in use: a few zeros at its edge can be data.
+    const ENOUGH: usize = 16;
+    let is_zero = |from: usize| {
+        wal.get(from..(from / SECTOR + 1) * SECTOR)
+            .is_some_and(|sector| sector.iter().all(|&b| b == 0))
+    };
+    let next_sector = (pos / SECTOR + 1) * SECTOR;
+    let payload = pos + WAL_FRAME_HEADER_SIZE;
+    if is_zero(pos) || (next_sector < payload && is_zero(next_sector)) {
+        return true;
+    }
+    let FrameParse::CrcMismatch {
+        kind, frame_len, ..
+    } = try_parse_frame(wal, pos, wal_generation)
+    else {
+        return false;
+    };
+    let crc = pos + frame_len - WAL_FRAME_TRAILER_SIZE;
+    let in_use = match kind {
+        WalFrameKind::FpiPage => page_bytes_in_use(&wal[payload..crc]),
+        _ => [0..crc - payload, 0..0],
+    };
+    (next_sector..crc + 1)
+        .step_by(SECTOR)
+        .filter(|&sector| is_zero(sector))
+        .any(|sector| {
+            sector + SECTOR >= crc + WAL_FRAME_TRAILER_SIZE
+                || in_use.iter().any(|part| {
+                    let start = sector.max(payload + part.start);
+                    (sector + SECTOR).min(payload + part.end) >= start + ENOUGH
+                })
+        })
+}
+
+/// The parts of a page image that its header says are in use.
+fn page_bytes_in_use(page: &[u8]) -> [std::ops::Range<usize>; 2] {
+    let Ok(header) = PageHeader::decode(page, 0) else {
+        return [0..PAGE_HEADER_SIZE, 0..0]; // the header is missing itself
+    };
+    let (low, high) = match header.page_type {
+        PageType::Superblock => (100, PAGE_SIZE),
+        PageType::FreeList => (PAGE_HEADER_SIZE, PAGE_SIZE),
+        PageType::Overflow | PageType::CatalogPage => {
+            (PAGE_HEADER_SIZE + header.aux0 as usize, PAGE_SIZE)
+        }
+        // Slots grow up from the header, cells down from the end.
+        PageType::BTreeLeaf | PageType::BTreeInternal => (
+            PAGE_HEADER_SIZE + (header.aux0 & 0xFFFF) as usize * 4,
+            (header.aux0 >> 16) as usize,
+        ),
+    };
+    [0..low.min(PAGE_SIZE), high.min(PAGE_SIZE)..PAGE_SIZE]
+}
+
 /// Checks if `page_store` already contains a valid page at `page_id` with `header.lsn >= target_lsn`.
 fn existing_page_is_up_to_date(
     page_store: &mut dyn PageStore,
@@ -1182,6 +1410,25 @@ pub fn recover(
     recover_with_expected_timeline(page_store, wal_store, None)
 }
 
+fn older_log(generation: u64, last_lsn: u64, checkpoint_lsn: u64) -> StorageError {
+    StorageError::CorruptWal(format!(
+        "{WAL_FILE_NAME} is older than rustsql.db: it is of generation {generation} and ends at LSN {last_lsn}, but the database was checkpointed at LSN {checkpoint_lsn}. The commits since then are not in it. Put the log back that belongs to this database, or restore a backup. To give those commits up, replace {WAL_FILE_NAME} by an empty file"
+    ))
+}
+
+/// Page 0 and its LSN, `None` when there is none yet or a crash has torn it.
+fn read_superblock(
+    page_store: &mut dyn PageStore,
+) -> Result<Option<(Superblock, u64)>, StorageError> {
+    if page_store.raw_len()? < PAGE_SIZE as u64 {
+        return Ok(None);
+    }
+    let mut page0 = Box::new([0u8; PAGE_SIZE]);
+    Ok((page_store.read_page(0, &mut page0).ok())
+        .and_then(|()| Superblock::decode_without_size_check(&page0).ok())
+        .map(|(superblock, header)| (superblock, header.lsn)))
+}
+
 /// Executes double-crash-safe Redo WAL recovery directly on raw `PageStore` + `WalStore`
 /// BEFORE `Pager::open()` validates Page 0, optionally enforcing an `expected_timeline_id`
 /// (such as from a persisted `rustsql.archive.json` binding) before mutating `page_store` or
@@ -1204,7 +1451,8 @@ pub fn recover_with_expected_timeline(
     let wal_len = wal_store.len()?;
     if wal_len == 0 {
         return Ok(RecoveryReport {
-            wal_generation: 1,
+            wal_generation: read_superblock(page_store)?
+                .map_or(1, |(sb, _)| sb.log_generation.max(1)),
             last_lsn: 0,
             last_tx_id: 0,
             checkpoint_lsn: 0,
@@ -1224,25 +1472,12 @@ pub fn recover_with_expected_timeline(
 
     // Best-effort probe of rustsql.db's current Page 0 checkpoint_lsn and timeline_id (Page 0
     // itself may be uninitialized or torn mid-checkpoint and about to be healed by WAL FPI replay).
-    let (db_checkpoint_lsn, db_timeline_id): (Option<u64>, Option<[u8; 16]>) = {
-        let raw_len = page_store.raw_len()?;
-        if raw_len >= PAGE_SIZE as u64 {
-            let mut page0 = Box::new([0u8; PAGE_SIZE]);
-            if page_store.read_page(0, &mut page0).is_ok() {
-                Superblock::decode_without_size_check(&page0).ok().map_or(
-                    (None, None),
-                    |(sb, _)| {
-                        let tid = (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id);
-                        (Some(sb.checkpoint_lsn), tid)
-                    },
-                )
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        }
-    };
+    let superblock = read_superblock(page_store)?;
+    let db_lsn = superblock.map(|(sb, page_lsn)| sb.checkpoint_lsn.max(page_lsn));
+    let db_checkpoint_lsn = superblock.map(|(sb, _)| sb.checkpoint_lsn);
+    let db_timeline_id = superblock
+        .map(|(sb, _)| sb.timeline_id)
+        .filter(|tid| *tid != [0u8; 16]);
 
     if let Some(exp_tid) = expected_timeline_id
         && db_checkpoint_lsn.is_some()
@@ -1443,9 +1678,19 @@ pub fn recover_with_expected_timeline(
                 pos += frame.total_len;
             }
             failure => {
+                let torn_last = !matches!(failure, FrameParse::ZeroTail)
+                    && is_torn_last_transaction(
+                        &wal_bytes,
+                        pos,
+                        wal_gen,
+                        prev_lsn,
+                        pending_ops.keys().next().copied(),
+                        max_tx_id,
+                    );
                 // Check A: Lookahead for any subsequent valid frame -> INTERIOR corruption!
                 // Skip the scan when the entire remainder is already verified all-zero prealloc tail.
-                if !matches!(failure, FrameParse::ZeroTail)
+                if !torn_last
+                    && !matches!(failure, FrameParse::ZeroTail)
                     && has_valid_frame_after(&wal_bytes, pos, wal_gen, prev_lsn)
                 {
                     return match failure {
@@ -1478,6 +1723,9 @@ pub fn recover_with_expected_timeline(
                     && prev_lsn < db_cp
                 {
                     return match failure {
+                        _ if superblock.is_some_and(|(sb, _)| wal_gen < sb.log_generation) => {
+                            Err(older_log(wal_gen, prev_lsn, db_cp))
+                        }
                         FrameParse::CrcMismatch {
                             page_id,
                             expected,
@@ -1495,6 +1743,13 @@ pub fn recover_with_expected_timeline(
                 }
 
                 // Check C: Distinguish clean torn tail from unexpected corrupt full frame.
+                if torn_last {
+                    crate::log::write(
+                        crate::log::LogLevel::Warn,
+                        "recovery: the last commit in the log is incomplete, as a power failure leaves it, and is dropped",
+                    );
+                    break;
+                }
                 match failure {
                     FrameParse::ZeroTail | FrameParse::Truncated => {
                         // Incomplete tail frame or zero-filled prealloc tail -> clean tail truncation.
@@ -1564,11 +1819,32 @@ pub fn recover_with_expected_timeline(
         }
     }
 
+    // A log goes on where the database file was checkpointed. One LSN may be missing: a checkpoint
+    // that was cut short before it recorded its own frame on Page 0. (On a standby Page 0 can be an
+    // image from the primary, whose own checkpoint is older; its LSN then says how far it goes.)
+    if let (Some(first), Some(db_lsn)) = (first_frame_lsn, db_lsn)
+        && first > db_lsn.saturating_add(2)
+    {
+        return Err(StorageError::CorruptWal(format!(
+            "commits are missing: rustsql.db holds everything up to LSN {db_lsn}, but {WAL_FILE_NAME} starts at LSN {first}. The two files are from different times; use a matching pair or restore a backup"
+        )));
+    }
+
+    // The log reached every checkpoint before the database file did, so one that ends before the
+    // checkpoint is an older copy, which lacks the commits after it.
+    if let Some((sb, _)) = superblock
+        && prev_lsn < sb.checkpoint_lsn
+        && (first_frame_lsn.is_some() || wal_gen < sb.log_generation)
+    {
+        return Err(older_log(wal_gen, prev_lsn, sb.checkpoint_lsn));
+    }
+
     // Step 3.1: Replay committed FpiPage and PageDelta ops in strict monotonic LSN order.
     // `in_flight_pages` tracks the exact reconstructed 8 KiB page image across FPI -> Delta chains
     // so repeated crashes mid-replay ALWAYS restart cleanly from the first-touch FPI base!
     let mut in_flight_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>> = HashMap::new();
     let mut replayed_pages = 0u64;
+    let has_accounts = superblock.is_some_and(|(sb, _)| sb.has_accounts);
     for op in committed_ops {
         match op {
             CommittedPageOp::Fpi {
@@ -1577,7 +1853,14 @@ pub fn recover_with_expected_timeline(
                 let can_skip = db_checkpoint_lsn.is_some_and(|db_cp| lsn <= db_cp)
                     && existing_page_is_up_to_date(page_store, page_id, lsn);
                 if !can_skip {
-                    page_store.write_page(page_id, &page)?;
+                    if page_id == 0 && has_accounts {
+                        // The mark is not part of a transaction, so an image can be without it.
+                        let mut page0 = page.clone();
+                        Superblock::mark_accounts(&mut page0);
+                        page_store.write_page(0, &page0)?;
+                    } else {
+                        page_store.write_page(page_id, &page)?;
+                    }
                     replayed_pages += 1;
                 }
                 in_flight_pages.insert(page_id, page);
@@ -2027,6 +2310,20 @@ impl PageStore for FaultPageStore {
         g.db_pending.truncate((page_count as usize) * PAGE_SIZE);
         Ok(())
     }
+
+    fn page_writer(&self) -> Result<Option<Box<dyn PageWriter>>, StorageError> {
+        Ok(Some(Box::new(self.clone())))
+    }
+}
+
+impl PageWriter for FaultPageStore {
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        PageStore::write_page(self, page_id, buf)
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.sync_all()
+    }
 }
 
 /// Fault-injectable `WalStore` backed by `FaultDiskBackend`.
@@ -2404,7 +2701,11 @@ pub fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
     }
 
     for target in missing.into_iter().rev() {
-        match fs::create_dir(target) {
+        let mut builder = fs::DirBuilder::new();
+        // They hold what all accounts wrote.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if !fs::metadata(target).is_ok_and(|m| m.is_dir()) {
@@ -3240,6 +3541,7 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
     let mut has_untimestamped_commits = false;
     let mut segment_timeline_id: Option<[u8; 16]> = None;
     let mut pending_txs: BTreeMap<u64, (u64, Option<[u8; 16]>)> = BTreeMap::new();
+    let mut last_tx_id = 0u64;
 
     let mut record_timeline_id = |tid: [u8; 16], offset: usize| -> Result<(), StorageError> {
         if tid == [0u8; 16] {
@@ -3270,6 +3572,7 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                     first_lsn = frame.lsn;
                 }
                 prev_lsn = frame.lsn;
+                last_tx_id = last_tx_id.max(frame.tx_id);
 
                 match frame.kind {
                     WalFrameKind::FpiPage => {
@@ -3385,6 +3688,18 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                 pos += frame.total_len;
             }
             failure => {
+                if !matches!(failure, FrameParse::ZeroTail)
+                    && is_torn_last_transaction(
+                        wal_bytes,
+                        pos,
+                        wal_gen,
+                        prev_lsn,
+                        pending_txs.keys().next().copied(),
+                        last_tx_id,
+                    )
+                {
+                    break;
+                }
                 if !matches!(failure, FrameParse::ZeroTail)
                     && has_valid_frame_after(wal_bytes, pos, wal_gen, prev_lsn)
                 {
@@ -4236,6 +4551,33 @@ fn archive_wal_bytes_with_summary(
     Ok(meta)
 }
 
+/// Tells an archive that holds no segment yet from any empty directory. It names the timeline of
+/// its database and the log generation that was current when it was written: that one and the
+/// later ones belong in the archive. Written when a database that is already bound to the archive
+/// is opened again, and by a backup.
+const WAL_ARCHIVE_MARKER_FILE: &str = ".rustsql-wal-archive";
+
+/// Creates `archive_dir` and its marker unless the marker is there.
+pub fn mark_wal_archive(
+    archive_dir: &Path,
+    timeline: &str,
+    generation: u64,
+) -> Result<(), StorageError> {
+    if archive_dir.join(WAL_ARCHIVE_MARKER_FILE).exists() {
+        return Ok(());
+    }
+    create_dir_all_durable(archive_dir)?;
+    let marker = format!("{timeline}\n{generation}\n");
+    write_file_atomic_replace(archive_dir, WAL_ARCHIVE_MARKER_FILE, marker.as_bytes())
+}
+
+/// The `(timeline, generation)` of the marker, `None` if there is none that can be read.
+pub(crate) fn read_wal_archive_marker(archive_dir: &Path) -> Option<(String, u64)> {
+    let text = std::fs::read_to_string(archive_dir.join(WAL_ARCHIVE_MARKER_FILE)).ok()?;
+    let (timeline, generation) = text.split_once('\n')?;
+    Some((timeline.to_owned(), generation.trim().parse().ok()?))
+}
+
 /// Lists and parses all archived WAL segment metadata sidecars in `archive_dir`, sorted by
 /// ascending `wal_generation`. Strictly read-only (ignores generations covered by an interrupted
 /// `.prune-in-progress` marker).
@@ -4733,6 +5075,54 @@ mod tests {
         assert!(matches!(err, StorageError::CorruptChecksum { .. }));
     }
 
+    /// The runs that the rule in the comment of `encode_page_delta` gives, byte by byte.
+    fn delta_byte_by_byte(prev: &[u8; PAGE_SIZE], next: &[u8; PAGE_SIZE]) -> Vec<u8> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for at in (0..PAGE_SIZE).filter(|&at| prev[at] != next[at]) {
+            match runs.last_mut() {
+                Some((_, end)) if at - *end <= DELTA_COALESCE_GAP => *end = at + 1,
+                _ => runs.push((at, at + 1)),
+            }
+        }
+        let mut out = (runs.len() as u16).to_le_bytes().to_vec();
+        for (start, end) in runs {
+            out.extend_from_slice(&(start as u16).to_le_bytes());
+            out.extend_from_slice(&((end - start) as u16).to_le_bytes());
+            out.extend_from_slice(&next[start..end]);
+        }
+        out
+    }
+
+    #[test]
+    fn page_delta_has_the_runs_that_a_comparison_of_each_byte_gives() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % below
+        };
+        for round in 0..400 {
+            let mut prev = [0u8; PAGE_SIZE];
+            prev.iter_mut().for_each(|b| *b = random(256) as u8);
+            let mut next = prev;
+            for _ in 0..random(1 + round) {
+                let (at, len) = (random(PAGE_SIZE), 1 + random(24));
+                let end = (at + len).min(PAGE_SIZE);
+                next[at..end].iter_mut().for_each(|b| *b = random(4) as u8);
+            }
+            for edge in [0, PAGE_SIZE - 1] {
+                next[edge] ^= random(2) as u8;
+            }
+            assert!(
+                encode_page_delta(&prev, &next) == delta_byte_by_byte(&prev, &next),
+                "round {round}"
+            );
+        }
+        let (prev, next) = ([0u8; PAGE_SIZE], [1u8; PAGE_SIZE]);
+        assert!(encode_page_delta(&prev, &next) == delta_byte_by_byte(&prev, &next));
+    }
+
     #[test]
     fn page_delta_codec_coalesces_small_gaps_and_rejects_corruption() {
         let p1 = make_valid_leaf(3, 10, 0x11);
@@ -4794,6 +5184,122 @@ mod tests {
             let mut tmp = p1;
             assert!(apply_page_delta(&mut tmp, &delta[..cut], 3).is_err());
         }
+    }
+
+    /// A power failure during the last commit's sync leaves any of its sectors unwritten, in any
+    /// order. That commit was not acknowledged, so the log ends before it.
+    #[test]
+    fn a_last_commit_torn_in_any_order_is_dropped_and_older_damage_is_not() {
+        const SECTOR: usize = 512;
+        let mut sb = Superblock::new_empty();
+        sb.total_pages = 4;
+        let mut wal = WalHeader::new(1).encode().to_vec();
+        encode_fpi_frame(&mut wal, 1, 1, 1, 0, &sb.encode_page_with_lsn(3));
+        encode_fpi_frame(&mut wal, 1, 2, 1, 1, &make_valid_leaf(1, 3, 0x33));
+        encode_commit_timed_frame(&mut wal, 1, 3, 1, 1_000);
+        let first_end = wal.len();
+        encode_fpi_frame(&mut wal, 1, 4, 2, 2, &make_valid_leaf(2, 6, 0x44));
+        encode_fpi_frame(&mut wal, 1, 5, 2, 3, &make_valid_leaf(3, 6, 0x55));
+        encode_commit_timed_frame(&mut wal, 1, 6, 2, 2_000);
+        let second_end = wal.len();
+        let mut after = wal.clone();
+        encode_fpi_frame(&mut after, 1, 7, 3, 2, &make_valid_leaf(2, 8, 0x66));
+        encode_commit_timed_frame(&mut after, 1, 8, 3, 3_000);
+        for log in [&mut wal, &mut after] {
+            log.resize(64 * 1024, 0);
+        }
+        // Zeroes the sectors `lost` names, as far as they were written after `synced`.
+        let tear = |log: &[u8], synced: usize, lost: &dyn Fn(usize) -> bool| {
+            let mut log = log.to_vec();
+            for (at, byte) in log.iter_mut().enumerate().skip(synced) {
+                if lost(at / SECTOR) {
+                    *byte = 0;
+                }
+            }
+            log
+        };
+        let open = |log: &[u8]| {
+            let mut store = MemWalStore::new();
+            store.append(log).unwrap();
+            recover(&mut MemPageStore::new(), &mut store).map(|report| report.last_lsn)
+        };
+        assert_eq!(open(&wal).unwrap(), 6);
+
+        let sectors = first_end / SECTOR..second_end / SECTOR + 1;
+        // Every single sector, every sector kept alone, and pseudo-random sets.
+        for sector in sectors.clone() {
+            let missing = tear(&wal, first_end, &|s| s == sector);
+            // A sector that is zero anyway is not missed.
+            let expected = if missing == wal { 6 } else { 3 };
+            assert_eq!(open(&missing).unwrap(), expected, "without {sector}");
+            assert_eq!(inspect_wal_bytes(&missing).unwrap().last_lsn, expected);
+            let alone = tear(&wal, first_end, &|s| s != sector);
+            assert_eq!(open(&alone).unwrap(), 3, "only {sector}");
+        }
+        let mut seed = 1u64;
+        for round in 0..500 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let torn = tear(&wal, first_end, &|s| seed >> (s % 64) & 1 == 1);
+            let last = open(&torn).unwrap_or_else(|err| panic!("round {round}: {err}"));
+            assert_eq!(last, if torn == wal { 6 } else { 3 }, "round {round}");
+        }
+
+        // The same holes with another commit behind them: that one was written after the sync.
+        for sector in sectors {
+            let torn = tear(&after, first_end, &|s| {
+                s == sector && s < second_end / SECTOR
+            });
+            if torn != after {
+                open(&torn).expect_err("a durable commit is damaged");
+                inspect_wal_bytes(&torn).expect_err("a durable commit is damaged");
+            }
+        }
+        // A flipped bit is no unwritten sector: the commit may have been acknowledged.
+        let mut flipped = wal.clone();
+        flipped[first_end + WAL_FRAME_HEADER_SIZE + 40] ^= 1;
+        open(&flipped).expect_err("a commit is damaged");
+    }
+
+    /// A crash inside the recycle must leave the completed log or the new one, never an empty file:
+    /// an empty log would start again at generation 1, and replicas would refuse this primary.
+    #[test]
+    fn recycling_the_log_replaces_the_file_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_recycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut frames = Vec::new();
+        encode_commit_frame(&mut frames, 1, 1, 1);
+
+        let mut wal = FileWalStore::open(&dir).unwrap();
+        wal.reset(&WalHeader::new(1).encode()).unwrap();
+        wal.append(&frames).unwrap();
+        wal.sync_data().unwrap();
+        let completed = std::fs::read(wal.path()).unwrap();
+        let mut old_file = File::open(wal.path()).unwrap();
+
+        wal.reset(&WalHeader::new(2).encode()).unwrap();
+        let mut left = Vec::new();
+        old_file.read_to_end(&mut left).unwrap();
+        assert!(left == completed, "the completed log was cut in place");
+
+        assert_eq!(
+            std::fs::read(wal.path()).unwrap(),
+            WalHeader::new(2).encode()
+        );
+        wal.append(&frames).unwrap();
+        wal.sync_data().unwrap();
+        let mut head = vec![0u8; WAL_HEADER_SIZE + frames.len()];
+        wal.read_at(0, &mut head).unwrap();
+        assert_eq!(head, [&WalHeader::new(2).encode()[..], &frames].concat());
+        drop(wal);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [WAL_FILE_NAME], "nothing else is left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

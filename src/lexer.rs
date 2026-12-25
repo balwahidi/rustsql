@@ -2,16 +2,23 @@ use std::borrow::Cow;
 
 use crate::error::{Span, SqlError};
 
+mod split;
+pub(crate) use split::quoted_parts;
+pub use split::{QuoteRules, split_statements, take_next_statement, take_next_statement_for_exec};
+
 /// Token kinds emitted by the streaming SQL lexer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind<'a> {
     Word(&'a str),
     QuotedIdent(Cow<'a, str>),
+    /// An integer literal that fits in `u64`.
     IntLit(u128),
+    /// Any other number: with a fraction, too large for `u64`, or with an exponent (a `DOUBLE`,
+    /// already checked to be finite).
     DecLit(&'a str),
     StrLit(Cow<'a, str>),
     HexLit(Box<[u8]>),
-    BitLit(u64, u8),
+    BitLit(Box<[u8]>),
     LParen,
     RParen,
     Comma,
@@ -32,10 +39,21 @@ pub enum TokenKind<'a> {
     Percent,
     Question,
     AtAt,
+    AndAnd,
+    PipePipe,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Bang,
+    Shl,
+    Shr,
     // Stage 7:
     At,
     ColonEq,
     Dot,
+    LBrace,
+    RBrace,
     Eof,
 }
 
@@ -95,6 +113,7 @@ const RESERVED_KEYWORDS: &[&str] = &[
     "FOREIGN",
     "FROM",
     "FULLTEXT",
+    "GENERATED",
     "GRANT",
     "GROUP",
     "HAVING",
@@ -198,21 +217,40 @@ const RESERVED_KEYWORDS: &[&str] = &[
 
 const MAX_RESERVED_KEYWORD_LEN: usize = 17;
 
+/// Where the keywords of each letter start and end in [`RESERVED_KEYWORDS`].
+const KEYWORDS_BY_LETTER: [(u16, u16); 26] = {
+    let mut ranges = [(0u16, 0u16); 26];
+    let mut at = 0;
+    while at < RESERVED_KEYWORDS.len() {
+        let letter = (RESERVED_KEYWORDS[at].as_bytes()[0] - b'A') as usize;
+        if ranges[letter].1 == 0 {
+            ranges[letter].0 = at as u16;
+        }
+        at += 1;
+        ranges[letter].1 = at as u16;
+    }
+    ranges
+};
+
 /// Returns `true` if `word` (case-insensitively) is a reserved SQL keyword.
 pub fn is_reserved_keyword(word: &str) -> bool {
     let bytes = word.as_bytes();
     if bytes.len() < 2 || bytes.len() > MAX_RESERVED_KEYWORD_LEN || !word.is_ascii() {
         return false;
     }
-    let mut upper = [0u8; MAX_RESERVED_KEYWORD_LEN];
-    for (dst, &src) in upper.iter_mut().zip(bytes.iter()) {
-        *dst = src.to_ascii_uppercase();
-    }
-    // Valid UTF-8 because input was verified ASCII and uppercasing ASCII preserves ASCII.
-    let Ok(upper_str) = std::str::from_utf8(&upper[..bytes.len()]) else {
+    let first = bytes[0].to_ascii_uppercase();
+    if !first.is_ascii_uppercase() {
         return false;
-    };
-    RESERVED_KEYWORDS.binary_search(&upper_str).is_ok()
+    }
+    let (start, end) = KEYWORDS_BY_LETTER[usize::from(first - b'A')];
+    let second = bytes[1].to_ascii_uppercase();
+    RESERVED_KEYWORDS[usize::from(start)..usize::from(end)]
+        .iter()
+        .any(|keyword| {
+            keyword.len() == bytes.len()
+                && keyword.as_bytes()[1] == second
+                && keyword.eq_ignore_ascii_case(word)
+        })
 }
 
 /// Numeric MySQL version matching `SERVER_VERSION = "8.4.9"` (`MMmmpp` = 80409) for
@@ -246,8 +284,14 @@ pub struct Lexer<'a> {
     line: usize,
     col: usize,
     no_backslash_escapes: bool,
+    /// `"..."` is a quoted name, not a string.
+    ansi_quotes: bool,
     exec_comment_start: Option<Span>,
     saw_comment: bool,
+    /// Where the last unreserved or quoted name ended.
+    name_end: usize,
+    /// The next token is the part after `name.`, which may start with a digit.
+    part_next: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -259,9 +303,21 @@ impl<'a> Lexer<'a> {
             line: 1,
             col: 1,
             no_backslash_escapes,
+            ansi_quotes: false,
             exec_comment_start: None,
             saw_comment: false,
+            name_end: 0,
+            part_next: false,
         }
+    }
+
+    pub fn with_ansi_quotes(mut self, ansi_quotes: bool) -> Self {
+        self.ansi_quotes = ansi_quotes;
+        self
+    }
+
+    pub fn ansi_quotes(&self) -> bool {
+        self.ansi_quotes
     }
 
     pub fn source(&self) -> &'a str {
@@ -274,6 +330,10 @@ impl<'a> Lexer<'a> {
 
     pub fn in_exec_comment(&self) -> bool {
         self.exec_comment_start.is_some()
+    }
+
+    pub(crate) fn exec_comment_offset(&self) -> Option<usize> {
+        self.exec_comment_start.map(|span| span.start)
     }
 
     pub fn no_backslash_escapes(&self) -> bool {
@@ -456,6 +516,22 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// The name right after the `@` of an account, which needs no quotes even where it is no
+    /// name otherwise, as in `root@127.0.0.1`.
+    pub(crate) fn next_host_name(&mut self) -> Option<Token<'a>> {
+        let (start, line, col) = (self.pos, self.line, self.col);
+        while self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+        {
+            self.bump();
+        }
+        (self.pos > start).then(|| Token {
+            kind: TokenKind::Word(&self.src[start..self.pos]),
+            span: Span::new(start, self.pos, line, col),
+        })
+    }
+
     /// Reads the next token from the stream.
     pub fn next_token(&mut self) -> Result<Token<'a>, SqlError> {
         self.skip_whitespace_and_comments()?;
@@ -524,6 +600,10 @@ impl<'a> Lexer<'a> {
                         self.bump();
                         TokenKind::Neq
                     }
+                    Some(b'<') => {
+                        self.bump();
+                        TokenKind::Shl
+                    }
                     _ => TokenKind::Lt,
                 }
             }
@@ -532,9 +612,53 @@ impl<'a> Lexer<'a> {
                 if self.peek() == Some(b'=') {
                     self.bump();
                     TokenKind::GtEq
+                } else if self.peek() == Some(b'>') {
+                    self.bump();
+                    TokenKind::Shr
                 } else {
                     TokenKind::Gt
                 }
+            }
+            b'!' => {
+                self.bump();
+                // MySQL reads `!!` as one `!`.
+                if self.peek() == Some(b'!') && self.peek_at(1) != Some(b'=') {
+                    self.bump();
+                }
+                TokenKind::Bang
+            }
+            b'&' | b'|' if self.peek_at(1) == Some(b) => {
+                self.bump();
+                self.bump();
+                if b == b'&' {
+                    TokenKind::AndAnd
+                } else {
+                    TokenKind::PipePipe
+                }
+            }
+            b'&' => {
+                self.bump();
+                TokenKind::Amp
+            }
+            b'|' => {
+                self.bump();
+                TokenKind::Pipe
+            }
+            b'^' => {
+                self.bump();
+                TokenKind::Caret
+            }
+            b'~' => {
+                self.bump();
+                TokenKind::Tilde
+            }
+            b'{' => {
+                self.bump();
+                TokenKind::LBrace
+            }
+            b'}' => {
+                self.bump();
+                TokenKind::RBrace
             }
             b'+' => {
                 self.bump();
@@ -570,10 +694,14 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::Question
             }
-            b'.' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) => {
-                self.lex_leading_dot_decimal(start)
+            // `name.1e3` names a column; anywhere else `.5` is a number.
+            b'.' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit())
+                && !(start > 0 && start == self.name_end) =>
+            {
+                self.lex_leading_dot_decimal(start, line, col)?
             }
             b'.' => {
+                self.part_next = start > 0 && start == self.name_end;
                 self.bump();
                 TokenKind::Dot
             }
@@ -593,6 +721,13 @@ impl<'a> Lexer<'a> {
                 TokenKind::ColonEq
             }
             b'\'' => self.lex_string(start, line, col)?,
+            b'"' => {
+                let kind = self.lex_string(start, line, col)?;
+                match kind {
+                    TokenKind::StrLit(s) if self.ansi_quotes => TokenKind::QuotedIdent(s),
+                    other => other,
+                }
+            }
             b'`' => self.lex_quoted_ident(start, line, col)?,
             b'0' if matches!(self.peek_at(1), Some(b'x' | b'X'))
                 && self.peek_at(2).is_some_and(|c| c.is_ascii_hexdigit()) =>
@@ -604,6 +739,7 @@ impl<'a> Lexer<'a> {
             {
                 self.lex_0b_bit(start, line, col)?
             }
+            b'0'..=b'9' if self.part_next => self.lex_word(),
             b'0'..=b'9' => self.lex_number(start, line, col)?,
             b'X' | b'x' if self.peek_at(1) == Some(b'\'') => {
                 self.lex_x_quoted_hex(start, line, col)?
@@ -622,6 +758,15 @@ impl<'a> Lexer<'a> {
             }
         };
 
+        match &kind {
+            TokenKind::Word(w) if !is_reserved_keyword(w) => self.name_end = self.pos,
+            TokenKind::QuotedIdent(_) => self.name_end = self.pos,
+            _ => {}
+        }
+        if !matches!(kind, TokenKind::Dot) {
+            self.part_next = false;
+        }
+
         Ok(Token {
             kind,
             span: Span::new(start, self.pos, line, col),
@@ -634,15 +779,18 @@ impl<'a> Lexer<'a> {
         line: usize,
         col: usize,
     ) -> Result<TokenKind<'a>, SqlError> {
-        self.bump(); // opening '\''
+        // A name in double quotes takes no escapes.
+        let quote = self.bytes[self.pos];
+        let escapes = !self.no_backslash_escapes && !(quote == b'"' && self.ansi_quotes);
+        self.bump(); // opening quote
         let content_start = self.pos;
         let mut owned: Option<String> = None;
 
         while let Some(b) = self.peek() {
-            if b == b'\'' {
-                if self.peek_at(1) == Some(b'\'') {
+            if b == quote {
+                if self.peek_at(1) == Some(quote) {
                     let buf = owned.get_or_insert_with(|| self.src[content_start..self.pos].into());
-                    buf.push('\'');
+                    buf.push(quote as char);
                     self.bump();
                     self.bump();
                 } else {
@@ -654,7 +802,7 @@ impl<'a> Lexer<'a> {
                     };
                     return Ok(TokenKind::StrLit(value));
                 }
-            } else if b == b'\\' && !self.no_backslash_escapes {
+            } else if b == b'\\' && escapes {
                 let buf = owned.get_or_insert_with(|| self.src[content_start..self.pos].into());
                 self.bump(); // '\\'
                 let Some(next_ch) = self.src[self.pos..].chars().next() else {
@@ -758,16 +906,49 @@ impl<'a> Lexer<'a> {
         ))
     }
 
-    fn lex_leading_dot_decimal(&mut self, start: usize) -> TokenKind<'a> {
-        let bytes = self.bytes;
-        let len = bytes.len();
-        let mut p = self.pos + 1; // skip '.'
-        while p < len && bytes[p].is_ascii_digit() {
-            p += 1;
+    /// Moves past the run of ASCII digits at the cursor.
+    fn skip_digits(&mut self) {
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.bump();
         }
-        self.col += p - self.pos;
-        self.pos = p;
-        TokenKind::DecLit(&self.src[start..self.pos])
+    }
+
+    /// Takes `e[+-]digits` at the cursor, if it is there, and checks the number is finite.
+    fn lex_exponent(&mut self, start: usize, line: usize, col: usize) -> Result<bool, SqlError> {
+        if !matches!(self.peek(), Some(b'e' | b'E')) {
+            return Ok(false);
+        }
+        let first_digit = 1 + usize::from(matches!(self.peek_at(1), Some(b'+' | b'-')));
+        if !self
+            .peek_at(first_digit)
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            return Ok(false);
+        }
+        for _ in 0..first_digit {
+            self.bump();
+        }
+        self.skip_digits();
+        let text = &self.src[start..self.pos];
+        if !text.parse::<f64>().is_ok_and(f64::is_finite) {
+            return Err(SqlError::illegal_double(
+                text,
+                Some(Span::new(start, self.pos, line, col)),
+            ));
+        }
+        Ok(true)
+    }
+
+    fn lex_leading_dot_decimal(
+        &mut self,
+        start: usize,
+        line: usize,
+        col: usize,
+    ) -> Result<TokenKind<'a>, SqlError> {
+        self.bump(); // '.'
+        self.skip_digits();
+        self.lex_exponent(start, line, col)?;
+        Ok(TokenKind::DecLit(&self.src[start..self.pos]))
     }
 
     fn lex_number(
@@ -776,52 +957,32 @@ impl<'a> Lexer<'a> {
         line: usize,
         col: usize,
     ) -> Result<TokenKind<'a>, SqlError> {
-        let mut value: u128 = 0;
-        let mut overflow = false;
-        let bytes = self.bytes;
-        let len = bytes.len();
-        let mut p = self.pos;
-
-        while p < len {
-            let b = bytes[p];
-            if b.is_ascii_digit() {
-                p += 1;
-                let digit = u128::from(b - b'0');
-                match value.checked_mul(10).and_then(|v| v.checked_add(digit)) {
-                    Some(v) => value = v,
-                    None => overflow = true,
-                }
-            } else {
-                break;
-            }
+        self.skip_digits();
+        let mut exact_integer = true;
+        if self.peek() == Some(b'.') {
+            self.bump();
+            self.skip_digits();
+            exact_integer = false;
         }
-
-        // Decimal literal (`12.34`): requires a digit immediately after `.` so table/column
-        // dot tokens are never misread.
-        if bytes.get(p) == Some(&b'.') && bytes.get(p + 1).is_some_and(u8::is_ascii_digit) {
-            p += 1; // '.'
-            while p < len && bytes[p].is_ascii_digit() {
-                p += 1;
-            }
-            self.col += p - self.pos;
-            self.pos = p;
+        if self.lex_exponent(start, line, col)? {
             return Ok(TokenKind::DecLit(&self.src[start..self.pos]));
         }
-
-        self.col += p - self.pos;
-        self.pos = p;
-
-        if overflow {
-            return Err(SqlError::scalar_out_of_range(
-                format!(
-                    "Integer literal out of range: {}",
-                    &self.src[start..self.pos]
-                ),
-                Some(Span::new(start, self.pos, line, col)),
-            ));
+        if exact_integer {
+            // As in MySQL, digits running into letters are a name (`1e`, `1end`, `12abc`).
+            let rest = &self.src[self.pos..];
+            if self
+                .peek()
+                .is_some_and(|c| c.is_ascii_digit() || is_ident_start_byte(c, rest))
+            {
+                self.pos = start;
+                self.col = col;
+                return Ok(self.lex_word());
+            }
+            if let Ok(value) = self.src[start..self.pos].parse::<u64>() {
+                return Ok(TokenKind::IntLit(u128::from(value)));
+            }
         }
-
-        Ok(TokenKind::IntLit(value))
+        Ok(TokenKind::DecLit(&self.src[start..self.pos]))
     }
 
     fn lex_0x_hex(
@@ -978,6 +1139,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// A bit literal is the binary string of its bits, like a hexadecimal literal.
 #[inline]
 fn decode_bit_digits<'a>(
     bits: &[u8],
@@ -986,24 +1148,14 @@ fn decode_bit_digits<'a>(
     line: usize,
     col: usize,
 ) -> Result<TokenKind<'a>, SqlError> {
-    if bits.is_empty() {
-        return Ok(TokenKind::BitLit(0, 1));
-    }
-    let mut trimmed = bits;
-    while trimmed.len() > 64 && trimmed[0] == b'0' {
-        trimmed = &trimmed[1..];
-    }
-    if trimmed.len() > 64 {
-        return Err(SqlError::syntax(
-            "Bit literal exceeds maximum width of 64 bits",
-            Some(Span::new(start, end, line, col)),
-        ));
-    }
-    let mut value = 0u64;
-    for &b in trimmed {
-        match b {
-            b'0' => value <<= 1,
-            b'1' => value = (value << 1) | 1,
+    let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+    for (at, digit) in bits.iter().rev().enumerate() {
+        match digit {
+            b'0' => {}
+            b'1' => {
+                let byte = bytes.len() - 1 - at / 8;
+                bytes[byte] |= 1 << (at % 8);
+            }
             _ => {
                 return Err(SqlError::syntax(
                     "Invalid digit inside bit literal (expected '0' or '1')",
@@ -1012,7 +1164,7 @@ fn decode_bit_digits<'a>(
             }
         }
     }
-    Ok(TokenKind::BitLit(value, trimmed.len().max(1) as u8))
+    Ok(TokenKind::BitLit(bytes.into_boxed_slice()))
 }
 
 pub fn decode_hex_digits(hex: &[u8], allow_odd: bool) -> Option<Vec<u8>> {
@@ -1052,225 +1204,6 @@ fn is_ident_start_byte(b: u8, rest: &str) -> bool {
             .next()
             .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
     }
-}
-
-/// Zero-allocation incremental SQL statement scanner sharing exact quote/comment rules with
-/// [`split_statements`].
-///
-/// Returns `Some((stmt, remaining))` for the next `;`-terminated segment (or final non-empty
-/// trailing segment before EOF), or `None` when `remaining` contains only whitespace and regular
-/// comments with no `;`.
-///
-/// When a bare empty `;` (or whitespace/comment-only segment followed by `;`) is encountered,
-/// returns `Some(("", remaining))` so callers such as `COM_QUERY` multi-statement execution can
-/// reject `"SELECT 1;; SELECT 2"` with `1065 Query was empty` while ignoring a single trailing `;`
-/// and preserving standalone `""` / `"/* comment */"` behavior.
-pub fn take_next_statement(remaining: &str, no_backslash_escapes: bool) -> Option<(&str, &str)> {
-    take_next_statement_inner(remaining, no_backslash_escapes, false)
-}
-
-/// Variant of [`take_next_statement`] used by `COM_QUERY` execution so semicolon-terminated
-/// comment-only segments (e.g. `/* comment */;` or `SELECT 1; /* comment */;`) are returned to
-/// the parser (producing `OK` via `Statement::EmptyComment`), while bare `;`, `;;`, and `; SELECT 1`
-/// still return `""` (`1065 Query was empty`).
-pub fn take_next_statement_for_exec(
-    remaining: &str,
-    no_backslash_escapes: bool,
-) -> Option<(&str, &str)> {
-    take_next_statement_inner(remaining, no_backslash_escapes, true)
-}
-
-fn take_next_statement_inner(
-    remaining: &str,
-    no_backslash_escapes: bool,
-    preserve_comment_only: bool,
-) -> Option<(&str, &str)> {
-    let bytes = remaining.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut has_content = false;
-    let mut saw_comment = false;
-
-    while i < len {
-        let b = bytes[i];
-        match b {
-            b if b.is_ascii_whitespace() => {
-                i += 1;
-            }
-            b';' => {
-                let stmt = if has_content || (preserve_comment_only && saw_comment) {
-                    remaining[..i].trim()
-                } else {
-                    ""
-                };
-                return Some((stmt, &remaining[i + 1..]));
-            }
-            b'\'' => {
-                has_content = true;
-                i += 1;
-                while i < len {
-                    let c = bytes[i];
-                    if c == b'\'' {
-                        if i + 1 < len && bytes[i + 1] == b'\'' {
-                            i += 2;
-                        } else {
-                            i += 1;
-                            break;
-                        }
-                    } else if c == b'\\' && !no_backslash_escapes {
-                        i += 1;
-                        if i < len {
-                            // Advance past one full UTF-8 character.
-                            let ch_len = remaining[i..].chars().next().map_or(1, char::len_utf8);
-                            i += ch_len;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'`' => {
-                has_content = true;
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'`' {
-                        if i + 1 < len && bytes[i + 1] == b'`' {
-                            i += 2;
-                        } else {
-                            i += 1;
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'#' => {
-                saw_comment = true;
-                i += 1;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                let is_comment = match bytes.get(i + 2) {
-                    None => true,
-                    Some(&next) => next <= 0x20,
-                };
-                if is_comment {
-                    saw_comment = true;
-                    i += 2;
-                    while i < len && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                } else {
-                    has_content = true;
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                saw_comment = true;
-                let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
-                    && bytes.get(i + 3) == Some(&b'!');
-                let is_active_mysql_exec = if bytes.get(i + 2) == Some(&b'!') {
-                    match parse_exec_comment_version(bytes, i + 3) {
-                        Some((ver, _)) => ver <= MYSQL_EXEC_COMMENT_VERSION,
-                        None => true,
-                    }
-                } else {
-                    false
-                };
-                if is_maria_exec || is_active_mysql_exec {
-                    has_content = true;
-                }
-                i += 2;
-                let mut closed = false;
-                while i < len {
-                    if is_active_mysql_exec && bytes[i] == b'\'' {
-                        i += 1;
-                        while i < len {
-                            let c = bytes[i];
-                            if c == b'\'' {
-                                if i + 1 < len && bytes[i + 1] == b'\'' {
-                                    i += 2;
-                                } else {
-                                    i += 1;
-                                    break;
-                                }
-                            } else if c == b'\\' && !no_backslash_escapes {
-                                i += 1;
-                                if i < len {
-                                    let ch_len =
-                                        remaining[i..].chars().next().map_or(1, char::len_utf8);
-                                    i += ch_len;
-                                }
-                            } else {
-                                i += 1;
-                            }
-                        }
-                        continue;
-                    }
-                    if is_active_mysql_exec && bytes[i] == b'`' {
-                        i += 1;
-                        while i < len {
-                            if bytes[i] == b'`' {
-                                if i + 1 < len && bytes[i + 1] == b'`' {
-                                    i += 2;
-                                } else {
-                                    i += 1;
-                                    break;
-                                }
-                            } else {
-                                i += 1;
-                            }
-                        }
-                        continue;
-                    }
-                    if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    // Preserve unclosed block comment so parser emits Syntax error.
-                    has_content = true;
-                }
-            }
-            _ => {
-                has_content = true;
-                i += 1;
-            }
-        }
-    }
-
-    if has_content {
-        let tail = remaining.trim();
-        if !tail.is_empty() {
-            return Some((tail, ""));
-        }
-    }
-    None
-}
-
-/// Splits a multi-statement SQL script into individual statement slices.
-///
-/// Semicolons inside single-quoted strings, backtick-quoted identifiers, `--` line comments,
-/// `#` line comments, and `/* ... */` block comments never split a statement.
-/// Empty statements containing only whitespace and regular comments are omitted; malformed
-/// slices (such as unclosed strings/comments or executable comments) are preserved so the
-/// parser can report structured diagnostics.
-pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut remaining = script;
-    while let Some((stmt, rest)) = take_next_statement(remaining, no_backslash_escapes) {
-        if !stmt.is_empty() {
-            out.push(stmt);
-        }
-        remaining = rest;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1392,5 +1325,60 @@ mod tests {
             false,
         );
         assert_eq!(split.len(), 2);
+    }
+
+    #[test]
+    fn split_statements_trigger_round1_edge_cases() {
+        // 1. Unquoted keyword-colliding definer usernames (user, view, table, index, database, schema).
+        for kw in ["user", "view", "table", "index", "database", "schema"] {
+            let sql = format!(
+                "CREATE DEFINER = {kw}@localhost TRIGGER bi_t BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END; SELECT 9;"
+            );
+            let parts = split_statements(&sql, false);
+            assert_eq!(parts.len(), 2, "kw={kw}: {parts:?}");
+            assert!(parts[1] == "SELECT 9", "kw={kw}: {parts:?}");
+        }
+        // Unquoted IPv4 host in definer.
+        let ip_sql = "CREATE DEFINER = user@127.0.0.1 TRIGGER bi_t BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END; SELECT 1;";
+        let parts = split_statements(ip_sql, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 1");
+
+        // 2. Non-reserved `end` identifier inside compound trigger block.
+        let end_sql = "CREATE TRIGGER bi_end BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.end = 1; SET @x = NEW.end; SET @y = end; END; SELECT 2;";
+        let parts = split_statements(end_sql, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 2");
+
+        // 3. FOLLOWS begin (both single-statement and compound block).
+        let fb_single =
+            "CREATE TRIGGER t2 BEFORE INSERT ON t FOR EACH ROW FOLLOWS begin SET @a = 1; SELECT 3;";
+        let parts = split_statements(fb_single, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 3");
+        let fb_comp = "CREATE TRIGGER t2 BEFORE INSERT ON t FOR EACH ROW FOLLOWS begin BEGIN SET @a = 1; SET @b = 2; END; SELECT 4;";
+        let parts = split_statements(fb_comp, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 4");
+
+        // 4. BEGIN WORK; / BEGIN TRANSACTION; inside compound trigger block must not push BlockKind::Begin.
+        for kw in ["WORK", "TRANSACTION"] {
+            let sql = format!(
+                "CREATE TRIGGER t_tx BEFORE INSERT ON t FOR EACH ROW BEGIN BEGIN {kw}; SET @a = 1; END; SELECT 5;"
+            );
+            let parts = split_statements(&sql, false);
+            assert_eq!(parts.len(), 2, "kw={kw}: {parts:?}");
+            assert_eq!(parts[1], "SELECT 5");
+        }
+
+        // 5. Executable versioned comments wrapping CREATE / TRIGGER.
+        let vc_sql = "/*!50003 CREATE */ /*!50003 TRIGGER t_vc BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END */; SELECT 6;";
+        let parts = split_statements(vc_sql, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 6");
+        let vc_whole = "/*!50003 CREATE TRIGGER t_vc2 BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END */; SELECT 7;";
+        let parts = split_statements(vc_whole, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 7");
     }
 }

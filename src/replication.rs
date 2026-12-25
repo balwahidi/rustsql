@@ -10,11 +10,11 @@
 //!   pages under `L2` only when `PageDelta`s are present, writes/fsyncs re-encoded FPI-first
 //!   local WAL frames under `L4` ONLY, and publishes in-memory via `L0 try_write_timeout -> L2 -> L3`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -28,13 +28,21 @@ use rustls::{
 use rustls_pemfile::Item;
 use rustls_pki_types::{CertificateDer, ServerName};
 
-use crate::auth::AccountStore;
+use crate::auth::{
+    AccountStore, ClientCertInfo, LoginRequest, LoginStep, ReplicationAuthError, normalize_ip,
+};
 use crate::catalog::SharedCatalog;
 use crate::error::{ErrorCategory, SqlError};
-use crate::protocol::compute_caching_sha2_scramble;
+use crate::protocol::{ClientSocket, compute_caching_sha2_scramble};
 use crate::runtime_config::RuntimeConfig;
+use crate::storage::BuildFormat;
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, StorageError, Superblock, format_timeline_id_hex, verify_page,
+};
+use crate::storage::replwal;
+use crate::storage::standby::{
+    HistoryPoint, StandbyMarker, is_standby_dir, read_standby_marker, remove_standby_marker,
+    write_standby_marker,
 };
 use crate::storage::tx::{
     MAX_REPL_CHUNK_BYTES, RetainedWalSegment, WalCoordinator, WalReplicaRead,
@@ -48,28 +56,40 @@ use crate::types::current_utc_datetime_us_precise;
 
 /// Wire magic prefix for the Block R3 binary replication protocol.
 pub const REPL_MAGIC: [u8; 8] = *b"RSQLREP1";
-/// Wire protocol version for Block R3 replication.
-pub const REPL_PROTO_VERSION: u16 = 1;
+/// Wire protocol version for Block R3 replication. Since version 2, `ServerHello` says which build
+/// the primary is, and the primary may ask for the password itself.
+pub const REPL_PROTO_VERSION: u16 = 2;
 /// Hard cap on any single replication protocol frame payload (`1 MiB`).
 pub const MAX_REPL_FRAME_BYTES: usize = 1024 * 1024;
 /// Tight cap on pre-auth `FRAME_CLIENT_AUTH` payloads (`4 KiB`).
 const MAX_CLIENT_AUTH_FRAME_BYTES: usize = 4 * 1024;
 /// Tight cap on handshake reply payloads (`ServerHello`, `AuthOk`, `FRAME_ERROR`).
 const MAX_HANDSHAKE_REPLY_BYTES: usize = 4 * 1024;
+/// First byte of the history claim appended to `ClientAuth`.
+const HISTORY_CLAIM_TAG: u8 = 1;
 /// Hard cap on standby stream reassembly buffer (`4 MiB`).
 const MAX_STANDBY_RX_BUF_BYTES: usize = 4 * MAX_REPL_FRAME_BYTES;
 /// Hard cap on buffered frames within a single uncommitted replicated transaction.
-const MAX_PENDING_TX_FRAMES: usize = 65_536;
-/// Hard cap on buffered bytes within a single uncommitted replicated transaction (`128 MiB`).
-const MAX_PENDING_TX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PENDING_TX_FRAMES: usize = 1 << 20;
+/// Hard cap on buffered bytes within a single uncommitted replicated transaction (`5 GiB`, above
+/// the largest transaction a primary can be told to take).
+const MAX_PENDING_TX_BYTES: usize = if usize::BITS >= 64 {
+    (5_u64 << 30) as usize
+} else {
+    usize::MAX
+};
 /// Clamp extreme clock-skew lag deltas to 1 year in microseconds.
 const MAX_CLAMPED_LAG_US: i64 = 365 * 86_400 * 1_000_000;
 /// Maximum allowed `replica_id` length in bytes.
 const MAX_REPLICA_ID_BYTES: usize = 128;
 /// Default maximum concurrent replicas connected to a primary.
 pub const DEFAULT_MAX_REPLICAS: usize = 16;
+/// How many connections may be busy with their login, on top of one for each allowed replica.
+const SPARE_PENDING_LOGINS: usize = 32;
 /// Replication socket read/write timeout ceiling.
 const REPL_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a login may take, from the connection to the last frame of the replica.
+const REPL_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Primary idle heartbeat interval.
 const REPL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
 /// Standby reconnect backoff bounds.
@@ -89,6 +109,10 @@ const FRAME_ERROR: u8 = 4;
 const FRAME_WAL_CHUNK: u8 = 5;
 const FRAME_HEARTBEAT: u8 = 6;
 const FRAME_ACK: u8 = 7;
+/// The primary knows only a salted hash and asks for the password. Only over TLS.
+const FRAME_SEND_PASSWORD: u8 = 8;
+/// The password of the replica.
+const FRAME_PASSWORD: u8 = 9;
 
 /// Replication error codes carried inside `FRAME_ERROR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +125,7 @@ pub enum ReplErrorCode {
     WalGap = 5,
     ProtocolError = 6,
     Halted = 7,
+    HistoryDiverged = 8,
 }
 
 impl ReplErrorCode {
@@ -112,6 +137,7 @@ impl ReplErrorCode {
             4 => Self::TimelineMismatch,
             5 => Self::WalGap,
             7 => Self::Halted,
+            8 => Self::HistoryDiverged,
             _ => Self::ProtocolError,
         }
     }
@@ -125,6 +151,7 @@ impl ReplErrorCode {
             Self::WalGap => "WalGap",
             Self::ProtocolError => "ProtocolError",
             Self::Halted => "Halted",
+            Self::HistoryDiverged => "HistoryDiverged",
         }
     }
 }
@@ -281,6 +308,8 @@ pub struct ReplicaConfig {
     pub username: String,
     password: String,
     pub tls_ca_path: Option<PathBuf>,
+    pub tls_client_cert_path: Option<PathBuf>,
+    pub tls_client_key_path: Option<PathBuf>,
     pub replica_id: String,
 }
 
@@ -291,6 +320,8 @@ impl fmt::Debug for ReplicaConfig {
             .field("username", &self.username)
             .field("password", &"<redacted>")
             .field("tls_ca_path", &self.tls_ca_path)
+            .field("tls_client_cert_path", &self.tls_client_cert_path)
+            .field("tls_client_key_path", &self.tls_client_key_path)
             .field("replica_id", &self.replica_id)
             .finish()
     }
@@ -310,12 +341,24 @@ impl ReplicaConfig {
             username: username.into(),
             password: password.into(),
             tls_ca_path: None,
+            tls_client_cert_path: None,
+            tls_client_key_path: None,
             replica_id: id,
         }
     }
 
     pub fn with_tls_ca(mut self, path: impl Into<PathBuf>) -> Self {
         self.tls_ca_path = Some(path.into());
+        self
+    }
+
+    pub fn with_tls_client_cert(
+        mut self,
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+    ) -> Self {
+        self.tls_client_cert_path = Some(cert_path.into());
+        self.tls_client_key_path = Some(key_path.into());
         self
     }
 
@@ -327,6 +370,16 @@ impl ReplicaConfig {
 
 /// Loads a `rustls::ClientConfig` trusting only the PEM CA certificates inside `ca_path`.
 pub fn load_tls_client_config_from_ca_pem(ca_path: &Path) -> io::Result<Arc<RustlsClientConfig>> {
+    load_tls_client_config_with_ca_and_client_auth(ca_path, None, None)
+}
+
+/// Loads a `rustls::ClientConfig` trusting `ca_path` and optionally presenting a client
+/// certificate chain and private key for mTLS replication authentication.
+pub fn load_tls_client_config_with_ca_and_client_auth(
+    ca_path: &Path,
+    client_cert_path: Option<&Path>,
+    client_key_path: Option<&Path>,
+) -> io::Result<Arc<RustlsClientConfig>> {
     let pem = fs::read(ca_path)?;
     let mut reader = Cursor::new(pem);
     let mut roots = RootCertStore::empty();
@@ -346,11 +399,25 @@ pub fn load_tls_client_config_from_ca_pem(ca_path: &Path) -> io::Result<Arc<Rust
         ));
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = RustlsClientConfig::builder_with_provider(provider)
+    let builder = RustlsClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let cfg = match (client_cert_path, client_key_path) {
+        (Some(cert_path), Some(key_path)) => {
+            let (certs, key) = crate::binary_proto::parse_certs_and_key_files(cert_path, key_path)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "both replica TLS client certificate and private key must be provided together",
+            ));
+        }
+    };
     Ok(Arc::new(cfg))
 }
 
@@ -360,7 +427,7 @@ pub fn load_tls_client_config_from_ca_pem(ca_path: &Path) -> io::Result<Arc<Rust
 
 enum ReplStream {
     Plain(TcpStream),
-    ServerTls(Box<StreamOwned<ServerConnection, TcpStream>>),
+    ServerTls(Box<StreamOwned<ServerConnection, ClientSocket>>),
     ClientTls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
@@ -368,7 +435,7 @@ impl ReplStream {
     fn tcp_ref(&self) -> &TcpStream {
         match self {
             Self::Plain(s) => s,
-            Self::ServerTls(s) => &s.sock,
+            Self::ServerTls(s) => &s.sock.tcp,
             Self::ClientTls(s) => &s.sock,
         }
     }
@@ -379,6 +446,13 @@ impl ReplStream {
 
     fn is_tls(&self) -> bool {
         !matches!(self, Self::Plain(_))
+    }
+
+    fn peer_client_cert_info(&self) -> Option<ClientCertInfo> {
+        match self {
+            Self::ServerTls(s) => crate::binary_proto::extract_peer_client_cert_info(&s.conn),
+            Self::Plain(_) | Self::ClientTls(_) => None,
+        }
     }
 
     fn shutdown(&mut self) {
@@ -670,16 +744,17 @@ struct ReplicaPeerEntry {
     info: ConnectedReplicaInfo,
 }
 
+/// The replicas that have logged in, by the number of their connection.
+type Replicas = Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>>;
+
 struct ActiveReplicaGuard {
     id: u64,
-    active_count: Arc<AtomicUsize>,
-    peers: Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>>,
+    peers: Replicas,
     metrics: Arc<ReplicationMetrics>,
 }
 
 impl Drop for ActiveReplicaGuard {
     fn drop(&mut self) {
-        self.active_count.fetch_sub(1, Ordering::AcqRel);
         let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if peers.remove(&self.id).is_some() {
             self.metrics.dec_replicas();
@@ -687,16 +762,66 @@ impl Drop for ActiveReplicaGuard {
     }
 }
 
-fn try_acquire_replica_slot(counter: &AtomicUsize, limit: usize) -> bool {
-    let mut cur = counter.load(Ordering::Acquire);
-    loop {
-        if cur >= limit {
-            return false;
+/// The connections that have not logged in yet. Each has a thread, so there is a limit; but as
+/// anybody can open them, a full house must not keep a replica out.
+struct PendingLogins {
+    limit: usize,
+    open: Mutex<BTreeMap<u64, (IpAddr, TcpStream)>>,
+    left: Condvar,
+}
+
+impl PendingLogins {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            open: Mutex::default(),
+            left: Condvar::new(),
+        })
+    }
+
+    /// Lets a connection in. If all places are taken, the oldest one of the address that has the
+    /// most of them is closed, so that one host alone cannot drive out the replicas of others.
+    fn enter(self: &Arc<Self>, id: u64, peer: IpAddr, tcp: &TcpStream) -> io::Result<PendingLogin> {
+        let handle = tcp.try_clone()?;
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        while open.len() >= self.limit {
+            let mut per_peer: HashMap<IpAddr, usize> = HashMap::new();
+            for (peer, _) in open.values() {
+                *per_peer.entry(*peer).or_default() += 1;
+            }
+            // `max_by_key` takes the last of several, here the oldest.
+            if let Some((_, tcp)) = open.values().rev().max_by_key(|(peer, _)| per_peer[peer]) {
+                let _ = tcp.shutdown(std::net::Shutdown::Both);
+            }
+            // Its thread wakes up from its read and ends, or first ends the check of a password.
+            open = (self.left.wait(open)).unwrap_or_else(PoisonError::into_inner);
         }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
+        open.insert(id, (peer, handle));
+        Ok(PendingLogin {
+            id,
+            all: Arc::clone(self),
+        })
+    }
+
+    fn close_all(&self) {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, tcp) in open.values() {
+            let _ = tcp.shutdown(std::net::Shutdown::Both);
         }
+    }
+}
+
+/// The place of one connection in [`PendingLogins`], until it has logged in or is gone.
+struct PendingLogin {
+    id: u64,
+    all: Arc<PendingLogins>,
+}
+
+impl Drop for PendingLogin {
+    fn drop(&mut self) {
+        let mut open = self.all.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.remove(&self.id);
+        self.all.left.notify_all();
     }
 }
 
@@ -705,7 +830,8 @@ pub struct ReplicationServer {
     local_addr: SocketAddr,
     tls_enabled: bool,
     shutdown: Arc<AtomicBool>,
-    peers: Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>>,
+    peers: Replicas,
+    pending: Arc<PendingLogins>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
     sender_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -728,24 +854,44 @@ impl ReplicationServer {
         tls_config: Option<Arc<RustlsServerConfig>>,
         shutdown: Arc<AtomicBool>,
     ) -> io::Result<Self> {
+        Self::bind_on(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            max_replicas,
+            catalog,
+            accounts,
+            tls_config,
+            shutdown,
+        )
+    }
+
+    pub fn bind_on(
+        bind_ip: IpAddr,
+        port: u16,
+        max_replicas: usize,
+        catalog: SharedCatalog,
+        accounts: AccountStore,
+        tls_config: Option<Arc<RustlsServerConfig>>,
+        shutdown: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
         if max_replicas == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "max_replicas must be at least 1",
             ));
         }
-        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+        let listener = TcpListener::bind(SocketAddr::new(bind_ip, port))?;
         let local_addr = listener.local_addr()?;
         let tls_enabled = tls_config.is_some();
-        let peers: Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let active_slots = Arc::new(AtomicUsize::new(0));
+        let peers: Replicas = Arc::default();
+        // Room for all replicas at once, as after a restart of the primary.
+        let pending = PendingLogins::new(max_replicas.saturating_add(SPARE_PENDING_LOGINS));
         let next_peer_id = Arc::new(AtomicU64::new(1));
         let sender_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
         let th_shutdown = Arc::clone(&shutdown);
         let th_peers = Arc::clone(&peers);
-        let th_active = Arc::clone(&active_slots);
+        let th_pending = Arc::clone(&pending);
         let th_senders = Arc::clone(&sender_threads);
         let accept_thread = thread::Builder::new()
             .name("rustsql-repl-accept".to_owned())
@@ -775,49 +921,41 @@ impl ReplicationServer {
                     let _ = tcp.set_read_timeout(Some(REPL_IO_TIMEOUT));
                     let _ = tcp.set_write_timeout(Some(REPL_IO_TIMEOUT));
 
-                    if !try_acquire_replica_slot(&th_active, max_replicas) {
-                        // Never write plaintext FRAME_ERROR onto a TLS socket or stall accept_thread.
-                        if tls_config.is_none() {
-                            let _ = tcp.set_write_timeout(Some(Duration::from_millis(250)));
-                            let mut s = ReplStream::Plain(tcp);
-                            send_error(
-                                &mut s,
-                                ReplErrorCode::TooManyReplicas,
-                                "maximum connected replicas limit reached",
-                                &catalog.replication_metrics(),
-                            );
-                            s.shutdown();
-                        } else {
-                            let _ = tcp.shutdown(std::net::Shutdown::Both);
-                            drop(tcp);
-                        }
+                    // Without TLS a replica can be told before its login. It is checked again after.
+                    let replicas = (th_peers.lock().unwrap_or_else(PoisonError::into_inner)).len();
+                    if tls_config.is_none() && replicas >= max_replicas {
+                        // Must not stall this thread.
+                        let _ = tcp.set_write_timeout(Some(Duration::from_millis(250)));
+                        let mut s = ReplStream::Plain(tcp);
+                        send_too_many_replicas(&mut s, &catalog.replication_metrics());
+                        s.shutdown();
                         continue;
                     }
 
                     let peer_id = next_peer_id.fetch_add(1, Ordering::Relaxed);
-                    let c_catalog = catalog.clone();
-                    let c_accounts = accounts.clone();
-                    let c_tls = tls_config.clone();
-                    let c_shutdown = Arc::clone(&th_shutdown);
-                    let c_peers = Arc::clone(&th_peers);
-                    // Build guard BEFORE spawn so spawn failure automatically releases the slot.
-                    let slot_guard = ActiveReplicaGuard {
-                        id: peer_id,
-                        active_count: Arc::clone(&th_active),
-                        peers: Arc::clone(&c_peers),
-                        metrics: c_catalog.replication_metrics(),
+                    let deadline = Instant::now() + REPL_LOGIN_TIMEOUT;
+                    let peer_ip = normalize_ip(peer_addr.ip());
+                    // Taken before the thread starts: if it does not, the place is free again.
+                    let Ok(pending) = th_pending.enter(peer_id, peer_ip, &tcp) else {
+                        continue;
                     };
+                    let connection = PrimaryConnection {
+                        id: peer_id,
+                        addr: peer_addr,
+                        deadline,
+                        pending,
+                        catalog: catalog.clone(),
+                        accounts: accounts.clone(),
+                        shutdown: Arc::clone(&th_shutdown),
+                        peers: Arc::clone(&th_peers),
+                        max_replicas,
+                    };
+                    let c_tls = tls_config.clone();
 
                     if let Ok(handle) = thread::Builder::new()
                         .name(format!("rustsql-repl-tx-{peer_id}"))
                         .stack_size(REPL_THREAD_STACK_BYTES)
-                        .spawn(move || {
-                            let _slot_guard = slot_guard;
-                            serve_primary_replica(
-                                tcp, peer_id, peer_addr, c_catalog, c_accounts, c_tls, c_shutdown,
-                                c_peers,
-                            );
-                        })
+                        .spawn(move || serve_primary_replica(tcp, c_tls, connection))
                     {
                         th_senders
                             .lock()
@@ -832,6 +970,7 @@ impl ReplicationServer {
             tls_enabled,
             shutdown,
             peers,
+            pending,
             accept_thread: Mutex::new(Some(accept_thread)),
             sender_threads,
         })
@@ -858,7 +997,10 @@ impl ReplicationServer {
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(250));
+        let _ = TcpStream::connect_timeout(
+            &crate::server::wakeup_connect_addr(self.local_addr),
+            Duration::from_millis(250),
+        );
         if let Some(h) = self
             .accept_thread
             .lock()
@@ -867,6 +1009,7 @@ impl ReplicationServer {
         {
             let _ = h.join();
         }
+        self.pending.close_all();
         let senders: Vec<JoinHandle<()>> = {
             let mut guard = self
                 .sender_threads
@@ -886,20 +1029,98 @@ impl Drop for ReplicationServer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn serve_primary_replica(
-    tcp: TcpStream,
-    peer_id: u64,
-    peer_addr: SocketAddr,
+/// Which build this is; see [`check_primary_build`]. Public for tests that play a primary.
+#[doc(hidden)]
+pub fn put_build(out: &mut Vec<u8>) {
+    let own = BuildFormat::OWN;
+    out.extend_from_slice(&own.catalog_version.to_le_bytes());
+    out.extend_from_slice(&own.catalog_sections.to_le_bytes());
+    out.extend_from_slice(&own.index_key_revision.to_le_bytes());
+    let _ = put_str(out, env!("CARGO_PKG_VERSION"));
+}
+
+/// Refuses a primary whose pages this build would not understand, or whose indexes it would read
+/// with other keys.
+fn check_primary_build(hello: &[u8], pos: &mut usize) -> Result<(), StandbySessionError> {
+    let mut read = || -> io::Result<(BuildFormat, String)> {
+        let format = BuildFormat {
+            catalog_version: u32::from_le_bytes(take_fixed::<4>(hello, pos)?),
+            catalog_sections: take_u16(hello, pos)?,
+            index_key_revision: u32::from_le_bytes(take_fixed::<4>(hello, pos)?),
+        };
+        Ok((format, take_str(hello, pos)?))
+    };
+    let (primary, version) = read().map_err(|e| StandbySessionError::Transient(e.to_string()))?;
+    match BuildFormat::OWN.refuses(&primary) {
+        None => Ok(()),
+        Some(why) => Err(StandbySessionError::OtherBuild(format!(
+            "the primary (RustSQL {version}) and this replica (RustSQL {}) are different builds: {why}",
+            env!("CARGO_PKG_VERSION")
+        ))),
+    }
+}
+
+/// Asks a replica for its password, of which only a salted hash is known.
+fn ask_password(
+    stream: &mut ReplStream,
+    deadline: Instant,
+    metrics: &ReplicationMetrics,
+) -> io::Result<String> {
+    metrics.add_bytes_sent(write_frame(stream, FRAME_SEND_PASSWORD, &[])?);
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (kind, payload) = read_frame_capped(stream, MAX_CLIENT_AUTH_FRAME_BYTES, left)?;
+    metrics.add_bytes_received((5 + payload.len()) as u64);
+    if kind != FRAME_PASSWORD {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    String::from_utf8(payload).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+}
+
+fn send_too_many_replicas(stream: &mut ReplStream, metrics: &ReplicationMetrics) {
+    send_error(
+        stream,
+        ReplErrorCode::TooManyReplicas,
+        "maximum connected replicas limit reached",
+        metrics,
+    );
+}
+
+/// A connection that the primary has accepted.
+struct PrimaryConnection {
+    id: u64,
+    addr: SocketAddr,
+    /// When the login must be done.
+    deadline: Instant,
+    pending: PendingLogin,
     catalog: SharedCatalog,
     accounts: AccountStore,
-    tls_config: Option<Arc<RustlsServerConfig>>,
     shutdown: Arc<AtomicBool>,
-    peers: Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>>,
+    peers: Replicas,
+    max_replicas: usize,
+}
+
+fn serve_primary_replica(
+    tcp: TcpStream,
+    tls_config: Option<Arc<RustlsServerConfig>>,
+    connection: PrimaryConnection,
 ) {
+    let PrimaryConnection {
+        id: peer_id,
+        addr: peer_addr,
+        deadline,
+        pending,
+        catalog,
+        accounts,
+        shutdown,
+        peers,
+        max_replicas,
+    } = connection;
     let mut stream = match tls_config {
         Some(cfg) => match ServerConnection::new(cfg) {
-            Ok(conn) => ReplStream::ServerTls(Box::new(StreamOwned::new(conn, tcp))),
+            Ok(conn) => {
+                let socket = ClientSocket::new(tcp, deadline);
+                ReplStream::ServerTls(Box::new(StreamOwned::new(conn, socket)))
+            }
             Err(_) => return,
         },
         None => ReplStream::Plain(tcp),
@@ -950,6 +1171,7 @@ fn serve_primary_replica(
     hello.extend_from_slice(&primary_tid);
     hello.extend_from_slice(&primary_gen.to_le_bytes());
     hello.extend_from_slice(&primary_lsn.to_le_bytes());
+    put_build(&mut hello);
     match write_frame(&mut stream, FRAME_SERVER_HELLO, &hello) {
         Ok(n) => metrics.add_bytes_sent(n),
         Err(_) => {
@@ -959,17 +1181,17 @@ fn serve_primary_replica(
     }
 
     // Read ClientAuth with tight pre-auth size cap and wall-clock deadline.
-    let (kind, payload) =
-        match read_frame_capped(&mut stream, MAX_CLIENT_AUTH_FRAME_BYTES, REPL_IO_TIMEOUT) {
-            Ok(pair) => {
-                metrics.add_bytes_received((5 + pair.1.len()) as u64);
-                pair
-            }
-            Err(_) => {
-                stream.shutdown();
-                return;
-            }
-        };
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (kind, payload) = match read_frame_capped(&mut stream, MAX_CLIENT_AUTH_FRAME_BYTES, left) {
+        Ok(pair) => {
+            metrics.add_bytes_received((5 + pair.1.len()) as u64);
+            pair
+        }
+        Err(_) => {
+            stream.shutdown();
+            return;
+        }
+    };
     if kind != FRAME_CLIENT_AUTH {
         send_error(
             &mut stream,
@@ -1004,6 +1226,7 @@ fn serve_primary_replica(
         let expected_tid = take_fixed::<16>(&payload, &mut pos)?;
         let start_gen = take_u64(&payload, &mut pos)?;
         let start_lsn = take_u64(&payload, &mut pos)?;
+        let claim = take_history_claim(&payload, &mut pos)?;
         if pos != payload.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1017,6 +1240,7 @@ fn serve_primary_replica(
             expected_tid,
             start_gen,
             start_lsn,
+            claim,
         })
     })();
     let ClientAuthPayload {
@@ -1026,6 +1250,7 @@ fn serve_primary_replica(
         expected_tid,
         start_gen,
         start_lsn,
+        claim,
     } = match auth_parsed {
         Ok(v) => v,
         Err(e) => {
@@ -1040,30 +1265,71 @@ fn serve_primary_replica(
         }
     };
 
-    let (authed, auth_stage2) =
-        match accounts.authenticate_super_with_stage2(&username, &nonce, &scramble) {
-            Ok(pair) => pair,
-            Err(false) => {
-                send_error(
-                    &mut stream,
-                    ReplErrorCode::AuthFailed,
-                    "authentication failed for replication user",
-                    &metrics,
-                );
+    // Extract peer client certificate info AFTER `read_frame_capped(FRAME_CLIENT_AUTH)` returns
+    // so TLS 1.3 post-handshake client Certificate messages have completed.
+    let client_cert_info = stream.peer_client_cert_info();
+    let peer_ip = normalize_ip(peer_addr.ip());
+    let request = LoginRequest {
+        username: &username,
+        peer_ip,
+        nonce: &nonce,
+        response: &scramble,
+        tls_active: is_tls,
+        client_cert: client_cert_info.as_ref(),
+    };
+    let user = match accounts.check_login(&request) {
+        LoginStep::Accepted(user) => Some(user),
+        LoginStep::SendPassword(login) => match ask_password(&mut stream, deadline, &metrics) {
+            Ok(password) => accounts.check_password(&login, &request, &password),
+            Err(_) => {
                 stream.shutdown();
                 return;
             }
-            Err(true) => {
-                send_error(
-                    &mut stream,
-                    ReplErrorCode::Forbidden,
-                    "replication user requires global SUPER privilege",
-                    &metrics,
-                );
-                stream.shutdown();
-                return;
-            }
-        };
+        },
+        LoginStep::Denied => None,
+    };
+    let authorized = match user {
+        Some(user) => (accounts.authorize_replica(&user, is_tls, client_cert_info.as_ref()))
+            .map(|password_id| (user, password_id)),
+        None if accounts.lacks_tls(&request) => Err(ReplicationAuthError::TlsRequired),
+        None => Err(ReplicationAuthError::BadCredentials),
+    };
+    let (authed, auth_stage2) = match authorized {
+        Ok(pair) => pair,
+        Err(ReplicationAuthError::BadCredentials) => {
+            send_error(
+                &mut stream,
+                ReplErrorCode::AuthFailed,
+                "authentication failed for replication user",
+                &metrics,
+            );
+            stream.shutdown();
+            return;
+        }
+        Err(ReplicationAuthError::TlsRequired) => {
+            send_error(
+                &mut stream,
+                ReplErrorCode::Forbidden,
+                "replication user does not satisfy TLS/X509 requirement",
+                &metrics,
+            );
+            stream.shutdown();
+            return;
+        }
+        Err(ReplicationAuthError::MissingPrivilege) => {
+            send_error(
+                &mut stream,
+                ReplErrorCode::Forbidden,
+                "replication user requires global REPLICATION SLAVE or SUPER privilege",
+                &metrics,
+            );
+            stream.shutdown();
+            return;
+        }
+    };
+    if let ReplStream::ServerTls(tls) = &mut stream {
+        tls.sock.logged_in();
+    }
     if expected_tid != primary_tid {
         send_error(
             &mut stream,
@@ -1092,8 +1358,14 @@ fn serve_primary_replica(
     // Reserve `replica_id` in `peers` (pure leaf lock) BEFORE seeking archived WAL segments so
     // duplicate active `replica_id` connections fail fast without triggering disk reads/CRC scans.
     // `ActiveReplicaGuard` removes the entry and decrements `metrics` on any early return.
-    {
+    let _replica = {
         let mut guard = peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= max_replicas {
+            drop(guard);
+            send_too_many_replicas(&mut stream, &metrics);
+            stream.shutdown();
+            return;
+        }
         if guard.values().any(|p| p.info.replica_id == replica_id) {
             drop(guard);
             send_error(
@@ -1121,24 +1393,28 @@ fn serve_primary_replica(
             },
         );
         metrics.inc_replicas();
-    }
+        ActiveReplicaGuard {
+            id: peer_id,
+            peers: Arc::clone(&peers),
+            metrics: Arc::clone(&metrics),
+        }
+    };
+    drop(pending);
 
     // Locate starting `(cur_gen, cur_offset)` with strict LSN seek (`lsn > start_lsn`).
     let mut cached_archived: Option<Arc<RetainedWalSegment>> = None;
-    let seek_res = seek_start_wal_position(&wal, start_gen, start_lsn, &mut cached_archived);
-    let (mut cur_gen, mut cur_offset, cp_bridge_lsn) = match seek_res {
-        Ok(pos) => pos,
-        Err(ReplSeekError::Gap(msg)) => {
-            send_error(&mut stream, ReplErrorCode::WalGap, &msg, &metrics);
-            stream.shutdown();
-            return;
-        }
-        Err(ReplSeekError::Halted(msg) | ReplSeekError::Fatal(msg)) => {
-            send_error(&mut stream, ReplErrorCode::Halted, &msg, &metrics);
-            stream.shutdown();
-            return;
-        }
-    };
+    let (mut cur_gen, mut cur_offset, cp_bridge_lsn) =
+        match resume_replica(&wal, start_gen, start_lsn, claim, &mut cached_archived) {
+            Ok(pos) => pos,
+            Err((code, msg)) => {
+                if matches!(code, ReplErrorCode::WalGap | ReplErrorCode::HistoryDiverged) {
+                    eprintln!("replication: refused replica at {peer_addr}: {msg}");
+                }
+                send_error(&mut stream, code, &msg, &metrics);
+                stream.shutdown();
+                return;
+            }
+        };
 
     if cur_gen != start_gen {
         let mut guard = peers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1226,10 +1502,13 @@ fn serve_primary_replica(
                 Ok(WalReplicaRead::AtEnd { .. }) => {
                     // Wait for WAL advance or send heartbeat + poll ack.
                     if last_heartbeat.elapsed() >= REPL_HEARTBEAT_INTERVAL {
-                        if !accounts.verify_super_unchanged(
+                        if !accounts.verify_replication_unchanged(
                             &authed.username,
                             &authed.host,
+                            Some(peer_ip),
                             &auth_stage2,
+                            is_tls,
+                            client_cert_info.as_ref(),
                         ) {
                             send_error(
                                 &mut stream,
@@ -1287,14 +1566,11 @@ fn serve_primary_replica(
                     requested_gen,
                     earliest_available_gen,
                 }) => {
-                    send_error(
-                        &mut stream,
-                        ReplErrorCode::WalGap,
-                        &format!(
-                            "WAL generation {requested_gen} is no longer available (earliest={earliest_available_gen}); reseed replica required"
-                        ),
-                        &metrics,
+                    let msg = format!(
+                        "WAL generation {requested_gen} is no longer retained (earliest={earliest_available_gen}): the replica fell further behind than --wal-keep-bytes keeps; reseed replica required"
                     );
+                    eprintln!("replication: dropped replica at {peer_addr}: {msg}");
+                    send_error(&mut stream, ReplErrorCode::WalGap, &msg, &metrics);
                     break;
                 }
                 Err(StorageError::WalHalted(msg)) => {
@@ -1313,8 +1589,15 @@ fn serve_primary_replica(
             }
         };
 
-        // Re-verify SUPER privilege & credential digest before emitting every WAL chunk.
-        if !accounts.verify_super_unchanged(&authed.username, &authed.host, &auth_stage2) {
+        // Re-verify replication privilege, credential digest, and RequireTls before emitting every WAL chunk.
+        if !accounts.verify_replication_unchanged(
+            &authed.username,
+            &authed.host,
+            Some(peer_ip),
+            &auth_stage2,
+            is_tls,
+            client_cert_info.as_ref(),
+        ) {
             send_error(
                 &mut stream,
                 ReplErrorCode::Forbidden,
@@ -1357,6 +1640,106 @@ enum ReplSeekError {
     Gap(String),
     Halted(String),
     Fatal(String),
+}
+
+/// Finds where to resume streaming to a replica at `(start_gen, start_lsn)`, refusing one whose
+/// history is not a prefix of this primary's: ahead of it, or holding a commit it never made.
+fn resume_replica(
+    wal: &WalCoordinator,
+    start_gen: u64,
+    start_lsn: u64,
+    claim: Option<HistoryPoint>,
+    cached_archived: &mut Option<Arc<RetainedWalSegment>>,
+) -> Result<(u64, u64, Option<u64>), (ReplErrorCode, String)> {
+    let diverged = |what: String| {
+        (
+            ReplErrorCode::HistoryDiverged,
+            format!(
+                "replica history has diverged from this primary: {what}; reseed it with rustsql replica-init"
+            ),
+        )
+    };
+    let halted = |err: StorageError| (ReplErrorCode::Halted, err.to_string());
+    let (newest_gen, primary_lsn) = wal.newest_wal_position();
+    if start_lsn > primary_lsn || start_gen > newest_gen {
+        return Err(diverged(format!(
+            "the replica is ahead (replica LSN {start_lsn} in WAL generation {start_gen}, primary LSN {primary_lsn} in generation {newest_gen})"
+        )));
+    }
+    if start_gen > wal.wal_generation_and_synced_lsn().0 {
+        // A transient code: the replica retries once the checkpoint has recycled the WAL.
+        return Err((
+            ReplErrorCode::ProtocolError,
+            "the primary is finishing a checkpoint".to_owned(),
+        ));
+    }
+    let claim = claim.filter(|claim| *claim != HistoryPoint::Unknown);
+    let found = match claim {
+        Some(_) => wal
+            .last_commit_at_or_before(start_gen, start_lsn)
+            .map_err(halted)?,
+        None => None,
+    };
+    match (claim, found) {
+        (Some(HistoryPoint::Commit { lsn, ts_us }), Some(found)) if found != (lsn, ts_us) => {
+            return Err(diverged(format!(
+                "the last commit it holds (LSN {lsn}) is not the primary's commit at or before LSN {start_lsn}"
+            )));
+        }
+        (Some(HistoryPoint::Before { ts_us }), Some((lsn, committed))) if committed > ts_us => {
+            return Err(diverged(format!(
+                "the primary's commit at LSN {lsn} is newer than the backup the replica was seeded from"
+            )));
+        }
+        _ => {}
+    }
+    let position = seek_start_wal_position(wal, start_gen, start_lsn, cached_archived).map_err(
+        |err| match err {
+            ReplSeekError::Gap(msg) => (ReplErrorCode::WalGap, msg),
+            ReplSeekError::Halted(msg) | ReplSeekError::Fatal(msg) => (ReplErrorCode::Halted, msg),
+        },
+    )?;
+    if matches!(claim, Some(HistoryPoint::Commit { .. })) && found.is_none() {
+        return Err((
+            ReplErrorCode::WalGap,
+            format!(
+                "cannot check the replica's history: the WAL holding its last commit (generation {start_gen} or earlier) is no longer retained; reseed required (see --wal-keep-bytes)"
+            ),
+        ));
+    }
+    Ok(position)
+}
+
+/// The optional tail of `ClientAuth`: tag `1`, then what the replica holds. Older replicas send
+/// none.
+fn take_history_claim(payload: &[u8], pos: &mut usize) -> io::Result<Option<HistoryPoint>> {
+    if payload.get(*pos) != Some(&HISTORY_CLAIM_TAG) {
+        return Ok(None);
+    }
+    *pos += 1;
+    let kind = take_u8(payload, pos)?;
+    let lsn = take_u64(payload, pos)?;
+    let ts_us = take_i64(payload, pos)?;
+    match kind {
+        0 => Ok(Some(HistoryPoint::Unknown)),
+        1 => Ok(Some(HistoryPoint::Commit { lsn, ts_us })),
+        2 => Ok(Some(HistoryPoint::Before { ts_us })),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unknown replica history claim",
+        )),
+    }
+}
+
+fn put_history_claim(out: &mut Vec<u8>, claim: HistoryPoint) {
+    let (kind, lsn, ts_us) = match claim {
+        HistoryPoint::Unknown => (0u8, 0, 0),
+        HistoryPoint::Commit { lsn, ts_us } => (1, lsn, ts_us),
+        HistoryPoint::Before { ts_us } => (2, 0, ts_us),
+    };
+    out.extend_from_slice(&[HISTORY_CLAIM_TAG, kind]);
+    out.extend_from_slice(&lsn.to_le_bytes());
+    out.extend_from_slice(&ts_us.to_le_bytes());
 }
 
 fn last_frame_checkpoint_lsn(frames_buf: &[u8], wal_gen: u64) -> Option<u64> {
@@ -1435,7 +1818,7 @@ fn seek_start_wal_position(
                 earliest_available_gen,
             }) => {
                 return Err(ReplSeekError::Gap(format!(
-                    "WAL generation {requested_gen} evicted/missing (earliest={earliest_available_gen}); reseed required"
+                    "WAL generation {requested_gen} evicted/missing (earliest={earliest_available_gen}): the replica is further behind than --wal-keep-bytes keeps; reseed required"
                 )));
             }
             Ok(WalReplicaRead::CompletedSegment(seg)) => {
@@ -1973,7 +2356,7 @@ impl ReplicaController {
                 })?;
                 let applied_lsn = wal.synced_lsn();
                 let old_t = store.timeline_id();
-                if let Err(err) = store.checkpoint_flush_replicated(applied_lsn) {
+                if let Err(err) = store.checkpoint_flush_replicated(applied_lsn, cur_gen) {
                     let reason = format!("promotion checkpoint failed: {err}");
                     store.mark_halted(reason.clone());
                     drop(cat);
@@ -2008,7 +2391,7 @@ impl ReplicaController {
                     }
                 };
                 store.mark_wal_recycled();
-                if let Err(err) = store.commit_timeline_fork(new_tid, promoted_lsn) {
+                if let Err(err) = store.commit_timeline_fork(new_tid, promoted_lsn, new_gen) {
                     let reason = format!("promotion Page 0 timeline fork failed: {err}");
                     store.mark_halted(reason.clone());
                     drop(cat);
@@ -2040,7 +2423,12 @@ impl ReplicaController {
     ) -> Result<PromoteReport, SqlError> {
         // A failed config write keeps the server read-only. Retrying PROMOTE
         // completes config cleanup without forking the WAL a second time.
+        if let Some(dir) = self.catalog.data_dir() {
+            forget_replica_state(dir);
+        }
         self.catalog.clear_auto_inc();
+        // The primary may have been an older build. The server is still read-only.
+        self.catalog.rebuild_old_indexes()?;
         self.runtime_config.clear_for_promotion()?;
         self.metrics.set_is_replica(false);
         self.metrics.set_connected(false);
@@ -2054,6 +2442,11 @@ impl ReplicaController {
         st.wal_generation = report.new_wal_generation;
         st.last_error = None;
         Ok(report)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.last_error.clone()
     }
 
     fn set_last_error(&self, msg: Option<String>) {
@@ -2080,7 +2473,11 @@ impl ReplicaController {
         let mut first_attempt = true;
 
         let tls_client_cfg = match cfg.tls_ca_path.as_deref() {
-            Some(path) => match load_tls_client_config_from_ca_pem(path) {
+            Some(path) => match load_tls_client_config_with_ca_and_client_auth(
+                path,
+                cfg.tls_client_cert_path.as_deref(),
+                cfg.tls_client_key_path.as_deref(),
+            ) {
                 Ok(c) => Some(c),
                 Err(e) => {
                     self.set_last_error(Some(format!("TLS CA load failed: {e}")));
@@ -2105,8 +2502,18 @@ impl ReplicaController {
             match outcome {
                 Ok(()) => break,
                 Err(StandbySessionError::Fatal(msg)) => {
+                    eprintln!("replication: stopped: {msg}");
                     self.set_last_error(Some(msg));
                     break;
+                }
+                Err(StandbySessionError::OtherBuild(msg)) => {
+                    if self.last_error().as_ref() != Some(&msg) {
+                        eprintln!("replication: cannot follow the primary yet: {msg}");
+                        self.set_last_error(Some(msg));
+                    }
+                    if self.sleep_interruptible(Duration::from_millis(BACKOFF_MAX_MS)) {
+                        break;
+                    }
                 }
                 Err(StandbySessionError::Transient(msg)) => {
                     self.set_last_error(Some(msg));
@@ -2229,8 +2636,13 @@ impl ReplicaController {
         let ver = take_u16(&payload, &mut pos)
             .map_err(|e| StandbySessionError::Transient(e.to_string()))?;
         if ver != REPL_PROTO_VERSION {
-            return Err(StandbySessionError::Fatal(format!(
-                "unsupported primary replication protocol version {ver}"
+            let older = match ver < REPL_PROTO_VERSION {
+                true => "primary",
+                false => "replica",
+            };
+            return Err(StandbySessionError::OtherBuild(format!(
+                "the primary and this replica are different builds of RustSQL: replication \
+                 protocol {ver} on the primary, {REPL_PROTO_VERSION} here; upgrade the {older}"
             )));
         }
         let nonce = take_fixed::<20>(&payload, &mut pos)
@@ -2241,6 +2653,7 @@ impl ReplicaController {
             .map_err(|e| StandbySessionError::Transient(e.to_string()))?;
         let mut primary_lsn = take_u64(&payload, &mut pos)
             .map_err(|e| StandbySessionError::Transient(e.to_string()))?;
+        check_primary_build(&payload, &mut pos)?;
         if pos != payload.len() {
             return Err(StandbySessionError::Fatal(
                 "ServerHello frame contains trailing bytes".into(),
@@ -2253,6 +2666,13 @@ impl ReplicaController {
                 format_timeline_id_hex(expected_tid).unwrap_or_else(|| "none".to_owned()),
             )));
         }
+        // Known as soon as the primary answers, so a refusal below still shows the backlog.
+        self.metrics
+            .set_lag_lsn(primary_lsn.saturating_sub(applied_lsn));
+        // What we hold, for the primary to find in its own history.
+        let data_dir = self.catalog.data_dir().map(Path::to_path_buf);
+        let mut history = standby_history(&wal, data_dir.as_deref(), cur_gen, expected_tid)
+            .map_err(|e| StandbySessionError::Fatal(e.to_string()))?;
 
         // Send ClientAuth with `compute_caching_sha2_scramble`.
         let scramble = compute_caching_sha2_scramble(&cfg.password, &nonce);
@@ -2266,17 +2686,40 @@ impl ReplicaController {
         auth.extend_from_slice(&expected_tid);
         auth.extend_from_slice(&cur_gen.to_le_bytes());
         auth.extend_from_slice(&applied_lsn.to_le_bytes());
+        put_history_claim(&mut auth, history);
         let sent = write_frame(&mut stream, FRAME_CLIENT_AUTH, &auth)
             .map_err(|e| StandbySessionError::Transient(format!("auth write failed: {e}")))?;
         self.metrics.add_bytes_sent(sent);
 
         // Read AuthOk / Error.
-        let (kind, payload) =
-            read_frame_capped(&mut stream, MAX_HANDSHAKE_REPLY_BYTES, REPL_IO_TIMEOUT)
+        let read_reply = |stream: &mut ReplStream| {
+            let reply = read_frame_capped(stream, MAX_HANDSHAKE_REPLY_BYTES, REPL_IO_TIMEOUT)
                 .map_err(|e| StandbySessionError::Transient(format!("auth reply failed: {e}")))?;
-        self.metrics.add_bytes_received((5 + payload.len()) as u64);
+            self.metrics.add_bytes_received((5 + reply.1.len()) as u64);
+            Ok(reply)
+        };
+        let (mut kind, mut payload) = read_reply(&mut stream)?;
+        if kind == FRAME_SEND_PASSWORD {
+            // The certificate of the primary was checked against `--replica-tls-ca`.
+            if !stream.is_tls() {
+                return Err(StandbySessionError::Fatal(
+                    "the primary asked for the password over a connection without TLS".into(),
+                ));
+            }
+            let sent = write_frame(&mut stream, FRAME_PASSWORD, cfg.password.as_bytes())
+                .map_err(|e| StandbySessionError::Transient(format!("auth write failed: {e}")))?;
+            self.metrics.add_bytes_sent(sent);
+            (kind, payload) = read_reply(&mut stream)?;
+        }
         if kind == FRAME_ERROR {
-            return Err(decode_repl_error_frame(&payload));
+            return Err(match decode_repl_error_frame(&payload) {
+                StandbySessionError::Transient(msg) if msg.contains("trailing bytes") => {
+                    StandbySessionError::Fatal(format!(
+                        "{msg}: the primary is older than this replica; upgrade the primary first"
+                    ))
+                }
+                other => other,
+            });
         }
         if kind != FRAME_AUTH_OK {
             return Err(StandbySessionError::Transient(
@@ -2297,6 +2740,8 @@ impl ReplicaController {
             ));
         }
 
+        // The primary accepted our history: from here on this directory is its replica.
+        record_history(data_dir.as_deref(), expected_tid, cur_gen, history);
         self.metrics.set_connected(true);
         self.metrics
             .set_lag_lsn(primary_lsn.saturating_sub(applied_lsn));
@@ -2317,7 +2762,6 @@ impl ReplicaController {
             && cur_gen > 1
             && cp_bridge_lsn > 0
             && cp_bridge_lsn == applied_lsn.saturating_add(1);
-        let mut local_wal_len = wal_len;
         let mut last_activity = Instant::now();
 
         loop {
@@ -2475,7 +2919,9 @@ impl ReplicaController {
                         let flush_res: Result<(), StorageError> = {
                             let mut cat = self.catalog.lock();
                             match cat.persistent_store_mut() {
-                                Some(store) => store.checkpoint_flush_replicated(applied_lsn),
+                                Some(store) => {
+                                    store.checkpoint_flush_replicated(applied_lsn, target_gen)
+                                }
                                 None => Err(StorageError::CorruptWal(
                                     "standby requires persistent store".to_owned(),
                                 )),
@@ -2489,6 +2935,7 @@ impl ReplicaController {
                             stream.shutdown();
                             return Err(StandbySessionError::Fatal(reason));
                         }
+                        record_history(data_dir.as_deref(), expected_tid, target_gen, history);
                         if let Err(e) =
                             wal.finish_replicated_wal_recycle(target_gen, applied_lsn, expected_tid)
                         {
@@ -2506,14 +2953,15 @@ impl ReplicaController {
                         fpi_logged_pages.clear();
                         cur_gen = target_gen;
                         pending_roll_gen = None;
-                        local_wal_len = WAL_HEADER_SIZE as u64;
                         self.state
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .wal_generation = cur_gen;
                     }
 
-                    // Parse all complete frames currently buffered for `cur_gen`.
+                    // Parse all complete frames currently buffered for `cur_gen`. The complete
+                    // transactions among them are applied together: one append, sync and publish.
+                    let mut batch: Vec<ReplicatedTx> = Vec::new();
                     let mut scan_pos = 0usize;
                     loop {
                         if scan_pos >= rx_buf.len() {
@@ -2634,32 +3082,13 @@ impl ReplicaController {
                                 }
                                 received_lsn = frame.lsn;
                                 self.metrics.set_received_lsn(received_lsn);
-                                let frames = std::mem::take(&mut pending_tx);
                                 pending_tx_bytes = 0;
-                                local_wal_len = self
-                                    .apply_complete_tx(
-                                        &wal,
-                                        cur_gen,
-                                        frames,
-                                        frame.lsn,
-                                        frame.tx_id,
-                                        Some(commit_ts_us),
-                                        expected_tid,
-                                        &mut fpi_logged_pages,
-                                    )
-                                    .map_err(|e| StandbySessionError::Fatal(e.to_string()))?;
-                                applied_lsn = frame.lsn;
-                                primary_lsn = primary_lsn.max(applied_lsn);
-                                self.metrics.set_applied_lsn(applied_lsn);
-                                self.metrics
-                                    .set_lag_lsn(primary_lsn.saturating_sub(applied_lsn));
-                                if applied_lsn >= primary_lsn {
-                                    self.metrics.set_lag_us(0);
-                                } else {
-                                    let now_us = current_utc_datetime_us_precise();
-                                    self.metrics
-                                        .set_lag_us(clamped_lag_us(now_us, commit_ts_us));
-                                }
+                                batch.push(ReplicatedTx {
+                                    frames: std::mem::take(&mut pending_tx),
+                                    commit_lsn: frame.lsn,
+                                    commit_tx_id: frame.tx_id,
+                                    commit_ts_us: Some(commit_ts_us),
+                                });
                             }
                             WalFrameKind::Commit => {
                                 if frame.tx_id == 0 || frame.page_id != 0 {
@@ -2678,28 +3107,13 @@ impl ReplicaController {
                                 }
                                 received_lsn = frame.lsn;
                                 self.metrics.set_received_lsn(received_lsn);
-                                let frames = std::mem::take(&mut pending_tx);
                                 pending_tx_bytes = 0;
-                                local_wal_len = self
-                                    .apply_complete_tx(
-                                        &wal,
-                                        cur_gen,
-                                        frames,
-                                        frame.lsn,
-                                        frame.tx_id,
-                                        None,
-                                        expected_tid,
-                                        &mut fpi_logged_pages,
-                                    )
-                                    .map_err(|e| StandbySessionError::Fatal(e.to_string()))?;
-                                applied_lsn = frame.lsn;
-                                primary_lsn = primary_lsn.max(applied_lsn);
-                                self.metrics.set_applied_lsn(applied_lsn);
-                                self.metrics
-                                    .set_lag_lsn(primary_lsn.saturating_sub(applied_lsn));
-                                if applied_lsn >= primary_lsn {
-                                    self.metrics.set_lag_us(0);
-                                }
+                                batch.push(ReplicatedTx {
+                                    frames: std::mem::take(&mut pending_tx),
+                                    commit_lsn: frame.lsn,
+                                    commit_tx_id: frame.tx_id,
+                                    commit_ts_us: None,
+                                });
                             }
                             WalFrameKind::Checkpoint => {
                                 if frame.tx_id != 0 || frame.page_id != 0 {
@@ -2730,6 +3144,23 @@ impl ReplicaController {
                                 }
                                 received_lsn = frame.lsn;
                                 self.metrics.set_received_lsn(received_lsn);
+                                self.apply_batch(
+                                    &wal,
+                                    cur_gen,
+                                    &mut batch,
+                                    expected_tid,
+                                    &mut fpi_logged_pages,
+                                    (&mut applied_lsn, &mut primary_lsn, &mut history),
+                                )?;
+                                let next_gen = cur_gen.checked_add(1).ok_or_else(|| {
+                                    StandbySessionError::Fatal("WAL generation overflow".into())
+                                })?;
+                                record_history(
+                                    data_dir.as_deref(),
+                                    expected_tid,
+                                    next_gen,
+                                    history,
+                                );
                                 self.apply_checkpoint(
                                     &wal,
                                     cur_gen,
@@ -2739,11 +3170,8 @@ impl ReplicaController {
                                 )
                                 .map_err(|e| StandbySessionError::Fatal(e.to_string()))?;
                                 fpi_logged_pages.clear();
-                                cur_gen = cur_gen.checked_add(1).ok_or_else(|| {
-                                    StandbySessionError::Fatal("WAL generation overflow".into())
-                                })?;
+                                cur_gen = next_gen;
                                 applied_lsn = frame.lsn;
-                                local_wal_len = WAL_HEADER_SIZE as u64;
                                 self.state
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
@@ -2766,9 +3194,20 @@ impl ReplicaController {
 
                         scan_pos += frame.total_len;
                         if pending_tx.is_empty() && self.stop_flag.load(Ordering::Acquire) {
-                            stream.shutdown();
-                            return Ok(());
+                            break;
                         }
+                    }
+                    self.apply_batch(
+                        &wal,
+                        cur_gen,
+                        &mut batch,
+                        expected_tid,
+                        &mut fpi_logged_pages,
+                        (&mut applied_lsn, &mut primary_lsn, &mut history),
+                    )?;
+                    if pending_tx.is_empty() && self.stop_flag.load(Ordering::Acquire) {
+                        stream.shutdown();
+                        return Ok(());
                     }
                     if scan_pos > 0 {
                         rx_buf.drain(..scan_pos);
@@ -2782,14 +3221,56 @@ impl ReplicaController {
                         applied_lsn,
                         &self.metrics,
                     );
-                    let _ = local_wal_len;
                 }
                 _ => {}
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Applies the buffered transactions and records how far that got. Empties `batch`.
+    fn apply_batch(
+        &self,
+        wal: &WalCoordinator,
+        wal_gen: u64,
+        batch: &mut Vec<ReplicatedTx>,
+        timeline_id: [u8; 16],
+        fpi_logged_pages: &mut HashSet<u32>,
+        (applied_lsn, primary_lsn, history): (&mut u64, &mut u64, &mut HistoryPoint),
+    ) -> Result<(), StandbySessionError> {
+        let Some(last) = batch.last() else {
+            return Ok(());
+        };
+        let (commit_lsn, commit_ts_us) = (last.commit_lsn, last.commit_ts_us);
+        self.apply_transactions(
+            wal,
+            wal_gen,
+            std::mem::take(batch),
+            timeline_id,
+            fpi_logged_pages,
+        )
+        .map_err(|e| StandbySessionError::Fatal(e.to_string()))?;
+        *applied_lsn = commit_lsn;
+        *primary_lsn = (*primary_lsn).max(commit_lsn);
+        self.metrics.set_applied_lsn(commit_lsn);
+        self.metrics
+            .set_lag_lsn(primary_lsn.saturating_sub(commit_lsn));
+        if commit_lsn >= *primary_lsn {
+            self.metrics.set_lag_us(0);
+        } else if let Some(ts_us) = commit_ts_us {
+            let now_us = current_utc_datetime_us_precise();
+            self.metrics.set_lag_us(clamped_lag_us(now_us, ts_us));
+        }
+        if let Some(ts_us) = commit_ts_us {
+            *history = HistoryPoint::Commit {
+                lsn: commit_lsn,
+                ts_us,
+            };
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)] // The shape the unit tests drive one commit with.
     fn apply_complete_tx(
         &self,
         wal: &WalCoordinator,
@@ -2801,20 +3282,46 @@ impl ReplicaController {
         timeline_id: [u8; 16],
         fpi_logged_pages: &mut HashSet<u32>,
     ) -> Result<u64, StorageError> {
+        let tx = ReplicatedTx {
+            frames,
+            commit_lsn,
+            commit_tx_id,
+            commit_ts_us,
+        };
+        self.apply_transactions(wal, wal_gen, vec![tx], timeline_id, fpi_logged_pages)
+    }
+
+    /// Makes `txs` (in commit order) durable in the local WAL with one sync and publishes them
+    /// together. Returns the new WAL length.
+    fn apply_transactions(
+        &self,
+        wal: &WalCoordinator,
+        wal_gen: u64,
+        txs: Vec<ReplicatedTx>,
+        timeline_id: [u8; 16],
+        fpi_logged_pages: &mut HashSet<u32>,
+    ) -> Result<u64, StorageError> {
+        let Some(last) = txs.last() else {
+            return Ok(wal.wal_len());
+        };
+        let (commit_lsn, commit_ts_us) = (last.commit_lsn, last.commit_ts_us);
+        let commits = txs.len() as u64;
         // 1. Collect page IDs that need base images from Pager (only if any PageDelta is present).
         let mut need_base: HashSet<u32> = HashSet::new();
         let mut saw_fpi: HashSet<u32> = HashSet::new();
-        for f in &frames {
-            if f.tx_id != commit_tx_id {
-                return Err(StorageError::CorruptWal(format!(
-                    "mismatched tx_id inside replicated commit (expected {commit_tx_id}, got {})",
-                    f.tx_id
-                )));
-            }
-            if f.is_fpi {
-                saw_fpi.insert(f.page_id);
-            } else if !saw_fpi.contains(&f.page_id) {
-                need_base.insert(f.page_id);
+        for tx in &txs {
+            for f in &tx.frames {
+                if f.tx_id != tx.commit_tx_id {
+                    return Err(StorageError::CorruptWal(format!(
+                        "mismatched tx_id inside replicated commit (expected {}, got {})",
+                        tx.commit_tx_id, f.tx_id
+                    )));
+                }
+                if f.is_fpi {
+                    saw_fpi.insert(f.page_id);
+                } else if !saw_fpi.contains(&f.page_id) {
+                    need_base.insert(f.page_id);
+                }
             }
         }
 
@@ -2834,128 +3341,100 @@ impl ReplicaController {
             total
         }; // L2 released!
 
-        // 2. Reconstruct & verify every 8 KiB page image outside ALL locks!
-        let mut resolved: Vec<ResolvedTxPage> = Vec::with_capacity(frames.len());
-        let mut latest_in_tx: HashMap<u32, Box<[u8; PAGE_SIZE]>> = HashMap::new();
+        // 2. Reconstruct & verify every 8 KiB page image outside ALL locks, re-encoding the first
+        //    touch of every page in this local WAL generation as a full 8 KiB FPI (prevents
+        //    double-crash PageDelta CRC32 corruption on `wal::recover_with_expected_timeline`).
+        let mut latest: HashMap<u32, Box<[u8; PAGE_SIZE]>> = HashMap::new();
         let mut decoded_new_sb: Option<Superblock> = None;
-        for f in frames {
-            let full_page = if f.is_fpi {
-                if f.data.len() != PAGE_SIZE {
-                    return Err(StorageError::CorruptWal(format!(
-                        "FpiPage frame for page {} has length {} != {PAGE_SIZE}",
-                        f.page_id,
-                        f.data.len()
-                    )));
-                }
-                let mut boxed = Box::new([0u8; PAGE_SIZE]);
-                boxed.copy_from_slice(&f.data);
-                if f.page_id == 0 {
-                    let (sb, _hdr) = Superblock::decode_without_size_check(&boxed)?;
-                    decoded_new_sb = Some(sb);
+        let mut reencoded = Vec::new();
+        let mut newly_fpi: HashSet<u32> = HashSet::new();
+        let mut fpi_count = 0u64;
+        let mut delta_count = 0u64;
+        let mut next_tx_id_floor = 0u64;
+        for tx in txs {
+            for f in tx.frames {
+                let full_page = if f.is_fpi {
+                    if f.data.len() != PAGE_SIZE {
+                        return Err(StorageError::CorruptWal(format!(
+                            "FpiPage frame for page {} has length {} != {PAGE_SIZE}",
+                            f.page_id,
+                            f.data.len()
+                        )));
+                    }
+                    let mut boxed = Box::new([0u8; PAGE_SIZE]);
+                    boxed.copy_from_slice(&f.data);
+                    if f.page_id != 0 {
+                        verify_page(&boxed, f.page_id)?;
+                    }
+                    boxed
                 } else {
-                    verify_page(&boxed, f.page_id)?;
-                }
-                boxed
-            } else {
-                let mut base = latest_in_tx
-                    .remove(&f.page_id)
-                    .or_else(|| base_pages.remove(&f.page_id))
-                    .ok_or_else(|| {
-                        StorageError::CorruptWal(format!(
-                            "missing base page {} for replicated PageDelta",
-                            f.page_id
-                        ))
-                    })?;
-                apply_page_delta(base.as_mut(), &f.data, f.page_id)?;
+                    let mut base = latest
+                        .remove(&f.page_id)
+                        .or_else(|| base_pages.remove(&f.page_id))
+                        .ok_or_else(|| {
+                            StorageError::CorruptWal(format!(
+                                "missing base page {} for replicated PageDelta",
+                                f.page_id
+                            ))
+                        })?;
+                    apply_page_delta(base.as_mut(), &f.data, f.page_id)?;
+                    base
+                };
                 if f.page_id == 0 {
-                    let (sb, _hdr) = Superblock::decode_without_size_check(&base)?;
+                    let (sb, _hdr) = Superblock::decode_without_size_check(&full_page)?;
                     decoded_new_sb = Some(sb);
                 }
-                base
-            };
-            latest_in_tx.insert(f.page_id, full_page.clone());
-            let delta = if f.is_fpi { None } else { Some(f.data) };
-            resolved.push(ResolvedTxPage {
-                page_id: f.page_id,
-                full_page,
-                lsn: f.lsn,
-                tx_id: f.tx_id,
-                delta,
-            });
+                let need_fpi =
+                    !fpi_logged_pages.contains(&f.page_id) && newly_fpi.insert(f.page_id);
+                if need_fpi || f.is_fpi {
+                    encode_fpi_frame(
+                        &mut reencoded,
+                        wal_gen,
+                        f.lsn,
+                        f.tx_id,
+                        f.page_id,
+                        full_page.as_ref(),
+                    );
+                    fpi_count += 1;
+                } else {
+                    encode_page_delta_frame(
+                        &mut reencoded,
+                        wal_gen,
+                        f.lsn,
+                        f.tx_id,
+                        f.page_id,
+                        &f.data,
+                    );
+                    delta_count += 1;
+                }
+                latest.insert(f.page_id, full_page);
+            }
+            if let Some(ts_us) = tx.commit_ts_us {
+                encode_commit_timed_with_timeline_frame(
+                    &mut reencoded,
+                    wal_gen,
+                    tx.commit_lsn,
+                    tx.commit_tx_id,
+                    ts_us,
+                    timeline_id,
+                );
+            } else {
+                encode_commit_frame(&mut reencoded, wal_gen, tx.commit_lsn, tx.commit_tx_id);
+            }
+            next_tx_id_floor = next_tx_id_floor.max(tx.commit_tx_id.saturating_add(1));
         }
 
         // Validate every non-zero page_id against effective `total_pages` BEFORE writing local WAL!
         let effective_total_pages = decoded_new_sb.map_or(current_total_pages, |sb| sb.total_pages);
-        for item in &resolved {
-            if item.page_id != 0
-                && (item.page_id == INVALID_PAGE_ID || item.page_id >= effective_total_pages)
-            {
+        for &page_id in latest.keys() {
+            if page_id != 0 && (page_id == INVALID_PAGE_ID || page_id >= effective_total_pages) {
                 return Err(StorageError::CorruptWal(format!(
-                    "replicated page_id {} exceeds effective superblock total_pages {effective_total_pages}",
-                    item.page_id
+                    "replicated page_id {page_id} exceeds effective superblock total_pages {effective_total_pages}"
                 )));
             }
         }
 
-        // 3. Re-encode first touch of every page in this local WAL generation as full 8 KiB FPI
-        //    (prevents double-crash PageDelta CRC32 corruption on `wal::recover_with_expected_timeline`),
-        //    append & fsync under `L4` ONLY (zero L0/L2/L3 held!).
-        let mut reencoded = Vec::with_capacity(resolved.len() * 512 + 64);
-        let mut newly_fpi: Vec<u32> = Vec::new();
-        let mut fpi_count = 0u64;
-        let mut delta_count = 0u64;
-        let mut tx_fpi_seen: HashSet<u32> = HashSet::new();
-
-        for item in &resolved {
-            let need_fpi =
-                !fpi_logged_pages.contains(&item.page_id) && !tx_fpi_seen.contains(&item.page_id);
-            if need_fpi {
-                encode_fpi_frame(
-                    &mut reencoded,
-                    wal_gen,
-                    item.lsn,
-                    item.tx_id,
-                    item.page_id,
-                    item.full_page.as_ref(),
-                );
-                tx_fpi_seen.insert(item.page_id);
-                newly_fpi.push(item.page_id);
-                fpi_count += 1;
-            } else if let Some(delta) = &item.delta {
-                encode_page_delta_frame(
-                    &mut reencoded,
-                    wal_gen,
-                    item.lsn,
-                    item.tx_id,
-                    item.page_id,
-                    delta,
-                );
-                delta_count += 1;
-            } else {
-                encode_fpi_frame(
-                    &mut reencoded,
-                    wal_gen,
-                    item.lsn,
-                    item.tx_id,
-                    item.page_id,
-                    item.full_page.as_ref(),
-                );
-                fpi_count += 1;
-            }
-        }
-        if let Some(ts_us) = commit_ts_us {
-            encode_commit_timed_with_timeline_frame(
-                &mut reencoded,
-                wal_gen,
-                commit_lsn,
-                commit_tx_id,
-                ts_us,
-                timeline_id,
-            );
-        } else {
-            encode_commit_frame(&mut reencoded, wal_gen, commit_lsn, commit_tx_id);
-        }
-
+        // 3. Append & fsync under `L4` ONLY (zero L0/L2/L3 held!).
         let new_wal_len = match wal.append_replicated_frames_and_sync(&reencoded) {
             Ok(len) => len,
             Err(err) => {
@@ -2974,27 +3453,10 @@ impl ReplicaController {
         }
 
         // Prepare batch for Pager publish (separate Page 0 superblock from data pages >= 1).
-        let mut new_sb: Option<Superblock> = None;
-        let mut new_page0: Option<Box<[u8; PAGE_SIZE]>> = None;
-        let mut data_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)> = Vec::with_capacity(resolved.len());
-        for item in resolved {
-            if item.page_id == 0 {
-                let (sb, _hdr) = match Superblock::decode_without_size_check(&item.full_page) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        self.halt_standby(
-                            wal,
-                            &format!("post-WAL-sync Page 0 decode failed: {err}"),
-                        );
-                        return Err(err);
-                    }
-                };
-                new_sb = Some(sb);
-                new_page0 = Some(item.full_page);
-            } else {
-                data_pages.push((item.page_id, item.full_page));
-            }
-        }
+        let new_page0 = latest.remove(&0);
+        let new_sb = decoded_new_sb;
+        let mut data_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)> = latest.into_iter().collect();
+        data_pages.sort_unstable_by_key(|(pid, _)| *pid);
 
         // 4. In-memory publish (`L0 try_write_timeout -> L2 -> L3`, microseconds!).
         //    Once WAL `fsync` succeeded, NEVER abort on `stop_flag`: escalate to blocking
@@ -3041,8 +3503,9 @@ impl ReplicaController {
             (touched, stats, dirty)
         };
         wal.advance_replicated_state(crate::storage::tx::ReplicatedCommitState {
+            commits,
             commit_lsn,
-            next_tx_id_floor: commit_tx_id.saturating_add(1),
+            next_tx_id_floor,
             wal_len: new_wal_len,
             commit_ts_us,
             timeline_id,
@@ -3118,7 +3581,7 @@ impl ReplicaController {
                     return Err(StorageError::WalHalted(reason));
                 }
             };
-            if let Err(err) = store.checkpoint_flush_replicated(cp_frame_lsn) {
+            if let Err(err) = store.checkpoint_flush_replicated(cp_frame_lsn, new_gen) {
                 let reason = format!("standby checkpoint_flush_replicated failed: {err}");
                 store.mark_halted(reason.clone());
                 drop(cat);
@@ -3150,14 +3613,60 @@ struct ClientAuthPayload {
     expected_tid: [u8; 16],
     start_gen: u64,
     start_lsn: u64,
+    claim: Option<HistoryPoint>,
 }
 
-struct ResolvedTxPage {
-    page_id: u32,
-    full_page: Box<[u8; PAGE_SIZE]>,
-    lsn: u64,
-    tx_id: u64,
-    delta: Option<Vec<u8>>,
+/// One complete transaction buffered from the primary's stream.
+struct ReplicatedTx {
+    frames: Vec<RawTxFrame>,
+    commit_lsn: u64,
+    commit_tx_id: u64,
+    commit_ts_us: Option<i64>,
+}
+
+/// After the timeline fork: the replica marker (already stale, as it names the old timeline) and
+/// any WAL retained under that timeline no longer apply.
+fn forget_replica_state(data_dir: &Path) {
+    if let Err(err) = remove_standby_marker(data_dir).and_then(|()| replwal::reset(data_dir)) {
+        eprintln!("replication: promotion could not remove replica state: {err}");
+    }
+}
+
+/// What the standby holds: its last applied commit from the local WAL, else (the WAL was just
+/// recycled, or never written) what its marker recorded for this generation.
+fn standby_history(
+    wal: &WalCoordinator,
+    data_dir: Option<&Path>,
+    wal_gen: u64,
+    timeline_id: [u8; 16],
+) -> Result<HistoryPoint, StorageError> {
+    if let Some((lsn, ts_us)) = wal.last_active_commit()? {
+        return Ok(HistoryPoint::Commit { lsn, ts_us });
+    }
+    let Some(data_dir) = data_dir else {
+        return Ok(HistoryPoint::Unknown);
+    };
+    Ok(read_standby_marker(data_dir)?
+        .filter(|m| m.timeline_id == timeline_id && m.wal_generation == wal_gen)
+        .map_or(HistoryPoint::Unknown, |m| m.history))
+}
+
+/// Marks `data_dir` as a replica and notes what it holds as of WAL generation `wal_gen`.
+fn record_history(
+    data_dir: Option<&Path>,
+    timeline_id: [u8; 16],
+    wal_gen: u64,
+    history: HistoryPoint,
+) {
+    let Some(data_dir) = data_dir else { return };
+    let marker = StandbyMarker {
+        timeline_id,
+        wal_generation: wal_gen,
+        history,
+    };
+    if let Err(err) = write_standby_marker(data_dir, &marker) {
+        eprintln!("replication: could not update the replica marker: {err}");
+    }
 }
 
 struct RawTxFrame {
@@ -3170,6 +3679,8 @@ struct RawTxFrame {
 
 enum StandbySessionError {
     Transient(String),
+    /// Goes away once the other side is upgraded.
+    OtherBuild(String),
     Fatal(String),
 }
 
@@ -3185,7 +3696,8 @@ fn decode_repl_error_frame(payload: &[u8]) -> StandbySessionError {
         | ReplErrorCode::Forbidden
         | ReplErrorCode::TimelineMismatch
         | ReplErrorCode::WalGap
-        | ReplErrorCode::Halted => StandbySessionError::Fatal(full),
+        | ReplErrorCode::Halted
+        | ReplErrorCode::HistoryDiverged => StandbySessionError::Fatal(full),
         ReplErrorCode::TooManyReplicas | ReplErrorCode::ProtocolError => {
             StandbySessionError::Transient(full)
         }
@@ -3223,11 +3735,21 @@ fn split_host_port(addr: &str) -> Result<(&str, u16), String> {
 /// `timeline_id` on Page 0 (`generation += 1`, `sync_all()`), and recycles `rustsql.wal` to `gen + 1`.
 pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteReport, SqlError> {
     use crate::storage::pager::{FilePageStore, PageStore};
-    use crate::storage::wal::{FileWalStore, WalHeader, WalStore, recover_with_expected_timeline};
+    use crate::storage::wal::{
+        FileWalStore, WalHeader, WalStore, check_log_present, recover_with_expected_timeline,
+    };
 
     let dir = data_dir.as_ref();
+    // Checked before anything is opened: on any other directory, change nothing.
+    if !is_standby_dir(dir).map_err(SqlError::from)? {
+        return Err(SqlError::storage(format!(
+            "'{}' is not a replica (standby) data directory, so there is nothing to promote and nothing was changed. A replica is created by `rustsql replica-init`. One set up by an older version is marked once this version has attached it to its primary; if the primary is gone, start it with `rustsql serve --replica-of <HOST:PORT>` and run PROMOTE REPLICA",
+            dir.display()
+        )));
+    }
     let mut page_store = FilePageStore::open(dir).map_err(SqlError::from)?;
     let settings = crate::runtime_config::OfflinePromotionSettings::load(dir)?;
+    check_log_present(dir).map_err(SqlError::from)?;
     let mut wal_store = FileWalStore::open(dir).map_err(SqlError::from)?;
 
     let report = recover_with_expected_timeline(&mut page_store, &mut wal_store, None)
@@ -3266,12 +3788,16 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
         .map_err(SqlError::from)?;
 
     sb.timeline_id = new_tid;
+    sb.log_generation = new_wal_gen;
+    // The accounts of a standby are its own, and it has none before its first start.
+    sb.has_accounts = dir.join("rustsql.auth").exists();
     sb.generation = sb.generation.saturating_add(1);
     let new_page0 = sb.encode_page();
     page_store
         .write_page(0, &new_page0)
         .map_err(SqlError::from)?;
     page_store.sync_all().map_err(SqlError::from)?;
+    forget_replica_state(dir);
     let report = PromoteReport {
         old_timeline_id: format_timeline_id_hex(old_tid).unwrap_or_else(|| "none".to_owned()),
         new_timeline_id: format_timeline_id_hex(new_tid).unwrap_or_else(|| "none".to_owned()),
@@ -3312,6 +3838,30 @@ mod tests {
         s.push('🦀');
         assert_eq!(s.len(), 514);
         assert_eq!(truncate_utf8(&s, 512).len(), 510);
+    }
+
+    /// The host with the most connections loses its oldest one, not a replica somewhere else.
+    #[test]
+    fn a_full_house_of_pending_logins_keeps_other_hosts() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let logins = PendingLogins::new(3);
+        let connect = |id: u64, host: u8| {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, host));
+            let place = logins.enter(id, peer, &server).unwrap();
+            thread::spawn(move || {
+                let _place = place;
+                server.read(&mut [0])
+            });
+            client
+        };
+        let inside = || -> Vec<u64> { logins.open.lock().unwrap().keys().copied().collect() };
+        let _replica = connect(1, 1);
+        let _strangers: Vec<_> = (2..8).map(|id| connect(id, 2)).collect();
+        assert_eq!(inside(), [1, 6, 7]);
+        let _others = [connect(8, 3), connect(9, 4)];
+        assert_eq!(inside(), [7, 8, 9], "one of each host: the oldest goes");
     }
 
     #[test]

@@ -29,16 +29,18 @@ use rustsql::{
 };
 
 const MAX_WIRE_PKT: usize = 16 * 1024 * 1024;
-const TRADITIONAL_EXPLAIN_COLS: [&str; 10] = [
+const TRADITIONAL_EXPLAIN_COLS: [&str; 12] = [
     "id",
     "select_type",
     "table",
+    "partitions",
     "type",
     "possible_keys",
     "key",
     "key_len",
     "ref",
     "rows",
+    "filtered",
     "Extra",
 ];
 
@@ -186,36 +188,14 @@ fn assert_hash_join_oracle_eq(session: &mut Session, sql: &str, backend: &str) -
     opt_rows
 }
 
-fn assert_hash_join_oracle_err(session: &mut Session, sql: &str, backend: &str) {
-    session.config_mut().force_full_scan = false;
-    let opt_err = match session.execute_one(sql) {
-        Ok(out) => panic!("[{backend}] expected error (opt) for `{sql}`, got {out:?}"),
-        Err(err) => err,
-    };
-    session.config_mut().force_full_scan = true;
-    let scan_err = match session.execute_one(sql) {
-        Ok(out) => panic!("[{backend}] expected error (full_scan) for `{sql}`, got {out:?}"),
-        Err(err) => err,
-    };
-    session.config_mut().force_full_scan = false;
-
-    assert_eq!(
-        opt_err.errno, scan_err.errno,
-        "[{backend}] error parity mismatch for `{sql}`: opt={opt_err:?} vs scan={scan_err:?}"
-    );
-    assert_eq!(
-        opt_err.category, scan_err.category,
-        "[{backend}] error category mismatch for `{sql}`: opt={opt_err:?} vs scan={scan_err:?}"
-    );
-}
-
 fn assert_explain_uses_hash_join(session: &mut Session, select_sql: &str, backend: &str) {
     session.config_mut().force_full_scan = false;
     let exp_sql = format!("EXPLAIN {select_sql}");
     let (cols, rows) = query_cols_and_rows(session, &exp_sql);
-    assert_eq!(cols.len(), 10, "[{backend}] expected 10 EXPLAIN cols");
+    assert_eq!(cols.len(), 12, "[{backend}] expected 12 EXPLAIN cols");
     let has_hj = rows.iter().any(|r| {
-        r[9].as_str()
+        r[11]
+            .as_str()
             .is_some_and(|extra| extra.contains("Using join buffer (hash join)"))
     });
     assert!(
@@ -578,8 +558,7 @@ fn hash_join_differential_oracle_all_types_and_join_kinds() {
             "[{backend}] TEXT == BLOB match"
         );
 
-        // VARCHAR vs INT: numeric string matches equally on both paths, non-numeric string
-        // raises the exact same runtime TypeError on both paths!
+        // VARCHAR vs INT: strings match as numbers, equally on both paths.
         exec_ok(s, "CREATE TABLE vc_num (id INT PRIMARY KEY, k VARCHAR(16))");
         exec_ok(s, "CREATE TABLE vc_bad (id INT PRIMARY KEY, k VARCHAR(16))");
         exec_ok(s, "INSERT INTO vc_num VALUES (1, '1'), (2, '2'), (3, NULL)");
@@ -589,7 +568,8 @@ fn hash_join_differential_oracle_all_types_and_join_kinds() {
             "SELECT vc_num.id, int1_t.id FROM vc_num JOIN int1_t ON vc_num.k = int1_t.k",
             backend,
         );
-        assert_hash_join_oracle_err(
+        // MySQL reads 'not_a_number' as 0 with a warning, so it matches the key 0.
+        assert_hash_join_oracle_eq(
             s,
             "SELECT vc_bad.id, int1_t.id FROM vc_bad JOIN int1_t ON vc_bad.k = int1_t.k",
             backend,
@@ -917,7 +897,8 @@ fn explain_traditional_tree_json_and_analyze_parity() {
             );
             assert!(
                 rows_def.iter().any(|r| {
-                    r[9].as_str()
+                    r[11]
+                        .as_str()
                         .is_some_and(|e| e.contains("Using join buffer (hash join)"))
                 }),
                 "[{backend}] expected hash join buffer in Traditional EXPLAIN for `{sql}`, got {rows_def:?}"
@@ -930,7 +911,8 @@ fn explain_traditional_tree_json_and_analyze_parity() {
         assert_eq!(anti_cols, TRADITIONAL_EXPLAIN_COLS);
         assert!(
             anti_rows.iter().any(|r| {
-                r[9].as_str()
+                r[11]
+                    .as_str()
                     .is_some_and(|e| e.contains("Not exists; Using join buffer (hash join)"))
             }),
             "[{backend}] expected Not exists + hash join in Traditional EXPLAIN, got {anti_rows:?}"
@@ -1332,6 +1314,15 @@ fn explain_error_codes_disambiguation_and_security_isolation() {
     )
     .with_account_store(accounts);
 
+    // As in MySQL, that is not enough to see what the view is made of.
+    for denied_sql in [
+        "EXPLAIN SELECT * FROM v_pub",
+        "EXPLAIN FORMAT=TREE SELECT * FROM v_pub",
+        "EXPLAIN FORMAT=JSON SELECT * FROM v_pub",
+        "EXPLAIN ANALYZE SELECT * FROM v_pub",
+    ] {
+        assert_err_code(&mut reader, denied_sql, 1345);
+    }
     assert_err_code(
         &mut reader,
         "EXPLAIN SELECT * FROM app.secret_base_tbl",
@@ -1343,6 +1334,14 @@ fn explain_error_codes_disambiguation_and_security_isolation() {
         1142,
     );
 
+    exec_ok(
+        &mut root,
+        "GRANT SHOW VIEW ON app.v_pub TO 'view_reader'@'%'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT ON app.secret_base_tbl TO 'view_reader'@'%'",
+    );
     let trad_rows = query_rows(&mut reader, "EXPLAIN SELECT * FROM v_pub");
     let trad_serialized = format!("{trad_rows:?}");
     let tree_out =
@@ -1795,7 +1794,8 @@ fn block_p_wire_protocol_and_prepared_explain() {
     assert_eq!(exp_cols, TRADITIONAL_EXPLAIN_COLS);
     assert!(
         exp_rows.iter().any(|r| {
-            r[9].as_deref()
+            r[11]
+                .as_deref()
                 .is_some_and(|e| e.contains("Using join buffer (hash join)"))
         }),
         "expected hash join in text EXPLAIN: {exp_rows:?}"
@@ -1885,7 +1885,8 @@ fn block_p_wire_protocol_and_prepared_explain() {
     assert_eq!(exp_ecols, TRADITIONAL_EXPLAIN_COLS);
     assert!(
         exp_bin_rows.iter().any(|r| {
-            r[9].as_deref()
+            r[11]
+                .as_deref()
                 .is_some_and(|e| e.contains("Using join buffer (hash join)"))
         }),
         "expected hash join in prepared Traditional EXPLAIN: {exp_bin_rows:?}"
@@ -2025,17 +2026,17 @@ fn block_p_audit_regressions_all_8_findings() {
         .find(|r| r[2] == Value::Text("c".to_owned()))
         .unwrap_or_else(|| panic!("missing inner table `c` row in EXPLAIN: {c_exp_rows:?}"));
     assert_eq!(
-        c_row[3],
+        c_row[4],
         Value::Text("ALL".to_owned()),
         "constant filter must not hijack join with ref on idx_active: {c_exp_rows:?}"
     );
     assert_eq!(
-        c_row[5],
+        c_row[6],
         Value::Null,
         "expected no index key hijacking HashJoin on `c`: {c_exp_rows:?}"
     );
     assert!(
-        c_row[9]
+        c_row[11]
             .as_str()
             .is_some_and(|e| e.contains("Using join buffer (hash join)")),
         "expected HashJoin on `c`, got {c_exp_rows:?}"
@@ -2121,8 +2122,10 @@ fn block_p_audit_regressions_all_8_findings() {
     exec_ok(&mut s, "INSERT INTO t1_fb VALUES (1), (2)");
     exec_ok(&mut s, "INSERT INTO t2_fb VALUES ('1'), ('2')");
 
+    // An INT and VARCHAR `USING` column is typed as a string but holds the INT side's values, which
+    // the string hash table cannot key. (A mixed `CASE` used to do this; it now returns strings.)
     let fb_sql = "SELECT * FROM t2_fb, \
-        (SELECT CASE WHEN id = 1 THEN 1 ELSE '2' END AS k FROM t1_fb) AS d \
+        (SELECT k FROM (SELECT id AS k FROM t1_fb) x JOIN (SELECT k FROM t2_fb) y USING (k)) AS d \
         WHERE t2_fb.k = d.k";
     let fb_rows = assert_hash_join_oracle_eq(&mut s, fb_sql, "audit_5_fb_rows");
     assert_eq!(fb_rows.len(), 2);
@@ -2169,6 +2172,7 @@ fn block_p_audit_regressions_all_8_findings() {
         "INSERT INTO t_subvar_v VALUES (1, 50), (2, 40), (3, 30), (4, 20), (5, 10)",
     );
 
+    // MySQL 8.4.10 evaluates the select list only for the rows that it sends.
     for (sql, expected_len, expected_c) in [
         (
             "SELECT id, (SELECT @c := @c + 1) FROM t_subvar ORDER BY id LIMIT 1",
@@ -2178,7 +2182,7 @@ fn block_p_audit_regressions_all_8_findings() {
         (
             "SELECT id, (SELECT @c := @c + 1) FROM t_subvar ORDER BY id LIMIT 0",
             0usize,
-            1i64,
+            0i64,
         ),
         (
             "SELECT id, (SELECT @c := @c + 1) FROM t_subvar_v ORDER BY v DESC LIMIT 1",
@@ -2188,17 +2192,17 @@ fn block_p_audit_regressions_all_8_findings() {
         (
             "SELECT id, (SELECT @c := @c + 1) FROM t_subvar_v ORDER BY v DESC LIMIT 0",
             0usize,
-            1i64,
+            0i64,
         ),
         (
             "SELECT id, (SELECT @c := @c + 1 + t_subvar_v.id * 0) FROM t_subvar_v ORDER BY v DESC LIMIT 1",
             1usize,
-            5i64,
+            1i64,
         ),
         (
             "SELECT id, (SELECT @c := @c + 1 + t_subvar_v.id * 0) FROM t_subvar_v ORDER BY v DESC LIMIT 0",
             0usize,
-            5i64,
+            0i64,
         ),
     ] {
         s.config_mut().force_full_scan = false;
@@ -2222,7 +2226,7 @@ fn block_p_audit_regressions_all_8_findings() {
         );
     }
 
-    // --- Finding 7: EXPLAIN ANALYZE GROUP BY ... ORDER BY ... LIMIT pre-LIMIT Sort row count ---
+    // --- Finding 7: EXPLAIN ANALYZE GROUP BY ... ORDER BY ... LIMIT row counts ---
     exec_ok(&mut s, "CREATE TABLE t_grp (id INT PRIMARY KEY, cat INT)");
     let mut ins_grp = String::from("INSERT INTO t_grp VALUES ");
     for i in 1..=20i32 {
@@ -2238,10 +2242,15 @@ fn block_p_audit_regressions_all_8_findings() {
         &mut s,
         "EXPLAIN ANALYZE SELECT cat, COUNT(*) FROM t_grp GROUP BY cat ORDER BY cat LIMIT 2",
     );
-    let grp_sort_line = find_line_containing(&grp_analyze, "-> Sort", "audit_7_grp_sort");
+    let grp_agg_line = find_line_containing(&grp_analyze, "-> Group aggregate", "audit_7_grp_agg");
     assert!(
-        grp_sort_line.contains("rows=10 loops=1"),
-        "GROUP BY Sort line must report pre-LIMIT rows=10:\n{grp_analyze}"
+        grp_agg_line.contains("rows=10 loops=1"),
+        "Group aggregate line must report pre-LIMIT rows=10:\n{grp_analyze}"
+    );
+    let grp_sort_line = find_line_containing(&grp_analyze, "-> Top-K sort", "audit_7_grp_sort");
+    assert!(
+        grp_sort_line.contains("rows=2 loops=1"),
+        "Top-K sort line must report the rows it keeps:\n{grp_analyze}"
     );
     let grp_lim_line = find_line_containing(&grp_analyze, "-> Limit: 2 row(s)", "audit_7_grp_lim");
     assert!(

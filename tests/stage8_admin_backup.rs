@@ -120,7 +120,10 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
         // 1. Preview unsafe NOT NULL ADD COLUMN without DEFAULT on non-empty table.
         let unsafe_preview = s
             .with_catalog_mut(|cat| {
-                preview_alter(cat, "ALTER TABLE products ADD COLUMN bad_col INT NOT NULL;")
+                preview_alter(
+                    cat,
+                    "ALTER TABLE products ADD COLUMN bad_col DATETIME NOT NULL;",
+                )
             })
             .unwrap();
         assert!(!unsafe_preview.safe_to_execute);
@@ -134,12 +137,13 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
                 .any(|e| e.contains("NOT NULL") && e.contains("DEFAULT"))
         );
 
-        // Executing unsafe ADD COLUMN fails closed with 1138 / 22004 and leaves table intact.
+        // MySQL would store zero dates, which do not exist here: the column is refused.
+        // (MySQL 8.4 fills an INT with 0, so only date types are unsafe.)
         let err = s
-            .execute_one("ALTER TABLE products ADD COLUMN bad_col INT NOT NULL;")
+            .execute_one("ALTER TABLE products ADD COLUMN bad_col DATETIME NOT NULL;")
             .unwrap_err();
-        assert_eq!(err.errno, 1138);
-        assert_eq!(err.sqlstate, "22004");
+        assert_eq!(err.errno, 1292);
+        assert_eq!(err.sqlstate, "22007");
         assert_eq!(
             select_rows(&mut s, "SELECT COUNT(*) FROM products;"),
             vec![vec![Value::BigInt(3)]]
@@ -158,12 +162,13 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
         assert_eq!(add_preview.lock_risk, LockRisk::ExclusiveTableRewrite);
 
         let exec_out = s.execute_one(add_sql).unwrap();
+        // MySQL 8.4 adds the column in place and reports no rows.
         assert_eq!(
             exec_out,
             QueryOutput::Exec {
-                matched_rows: 3,
-                changed_rows: 3,
-                affected_rows: 3,
+                matched_rows: 0,
+                changed_rows: 0,
+                affected_rows: 0,
             }
         );
 
@@ -218,16 +223,24 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
             1091
         );
 
-        // 4. Reject dropping PRIMARY KEY column and last column of a 1-col table.
-        let pk_drop_preview = s
-            .with_catalog_mut(|cat| preview_alter(cat, "ALTER TABLE products DROP COLUMN id;"))
+        // 4. The only column of the PRIMARY KEY takes the key with it, as in MySQL 8.4; the last
+        // column of a 1-col table stays.
+        s.execute_one("CREATE TABLE keyed (id INT PRIMARY KEY, v INT);")
             .unwrap();
-        assert!(!pk_drop_preview.safe_to_execute);
-        let pk_err = s
-            .execute_one("ALTER TABLE products DROP COLUMN id;")
-            .unwrap_err();
-        assert_eq!(pk_err.errno, 1075);
-
+        s.execute_one("INSERT INTO keyed VALUES (1, 10), (2, 10);")
+            .unwrap();
+        let pk_drop = "ALTER TABLE keyed DROP COLUMN id;";
+        let pk_drop_preview = s
+            .with_catalog_mut(|cat| preview_alter(cat, pk_drop))
+            .unwrap();
+        assert!(pk_drop_preview.safe_to_execute);
+        assert_eq!(select_rows(&mut s, "SELECT id FROM keyed;").len(), 2);
+        s.execute_one(pk_drop).unwrap();
+        assert_eq!(
+            select_rows(&mut s, "SELECT * FROM keyed;"),
+            vec![vec![Value::Int(10)], vec![Value::Int(10)]]
+        );
+        s.execute_one("DROP TABLE keyed;").unwrap();
         s.execute_one("CREATE TABLE solo (only_col INT);").unwrap();
         let last_err = s
             .execute_one("ALTER TABLE solo DROP COLUMN only_col;")
@@ -250,12 +263,13 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
                 .any(|w| w.contains("idx_price"))
         );
         let drop_out = s.execute_one(drop_sql).unwrap();
+        // MySQL 8.4 drops the column in place and reports no rows.
         assert_eq!(
             drop_out,
             QueryOutput::Exec {
-                matched_rows: 4,
-                changed_rows: 4,
-                affected_rows: 4,
+                matched_rows: 0,
+                changed_rows: 0,
+                affected_rows: 0,
             }
         );
         assert_eq!(
@@ -344,7 +358,7 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
         s.execute_one("CREATE TABLE parents (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL);")
             .unwrap();
         s.execute_one(
-            "CREATE TABLE kids (id INT PRIMARY KEY, pid INT REFERENCES parents(id) ON DELETE RESTRICT);",
+            "CREATE TABLE kids (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parents(id) ON DELETE RESTRICT);",
         )
         .unwrap();
         s.execute_one("INSERT INTO parents (id, name) VALUES (1, 'P1');")
@@ -390,7 +404,7 @@ fn foreign_key_restrict_cascade_rollback_and_reopen() {
             "CREATE TABLE orders (\
                 id INT PRIMARY KEY, \
                 customer_id INT NOT NULL, \
-                referrer_id INT NULL REFERENCES customers(id) ON DELETE RESTRICT, \
+                referrer_id INT NULL, FOREIGN KEY (referrer_id) REFERENCES customers(id) ON DELETE RESTRICT, \
                 amount INT NOT NULL, \
                 INDEX idx_cust (customer_id), \
                 CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE RESTRICT\
@@ -423,7 +437,7 @@ fn foreign_key_restrict_cascade_rollback_and_reopen() {
         let drop_child_fk_col = s
             .execute_one("ALTER TABLE orders DROP COLUMN customer_id;")
             .unwrap_err();
-        assert_eq!(drop_child_fk_col.errno, 1829);
+        assert_eq!(drop_child_fk_col.errno, 1828);
 
         // Seed parent rows.
         s.execute_one(
@@ -603,7 +617,7 @@ fn foreign_key_restrict_cascade_rollback_and_reopen() {
 
     // Multi-level cascade-into-restrict must fail with 1451 and leave grandparent + parent untouched!
     cs.execute_one(
-        "CREATE TABLE gc (id INT PRIMARY KEY, cid INT REFERENCES c(id) ON DELETE RESTRICT);",
+        "CREATE TABLE gc (id INT PRIMARY KEY, cid INT, FOREIGN KEY (cid) REFERENCES c(id) ON DELETE RESTRICT);",
     )
     .unwrap();
     cs.execute_one("INSERT INTO gc (id, cid) VALUES (100, 10);")
@@ -635,7 +649,7 @@ fn backup_restore_verify_and_tampered_backup_rejection() {
         s.execute_one(
             "CREATE TABLE emps (\
                 id INT PRIMARY KEY, \
-                dept_id INT NOT NULL REFERENCES depts(id) ON DELETE RESTRICT, \
+                dept_id INT NOT NULL, FOREIGN KEY (dept_id) REFERENCES depts(id) ON DELETE RESTRICT, \
                 email VARCHAR(64) NOT NULL, \
                 UNIQUE INDEX uq_email (email)\
             );",
@@ -788,7 +802,8 @@ fn logical_dump_import_roundtrip_and_unsupported_clause_rejection() {
         (digests, sql)
     };
 
-    // Verify FK topological order (parent before child) + explicit CREATE INDEX + INSERT statements.
+    // Verify FK topological order (parent before child) + keys of the table, as `mysqldump` writes
+    // them + INSERT statements.
     let parent_pos = dump_sql
         .find("CREATE TABLE `z_customers`")
         .expect("parent DDL in dump");
@@ -799,8 +814,8 @@ fn logical_dump_import_roundtrip_and_unsupported_clause_rejection() {
         parent_pos < child_pos,
         "parent table must be exported before child table:\n{dump_sql}"
     );
-    assert!(dump_sql.contains("CREATE INDEX `idx_cust` ON `a_orders`"));
-    assert!(dump_sql.contains("CREATE UNIQUE INDEX `uq_note` ON `a_orders`"));
+    assert!(dump_sql.contains("\n  KEY `idx_cust` ("));
+    assert!(dump_sql.contains("\n  UNIQUE KEY `uq_note` ("));
     assert!(dump_sql.contains("INSERT INTO `z_customers`"));
 
     // Pre-check succeeds cleanly.
@@ -831,8 +846,8 @@ fn logical_dump_import_roundtrip_and_unsupported_clause_rejection() {
 CREATE TABLE should_not_exist (id INT PRIMARY KEY);\n\
 /*!50003 SET @OLD_SQL_MODE=@@SQL_MODE */;\n\
 LOCK TABLES `should_not_exist` WRITE;\n\
-CREATE TABLE legacy (id INT PRIMARY KEY, body VARCHAR(64), FULLTEXT KEY ft_body (body)) ENGINE=MyISAM;\n\
-CREATE TRIGGER trg_audit AFTER INSERT ON should_not_exist FOR EACH ROW INSERT INTO legacy VALUES (1, 'x');\n\
+CREATE TABLE legacy (id INT PRIMARY KEY, body VARCHAR(64), SPATIAL KEY sp_body (body)) ENGINE=MyISAM;\n\
+ALTER TRIGGER trg_audit;\n\
 ALTER VIEW v_legacy AS SELECT id FROM legacy;\n\
 CREATE PROCEDURE sp_noop() BEGIN END;\n\
 CREATE FUNCTION fn_one() RETURNS INT RETURN 1;\n\
@@ -846,9 +861,12 @@ CREATE TABLE geo (id INT PRIMARY KEY, g VARCHAR(16), SPATIAL INDEX sp_g (g)) PAR
         .iter()
         .map(|c| (c.clause.as_str(), c.line))
         .collect();
-    assert!(clauses.contains(&("/*!...*/", 2)), "clauses={clauses:?}");
-    assert!(clauses.contains(&("LOCK TABLES", 3)), "clauses={clauses:?}");
-    assert!(clauses.contains(&("FULLTEXT", 4)), "clauses={clauses:?}");
+    // MySQL 8.4 runs executable comments and LOCK TABLES, which every mysqldump file has.
+    assert!(
+        clauses.iter().all(|&(_, line)| line != 2 && line != 3),
+        "clauses={clauses:?}"
+    );
+    assert!(clauses.contains(&("SPATIAL", 4)), "clauses={clauses:?}");
     assert!(
         clauses.contains(&("ENGINE=MyISAM", 4)),
         "clauses={clauses:?}"
@@ -957,7 +975,7 @@ INSERT INTO ledger (id, acct_id, tag) VALUES (10, 1, 'pay'), (11, 2, 'fee');\n";
             "--data-dir",
             data_str,
             "--sql",
-            "ALTER TABLE ledger ADD COLUMN required_no_def INT NOT NULL;",
+            "ALTER TABLE ledger ADD COLUMN required_no_def DATETIME NOT NULL;",
         ],
         None,
     );
@@ -1080,14 +1098,14 @@ INSERT INTO ledger (id, acct_id, tag) VALUES (10, 1, 'pay'), (11, 2, 'fee');\n";
     // Bad dump rejected by CLI `--check-only`!
     fs::write(
         &bad_dump_file,
-        "CREATE TABLE x (id INT PRIMARY KEY) ENGINE=MyISAM;\nCREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW SELECT 1;\n",
+        "CREATE TABLE x (id INT PRIMARY KEY) ENGINE=MyISAM;\nCREATE PROCEDURE sp_noop() BEGIN END;\n",
     )
     .unwrap();
     let bad_imp_check = run_cli(&["import", "--check-only", "--input", bad_dump_str], None);
     assert!(!bad_imp_check.status.success());
     let bad_imp_stdout = String::from_utf8(bad_imp_check.stdout).unwrap();
     assert!(bad_imp_stdout.contains("ENGINE=MyISAM"));
-    assert!(bad_imp_stdout.contains("TRIGGER"));
+    assert!(bad_imp_stdout.contains("PROCEDURE"));
 
     // 7. Corrupt DB copy: `check` fails closed AND `doctor` flags CORRUPT_STORAGE read-only without mutating!
     fs::copy(
@@ -1146,8 +1164,8 @@ fn shared_in_memory_failed_alter_add_unique_column_stays_atomic_and_cache_consis
     s1.execute_one("INSERT INTO t VALUES (1);").unwrap();
     s2.execute_one("INSERT INTO t VALUES (2);").unwrap();
 
-    // Oversized UNIQUE default exceeds the 1,536-byte secondary index key limit and must fail
-    // atomically without leaving a half-added column behind or desyncing SessionSchemaCache.
+    // A UNIQUE column of more than 3,072 bytes must fail atomically without leaving a half-added
+    // column behind or desyncing SessionSchemaCache.
     let long_default = "a".repeat(1600);
     let alter_sql =
         format!("ALTER TABLE t ADD COLUMN new_col VARCHAR(2000) UNIQUE DEFAULT '{long_default}';");
@@ -1180,4 +1198,145 @@ fn shared_in_memory_failed_alter_add_unique_column_stays_atomic_and_cache_consis
             .errno,
         1054
     );
+}
+
+/// Layout of an unmodified `mysqldump` 8.4 file: child before parent, `LOCK TABLES`, executable
+/// comments, `ENGINE=InnoDB`, and a `sql_mode` without `STRICT_ALL_TABLES`.
+const STOCK_MYSQLDUMP: &str = r"-- MySQL dump 10.13  Distrib 8.4.9, for Linux (x86_64)
+/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!50503 SET NAMES utf8mb4 */;
+/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;
+/*!40103 SET TIME_ZONE='+00:00' */;
+/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;
+/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
+/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;
+
+DROP TABLE IF EXISTS `child`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `child` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `parent_id` int DEFAULT NULL,
+  `note` varchar(100) DEFAULT 'ENGINE=MyISAM',
+  PRIMARY KEY (`id`),
+  KEY `parent_id` (`parent_id`),
+  CONSTRAINT `child_ibfk_1` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`)
+) ENGINE=InnoDB AUTO_INCREMENT=8 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+LOCK TABLES `child` WRITE;
+/*!40000 ALTER TABLE `child` DISABLE KEYS */;
+INSERT INTO `child` VALUES (0,2,'it\'s; */ fine'),(7,1,NULL);
+/*!40000 ALTER TABLE `child` ENABLE KEYS */;
+UNLOCK TABLES;
+
+DROP TABLE IF EXISTS `parent`;
+CREATE TABLE `parent` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `name` varchar(3) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+LOCK TABLES `parent` WRITE;
+INSERT INTO `parent` VALUES (1,'a'),(2,'b');
+UNLOCK TABLES;
+/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;
+/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
+/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
+/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;
+/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
+";
+
+#[test]
+fn import_accepts_stock_mysqldump_file_and_keeps_strict_checks() {
+    let dir = TempDir::new("mysqldump_imp");
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        let rep = import_logical_sql(&mut s, STOCK_MYSQLDUMP).expect("stock mysqldump imports");
+        assert_eq!((rep.tables_created, rep.rows_inserted), (2, 4));
+        let out = s
+            .execute_one("SELECT id, note FROM child ORDER BY id")
+            .unwrap();
+        let QueryOutput::Rows { rows, .. } = out else {
+            panic!("expected rows");
+        };
+        // NO_AUTO_VALUE_ON_ZERO was honored, and `*/` inside a string did not end a comment.
+        assert!(matches!(&rows[0][0], Value::Int(0)), "{rows:?}");
+        assert!(matches!(&rows[0][1], Value::Text(t) if t == "it's; */ fine"));
+
+        // The relaxed `sql_mode` ends with the import.
+        assert!(s.config().foreign_key_checks && !s.config().no_auto_value_on_zero);
+        assert!(s.config().strict_mode);
+    }
+    integrity_check(dir.path()).expect("imported database is consistent");
+
+    // The header `mysqldump --databases` adds.
+    let mut s = Session::new();
+    let header = "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */;\nUSE `shop`;\n";
+    import_logical_sql(&mut s, &format!("{header}{STOCK_MYSQLDUMP}")).expect("--databases dump");
+    s.execute_one("SELECT id FROM shop.parent").unwrap();
+    let err = s
+        .execute_one("CREATE DATABASE e DEFAULT ENCRYPTION='Y'")
+        .unwrap_err();
+    assert_eq!(err.errno, 1235);
+
+    // An over-long value still fails instead of being truncated, and session state is restored.
+    let mut s = Session::new();
+    let mode = s.config().effective_sql_mode();
+    let too_long = STOCK_MYSQLDUMP.replace("(2,'b')", "(2,'toolong')");
+    assert_eq!(
+        import_logical_sql(&mut s, &too_long).unwrap_err().errno,
+        1406
+    );
+    assert!(s.config().foreign_key_checks && s.config().strict_mode);
+    assert_eq!(s.config().effective_sql_mode(), mode);
+}
+
+#[test]
+fn import_precheck_scans_inside_executable_comments() {
+    let sql = "/*!50106 CREATE*/ /*!50117 DEFINER=`r`@`h`*/ /*!50106 EVENT e ON SCHEDULE EVERY 1 DAY\n\
+               DO SELECT 1 */;\n\
+               /*!99999 CREATE EVENT skipped ON SCHEDULE EVERY 1 DAY DO SELECT 1 */;\n\
+               /*M!100100 SET @a = 1 */;\n";
+    let clauses: Vec<(String, usize)> = check_import_sql(sql)
+        .unsupported_clauses
+        .into_iter()
+        .map(|c| (c.clause, c.line))
+        .collect();
+    assert_eq!(
+        clauses,
+        [("EVENT".to_owned(), 1), ("/*M!...*/".to_owned(), 4)]
+    );
+}
+
+#[test]
+fn dump_of_self_referencing_rows_imports_in_any_order_and_with_cycles() {
+    let src = TempDir::new("selfref_src");
+    let dst = TempDir::new("selfref_dst");
+    let (digests, dump) = {
+        let mut s = Session::open(src.path()).unwrap();
+        for sql in [
+            "CREATE TABLE emp (id INT PRIMARY KEY, boss INT, FOREIGN KEY (boss) REFERENCES emp (id));",
+            "INSERT INTO emp VALUES (1, NULL), (2, NULL), (3, NULL), (4, 4);",
+            "UPDATE emp SET boss = 3 WHERE id = 2;",
+            "UPDATE emp SET boss = 2 WHERE id = 1;",
+            "UPDATE emp SET boss = 1 WHERE id = 3;",
+        ] {
+            s.execute_one(sql).unwrap();
+        }
+        s.flush().unwrap();
+        drop(s);
+        let mut cat = Catalog::open(src.path()).unwrap();
+        (
+            compute_table_digests(&mut cat).unwrap(),
+            export_logical_sql(&mut cat).unwrap(),
+        )
+    };
+    {
+        let mut s = Session::open(dst.path()).unwrap();
+        import_logical_sql(&mut s, &dump).expect("self-referencing dump imports");
+        assert!(s.config().foreign_key_checks);
+    }
+    integrity_check(dst.path()).expect("no FK violations");
+    let mut cat = Catalog::open(dst.path()).unwrap();
+    assert_eq!(digests, compute_table_digests(&mut cat).unwrap());
 }

@@ -1,35 +1,47 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use crate::catalog::ViewDef;
-use crate::collation::Collation;
+use crate::catalog::{NamedCollation, TriggerDef, ViewDef};
 use crate::stats::TableStats;
 use crate::storage::CatalogEntry;
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
-    stamp_page_checksum, stamp_page_lsn_and_checksum,
+    stamp_page_lsn_and_checksum,
 };
-use crate::storage::pager::{PageAccess, Pager};
+use crate::storage::pager::{PageAccess, PageMap, PageRef, Pager};
+use crate::storage::replwal;
 use crate::storage::wal::{
-    WAL_HEADER_SIZE, WalFrameScan, WalHeader, WalStore, encode_checkpoint_with_timeline_frame,
-    encode_commit_timed_with_timeline_frame, encode_fpi_frame, encode_page_delta,
-    encode_page_delta_frame, inspect_wal_bytes, scan_wal_frame,
+    WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
+    encode_checkpoint_with_timeline_frame, encode_commit_timed_with_timeline_frame,
+    encode_fpi_frame, encode_page_delta, encode_page_delta_frame, inspect_wal_bytes,
+    parse_commit_timed_payload, scan_wal_frame,
 };
 
 /// Default per-transaction dirty page limit (`1024 * 8 KiB = 8 MiB`).
-pub const DEFAULT_MAX_TX_DIRTY_PAGES: usize = 1024;
+pub const DEFAULT_MAX_TX_DIRTY_PAGES: usize = DEFAULT_MAX_TRANSACTION_BYTES / PAGE_SIZE;
+
+/// How much one transaction may change (`1 GiB`, `--max-transaction-bytes`): this much in pages,
+/// and half of it in buffered rows. All of it is held in memory until the commit is in the
+/// log, but not a second time while it is written.
+pub const DEFAULT_MAX_TRANSACTION_BYTES: usize = 1 << 30;
+
+/// The largest value `--max-transaction-bytes` takes. A replica and a point-in-time restore read
+/// a whole transaction into memory, and their own limits are above this one.
+pub const MAX_TRANSACTION_BYTES: u64 = 4 << 30;
 
 /// Default WAL byte threshold triggering automatic checkpoint + WAL recycle (`64 MiB`).
 pub const DEFAULT_CHECKPOINT_WAL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Default in-memory completed-segment retention cap when replication is enabled (`64 MiB`).
-pub const DEFAULT_WAL_KEEP_BYTES: u64 = 64 * 1024 * 1024;
+/// Default completed-segment retention cap when replication is enabled (`1 GiB`): several
+/// checkpoints' worth, so a replica that is behind or restarting can catch up.
+pub const DEFAULT_WAL_KEEP_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Maximum bytes returned per `WalCoordinator::read_synced_wal_chunk` call (`256 KiB`).
 pub const MAX_REPL_CHUNK_BYTES: usize = 256 * 1024;
@@ -157,10 +169,11 @@ impl Drop for WriteLockGuard {
 struct StatementSavepoint {
     prev_superblock: Superblock,
     prev_superblock_dirty: bool,
-    prev_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    prev_entries: Arc<BTreeMap<String, Arc<CatalogEntry>>>,
     prev_views: Arc<BTreeMap<String, ViewDef>>,
+    prev_triggers: Arc<BTreeMap<String, TriggerDef>>,
     prev_databases: Arc<BTreeSet<String>>,
-    prev_database_collations: Arc<BTreeMap<String, Collation>>,
+    prev_database_collations: Arc<BTreeMap<String, NamedCollation>>,
     prev_table_stats: Arc<BTreeMap<String, TableStats>>,
     prev_default_db: Option<String>,
     prev_databases_explicit: bool,
@@ -168,7 +181,7 @@ struct StatementSavepoint {
     prev_catalog_dirty: bool,
     prev_has_writes: bool,
     /// Previous value in `TxOverlay::dirty_pages` for each `page_id` first touched by this stmt.
-    prev_pages: HashMap<u32, Option<Box<[u8; PAGE_SIZE]>>>,
+    prev_pages: PageMap<Option<PageRef>>,
 }
 
 /// Reusable snapshot of a `TxOverlay`'s uncommitted state captured by a SQL `SAVEPOINT`.
@@ -177,13 +190,14 @@ struct StatementSavepoint {
 /// savepoints and repeated `ROLLBACK TO SAVEPOINT` work cleanly.
 #[derive(Debug, Clone)]
 pub struct OverlaySavepoint {
-    dirty_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    dirty_pages: PageMap<PageRef>,
     staged_superblock: Superblock,
     superblock_dirty: bool,
-    staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    staged_entries: Arc<BTreeMap<String, Arc<CatalogEntry>>>,
     staged_views: Arc<BTreeMap<String, ViewDef>>,
+    staged_triggers: Arc<BTreeMap<String, TriggerDef>>,
     staged_databases: Arc<BTreeSet<String>>,
-    staged_database_collations: Arc<BTreeMap<String, Collation>>,
+    staged_database_collations: Arc<BTreeMap<String, NamedCollation>>,
     staged_table_stats: Arc<BTreeMap<String, TableStats>>,
     staged_default_db: Option<String>,
     staged_databases_explicit: bool,
@@ -195,15 +209,18 @@ pub struct OverlaySavepoint {
 /// Private per-transaction dirty page buffer and staged catalog metadata.
 ///
 /// Uncommitted pages live EXCLUSIVELY here and NEVER enter `Pager::cache` or touch `rustsql.db`.
+/// Their checksums are stale: [`WalCoordinator::enqueue_commit`] stamps each page once, with the LSN
+/// of the commit.
 #[derive(Debug)]
 pub struct TxOverlay {
-    pub dirty_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    pub dirty_pages: PageMap<PageRef>,
     pub staged_superblock: Superblock,
     pub superblock_dirty: bool,
-    pub staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    pub staged_entries: Arc<BTreeMap<String, Arc<CatalogEntry>>>,
     pub staged_views: Arc<BTreeMap<String, ViewDef>>,
+    pub staged_triggers: Arc<BTreeMap<String, TriggerDef>>,
     pub staged_databases: Arc<BTreeSet<String>>,
-    pub staged_database_collations: Arc<BTreeMap<String, Collation>>,
+    pub staged_database_collations: Arc<BTreeMap<String, NamedCollation>>,
     pub staged_table_stats: Arc<BTreeMap<String, TableStats>>,
     pub staged_default_db: Option<String>,
     pub staged_databases_explicit: bool,
@@ -219,10 +236,11 @@ impl TxOverlay {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         base_superblock: Superblock,
-        base_entries: Arc<BTreeMap<String, CatalogEntry>>,
+        base_entries: Arc<BTreeMap<String, Arc<CatalogEntry>>>,
         base_views: Arc<BTreeMap<String, ViewDef>>,
+        base_triggers: Arc<BTreeMap<String, TriggerDef>>,
         base_databases: Arc<BTreeSet<String>>,
-        base_database_collations: Arc<BTreeMap<String, Collation>>,
+        base_database_collations: Arc<BTreeMap<String, NamedCollation>>,
         base_table_stats: Arc<BTreeMap<String, TableStats>>,
         base_default_db: Option<String>,
         base_databases_explicit: bool,
@@ -231,11 +249,12 @@ impl TxOverlay {
         max_dirty_pages: usize,
     ) -> Self {
         Self {
-            dirty_pages: HashMap::new(),
+            dirty_pages: PageMap::default(),
             staged_superblock: base_superblock,
             superblock_dirty: false,
             staged_entries: base_entries,
             staged_views: base_views,
+            staged_triggers: base_triggers,
             staged_databases: base_databases,
             staged_database_collations: base_database_collations,
             staged_table_stats: base_table_stats,
@@ -264,6 +283,7 @@ impl TxOverlay {
             prev_superblock_dirty: self.superblock_dirty,
             prev_entries: Arc::clone(&self.staged_entries),
             prev_views: Arc::clone(&self.staged_views),
+            prev_triggers: Arc::clone(&self.staged_triggers),
             prev_databases: Arc::clone(&self.staged_databases),
             prev_database_collations: Arc::clone(&self.staged_database_collations),
             prev_table_stats: Arc::clone(&self.staged_table_stats),
@@ -272,7 +292,7 @@ impl TxOverlay {
             prev_pending_drops: self.staged_pending_drops.clone(),
             prev_catalog_dirty: self.catalog_dirty,
             prev_has_writes: self.has_writes,
-            prev_pages: HashMap::new(),
+            prev_pages: PageMap::default(),
         });
     }
 
@@ -301,6 +321,7 @@ impl TxOverlay {
         self.superblock_dirty = sp.prev_superblock_dirty;
         self.staged_entries = sp.prev_entries;
         self.staged_views = sp.prev_views;
+        self.staged_triggers = sp.prev_triggers;
         self.staged_databases = sp.prev_databases;
         self.staged_database_collations = sp.prev_database_collations;
         self.staged_table_stats = sp.prev_table_stats;
@@ -328,6 +349,7 @@ impl TxOverlay {
             superblock_dirty: self.superblock_dirty,
             staged_entries: Arc::clone(&self.staged_entries),
             staged_views: Arc::clone(&self.staged_views),
+            staged_triggers: Arc::clone(&self.staged_triggers),
             staged_databases: Arc::clone(&self.staged_databases),
             staged_database_collations: Arc::clone(&self.staged_database_collations),
             staged_table_stats: Arc::clone(&self.staged_table_stats),
@@ -347,6 +369,7 @@ impl TxOverlay {
         self.superblock_dirty = sp.superblock_dirty;
         self.staged_entries = Arc::clone(&sp.staged_entries);
         self.staged_views = Arc::clone(&sp.staged_views);
+        self.staged_triggers = Arc::clone(&sp.staged_triggers);
         self.staged_databases = Arc::clone(&sp.staged_databases);
         self.staged_database_collations = Arc::clone(&sp.staged_database_collations);
         self.staged_table_stats = Arc::clone(&sp.staged_table_stats);
@@ -363,14 +386,14 @@ impl TxOverlay {
 /// all writes/allocs/frees EXCLUSIVELY into `TxOverlay::dirty_pages`.
 pub struct OverlayPager<'a> {
     pager: &'a mut Pager,
-    staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    staged_pages: &'a PageMap<PageRef>,
     overlay: &'a mut TxOverlay,
 }
 
 impl<'a> OverlayPager<'a> {
     pub fn new(
         pager: &'a mut Pager,
-        staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+        staged_pages: &'a PageMap<PageRef>,
         overlay: &'a mut TxOverlay,
     ) -> Self {
         Self {
@@ -378,6 +401,18 @@ impl<'a> OverlayPager<'a> {
             staged_pages,
             overlay,
         }
+    }
+
+    /// Fails when `page_id` would be one changed page more than the transaction may have.
+    fn check_dirty_limit(&self, page_id: u32) -> Result<(), StorageError> {
+        let pages = &self.overlay.dirty_pages;
+        if pages.len() >= self.overlay.max_dirty_pages && !pages.contains_key(&page_id) {
+            return Err(StorageError::TransactionTooLarge {
+                dirty_pages: pages.len() + 1,
+                max_pages: self.overlay.max_dirty_pages,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -412,11 +447,7 @@ impl PageAccess for OverlayPager<'_> {
         Ok(boxed)
     }
 
-    fn write_page(
-        &mut self,
-        page_id: u32,
-        mut data: Box<[u8; PAGE_SIZE]>,
-    ) -> Result<(), StorageError> {
+    fn write_page(&mut self, page_id: u32, data: Box<[u8; PAGE_SIZE]>) -> Result<(), StorageError> {
         if page_id == INVALID_PAGE_ID || page_id >= self.overlay.staged_superblock.total_pages {
             return Err(StorageError::CorruptPage {
                 page_id,
@@ -436,20 +467,32 @@ impl PageAccess for OverlayPager<'_> {
                 ),
             });
         }
-        if !self.overlay.dirty_pages.contains_key(&page_id)
-            && self.overlay.dirty_pages.len() >= self.overlay.max_dirty_pages
-        {
-            return Err(StorageError::TransactionTooLarge {
-                dirty_pages: self.overlay.dirty_pages.len() + 1,
-                max_pages: self.overlay.max_dirty_pages,
-            });
-        }
-
-        stamp_page_checksum(&mut data);
+        self.check_dirty_limit(page_id)?;
         self.overlay.record_savepoint_before_page_write(page_id);
-        self.overlay.dirty_pages.insert(page_id, data);
+        self.overlay.dirty_pages.insert(page_id, data.into());
         self.overlay.has_writes = true;
         Ok(())
+    }
+
+    fn page_mut(&mut self, page_id: u32) -> Result<Option<&mut [u8; PAGE_SIZE]>, StorageError> {
+        if !self.overlay.dirty_pages.contains_key(&page_id) {
+            self.check_dirty_limit(page_id)?;
+            let page = match self.staged_pages.get(&page_id) {
+                Some(page) => Arc::clone(page),
+                None => self.pager.read_page_at(page_id, self.pager.epoch())?,
+            };
+            self.overlay.record_savepoint_before_page_write(page_id);
+            self.overlay.dirty_pages.insert(page_id, page);
+        } else {
+            self.overlay.record_savepoint_before_page_write(page_id);
+        }
+        self.overlay.has_writes = true;
+        // Copies the page if others hold it: the page cache at first, or a savepoint.
+        Ok(self
+            .overlay
+            .dirty_pages
+            .get_mut(&page_id)
+            .map(Arc::make_mut))
     }
 
     fn alloc_page(&mut self) -> Result<u32, StorageError> {
@@ -496,14 +539,7 @@ impl PageAccess for OverlayPager<'_> {
         }
 
         let new_id = self.overlay.staged_superblock.total_pages;
-        if !self.overlay.dirty_pages.contains_key(&new_id)
-            && self.overlay.dirty_pages.len() >= self.overlay.max_dirty_pages
-        {
-            return Err(StorageError::TransactionTooLarge {
-                dirty_pages: self.overlay.dirty_pages.len() + 1,
-                max_pages: self.overlay.max_dirty_pages,
-            });
-        }
+        self.check_dirty_limit(new_id)?;
         let next_total = new_id
             .checked_add(1)
             .ok_or_else(|| StorageError::CorruptPage {
@@ -554,14 +590,14 @@ impl PageAccess for OverlayPager<'_> {
 /// pages on top of `Pager` (used by `SELECT` inside an open transaction).
 pub struct ReadOverlayPager<'a> {
     pager: &'a mut Pager,
-    staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    staged_pages: &'a PageMap<PageRef>,
     overlay: &'a TxOverlay,
 }
 
 impl<'a> ReadOverlayPager<'a> {
     pub fn new(
         pager: &'a mut Pager,
-        staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+        staged_pages: &'a PageMap<PageRef>,
         overlay: &'a TxOverlay,
     ) -> Self {
         Self {
@@ -634,14 +670,14 @@ impl PageAccess for ReadOverlayPager<'_> {
 /// exact latest staged row state without lost updates).
 pub struct ReadStagedPager<'a> {
     pager: &'a mut Pager,
-    staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    staged_pages: &'a PageMap<PageRef>,
     superblock: Superblock,
 }
 
 impl<'a> ReadStagedPager<'a> {
     pub fn new(
         pager: &'a mut Pager,
-        staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+        staged_pages: &'a PageMap<PageRef>,
         superblock: Superblock,
     ) -> Self {
         Self {
@@ -757,10 +793,45 @@ pub struct CommitResult {
     pub needs_checkpoint: bool,
 }
 
+/// What is left to note about a synced batch when it is published.
+#[derive(Debug)]
+pub struct SyncedBatch {
+    /// The turn it publishes in.
+    turn: u64,
+    ticket_ids: Vec<u64>,
+    commit_lsns: Vec<u64>,
+    wal_len: u64,
+    written_bytes: u64,
+    io_us: u64,
+    fpi_frames: u64,
+    delta_frames: u64,
+}
+
+/// The threads to wake after the end of a batch.
+#[must_use]
+pub struct BatchWaiters {
+    sleepers: Vec<Arc<Condvar>>,
+    wal: Arc<WalCoordinator>,
+}
+
+impl BatchWaiters {
+    pub fn wake(self) {
+        for sleeper in self.sleepers {
+            sleeper.notify_one();
+        }
+        self.wal.cvar.notify_all();
+        self.wal.notify_repl_waiters();
+    }
+}
+
 /// State transition emitted by `WalCoordinator` to `PersistentStore` after WAL I/O finishes.
 pub enum WalPublishAction {
     /// WAL `sync_data()` succeeded for `commit_lsns`: publish their staged pages into `Pager`.
-    Publish { commit_lsns: Vec<u64> },
+    /// Whoever does may call [`WalCoordinator::finish_batch`] for `batch` at once.
+    Publish {
+        commit_lsns: Vec<u64>,
+        batch: Arc<SyncedBatch>,
+    },
     /// WAL `append()` failed cleanly before `sync_data()` (e.g. `ENOSPC`): clear staged overlay
     /// and atomically abort batch + dependent pending commits inside `WalCoordinator`.
     AbortDiskFull {
@@ -774,10 +845,66 @@ pub enum WalPublishAction {
     },
 }
 
+/// A part of what a commit appends to the log.
+enum LogPiece {
+    Frames(Vec<u8>),
+    /// A whole page, whose frame is made when it is written.
+    Page {
+        lsn: u64,
+        page_id: u32,
+        image: PageRef,
+    },
+}
+
+/// More than this goes to the log in several writes.
+const APPEND_BYTES: usize = 4 << 20;
+const FPI_FRAME_BYTES: usize = WAL_FRAME_OVERHEAD + PAGE_SIZE;
+
+/// Appends the commits, which have `total` bytes, and returns the new length of the log.
+fn append_commits(
+    wal: &mut dyn WalStore,
+    commits: &[PendingCommit],
+    total: usize,
+) -> Result<u64, StorageError> {
+    if let [commit] = commits
+        && let [LogPiece::Frames(frames)] = commit.log.as_slice()
+    {
+        return wal.append(frames);
+    }
+    let mut buffer = Vec::with_capacity(total.min(APPEND_BYTES + FPI_FRAME_BYTES));
+    for commit in commits {
+        for piece in &commit.log {
+            match piece {
+                LogPiece::Frames(frames) => buffer.extend_from_slice(frames),
+                LogPiece::Page {
+                    lsn,
+                    page_id,
+                    image,
+                } => encode_fpi_frame(
+                    &mut buffer,
+                    commit.wal_generation,
+                    *lsn,
+                    commit.tx_id,
+                    *page_id,
+                    image,
+                ),
+            }
+            if buffer.len() >= APPEND_BYTES {
+                wal.append(&buffer)?;
+                buffer.clear();
+            }
+        }
+    }
+    wal.append(&buffer)
+}
+
 struct PendingCommit {
+    tx_id: u64,
+    wal_generation: u64,
     ticket_id: u64,
     commit_lsn: u64,
-    wal_bytes: Vec<u8>,
+    log: Vec<LogPiece>,
+    log_bytes: usize,
     fpi_frames: u64,
     delta_frames: u64,
 }
@@ -797,7 +924,12 @@ struct GroupState {
     pending_checkpoint_new_gen: Option<u64>,
     wal_len: u64,
     uncheckpointed_page_frames: u64,
+    /// A leader gathers, writes or syncs a batch.
     flushing: bool,
+    /// Batches publish in the order of the log, each in its turn: how many turns were given out,
+    /// and how many of them are over. The next batch is written while the last one publishes.
+    turns_given: u64,
+    turns_over: u64,
     halted_error: Option<String>,
     pending: Vec<PendingCommit>,
     pending_bytes: usize,
@@ -808,7 +940,53 @@ struct GroupState {
     /// Block O: wall-clock instant of the first uncheckpointed WAL write since last checkpoint.
     first_uncheckpointed_at: Option<Instant>,
     completed_tickets: HashMap<u64, Result<CommitResult, StorageError>>,
+    /// Tickets of commits in progress that nobody waits for any more; their outcome is not kept.
+    abandoned_tickets: HashSet<u64>,
+    /// The threads that sleep until their commit is done or one of them has to lead.
+    sleepers: HashMap<u64, Arc<Condvar>>,
     metrics: WalMetrics,
+}
+
+/// A leader does not start while this many batches are synced and not yet published.
+const MAX_UNPUBLISHED_BATCHES: u64 = 2;
+
+impl GroupState {
+    fn is_publishing(&self) -> bool {
+        self.turns_given != self.turns_over
+    }
+
+    fn can_lead(&self) -> bool {
+        !self.flushing
+            && !self.pending.is_empty()
+            && self.turns_given - self.turns_over < MAX_UNPUBLISHED_BATCHES
+    }
+
+    /// The threads of the commits, and the one that leads the next batch.
+    fn to_wake(&self, done: &[u64]) -> Vec<Arc<Condvar>> {
+        let next = (self.pending.iter())
+            .map(|commit| commit.ticket_id)
+            .find(|ticket| self.sleepers.contains_key(ticket));
+        // A thread that does not sleep yet looks at the state before it does.
+        (done.iter().chain(&next))
+            .filter_map(|ticket| self.sleepers.get(ticket).cloned())
+            .collect()
+    }
+
+    /// Leaves the outcome of a commit for the thread that waits for it.
+    fn settle(&mut self, ticket_id: u64, outcome: Result<CommitResult, StorageError>) {
+        if !self.abandoned_tickets.remove(&ticket_id) {
+            self.completed_tickets.insert(ticket_id, outcome);
+        }
+    }
+}
+
+/// What a panic said, for the log and for the sessions whose commits it stopped.
+pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown reason")
 }
 
 /// Logical end-of-backup fence captured atomically under `L2 -> L3`.
@@ -878,6 +1056,8 @@ impl Drop for BackupWalTapGuard {
 /// Metadata passed to `WalCoordinator::advance_replicated_state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicatedCommitState {
+    /// Transactions published together.
+    pub commits: u64,
     pub commit_lsn: u64,
     pub next_tx_id_floor: u64,
     pub wal_len: u64,
@@ -897,8 +1077,9 @@ pub struct RetainedWalSegment {
     pub bytes: Vec<u8>,
 }
 
-/// Maximum archived WAL segment size loaded into memory for replica catch-up (512 MiB).
-pub const MAX_ARCHIVED_WAL_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum archived WAL segment size loaded into memory for replica catch-up (16 GiB). One segment
+/// holds whole transactions, so it must be above [`MAX_TRANSACTION_BYTES`].
+pub const MAX_ARCHIVED_WAL_SEGMENT_BYTES: u64 = 16 << 30;
 
 /// Token returned by [`WalCoordinator::append_checkpoint_frame_and_sync`] so callers can persist
 /// `Superblock.checkpoint_lsn = cp_frame_lsn` onto Page 0 before recycling `rustsql.wal`.
@@ -980,6 +1161,49 @@ struct WalIoState {
     retained_bytes: usize,
     next_tap_id: u64,
     backup_taps: Vec<Arc<BackupWalTap>>,
+}
+
+/// The last `CommitTimed` frame at or before `lsn` in one WAL generation's bytes.
+fn last_timed_commit(
+    wal_bytes: &[u8],
+    wal_gen: u64,
+    lsn: u64,
+) -> Result<Option<(u64, i64)>, StorageError> {
+    let mut pos = WAL_HEADER_SIZE;
+    let mut found = None;
+    while pos < wal_bytes.len() {
+        let WalFrameScan::Valid(frame) = scan_wal_frame(wal_bytes, pos, wal_gen) else {
+            break;
+        };
+        if frame.lsn > lsn {
+            break;
+        }
+        if frame.kind == WalFrameKind::CommitTimed {
+            let payload = &wal_bytes[frame.payload_start..frame.payload_start + frame.payload_len];
+            found = Some((frame.lsn, parse_commit_timed_payload(payload, pos)?.0));
+        }
+        pos += frame.total_len;
+    }
+    Ok(found)
+}
+
+/// Keeps a completed segment for replicas: on disk when a retention directory exists, else in
+/// memory up to `keep_bytes`.
+fn keep_completed_segment(
+    disk: Option<&Path>,
+    retained: &mut VecDeque<Arc<RetainedWalSegment>>,
+    retained_bytes: &mut usize,
+    wal_gen: u64,
+    wal_bytes: &[u8],
+    keep_bytes: u64,
+) {
+    match disk {
+        Some(data_dir) => replwal::retain_segment(data_dir, wal_gen, wal_bytes),
+        None if keep_bytes > 0 => {
+            retain_completed_segment(retained, retained_bytes, wal_gen, wal_bytes, keep_bytes);
+        }
+        None => {}
+    }
 }
 
 fn retain_completed_segment(
@@ -1229,11 +1453,16 @@ pub struct StagedCommitTicket {
     pub ticket_id: u64,
     pub commit_lsn: u64,
     pub wal: Arc<WalCoordinator>,
+    /// The outcome was handed out, so nothing about this ticket is left in the coordinator.
+    settled: bool,
 }
 
 impl Drop for StagedCommitTicket {
     fn drop(&mut self) {
         self.wal.in_flight_committers.fetch_sub(1, Ordering::AcqRel);
+        if !self.settled {
+            self.wal.abandon_ticket(self.ticket_id);
+        }
     }
 }
 
@@ -1242,7 +1471,7 @@ pub struct EnqueuedCommit {
     pub ticket: StagedCommitTicket,
     pub tx_id: u64,
     pub commit_lsn: u64,
-    pub stamped_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+    pub stamped_pages: Vec<(u32, PageRef)>,
     pub logged_page0: Option<Box<[u8; PAGE_SIZE]>>,
 }
 
@@ -1268,6 +1497,39 @@ enum WalIoOutcome {
     Uncertain(String),
 }
 
+/// The turn of a batch to publish; it is over when this is dropped, also by a panic.
+struct PublishTurn<'a> {
+    wal: &'a WalCoordinator,
+    number: u64,
+    committers: usize,
+    over: bool,
+}
+
+impl PublishTurn<'_> {
+    fn end(&mut self, st: &mut GroupState) {
+        if !std::mem::replace(&mut self.over, true) {
+            st.turns_over += 1;
+            (self.wal.synced_committers).fetch_sub(self.committers, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for PublishTurn<'_> {
+    fn drop(&mut self) {
+        if self.over {
+            return;
+        }
+        let mut st = (self.wal.state.lock()).unwrap_or_else(PoisonError::into_inner);
+        if std::thread::panicking() {
+            // The next batch must not publish on top of a part of this one.
+            self.wal.halted.store(true, Ordering::Release);
+            (st.halted_error).get_or_insert_with(|| "publishing a commit panicked".to_owned());
+        }
+        self.end(&mut st);
+        self.wal.wake_all(&st);
+    }
+}
+
 /// Coordinates binary Redo WAL appends, `0.25 ms` adaptive bounded group commit (`0 µs` solo
 /// fast path), checkpoint frame emission, and WAL recycling.
 pub struct WalCoordinator {
@@ -1278,6 +1540,8 @@ pub struct WalCoordinator {
     write_gate: Arc<WriteGate>,
     in_flight_committers: AtomicUsize,
     active_tx_writers: AtomicUsize,
+    /// Those of `in_flight_committers` whose commit is synced.
+    synced_committers: AtomicUsize,
     pending_len: AtomicUsize,
     pending_bytes_atomic: AtomicUsize,
     checkpoint_wal_bytes: AtomicU64,
@@ -1291,6 +1555,9 @@ pub struct WalCoordinator {
     /// Block R3: pure leaf weak cache of verified archived segments keyed by `wal_gen` (never held
     /// across disk I/O or CRC verification) so concurrent replicas share one `Arc`.
     archived_cache: Mutex<HashMap<u64, Weak<RetainedWalSegment>>>,
+    /// Set for file-backed stores: completed segments for replicas go to
+    /// `replwal::segment_dir` there instead of staying in memory.
+    data_dir: OnceLock<PathBuf>,
     /// Block R3: active replica waiter count; when `0`, primary writers pay one relaxed load.
     repl_waiters: AtomicUsize,
     /// Block R3: pure leaf `(seq, cvar)` notified when synced LSN, generation, or halt advances.
@@ -1341,6 +1608,8 @@ impl WalCoordinator {
                 wal_len,
                 uncheckpointed_page_frames: 0,
                 flushing: false,
+                turns_given: 0,
+                turns_over: 0,
                 first_uncheckpointed_at: if wal_len > WAL_HEADER_SIZE as u64 {
                     Some(Instant::now())
                 } else {
@@ -1353,6 +1622,8 @@ impl WalCoordinator {
                 last_sync_us: 150,
                 last_commit_ts_us: None,
                 completed_tickets: HashMap::new(),
+                abandoned_tickets: HashSet::new(),
+                sleepers: HashMap::new(),
                 metrics,
             }),
             cvar: Condvar::new(),
@@ -1368,6 +1639,7 @@ impl WalCoordinator {
             write_gate,
             in_flight_committers: AtomicUsize::new(0),
             active_tx_writers: AtomicUsize::new(0),
+            synced_committers: AtomicUsize::new(0),
             pending_len: AtomicUsize::new(0),
             pending_bytes_atomic: AtomicUsize::new(0),
             checkpoint_wal_bytes: AtomicU64::new(checkpoint_wal_bytes.max(1)),
@@ -1376,6 +1648,7 @@ impl WalCoordinator {
             wal_keep_bytes: AtomicU64::new(0),
             wal_archive_dir: OnceLock::new(),
             archived_cache: Mutex::new(HashMap::new()),
+            data_dir: OnceLock::new(),
             repl_waiters: AtomicUsize::new(0),
             repl_notify: Arc::new((Mutex::new(0), Condvar::new())),
         }
@@ -1464,6 +1737,17 @@ impl WalCoordinator {
         )
     }
 
+    /// `(wal_generation, lsn)` bounds on anything a replica can have received: the newest LSN
+    /// handed out (it can be on the wire before it is published as synced) and the generation of
+    /// a checkpoint whose recycle is still in flight.
+    pub fn newest_wal_position(&self) -> (u64, u64) {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            st.pending_checkpoint_new_gen.unwrap_or(st.wal_generation),
+            st.next_lsn.saturating_sub(1),
+        )
+    }
+
     /// Returns `(wal_generation, wal_len, synced_lsn, timeline_id)` under `L3`.
     pub fn wal_generation_and_len(&self) -> (u64, u64, u64, [u8; 16]) {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1500,8 +1784,108 @@ impl WalCoordinator {
         Ok(Some(seg))
     }
 
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        let _ = self.data_dir.set(dir);
+    }
+
+    fn replication_wal_dir(&self) -> Option<PathBuf> {
+        replwal::segment_dir(self.data_dir.get()?)
+    }
+
+    /// A completed segment from the on-disk retention directory, else from the WAL archive.
+    fn read_completed_segment_from_disk(
+        &self,
+        wal_gen: u64,
+    ) -> Result<Option<Arc<RetainedWalSegment>>, StorageError> {
+        if let Some(dir) = self.replication_wal_dir() {
+            // Retained segments are not synced: skip one a crash tore. A complete segment
+            // ends in its checkpoint frame.
+            if let Ok(Some(seg)) = self.read_cached_archived_segment(&dir, wal_gen)
+                && inspect_wal_bytes(&seg.bytes).is_ok_and(|s| s.ended_with_checkpoint)
+            {
+                return Ok(Some(seg));
+            }
+        }
+        match self.wal_archive_dir() {
+            Some(arch_dir) => self.read_cached_archived_segment(arch_dir, wal_gen),
+            None => Ok(None),
+        }
+    }
+
+    /// The oldest completed generation still readable from the retention directory.
+    fn earliest_retained_on_disk(&self) -> Option<u64> {
+        replwal::earliest_generation(self.data_dir.get()?)
+    }
+
+    /// The last timed commit at or before `lsn` in generation `wal_gen`; `None` overall when
+    /// that generation is no longer the active one.
+    #[allow(clippy::type_complexity)] // Outer: still active. Inner: a commit was found.
+    fn active_commit_at_or_before(
+        &self,
+        wal_gen: u64,
+        lsn: u64,
+    ) -> Result<Option<Option<(u64, i64)>>, StorageError> {
+        let bytes = {
+            let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            if io.active_wal_gen != wal_gen {
+                return Ok(None);
+            }
+            let mut bytes = vec![0u8; io.synced_wal_len as usize];
+            io.store.read_at(0, &mut bytes)?;
+            bytes
+        };
+        last_timed_commit(&bytes, wal_gen, lsn).map(Some)
+    }
+
+    /// `(lsn, commit_ts_us)` of the last commit held in the active WAL generation.
+    pub fn last_active_commit(&self) -> Result<Option<(u64, i64)>, StorageError> {
+        let active = self
+            .io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_wal_gen;
+        Ok(self.active_commit_at_or_before(active, u64::MAX)?.flatten())
+    }
+
+    /// `(lsn, commit_ts_us)` of the last commit at or before `lsn`, looking back from generation
+    /// `wal_gen`. `None` when the history that would say is gone (or holds no timed commit).
+    /// Used to check that a replica's history is a prefix of this one.
+    pub fn last_commit_at_or_before(
+        &self,
+        wal_gen: u64,
+        lsn: u64,
+    ) -> Result<Option<(u64, i64)>, StorageError> {
+        let active = self
+            .io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_wal_gen;
+        for generation in (1..=wal_gen.min(active)).rev() {
+            if let Some(found) = self.active_commit_at_or_before(generation, lsn)? {
+                if found.is_some() {
+                    return Ok(found);
+                }
+                continue;
+            }
+            let Some(segment) = self.load_completed_segment(generation)? else {
+                // Only the history line survives. It speaks for `lsn` if the whole generation
+                // is at or before it.
+                return Ok(self
+                    .data_dir
+                    .get()
+                    .and_then(|dir| replwal::last_commit(dir, generation))
+                    .filter(|(commit_lsn, _)| *commit_lsn <= lsn));
+            };
+            let found = last_timed_commit(&segment.bytes, generation, lsn)?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
     /// Zero-copy lookup of a completed WAL segment (`wal_gen < active_wal_gen`) in
-    /// `retained_segments` (returning cloned `Arc`), falling back to `wal_archive_dir` unlocked.
+    /// `retained_segments` (returning cloned `Arc`), falling back to disk unlocked.
     /// Never swallows archive corruption errors.
     pub fn load_completed_segment(
         &self,
@@ -1532,10 +1916,7 @@ impl WalCoordinator {
         if retained_opt.is_some() {
             return Ok(retained_opt);
         }
-        if let Some(arch_dir) = self.wal_archive_dir() {
-            return self.read_cached_archived_segment(arch_dir, wal_gen);
-        }
-        Ok(None)
+        self.read_completed_segment_from_disk(wal_gen)
     }
 
     /// Reads either active WAL bytes for `wal_gen == active_wal_gen` OR returns a cached/archived
@@ -1605,14 +1986,15 @@ impl WalCoordinator {
         if let Some(seg) = retained_opt {
             return Ok(WalReplicaRead::CompletedSegment(seg));
         }
-        if let Some(arch_dir) = self.wal_archive_dir()
-            && let Some(seg) = self.read_cached_archived_segment(arch_dir, wal_gen)?
-        {
+        if let Some(seg) = self.read_completed_segment_from_disk(wal_gen)? {
             return Ok(WalReplicaRead::CompletedSegment(seg));
         }
         Ok(WalReplicaRead::Gap {
             requested_gen: wal_gen,
-            earliest_available_gen: earliest_gen.min(active_gen),
+            earliest_available_gen: self
+                .earliest_retained_on_disk()
+                .unwrap_or(earliest_gen)
+                .min(active_gen),
         })
     }
 
@@ -1702,9 +2084,7 @@ impl WalCoordinator {
             });
         }
 
-        if let Some(arch_dir) = self.wal_archive_dir()
-            && let Some(seg) = self.read_cached_archived_segment(arch_dir, wal_gen)?
-        {
+        if let Some(seg) = self.read_completed_segment_from_disk(wal_gen)? {
             let seg_len = seg.bytes.len() as u64;
             if offset >= seg_len {
                 return Ok(WalChunkRead::SegmentComplete {
@@ -1858,7 +2238,7 @@ impl WalCoordinator {
             st.uncheckpointed_page_frames = 0;
             st.first_uncheckpointed_at = None;
             st.metrics.checkpoints += 1;
-            self.cvar.notify_all();
+            self.wake_all(&st);
         }
         self.notify_repl_waiters();
         Ok(())
@@ -1880,7 +2260,7 @@ impl WalCoordinator {
             if update.wal_len > WAL_HEADER_SIZE as u64 {
                 st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
             }
-            st.metrics.commits += 1;
+            st.metrics.commits += update.commits;
             st.metrics.sync_calls += 1;
             st.metrics.wal_bytes_written = st
                 .metrics
@@ -1894,7 +2274,7 @@ impl WalCoordinator {
             st.uncheckpointed_page_frames = st
                 .uncheckpointed_page_frames
                 .saturating_add(update.fpi_frames + update.delta_frames);
-            self.cvar.notify_all();
+            self.wake_all(&st);
         }
         self.notify_repl_waiters();
     }
@@ -1947,7 +2327,7 @@ impl WalCoordinator {
             st.uncheckpointed_page_frames = 0;
             st.first_uncheckpointed_at = None;
             st.metrics.checkpoints += 1;
-            self.cvar.notify_all();
+            self.wake_all(&st);
         }
         self.notify_repl_waiters();
         Ok(new_gen)
@@ -2050,8 +2430,14 @@ impl WalCoordinator {
     }
 
     #[inline]
+    fn unsynced_committers(&self) -> usize {
+        (self.in_flight_committers.load(Ordering::Acquire))
+            .saturating_sub(self.synced_committers.load(Ordering::Acquire))
+    }
+
+    #[inline]
     fn total_active_writers(&self) -> usize {
-        self.in_flight_committers.load(Ordering::Acquire)
+        self.unsynced_committers()
             + self.active_tx_writers.load(Ordering::Acquire)
             + self.write_gate.queued_or_active()
     }
@@ -2068,7 +2454,7 @@ impl WalCoordinator {
     /// Called under `StoreState` lock (L2 -> L3). Does NO disk I/O!
     pub fn enqueue_commit<'a, F>(
         self: &Arc<Self>,
-        mut dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+        mut dirty_pages: Vec<(u32, PageRef)>,
         superblock_to_log: Option<Superblock>,
         prev_page0: Option<&'a [u8; PAGE_SIZE]>,
         prev_image_for: F,
@@ -2094,8 +2480,18 @@ impl WalCoordinator {
         st.next_lsn = commit_lsn + 1;
         let wal_gen = st.wal_generation;
 
-        let approx_bytes = page_frame_count * 256 + 64;
-        let mut wal_bytes = Vec::with_capacity(approx_bytes);
+        // The whole pages of a large commit are not copied before they are written.
+        let copies_pages = page_frame_count * PAGE_SIZE <= APPEND_BYTES;
+        let mut log = Vec::new();
+        let mut log_bytes = 0;
+        let whole_pages = if copies_pages {
+            let is_new = |(pid, _): &&(u32, PageRef)| prev_image_for(*pid).is_none();
+            dirty_pages.iter().filter(is_new).count() + usize::from(superblock_to_log.is_some())
+        } else {
+            0
+        };
+        let mut wal_bytes =
+            Vec::with_capacity(page_frame_count.min(64) * 256 + 64 + whole_pages * FPI_FRAME_BYTES);
         let mut cur_lsn = first_lsn;
         let mut fpi_frames = 0u64;
         let mut delta_frames = 0u64;
@@ -2117,19 +2513,29 @@ impl WalCoordinator {
 
         // Stamp commit_lsn + CRC32 FIRST on every dirty page, then diff against prior WAL image!
         for (pid, page) in &mut dirty_pages {
-            stamp_page_lsn_and_checksum(page.as_mut(), commit_lsn);
-            if let Some(prev_img) = prev_image_for(*pid) {
-                let delta = encode_page_delta(prev_img, page.as_ref());
-                if delta.len() < PAGE_SIZE / 2 {
-                    encode_page_delta_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, &delta);
-                    delta_frames += 1;
-                } else {
-                    encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
-                    fpi_frames += 1;
-                }
+            stamp_page_lsn_and_checksum(Arc::make_mut(page), commit_lsn);
+            let delta = prev_image_for(*pid)
+                .map(|prev| encode_page_delta(prev, page.as_ref()))
+                .filter(|delta| delta.len() < PAGE_SIZE / 2);
+            if let Some(delta) = delta {
+                encode_page_delta_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, &delta);
+                delta_frames += 1;
             } else {
-                encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
                 fpi_frames += 1;
+                if copies_pages {
+                    encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
+                } else {
+                    if !wal_bytes.is_empty() {
+                        log_bytes += wal_bytes.len();
+                        log.push(LogPiece::Frames(std::mem::take(&mut wal_bytes)));
+                    }
+                    log_bytes += FPI_FRAME_BYTES;
+                    log.push(LogPiece::Page {
+                        lsn: cur_lsn,
+                        page_id: *pid,
+                        image: Arc::clone(page),
+                    });
+                }
             }
             cur_lsn += 1;
         }
@@ -2147,12 +2553,16 @@ impl WalCoordinator {
             st.timeline_id,
         );
 
-        let wal_len_added = wal_bytes.len();
-        st.pending_bytes += wal_len_added;
+        log_bytes += wal_bytes.len();
+        log.push(LogPiece::Frames(wal_bytes));
+        st.pending_bytes += log_bytes;
         st.pending.push(PendingCommit {
+            tx_id,
+            wal_generation: wal_gen,
             ticket_id,
             commit_lsn,
-            wal_bytes,
+            log,
+            log_bytes,
             fpi_frames,
             delta_frames,
         });
@@ -2166,6 +2576,7 @@ impl WalCoordinator {
                 ticket_id,
                 commit_lsn,
                 wal: Arc::clone(self),
+                settled: false,
             },
             tx_id,
             commit_lsn,
@@ -2177,46 +2588,44 @@ impl WalCoordinator {
     /// Atomically finishes a clean `ENOSPC` append failure while the caller holds `StoreState` (L2).
     /// Strict lock order: L2 -> L3.
     pub fn complete_disk_full_abort(&self, ticket_ids: Vec<u64>, reason: String) {
+        crate::log::storage_error(&format!("commit failed, the disk is full: {reason}"));
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.next_lsn = st.synced_lsn + 1;
         st.abort_epoch = st.abort_epoch.wrapping_add(1);
         st.pending_checkpoint_new_gen = None;
         for tid in ticket_ids {
-            st.completed_tickets
-                .insert(tid, Err(StorageError::DiskFull(reason.clone())));
+            st.settle(tid, Err(StorageError::DiskFull(reason.clone())));
         }
         for dep in std::mem::take(&mut st.pending) {
-            st.completed_tickets
-                .insert(dep.ticket_id, Err(StorageError::DiskFull(reason.clone())));
+            st.settle(dep.ticket_id, Err(StorageError::DiskFull(reason.clone())));
         }
         st.pending_bytes = 0;
         self.pending_len.store(0, Ordering::Release);
         self.pending_bytes_atomic.store(0, Ordering::Release);
         st.flushing = false;
-        self.cvar.notify_all();
+        self.wake_all(&st);
     }
 
     /// Atomically halts the WAL after an uncertain sync/publish failure while caller holds L2.
     /// Strict lock order: L2 -> L3.
     pub fn complete_halt(&self, ticket_ids: Vec<u64>, reason: String) {
+        crate::log::storage_halted(&reason);
         {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.halted_error = Some(reason.clone());
             st.pending_checkpoint_new_gen = None;
             self.halted.store(true, Ordering::Release);
             for tid in ticket_ids {
-                st.completed_tickets
-                    .insert(tid, Err(StorageError::WalHalted(reason.clone())));
+                st.settle(tid, Err(StorageError::WalHalted(reason.clone())));
             }
             for rem in std::mem::take(&mut st.pending) {
-                st.completed_tickets
-                    .insert(rem.ticket_id, Err(StorageError::WalHalted(reason.clone())));
+                st.settle(rem.ticket_id, Err(StorageError::WalHalted(reason.clone())));
             }
             st.pending_bytes = 0;
             self.pending_len.store(0, Ordering::Release);
             self.pending_bytes_atomic.store(0, Ordering::Release);
             st.flushing = false;
-            self.cvar.notify_all();
+            self.wake_all(&st);
         }
         self.notify_repl_waiters();
     }
@@ -2226,280 +2635,389 @@ impl WalCoordinator {
     ///
     /// MUST be called with ZERO locks (`WriteGate`, `StoreState`, `GroupState`, `WalIo`) held!
     pub fn wait_or_lead<F>(
-        &self,
-        ticket: StagedCommitTicket,
+        self: &Arc<Self>,
+        mut ticket: StagedCommitTicket,
         mut apply_action: F,
     ) -> Result<CommitResult, StorageError>
     where
         F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
     {
-        let my_ticket_id = ticket.ticket_id;
-        let my_commit_lsn = ticket.commit_lsn;
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-
+        let mut sleeper: Option<Arc<Condvar>> = None;
         loop {
-            if let Some(outcome) = st.completed_tickets.remove(&my_ticket_id) {
-                return outcome;
-            }
-            if let Some(ref halted) = st.halted_error {
-                return Err(StorageError::WalHalted(halted.clone()));
-            }
-
-            if !st.flushing && !st.pending.is_empty() {
-                // Promote self to Group Leader!
-                st.flushing = true;
-
-                // Solo-writer fast path (0 µs wait when no other writers are active/recently active).
-                let active_now = self.total_active_writers();
-                let now = Instant::now();
-                if active_now > 1 {
-                    st.last_multi_at = Some(now);
-                }
-                let should_coalesce = active_now > 1
-                    || st.last_multi_at.is_some_and(|t| {
-                        now.saturating_duration_since(t) < Duration::from_millis(5)
-                    });
-                if should_coalesce {
-                    let initial_pending = st.pending.len();
-                    let est_sync_us = st.last_sync_us;
-                    let wait_cap = if initial_pending >= 2 {
-                        // Commits already naturally piggybacked while the previous leader was
-                        // inside `sync_data()`: use a shorter coalesce cap proportional to sync
-                        // I/O, scaling slightly higher under heavy fan-in (>= 16 writers).
-                        let cap_us = if active_now >= 16 {
-                            (est_sync_us / 3).clamp(30, 90)
-                        } else {
-                            (est_sync_us / 4).clamp(15, 50)
-                        };
-                        Duration::from_micros(cap_us).min(GROUP_COMMIT_WAIT_CAP)
-                    } else {
-                        Duration::from_micros((est_sync_us / 2).clamp(25, 110))
-                            .min(GROUP_COMMIT_WAIT_CAP)
-                    };
-                    let deadline = now + wait_cap;
-                    // Release GroupState lock ONCE during the sub-ms coalesce window so incoming
-                    // writers can call `enqueue_commit` with zero lock contention against leader!
-                    // Exit early once arrivals go quiescent for `GROUP_COMMIT_IDLE_GAP` and no
-                    // additional writers are queued on `WriteGate` or outside `st.pending`.
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(outcome) = st.completed_tickets.remove(&ticket.ticket_id) {
                     drop(st);
-                    let mut last_pending = initial_pending;
-                    let mut last_arrival = now;
-                    let mut spin_iters: u32 = 0;
-                    while last_pending < MAX_GROUP_BATCH_TXS
-                        && self.pending_bytes_atomic.load(Ordering::Acquire) < MAX_GROUP_BATCH_BYTES
-                    {
-                        let cur_pending = self.pending_len.load(Ordering::Acquire);
-                        // Instant flush: if at least 2 writers are already batched and every
-                        // active writer/committer is accounted for in `st.pending`, don't wait
-                        // even `GROUP_COMMIT_IDLE_GAP` — launch `sync_data()` immediately!
-                        if cur_pending >= 2
-                            && self.write_gate.queued_or_active() == 0
-                            && cur_pending >= self.total_active_writers()
-                        {
-                            break;
-                        }
-                        let cur_now = Instant::now();
-                        if cur_now >= deadline {
-                            break;
-                        }
-                        if cur_pending != last_pending {
-                            last_pending = cur_pending;
-                            last_arrival = cur_now;
-                        } else if cur_now.saturating_duration_since(last_arrival)
-                            >= GROUP_COMMIT_IDLE_GAP
-                            && self.write_gate.queued_or_active() == 0
-                            && cur_pending >= self.in_flight_committers.load(Ordering::Acquire)
-                        {
-                            break;
-                        }
-                        for _ in 0..64 {
-                            std::hint::spin_loop();
-                        }
-                        spin_iters = spin_iters.wrapping_add(1);
-                        // Avoid `sched_yield()` during short sub-50 µs coalesce windows so Linux
-                        // CFS does not deschedule the Group Leader for multi-ms slices right before
-                        // `fdatasync()`. Only yield infrequently on longer (> 50 µs) coalesce caps.
-                        if wait_cap > Duration::from_micros(50) && spin_iters.is_multiple_of(64) {
-                            std::thread::yield_now();
-                        }
-                    }
-                    st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    ticket.settled = true;
+                    return outcome;
                 }
+                if let Some(ref halted) = st.halted_error {
+                    let err = StorageError::WalHalted(halted.clone());
+                    drop(st);
+                    return Err(err);
+                }
+                if st.can_lead() {
+                    break;
+                }
+                // Follower: sleep until leader publishes our batch or promotes a new leader.
+                let sleeper = Arc::clone(sleeper.get_or_insert_with(Arc::default));
+                st.sleepers.insert(ticket.ticket_id, Arc::clone(&sleeper));
+                st = sleeper.wait(st).unwrap_or_else(PoisonError::into_inner);
+                st.sleepers.remove(&ticket.ticket_id);
+            }
+            self.lead_batch(st, &mut apply_action);
+        }
+    }
 
-                let batch = std::mem::take(&mut st.pending);
-                st.pending_bytes = 0;
-                self.pending_len.store(0, Ordering::Release);
-                self.pending_bytes_atomic.store(0, Ordering::Release);
-                let batch_len = batch.len();
-                let batch_max_lsn = batch[batch_len - 1].commit_lsn;
-                let ticket_ids: Vec<u64> = batch.iter().map(|c| c.ticket_id).collect();
-                let commit_lsns: Vec<u64> = batch.iter().map(|c| c.commit_lsn).collect();
-                let batch_fpi_frames: u64 = batch.iter().map(|c| c.fpi_frames).sum();
-                let batch_delta_frames: u64 = batch.iter().map(|c| c.delta_frames).sum();
-                let total_wal_bytes: usize = batch.iter().map(|c| c.wal_bytes.len()).sum();
-                drop(st); // Release L3 BEFORE WAL I/O (L4).
+    /// Gives the leader of a written batch its turn to publish. Once the batch is synced, the next
+    /// one may be written: a failure of that one waits for the turn of this one.
+    fn take_turn(&self, committers: usize, synced: bool) -> PublishTurn<'_> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = st.turns_given;
+        st.turns_given += 1;
+        self.synced_committers
+            .fetch_add(committers, Ordering::AcqRel);
+        if synced {
+            st.flushing = false;
+            for sleeper in st.to_wake(&[]) {
+                sleeper.notify_one();
+            }
+        }
+        PublishTurn {
+            wal: self,
+            number,
+            committers,
+            over: false,
+        }
+    }
 
-                let combined = if batch.len() == 1 {
-                    batch.into_iter().next().unwrap().wal_bytes
+    /// Ends the turn of a batch that was just published, and leaves the outcome of its commits.
+    /// Returns the threads to wake, or `None` if the batch was finished before. The catalog may
+    /// be locked, but to wake others is slow and can wait until it is not.
+    pub fn finish_batch(
+        self: &Arc<Self>,
+        batch: &SyncedBatch,
+        dirty_pressure: bool,
+    ) -> Option<BatchWaiters> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.turns_over != batch.turn {
+            return None;
+        }
+        st.last_sync_us = (st.last_sync_us * 3 + batch.io_us.clamp(20, 5_000)) / 4;
+        st.synced_lsn = *batch.commit_lsns.last().expect("a batch has a commit");
+        st.wal_len = batch.wal_len;
+        if st.wal_len > WAL_HEADER_SIZE as u64 {
+            st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
+        }
+        let commits = batch.ticket_ids.len();
+        st.metrics.commits += commits as u64;
+        st.metrics.sync_calls += 1;
+        st.metrics.last_sync_us = batch.io_us;
+        st.metrics.total_sync_us = st.metrics.total_sync_us.saturating_add(batch.io_us);
+        st.metrics.group_batches += 1;
+        st.metrics.wal_bytes_written += batch.written_bytes;
+        st.metrics.wal_fpi_frames += batch.fpi_frames;
+        st.metrics.wal_delta_frames += batch.delta_frames;
+        st.uncheckpointed_page_frames = st
+            .uncheckpointed_page_frames
+            .saturating_add(batch.fpi_frames + batch.delta_frames);
+        let cp_threshold = self.checkpoint_wal_bytes.load(Ordering::Acquire);
+        let logical_recovery_bytes = st
+            .uncheckpointed_page_frames
+            .saturating_mul(PAGE_SIZE as u64);
+        let needs_cp = batch.wal_len >= cp_threshold
+            || logical_recovery_bytes >= cp_threshold
+            || dirty_pressure;
+        for (idx, (&tid, &commit_lsn)) in
+            batch.ticket_ids.iter().zip(&batch.commit_lsns).enumerate()
+        {
+            st.settle(
+                tid,
+                Ok(CommitResult {
+                    commit_lsn,
+                    needs_checkpoint: needs_cp && idx == 0,
+                }),
+            );
+        }
+        st.turns_over += 1;
+        self.synced_committers.fetch_sub(commits, Ordering::AcqRel);
+        Some(BatchWaiters {
+            sleepers: st.to_wake(&batch.ticket_ids),
+            wal: Arc::clone(self),
+        })
+    }
+
+    /// Waits until all batches before this one are published, or tells why one of them was not.
+    fn await_turn(&self, turn: &PublishTurn<'_>) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while st.turns_over != turn.number {
+            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        st.halted_error.clone().map_or(Ok(()), Err)
+    }
+
+    /// Wakes every thread that waits for a change of the state.
+    fn wake_all(&self, st: &GroupState) {
+        for sleeper in st.sleepers.values() {
+            sleeper.notify_one();
+        }
+        self.cvar.notify_all();
+    }
+
+    /// Forgets a commit whose thread went away without asking for the outcome.
+    fn abandon_ticket(&self, ticket_id: u64) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let in_progress = st.flushing
+            || st.is_publishing()
+            || st.pending.iter().any(|c| c.ticket_id == ticket_id);
+        if st.completed_tickets.remove(&ticket_id).is_none() && in_progress {
+            st.abandoned_tickets.insert(ticket_id);
+        }
+    }
+
+    /// Writes, syncs and publishes the pending commits as their Group Leader. Every one of them has
+    /// its outcome when this returns, also after a panic: the others wait for nothing else.
+    fn lead_batch<'a, F>(
+        self: &'a Arc<Self>,
+        mut st: MutexGuard<'a, GroupState>,
+        apply_action: &mut F,
+    ) where
+        F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
+    {
+        st.flushing = true;
+        let mut batch_tickets: Vec<u64> = Vec::new();
+        let led = catch_unwind(AssertUnwindSafe(|| {
+            self.flush_batch(st, &mut batch_tickets, &mut *apply_action);
+        }));
+        let Err(panic) = led else { return };
+        // The commits may or may not be in the log, and may be published in part.
+        let reason = format!(
+            "the thread that wrote the log panicked: {}",
+            panic_text(panic.as_ref())
+        );
+        self.halted.store(true, Ordering::Release);
+        let halted = catch_unwind(AssertUnwindSafe(|| {
+            apply_action(WalPublishAction::Halt {
+                ticket_ids: batch_tickets.clone(),
+                reason: reason.clone(),
+            })
+        }));
+        if !matches!(halted, Ok(Ok(_))) {
+            self.complete_halt(batch_tickets, reason);
+        }
+    }
+
+    fn flush_batch<'a, F>(
+        self: &'a Arc<Self>,
+        mut st: MutexGuard<'a, GroupState>,
+        batch_tickets: &mut Vec<u64>,
+        apply_action: &mut F,
+    ) where
+        F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
+    {
+        // Solo-writer fast path (0 µs wait when no other writers are active/recently active).
+        let active_now = self.total_active_writers();
+        let now = Instant::now();
+        if active_now > 1 {
+            st.last_multi_at = Some(now);
+        }
+        let should_coalesce = active_now > 1
+            || st
+                .last_multi_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(5));
+        if should_coalesce {
+            let initial_pending = st.pending.len();
+            let est_sync_us = st.last_sync_us;
+            let wait_cap = if initial_pending >= 2 {
+                // Commits already naturally piggybacked while the previous leader was
+                // inside `sync_data()`: use a shorter coalesce cap proportional to sync
+                // I/O, scaling slightly higher under heavy fan-in (>= 16 writers).
+                let cap_us = if active_now >= 16 {
+                    (est_sync_us / 3).clamp(30, 90)
                 } else {
-                    let mut buf = Vec::with_capacity(total_wal_bytes);
-                    for item in batch {
-                        buf.extend_from_slice(&item.wal_bytes);
-                    }
-                    buf
+                    (est_sync_us / 4).clamp(15, 50)
                 };
+                Duration::from_micros(cap_us).min(GROUP_COMMIT_WAIT_CAP)
+            } else {
+                Duration::from_micros((est_sync_us / 2).clamp(25, 110)).min(GROUP_COMMIT_WAIT_CAP)
+            };
+            let deadline = now + wait_cap;
+            // Release GroupState lock ONCE during the sub-ms coalesce window so incoming
+            // writers can call `enqueue_commit` with zero lock contention against leader!
+            // Exit early once arrivals go quiescent for `GROUP_COMMIT_IDLE_GAP` and no
+            // additional writers are queued on `WriteGate` or outside `st.pending`.
+            drop(st);
+            let mut last_pending = initial_pending;
+            let mut last_arrival = now;
+            let mut spin_iters: u32 = 0;
+            while last_pending < MAX_GROUP_BATCH_TXS
+                && self.pending_bytes_atomic.load(Ordering::Acquire) < MAX_GROUP_BATCH_BYTES
+            {
+                let cur_pending = self.pending_len.load(Ordering::Acquire);
+                // Instant flush: if at least 2 writers are already batched and every
+                // active writer/committer is accounted for in `st.pending`, don't wait
+                // even `GROUP_COMMIT_IDLE_GAP` — launch `sync_data()` immediately!
+                if cur_pending >= 2
+                    && self.write_gate.queued_or_active() == 0
+                    && cur_pending >= self.total_active_writers()
+                {
+                    break;
+                }
+                let cur_now = Instant::now();
+                if cur_now >= deadline {
+                    break;
+                }
+                if cur_pending != last_pending {
+                    last_pending = cur_pending;
+                    last_arrival = cur_now;
+                } else if cur_now.saturating_duration_since(last_arrival) >= GROUP_COMMIT_IDLE_GAP
+                    && self.write_gate.queued_or_active() == 0
+                    && cur_pending >= self.unsynced_committers()
+                {
+                    break;
+                }
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                }
+                spin_iters = spin_iters.wrapping_add(1);
+                // Avoid `sched_yield()` during short sub-50 µs coalesce windows so Linux
+                // CFS does not deschedule the Group Leader for multi-ms slices right before
+                // `fdatasync()`. Only yield infrequently on longer (> 50 µs) coalesce caps.
+                if wait_cap > Duration::from_micros(50) && spin_iters.is_multiple_of(64) {
+                    std::thread::yield_now();
+                }
+            }
+            st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
 
-                // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
-                let io_start = Instant::now();
-                let io_outcome = {
-                    let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-                    let wal = io.store.as_mut();
-                    match wal.len() {
-                        Err(e) => WalIoOutcome::Uncertain(e.to_string()),
-                        Ok(pre_len) => match wal.append(&combined) {
-                            Err(append_err) => {
-                                let rollback_ok =
-                                    wal.truncate(pre_len).is_ok() && wal.sync_data().is_ok();
-                                if rollback_ok {
-                                    WalIoOutcome::CleanAppendFailure(append_err.to_string())
-                                } else {
-                                    WalIoOutcome::Uncertain(format!(
-                                        "WAL append failed ({append_err}) and truncate rollback failed"
-                                    ))
-                                }
-                            }
-                            Ok(new_len) => match wal.sync_data() {
-                                Ok(()) => {
-                                    io.synced_wal_len = new_len;
-                                    WalIoOutcome::Synced {
-                                        new_wal_len: new_len,
-                                        written_bytes: combined.len() as u64,
-                                    }
-                                }
-                                Err(sync_err) => WalIoOutcome::Uncertain(sync_err.to_string()),
-                            },
-                        },
+        if st.pending.is_empty() {
+            // A halt took the commits meanwhile.
+            st.flushing = false;
+            self.wake_all(&st);
+            return;
+        }
+        let batch = std::mem::take(&mut st.pending);
+        st.pending_bytes = 0;
+        self.pending_len.store(0, Ordering::Release);
+        self.pending_bytes_atomic.store(0, Ordering::Release);
+        let batch_len = batch.len();
+        let ticket_ids: Vec<u64> = batch.iter().map(|c| c.ticket_id).collect();
+        batch_tickets.clone_from(&ticket_ids);
+        let commit_lsns: Vec<u64> = batch.iter().map(|c| c.commit_lsn).collect();
+        let batch_fpi_frames: u64 = batch.iter().map(|c| c.fpi_frames).sum();
+        let batch_delta_frames: u64 = batch.iter().map(|c| c.delta_frames).sum();
+        let total_wal_bytes: usize = batch.iter().map(|c| c.log_bytes).sum();
+        drop(st); // Release L3 BEFORE WAL I/O (L4).
+
+        // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
+        let io_start = Instant::now();
+        let io_outcome = {
+            let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            let wal = io.store.as_mut();
+            match wal.len() {
+                Err(e) => WalIoOutcome::Uncertain(e.to_string()),
+                Ok(pre_len) => match append_commits(wal, &batch, total_wal_bytes) {
+                    Err(append_err) => {
+                        let rollback_ok = wal.truncate(pre_len).is_ok() && wal.sync_data().is_ok();
+                        if rollback_ok {
+                            WalIoOutcome::CleanAppendFailure(append_err.to_string())
+                        } else {
+                            WalIoOutcome::Uncertain(format!(
+                                "WAL append failed ({append_err}) and truncate rollback failed"
+                            ))
+                        }
                     }
-                }; // Release L4 BEFORE acquiring L2 or L3!
-                let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                let ewma_io_us = raw_io_us.clamp(20, 5_000);
-
-                match io_outcome {
-                    WalIoOutcome::Synced {
-                        new_wal_len,
-                        written_bytes,
-                    } => match apply_action(WalPublishAction::Publish { commit_lsns }) {
-                        Ok(dirty_pressure) => {
-                            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            st.last_sync_us = (st.last_sync_us * 3 + ewma_io_us) / 4;
-                            st.synced_lsn = batch_max_lsn;
-                            st.wal_len = new_wal_len;
-                            if st.wal_len > WAL_HEADER_SIZE as u64 {
-                                st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
+                    Ok(new_len) => match wal.sync_data() {
+                        Ok(()) => {
+                            io.synced_wal_len = new_len;
+                            WalIoOutcome::Synced {
+                                new_wal_len: new_len,
+                                written_bytes: total_wal_bytes as u64,
                             }
-                            st.metrics.commits += batch_len as u64;
-                            st.metrics.sync_calls += 1;
-                            st.metrics.last_sync_us = raw_io_us;
-                            st.metrics.total_sync_us =
-                                st.metrics.total_sync_us.saturating_add(raw_io_us);
-                            st.metrics.group_batches += 1;
-                            st.metrics.wal_bytes_written += written_bytes;
-                            st.metrics.wal_fpi_frames += batch_fpi_frames;
-                            st.metrics.wal_delta_frames += batch_delta_frames;
-                            st.uncheckpointed_page_frames = st
-                                .uncheckpointed_page_frames
-                                .saturating_add(batch_fpi_frames + batch_delta_frames);
-                            let cp_threshold = self.checkpoint_wal_bytes.load(Ordering::Acquire);
-                            let logical_recovery_bytes = st
-                                .uncheckpointed_page_frames
-                                .saturating_mul(PAGE_SIZE as u64);
-                            let needs_cp = new_wal_len >= cp_threshold
-                                || logical_recovery_bytes >= cp_threshold
-                                || dirty_pressure;
-                            for (idx, tid) in ticket_ids.into_iter().enumerate() {
-                                let trigger_cp = needs_cp && idx == 0;
-                                let lsn = if tid == my_ticket_id {
-                                    my_commit_lsn
-                                } else {
-                                    batch_max_lsn
-                                };
-                                st.completed_tickets.insert(
-                                    tid,
-                                    Ok(CommitResult {
-                                        commit_lsn: lsn,
-                                        needs_checkpoint: trigger_cp,
-                                    }),
-                                );
-                            }
-                            st.flushing = false;
-                            self.cvar.notify_all();
-                            let outcome = st
-                                .completed_tickets
-                                .remove(&my_ticket_id)
-                                .expect("leader ticket was drained in batch");
-                            drop(st);
-                            self.notify_repl_waiters();
-                            return outcome;
                         }
-                        Err(pub_err) => {
-                            let msg = format!("post-sync publish failure: {pub_err}");
-                            let _ = apply_action(WalPublishAction::Halt {
-                                ticket_ids,
-                                reason: msg.clone(),
-                            });
-                            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            return st
-                                .completed_tickets
-                                .remove(&my_ticket_id)
-                                .unwrap_or(Err(StorageError::WalHalted(msg)));
-                        }
+                        Err(sync_err) => WalIoOutcome::Uncertain(sync_err.to_string()),
                     },
-                    WalIoOutcome::CleanAppendFailure(reason) => {
-                        // Atomically clears StoreState::staged AND resets GroupState (L2 -> L3).
-                        let _ = apply_action(WalPublishAction::AbortDiskFull {
-                            ticket_ids,
-                            reason: reason.clone(),
-                        });
-                        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        return st
-                            .completed_tickets
-                            .remove(&my_ticket_id)
-                            .unwrap_or(Err(StorageError::DiskFull(reason)));
+                },
+            }
+        }; // Release L4 BEFORE acquiring L2 or L3!
+        drop(batch);
+        let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+
+        let synced = matches!(io_outcome, WalIoOutcome::Synced { .. });
+        let mut turn = self.take_turn(if synced { batch_len } else { 0 }, synced);
+        let io_outcome = match self.await_turn(&turn) {
+            Ok(()) => io_outcome,
+            Err(reason) => WalIoOutcome::Uncertain(reason),
+        };
+        match io_outcome {
+            WalIoOutcome::Synced {
+                new_wal_len,
+                written_bytes,
+            } => {
+                let batch = Arc::new(SyncedBatch {
+                    turn: turn.number,
+                    ticket_ids: ticket_ids.clone(),
+                    commit_lsns: commit_lsns.clone(),
+                    wal_len: new_wal_len,
+                    written_bytes,
+                    io_us: raw_io_us,
+                    fpi_frames: batch_fpi_frames,
+                    delta_frames: batch_delta_frames,
+                });
+                let publish = WalPublishAction::Publish {
+                    commit_lsns,
+                    batch: Arc::clone(&batch),
+                };
+                match apply_action(publish) {
+                    Ok(dirty_pressure) => {
+                        turn.over = true;
+                        if let Some(waiters) = self.finish_batch(&batch, dirty_pressure) {
+                            waiters.wake();
+                        }
                     }
-                    WalIoOutcome::Uncertain(reason) => {
-                        // Atomically halts StoreState AND GroupState (L2 -> L3).
+                    Err(pub_err) => {
                         let _ = apply_action(WalPublishAction::Halt {
                             ticket_ids,
-                            reason: reason.clone(),
+                            reason: format!("post-sync publish failure: {pub_err}"),
                         });
-                        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        return st
-                            .completed_tickets
-                            .remove(&my_ticket_id)
-                            .unwrap_or(Err(StorageError::WalHalted(reason)));
                     }
                 }
             }
-
-            // Follower: sleep until leader publishes our batch or promotes a new leader.
-            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+            WalIoOutcome::CleanAppendFailure(reason) => {
+                // Atomically clears StoreState::staged AND resets GroupState (L2 -> L3).
+                let _ = apply_action(WalPublishAction::AbortDiskFull { ticket_ids, reason });
+            }
+            WalIoOutcome::Uncertain(reason) => {
+                // Atomically halts StoreState AND GroupState (L2 -> L3).
+                let _ = apply_action(WalPublishAction::Halt { ticket_ids, reason });
+            }
         }
     }
 
     /// Waits until all previously staged commits have been synced and published (caller MUST hold
-    /// `WriteGate` L1 so no new commits can stage concurrently).
-    pub fn wait_until_quiescent(&self) -> Result<(), StorageError> {
+    /// `WriteGate` L1 so no new commits can stage concurrently). Writes them itself when no other
+    /// thread does, so that a commit whose thread is gone cannot stop it.
+    pub fn wait_until_quiescent<F>(
+        self: &Arc<Self>,
+        mut apply_action: F,
+    ) -> Result<(), StorageError>
+    where
+        F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
+    {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while st.flushing || !st.pending.is_empty() {
+        loop {
             if let Some(ref halted) = st.halted_error {
                 return Err(StorageError::WalHalted(halted.clone()));
             }
-            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+            if st.flushing || st.is_publishing() {
+                st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+            } else if !st.pending.is_empty() {
+                self.lead_batch(st, &mut apply_action);
+                st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            } else {
+                return Ok(());
+            }
         }
-        if let Some(ref halted) = st.halted_error {
-            return Err(StorageError::WalHalted(halted.clone()));
-        }
-        Ok(())
     }
 
     /// Appends a `Checkpoint(checkpoint_lsn)` frame at `cp_frame_lsn` and calls `wal.sync_data()`
@@ -2516,7 +3034,7 @@ impl WalCoordinator {
             if let Some(ref halted) = st.halted_error {
                 return Err(StorageError::WalHalted(halted.clone()));
             }
-            debug_assert!(!st.flushing && st.pending.is_empty());
+            debug_assert!(!st.flushing && !st.is_publishing() && st.pending.is_empty());
             let new_gen = match st.wal_generation.checked_add(1) {
                 Some(g) => g,
                 None => {
@@ -2591,6 +3109,12 @@ impl WalCoordinator {
         } = prep;
         let new_header = WalHeader::new(new_gen).encode();
         let keep_bytes = self.wal_keep_bytes.load(Ordering::Acquire);
+        let disk = self
+            .data_dir
+            .get()
+            .filter(|dir| replwal::is_enabled(dir))
+            .map(PathBuf::as_path);
+        let retain = disk.is_some() || keep_bytes > 0;
         let io_start = Instant::now();
         let recycle = {
             let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2606,34 +3130,37 @@ impl WalCoordinator {
                 backup_taps,
                 ..
             } = &mut *io;
-            let reset_res = if backup_taps.is_empty() && keep_bytes == 0 {
+            let reset_res = if backup_taps.is_empty() && !retain {
                 store.reset(&new_header)
             } else {
                 let seg_name = format!("wal-{wal_gen:020}.wal");
                 if store.observes_wal_on_reset() {
                     store.reset_with_wal_observer(&new_header, &mut |wal_bytes| {
-                        if keep_bytes > 0 {
-                            retain_completed_segment(
-                                retained_segments,
-                                retained_bytes,
-                                wal_gen,
-                                wal_bytes,
-                                keep_bytes,
-                            );
-                        }
+                        keep_completed_segment(
+                            disk,
+                            retained_segments,
+                            retained_bytes,
+                            wal_gen,
+                            wal_bytes,
+                            keep_bytes,
+                        );
                         if !backup_taps.is_empty() {
                             spool_bytes_to_taps(backup_taps, wal_gen, &seg_name, wal_bytes);
                         }
                     })
-                } else if keep_bytes > 0 {
-                    if backup_taps.is_empty() && store.len().is_ok_and(|len| len > keep_bytes) {
+                } else if retain {
+                    if disk.is_none()
+                        && backup_taps.is_empty()
+                        && store.len().is_ok_and(|len| len > keep_bytes)
+                    {
                         // Skip allocating an oversized completed segment only to drop it.
                         retained_segments.clear();
                         *retained_bytes = 0;
                         store.reset(&new_header)
                     } else {
                         store.read_all().and_then(|wal_bytes| {
-                            retain_completed_segment(
+                            keep_completed_segment(
+                                disk,
                                 retained_segments,
                                 retained_bytes,
                                 wal_gen,
@@ -2682,7 +3209,7 @@ impl WalCoordinator {
             st.metrics.total_sync_us = st.metrics.total_sync_us.saturating_add(raw_io_us);
             st.metrics.wal_bytes_written += cp_bytes_len;
             st.metrics.checkpoints += 1;
-            self.cvar.notify_all();
+            self.wake_all(&st);
         }
         self.notify_repl_waiters();
         Ok(())
@@ -2868,6 +3395,9 @@ impl WalCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::btree::BTree;
+    use crate::storage::format::encode_u64_key;
+    use crate::storage::pager::MemPageStore;
     use crate::storage::wal::MemWalStore;
 
     struct SlowSyncWalStore {
@@ -2900,6 +3430,325 @@ mod tests {
         }
     }
 
+    fn test_overlay(pager: &Pager) -> TxOverlay {
+        TxOverlay::new(
+            *pager.superblock(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            None,
+            false,
+            Vec::new(),
+            0,
+            100_000,
+        )
+    }
+
+    /// A commit whose thread does not ask for the outcome leaves nothing behind.
+    #[test]
+    fn dropped_tickets_leave_no_outcome_behind() {
+        let mut mem = MemWalStore::new();
+        mem.reset(&WalHeader::new(1).encode()).unwrap();
+        let wal = WalCoordinator::new(
+            Box::new(mem),
+            Arc::new(WriteGate::new()),
+            1,
+            1,
+            1,
+            0,
+            WAL_HEADER_SIZE as u64,
+            DEFAULT_CHECKPOINT_WAL_BYTES,
+        );
+        let wal = Arc::new(wal);
+        let enqueue = || {
+            let mut page = Box::new([0u8; PAGE_SIZE]);
+            PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
+            wal.enqueue_commit(vec![(1, page.into())], None, None, |_| None)
+                .unwrap()
+                .ticket
+        };
+        let (dropped, waited, late) = (enqueue(), enqueue(), enqueue());
+        drop(dropped);
+        wal.wait_or_lead(waited, |_| Ok(false)).unwrap();
+        // This one was synced with the others, and goes away afterwards.
+        drop(late);
+        let state = wal.state.lock().unwrap();
+        assert!(state.pending.is_empty());
+        assert!(state.completed_tickets.is_empty());
+        assert!(state.abandoned_tickets.is_empty());
+    }
+
+    /// A log that counts its syncs, one of which may fail.
+    struct CountingWalStore {
+        inner: MemWalStore,
+        syncs: Arc<AtomicUsize>,
+        failing_sync: usize,
+    }
+
+    impl WalStore for CountingWalStore {
+        fn len(&self) -> Result<u64, StorageError> {
+            self.inner.len()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+            self.inner.read_at(offset, buf)
+        }
+        fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+            self.inner.append(bytes)
+        }
+        fn sync_data(&mut self) -> Result<(), StorageError> {
+            if self.syncs.fetch_add(1, Ordering::AcqRel) + 1 == self.failing_sync {
+                return Err(StorageError::Io(std::io::Error::other("the sync failed")));
+            }
+            Ok(())
+        }
+        fn sync_all(&mut self) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+            self.inner.truncate(new_len)
+        }
+        fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+            self.inner.reset(header)
+        }
+    }
+
+    /// Whoever publishes a batch may finish it before the thread that wrote it goes on.
+    #[test]
+    fn a_batch_is_finished_once() {
+        let mut store = MemWalStore::new();
+        store.reset(&WalHeader::new(1).encode()).unwrap();
+        let wal = Arc::new(WalCoordinator::new(
+            Box::new(store),
+            Arc::new(WriteGate::new()),
+            1,
+            1,
+            1,
+            0,
+            WAL_HEADER_SIZE as u64,
+            DEFAULT_CHECKPOINT_WAL_BYTES,
+        ));
+        for (commits, early) in [(1, true), (2, false), (3, true)] {
+            let mut page = Box::new([0u8; PAGE_SIZE]);
+            PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
+            let commit = wal
+                .enqueue_commit(vec![(1, page.into())], None, None, |_| None)
+                .unwrap();
+            let result = wal.wait_or_lead(commit.ticket, |action| {
+                let WalPublishAction::Publish { batch, .. } = action else {
+                    panic!("the batch is synced");
+                };
+                if early {
+                    let waiters = wal.finish_batch(&batch, true).expect("not finished yet");
+                    assert!(wal.finish_batch(&batch, true).is_none());
+                    waiters.wake();
+                }
+                Ok(true)
+            });
+            let result = result.unwrap();
+            assert_eq!(result.commit_lsn, commit.commit_lsn);
+            assert!(result.needs_checkpoint);
+            assert_eq!(wal.synced_lsn(), commit.commit_lsn);
+            assert_eq!(wal.synced_committers.load(Ordering::Acquire), 0);
+            let state = wal.state.lock().unwrap();
+            assert_eq!(state.metrics.commits, commits);
+            assert_eq!(state.turns_given, state.turns_over);
+            assert!(!state.is_publishing() && !state.flushing);
+            assert!(state.completed_tickets.is_empty() && state.sleepers.is_empty());
+        }
+    }
+
+    /// The second batch is synced while the first one publishes. It is published after that one,
+    /// and if its sync fails, the first one is committed all the same.
+    #[test]
+    fn a_batch_is_synced_while_the_last_one_publishes() {
+        for failing_sync in [0, 2] {
+            let syncs = Arc::new(AtomicUsize::new(0));
+            let mut inner = MemWalStore::new();
+            inner.reset(&WalHeader::new(1).encode()).unwrap();
+            let store = CountingWalStore {
+                inner,
+                syncs: Arc::clone(&syncs),
+                failing_sync,
+            };
+            let gate = Arc::new(WriteGate::new());
+            let len = WAL_HEADER_SIZE as u64;
+            let threshold = DEFAULT_CHECKPOINT_WAL_BYTES;
+            let wal = Arc::new(WalCoordinator::new(
+                Box::new(store),
+                gate,
+                1,
+                1,
+                1,
+                0,
+                len,
+                threshold,
+            ));
+            let enqueue = |page_id| {
+                let mut page = Box::new([0u8; PAGE_SIZE]);
+                PageHeader::new(PageType::BTreeLeaf, page_id).encode(page.as_mut());
+                wal.enqueue_commit(vec![(page_id, page.into())], None, None, |_| None)
+                    .unwrap()
+            };
+            let actions = Mutex::new(Vec::new());
+            let apply = |action| {
+                let mut actions = actions.lock().unwrap();
+                match action {
+                    WalPublishAction::Publish { commit_lsns, .. } => actions.extend(commit_lsns),
+                    WalPublishAction::Halt { ticket_ids, reason } => {
+                        actions.push(0);
+                        wal.complete_halt(ticket_ids, reason);
+                    }
+                    WalPublishAction::AbortDiskFull { .. } => unreachable!(),
+                }
+                Ok(false)
+            };
+            let first = enqueue(1);
+            let first_lsn = first.commit_lsn;
+            let (publishing, start_second) = std::sync::mpsc::channel();
+            let (results, second_lsn) = std::thread::scope(|scope| {
+                let one = scope.spawn(|| {
+                    wal.wait_or_lead(first.ticket, |action| {
+                        publishing.send(()).unwrap();
+                        let started = Instant::now();
+                        while syncs.load(Ordering::Acquire) < 2 {
+                            assert!(started.elapsed() < Duration::from_secs(20));
+                            std::thread::yield_now();
+                        }
+                        // The second batch is written, and has to wait for this one.
+                        std::thread::sleep(Duration::from_millis(20));
+                        apply(action)
+                    })
+                });
+                start_second.recv().unwrap();
+                let second = enqueue(2);
+                let second_lsn = second.commit_lsn;
+                let two = wal.wait_or_lead(second.ticket, apply);
+                ((one.join().unwrap(), two), second_lsn)
+            });
+            assert!(results.0.is_ok(), "{:?}", results.0);
+            assert_eq!(results.1.is_ok(), failing_sync == 0, "{:?}", results.1);
+            let last = if failing_sync == 0 { second_lsn } else { 0 };
+            assert_eq!(*actions.lock().unwrap(), [first_lsn, last]);
+            assert_eq!(wal.is_halted(), failing_sync != 0);
+            let state = wal.state.lock().unwrap();
+            assert!(!state.is_publishing() && !state.flushing);
+            assert!(state.completed_tickets.is_empty() && state.sleepers.is_empty());
+        }
+    }
+
+    /// Runs of sorted inserts, upserts and deletes, which share the leaf of the key before and change
+    /// the pages of the overlay in place. A savepoint gets back all of its pages, and the committed
+    /// pages never change.
+    #[test]
+    fn runs_of_keys_match_a_sorted_map_and_roll_back() {
+        type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 4096).unwrap();
+        let committed_root = BTree::create(&mut pager).unwrap();
+        let mut root = committed_root;
+        let mut committed = Model::new();
+        for i in 0..3000u64 {
+            let (key, value) = (encode_u64_key(i * 7).to_vec(), vec![1; 40]);
+            (root, _) = BTree::insert(&mut pager, root, &key, &value, false).unwrap();
+            committed.insert(key, value);
+        }
+        let committed_root = root;
+        let staged = PageMap::default();
+        let mut overlay = test_overlay(&pager);
+        let mut model = committed.clone();
+        let mut sql_savepoint: Option<(OverlaySavepoint, u32, Model)> = None;
+
+        for round in 0..400 {
+            let before = (root, model.clone());
+            overlay.begin_statement();
+            let mut keys: Vec<u64> = match random(3) {
+                // One stretch of the table, everything in it.
+                0 => {
+                    let start = random(24_000);
+                    (start..start + random(3000)).collect()
+                }
+                1 => (0..random(300)).map(|_| random(24_000)).collect(),
+                // Appended.
+                _ => {
+                    let start = 24_000 + round * 1000;
+                    (start..start + random(300)).collect()
+                }
+            };
+            if random(4) > 0 {
+                keys.sort_unstable();
+            }
+            let kind = random(5);
+            let mut hint = None;
+            let mut op = OverlayPager::new(&mut pager, &staged, &mut overlay);
+            for key in keys {
+                let key = encode_u64_key(key).to_vec();
+                let kind = if kind == 4 { random(3) } else { kind };
+                if kind == 0 {
+                    let (new_root, existed) =
+                        BTree::delete_with_leaf_hint(&mut op, root, &key, &mut hint).unwrap();
+                    root = new_root;
+                    assert_eq!(existed, model.remove(&key).is_some());
+                    continue;
+                }
+                let len = match random(200) {
+                    0 => 5000,
+                    n => n as usize,
+                };
+                let value = vec![round as u8; len];
+                let (new_root, existed) =
+                    BTree::insert_with_leaf_hint(&mut op, root, &key, &value, kind == 1, &mut hint)
+                        .unwrap();
+                root = new_root;
+                assert_eq!(existed, model.contains_key(&key));
+                if !existed || kind == 1 {
+                    model.insert(key, value);
+                }
+            }
+            match random(4) {
+                0 => {
+                    overlay.rollback_statement();
+                    (root, model) = before;
+                }
+                _ => overlay.commit_statement(),
+            }
+            match random(20) {
+                0 => sql_savepoint = Some((overlay.capture_savepoint(), root, model.clone())),
+                1 => {
+                    if let Some((savepoint, old_root, old_model)) = &sql_savepoint {
+                        overlay.restore_savepoint(savepoint);
+                        (root, model) = (*old_root, old_model.clone());
+                    }
+                }
+                _ => {}
+            }
+            if round % 10 == 0 {
+                let mut op = OverlayPager::new(&mut pager, &staged, &mut overlay);
+                BTree::verify_integrity(&mut op, root).unwrap();
+                let rows = BTree::scan_all(&mut op, root).unwrap();
+                assert!(rows.into_iter().eq(model.clone()), "round {round}");
+                let mut hint = None;
+                for key in (0..24_000).step_by(5).map(|k| encode_u64_key(k).to_vec()) {
+                    let found = BTree::get_with_leaf_hint(&mut op, root, &key, &mut hint, |v| {
+                        Ok(v.to_vec())
+                    });
+                    assert_eq!(found.unwrap().as_ref(), model.get(&key));
+                }
+                let rows = BTree::scan_all(&mut pager, committed_root).unwrap();
+                assert!(rows.into_iter().eq(committed.clone()), "round {round}");
+            }
+        }
+    }
+
     #[test]
     fn wal_metrics_unclamped_sync_us_idle_checkpoint_age_and_lock_free_halted() {
         let mut mem = MemWalStore::new();
@@ -2929,7 +3778,7 @@ mod tests {
         let mut page = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
         let enq = wal
-            .enqueue_commit(vec![(1, page)], None, None, |_| None)
+            .enqueue_commit(vec![(1, page.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
 
@@ -2991,7 +3840,7 @@ mod tests {
         let mut page = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
         let enq = wal
-            .enqueue_commit(vec![(1, page)], None, None, |_| None)
+            .enqueue_commit(vec![(1, page.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
 
@@ -3080,7 +3929,7 @@ mod tests {
         let mut p = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(p.as_mut());
         let enq = wal
-            .enqueue_commit(vec![(1, p)], None, None, |_| None)
+            .enqueue_commit(vec![(1, p.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
 
@@ -3110,7 +3959,7 @@ mod tests {
         let mut p2 = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(p2.as_mut());
         let enq2 = wal
-            .enqueue_commit(vec![(1, p2)], None, None, |_| None)
+            .enqueue_commit(vec![(1, p2.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq2.ticket, |_| Ok(false)).unwrap();
 
@@ -3159,7 +4008,7 @@ mod tests {
         let mut p = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(p.as_mut());
         let enq = wal
-            .enqueue_commit(vec![(1, p)], None, None, |_| None)
+            .enqueue_commit(vec![(1, p.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
         let wal_bytes = {

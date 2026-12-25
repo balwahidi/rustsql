@@ -1440,7 +1440,7 @@ fn test_performance_schema_tables_and_privilege_isolation() {
     // H5: SUPER `SHOW FULL TABLES FROM performance_schema` returns Table_type == "BASE TABLE",
     // and `COM_STMT_PREPARE` returns column "Tables_in_performance_schema".
     let full_tables = rows_as_strings(root.query("SHOW FULL TABLES FROM performance_schema"));
-    assert_eq!(full_tables.len(), 7, "all 7 performance_schema tables");
+    assert_eq!(full_tables.len(), 9, "all 9 performance_schema tables");
     assert!(
         full_tables
             .iter()
@@ -2001,8 +2001,10 @@ fn test_auth_failure_and_max_connections_metrics() {
         "pre-auth failure (1045) must NOT increment aborted_clients_total"
     );
 
-    // fill both connection slots; third must be rejected fast at accept
+    // Fill both connection slots. As in MySQL the next one is kept for an administrator; the one
+    // after it must be rejected fast at accept.
     let c2 = WireClient::connect(port, "admin", "AdminSecret#1", Some("obsdb")).expect("c2");
+    let spare = WireClient::connect(port, "admin", "AdminSecret#1", Some("obsdb")).expect("spare");
     let mut raw = TcpStream::connect(("127.0.0.1", port)).expect("third connect tcp");
     raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     // server may accept-then-close or refuse the handshake — either way no full login
@@ -2013,18 +2015,26 @@ fn test_auth_failure_and_max_connections_metrics() {
     };
     assert!(
         rejected_cleanly,
-        "third connection must be rejected with 1040 or closed"
+        "the connection after the spare one must be rejected with 1040 or closed"
+    );
+    spare.quit();
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            let (_, b) = http_get(metrics_addr, "/metrics");
+            metric_value(&b, "rustsql_connections_active") == Some(2.0)
+        }),
+        "the spare connection did not drain after COM_QUIT"
     );
 
     let rows = rows_as_strings(c1.query("SHOW GLOBAL STATUS LIKE 'Max_used_connections'"));
     let muc: u64 = rows[0][1].as_ref().unwrap().parse().unwrap();
-    assert_eq!(muc, 2, "Max_used_connections == 2");
+    assert_eq!(muc, 3, "both slots and the spare one, as in MySQL");
 
     let (_, body) = http_get(metrics_addr, "/metrics");
     assert!(metric_value(&body, "rustsql_connections_rejected_total") >= Some(1.0));
     assert_eq!(
         metric_value(&body, "rustsql_connections_max_used"),
-        Some(2.0)
+        Some(3.0)
     );
     assert_eq!(metric_value(&body, "rustsql_connections_active"), Some(2.0));
     assert_eq!(
@@ -2239,7 +2249,7 @@ fn test_long_query_time_global_session_reset_and_live_revoke_super() {
     // Atomic multi-SET: failing second assignment (`sql_mode = ''`) MUST NOT mutate global lqt.
     assert!(
         matches!(
-            root.query("SET GLOBAL long_query_time = 9.0, sql_mode = ''"),
+            root.query("SET GLOBAL long_query_time = 9.0, sql_mode = 'BOGUS'"),
             WireReply::Err { .. }
         ),
         "multi-SET with invalid sql_mode must fail"
@@ -2272,7 +2282,7 @@ fn test_long_query_time_global_session_reset_and_live_revoke_super() {
     ));
     assert!(matches!(
         root.query("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED"),
-        WireReply::Err { errno: 1235, .. }
+        WireReply::Ok { .. }
     ));
     assert!(matches!(
         root.query("SET @@GLOBAL.SESSION.long_query_time = 1"),
@@ -2280,16 +2290,16 @@ fn test_long_query_time_global_session_reset_and_live_revoke_super() {
     ));
 
     // Sticky GLOBAL scope in multi-assignment SET: `SET GLOBAL long_query_time = 2, autocommit = 1`
-    // MUST treat `autocommit` as GLOBAL (rejecting 1228) and MUST NOT commit an open transaction!
+    // MUST treat `sql_log_bin` as GLOBAL (rejecting 1228) and MUST NOT commit an open transaction!
     root.query_ok("CREATE TABLE sticky_tx (id INT PRIMARY KEY)");
     root.query_ok("SET autocommit = 0");
     root.query_ok("INSERT INTO sticky_tx VALUES (1)");
     assert!(
         matches!(
-            root.query("SET GLOBAL long_query_time = 2, autocommit = 1"),
+            root.query("SET GLOBAL long_query_time = 2, sql_log_bin = 1"),
             WireReply::Err { errno: 1228, .. }
         ),
-        "SET GLOBAL ..., autocommit = 1 must reject autocommit as GLOBAL (1228)"
+        "SET GLOBAL ..., sql_log_bin = 1 must reject sql_log_bin as GLOBAL (1228)"
     );
     root.query_ok("ROLLBACK");
     root.query_ok("SET autocommit = 1");

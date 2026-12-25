@@ -1,0 +1,213 @@
+# IN, ANY and ALL compare a number with the number of an ENUM in each part of a UNION.
+# A YEAR beside a column of the outer query is compared as a number, with and without a key.
+# A write does not fail for a string that is looked up among whole numbers of a subquery.
+SET SESSION optimizer_switch='semijoin=on'
+SET sql_mode='STRICT_ALL_TABLES'
+CREATE TABLE t4 (id INT PRIMARY KEY, y YEAR, en ENUM('z','a','10'), st SET('q','p'), ch CHAR(4), bt BIT(3), tm TIME)
+INSERT INTO t4 VALUES (1,2024,'z','q','ab',1,'10:00:00'),(2,NULL,NULL,NULL,NULL,NULL,NULL),(3,1999,'a','q,p','z',2,'01:00:00'),(4,2000,'10','','10',0,'00:00:00')
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b VARCHAR(10), e INT)
+INSERT INTO t1 VALUES (1,1,'1',1),(2,2,'z',2),(3,NULL,'2024-01-01',0),(4,4,NULL,3),(5,0,'0',4)
+SELECT id FROM t1 p WHERE NOT EXISTS (SELECT * FROM t4 s WHERE s.y >= p.id)
+SELECT id FROM t1 p WHERE NOT EXISTS (SELECT 1 FROM t4 s WHERE s.y >= p.id)
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT s.tm FROM t4 s WHERE s.y < r.en)
+SELECT 1 <= ALL (SELECT en FROM t4 WHERE id <> 2 UNION ALL SELECT en FROM t4 WHERE id <> 2)
+= 1
+SELECT 1 <= ALL (SELECT en FROM t4 WHERE id <> 2 UNION SELECT en FROM t4 WHERE id <> 2)
+= 1
+SELECT 1 IN (SELECT en FROM t4 WHERE id <> 2 UNION ALL SELECT en FROM t4 WHERE id <> 2)
+= 1
+SELECT 1 IN (SELECT en FROM t4 WHERE id <> 2 UNION SELECT en FROM t4 WHERE id <> 2)
+= 1
+SELECT 1 = ANY (SELECT st FROM t4 WHERE id <> 2 UNION ALL SELECT st FROM t4 WHERE id <> 2)
+= 1
+SELECT 1 = ANY (SELECT st FROM t4 WHERE id <> 2 UNION ALL SELECT en FROM t4 WHERE id <> 2)
+= 1
+SELECT 1 = ANY (SELECT st FROM t4 WHERE id <> 2 UNION ALL SELECT 'x')
+= 1
+CREATE TABLE t2 (id INT)
+INSERT INTO t2 VALUES (1),(2),(3)
+DROP TABLE t4, t1, t2
+CREATE TABLE t4 (id INT PRIMARY KEY, y YEAR, en ENUM('z','a','10'), st SET('q','p'), n INT, v VARCHAR(5), KEY (y))
+INSERT INTO t4 VALUES (1,2024,'z','q',1,'1'),(2,NULL,NULL,NULL,NULL,NULL),(3,1999,'a','q,p',2,'z'),(4,2000,'10','',2010,'2000')
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.y < r.en) ORDER BY 1
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.y > r.en) ORDER BY 1
+= 1
+= 3
+= 4
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.y = r.en + 1998) ORDER BY 1
+= 1
+= 3
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.y < r.st) ORDER BY 1
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.y < r.n) ORDER BY 1
+= 4
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.y < r.v) ORDER BY 1
+= 4
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.n < r.en) ORDER BY 1
+= 3
+= 4
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.id < r.en) ORDER BY 1
+= 3
+= 4
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.id = r.en) ORDER BY 1
+= 1
+= 3
+= 4
+SELECT r.id FROM t4 r WHERE EXISTS (SELECT 1 FROM t4 s WHERE s.id = r.st) ORDER BY 1
+= 1
+= 3
+SELECT r.id, (SELECT COUNT(*) FROM t4 s WHERE s.y < r.en) FROM t4 r ORDER BY 1
+= 1 | 0
+= 2 | 0
+= 3 | 0
+= 4 | 0
+SELECT r.id, (SELECT COUNT(*) FROM t4 s WHERE s.y < r.en AND s.n > 0) FROM t4 r ORDER BY 1
+= 1 | 0
+= 2 | 0
+= 3 | 0
+= 4 | 0
+SELECT r.id, (SELECT COUNT(*) FROM t4 s WHERE r.en < s.y) FROM t4 r ORDER BY 1
+= 1 | 3
+= 2 | 0
+= 3 | 3
+= 4 | 3
+SELECT r.id, (SELECT COUNT(*) FROM t4 s WHERE r.en < s.n) FROM t4 r ORDER BY 1
+= 1 | 2
+= 2 | 0
+= 3 | 1
+= 4 | 1
+DROP TABLE t4
+CREATE TABLE a (id INT PRIMARY KEY, y YEAR, KEY (y))
+CREATE TABLE b (id INT PRIMARY KEY, y YEAR)
+INSERT INTO a VALUES (1,2024),(2,NULL),(3,1999),(4,2000),(5,2001)
+INSERT INTO b SELECT * FROM a
+CREATE TABLE o (n INT, v VARCHAR(5), d DOUBLE)
+INSERT INTO o VALUES (1,'1',1.5),(2000,'2000',2000.5),(0,'0',0),(99,'99',99)
+SELECT n, (SELECT COUNT(*) FROM a WHERE y < o.n), (SELECT COUNT(*) FROM b WHERE y < o.n) FROM o ORDER BY 1
+= 0 | 0 | 0
+= 1 | 0 | 0
+= 99 | 0 | 0
+= 2000 | 1 | 1
+SELECT n, (SELECT COUNT(*) FROM a WHERE y = o.n), (SELECT COUNT(*) FROM b WHERE y = o.n) FROM o ORDER BY 1
+= 0 | 0 | 0
+= 1 | 0 | 0
+= 99 | 0 | 0
+= 2000 | 1 | 1
+SELECT n, (SELECT COUNT(*) FROM a WHERE y > o.v), (SELECT COUNT(*) FROM b WHERE y > o.v) FROM o ORDER BY 1
+= 0 | 4 | 4
+= 1 | 4 | 4
+= 99 | 4 | 4
+= 2000 | 2 | 2
+SELECT n, (SELECT COUNT(*) FROM a WHERE y = o.v), (SELECT COUNT(*) FROM b WHERE y = o.v) FROM o ORDER BY 1
+= 0 | 0 | 0
+= 1 | 0 | 0
+= 99 | 0 | 0
+= 2000 | 1 | 1
+SELECT n, (SELECT COUNT(*) FROM a WHERE y > o.d), (SELECT COUNT(*) FROM b WHERE y > o.d) FROM o ORDER BY 1
+= 0 | 4 | 4
+= 1 | 4 | 4
+= 99 | 4 | 4
+= 2000 | 2 | 2
+SELECT n, (SELECT COUNT(*) FROM a WHERE y = o.d), (SELECT COUNT(*) FROM b WHERE y = o.d) FROM o ORDER BY 1
+= 0 | 0 | 0
+= 1 | 0 | 0
+= 99 | 0 | 0
+= 2000 | 0 | 0
+SELECT n, (SELECT COUNT(*) FROM a WHERE y BETWEEN o.n AND 2000), (SELECT COUNT(*) FROM b WHERE y BETWEEN o.n AND 2000) FROM o ORDER BY 1
+= 0 | 2 | 2
+= 1 | 2 | 2
+= 99 | 2 | 2
+= 2000 | 1 | 1
+SELECT n, a.y FROM o JOIN a ON a.y = o.n ORDER BY 1, 2
+= 2000 | 2000
+SELECT n, b.y FROM o JOIN b ON b.y = o.n ORDER BY 1, 2
+= 2000 | 2000
+SELECT n, a.y FROM o JOIN a ON a.y < o.n ORDER BY 1, 2
+= 2000 | 1999
+SELECT n, b.y FROM o JOIN b ON b.y < o.n ORDER BY 1, 2
+= 2000 | 1999
+SELECT * FROM a WHERE y < 1 ORDER BY 1, 2
+= 3 | 1999
+= 4 | 2000
+SELECT * FROM b WHERE y < 1 ORDER BY 1, 2
+= 3 | 1999
+= 4 | 2000
+SELECT * FROM a WHERE y < (SELECT MIN(n)+1 FROM o) ORDER BY 1, 2
+SELECT * FROM b WHERE y < (SELECT MIN(n)+1 FROM o) ORDER BY 1, 2
+SET @a = 1
+SELECT * FROM a WHERE y < @a ORDER BY 1, 2
+SELECT * FROM b WHERE y < @a ORDER BY 1, 2
+SELECT * FROM a WHERE y = 1 ORDER BY 1, 2
+= 5 | 2001
+SELECT * FROM b WHERE y = 1 ORDER BY 1, 2
+= 5 | 2001
+SELECT * FROM a WHERE y IN (1, 99) ORDER BY 1, 2
+SELECT * FROM b WHERE y IN (1, 99) ORDER BY 1, 2
+SELECT * FROM a WHERE y IN (SELECT n FROM o) ORDER BY 1, 2
+= 4 | 2000
+SELECT * FROM b WHERE y IN (SELECT n FROM o) ORDER BY 1, 2
+= 4 | 2000
+DROP TABLE a, b, o
+CREATE TABLE t4 (id INT PRIMARY KEY, n INT, d DECIMAL(5,2), v VARCHAR(5), KEY (n))
+INSERT INTO t4 VALUES (1,1,1,'1'),(3,2,2,'z')
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b VARCHAR(10), e INT)
+INSERT INTO t1 VALUES (1,1,'5',1),(2,2,'z',2),(3,NULL,'2024-01-01',0),(4,4,NULL,3),(5,0,'0',4)
+CREATE TABLE t9 (n INT, m INT)
+INSERT INTO t9 VALUES (1,1),(2,2)
+CREATE TABLE te (n INT)
+UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM t4)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM te)
+UPDATE t1 SET a = 1 WHERE b NOT IN (SELECT n FROM t9)
+UPDATE t1 SET a = 1 WHERE b = ANY (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+UPDATE t1 SET a = 1 WHERE b <> ALL (SELECT n FROM t9)
+UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM t9 WHERE t9.m > t1.id)
+UPDATE t1 SET a = 1 WHERE b IN (SELECT id FROM t4 WHERE t4.n > t1.id)
+UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM t9 UNION SELECT 7)
+UPDATE t1 SET a = 1 WHERE id IN (SELECT n FROM t9) AND b IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+DELETE FROM t1 WHERE b IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+DELETE FROM t1 WHERE b NOT IN (SELECT n FROM t9 WHERE m > 5) AND id > 90
+INSERT INTO te SELECT id FROM t1 WHERE b IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+INSERT INTO te SELECT b IN (SELECT n FROM t9) FROM t1
+UPDATE t1 SET a = b IN (SELECT n FROM t9)
+UPDATE t1 SET a = 1 WHERE CONCAT(b,'') IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+UPDATE t1 SET a = 1 WHERE 'abc' IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+UPDATE t1 JOIN t9 ON t1.id = t9.n SET a = 1 WHERE b IN (SELECT n FROM t9 x)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+UPDATE t1 JOIN t4 ON t1.b = t4.id SET a = 1
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+UPDATE t1 JOIN t4 ON t1.b = t4.n SET a = 1
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
+CREATE TABLE r2 (id INT PRIMARY KEY, a INT, f DOUBLE, s VARCHAR(5), c DECIMAL(6,2), x INT)
+INSERT INTO r2 VALUES (1,1,1.5,'ab',NULL,1),(2,2,NULL,'10',5.25,2),(3,NULL,2,'B',1,3),(4,2,0,'2',10,1)
+SELECT 1 = (SELECT s FROM r2 WHERE id = 1)
+= 0
+SELECT 1 + (SELECT s FROM r2 WHERE id = 1)
+= 1
+CREATE TABLE o (v INT)
+INSERT INTO o SELECT 1 = (SELECT s FROM r2 WHERE id = 1)
+INSERT INTO o SELECT 1 + (SELECT s FROM r2 WHERE id = 1)
+INSERT INTO o SELECT -(SELECT s FROM r2 WHERE id = 1)
+INSERT INTO o SELECT ABS((SELECT s FROM r2 WHERE id = 1))
+INSERT INTO o SELECT IF((SELECT s FROM r2 WHERE id = 1), 1, 0)
+INSERT INTO o SELECT 1 BETWEEN 0 AND (SELECT s FROM r2 WHERE id = 1)
+INSERT INTO o SELECT 1 IN (0, (SELECT s FROM r2 WHERE id = 1))
+INSERT INTO o SELECT 1.5 > (SELECT s FROM r2 WHERE id = 1)
+INSERT INTO o SELECT (SELECT s FROM r2 WHERE id = 1) = 1
+SELECT * FROM o
+= 0
+= 1
+= 0
+= 0
+= 0
+= 0
+= 0
+= 1
+= 0

@@ -1,0 +1,7 @@
+{
+  "name": "rustsql-compare",
+  "private": true,
+  "dependencies": {
+    "mysql2": "3.27.0"
+  }
+}

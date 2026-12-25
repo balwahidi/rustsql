@@ -1,0 +1,64 @@
+# CREATE TABLE ... SELECT gives the new table plain columns with the values of generated ones.
+CREATE TABLE a(id INT PRIMARY KEY, i INT, g INT AS (i+1) VIRTUAL, s INT AS (i*2) STORED NOT NULL, t VARCHAR(5) AS (CONCAT(i,'x')) VIRTUAL COMMENT 'c')
+INSERT INTO a(id,i) VALUES (1,5),(2,7)
+CREATE TABLE b AS SELECT * FROM a
+SELECT * FROM b
+= 1 | 5 | 6 | 10 | 5x
+= 2 | 7 | 8 | 14 | 7x
+SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, EXTRA, GENERATION_EXPRESSION, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'b' ORDER BY ORDINAL_POSITION
+= id | int | NO |  |  | 
+= i | int | YES |  |  | 
+= g | int | YES |  |  | 
+= s | int | NO |  |  | 
+= t | varchar(5) | YES |  |  | c
+UPDATE b SET g = 100, s = 200, t = 'y' WHERE id = 1
+INSERT INTO b VALUES (3,1,2,3,'z')
+SELECT * FROM b
+= 1 | 5 | 100 | 200 | y
+= 2 | 7 | 8 | 14 | 7x
+= 3 | 1 | 2 | 3 | z
+CREATE TABLE c AS SELECT g, s AS renamed FROM a
+SELECT * FROM c
+= 6 | 10
+= 8 | 14
+SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, EXTRA, GENERATION_EXPRESSION FROM information_schema.columns WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'c' ORDER BY ORDINAL_POSITION
+= g | int | YES |  | 
+= renamed | int | NO |  | 
+CREATE TABLE d(n INT PRIMARY KEY AUTO_INCREMENT, KEY(g)) AS SELECT g FROM a
+SELECT * FROM d
+= 1 | 6
+= 2 | 8
+CREATE TABLE e AS SELECT MAX(g) m, i FROM a GROUP BY i ORDER BY i
+SELECT * FROM e
+= 6 | 5
+= 8 | 7
+CREATE TABLE f AS SELECT x.g, y.s FROM a x JOIN a y ON x.id = y.id ORDER BY x.id
+SELECT * FROM f
+= 6 | 10
+= 8 | 14
+CREATE TABLE h(i INT, k INT AS (i+1) VIRTUAL) AS SELECT i FROM a
+SELECT * FROM h
+= 6 | 5
+= 8 | 7
+CREATE TABLE j(id INT, g INT AS (id+1) VIRTUAL) AS SELECT id, g FROM a
+! 3105 HY000 The value specified for generated column 'g' in table 'j' is not allowed.
+CREATE TABLE j(id INT, g INT AS (id+1) STORED) AS SELECT id, g FROM a WHERE id > 9
+! 3105 HY000 The value specified for generated column 'g' in table 'j' is not allowed.
+CREATE TABLE j(id INT, g INT AS (id+1) VIRTUAL) IGNORE SELECT 1 AS id, 2 AS g
+! 3105 HY000 The value specified for generated column 'g' in table 'j' is not allowed.
+CREATE TABLE j(id INT, g INT AS (nothing+1) VIRTUAL) AS SELECT id, g FROM a
+! 1054 42S22 Unknown column 'nothing' in 'generated column function'
+SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'j'
+= 0
+CREATE TABLE IF NOT EXISTS b(id INT, g INT AS (id+1) VIRTUAL) AS SELECT id, g FROM a
+CREATE TEMPORARY TABLE k AS SELECT id, g, s FROM a
+UPDATE k SET g = 1
+SELECT * FROM k
+= 1 | 1 | 10
+= 2 | 1 | 14
+CREATE TABLE l LIKE a
+INSERT INTO l(id,i) VALUES (1,1)
+SELECT * FROM l
+= 1 | 1 | 2 | 2 | 1x
+UPDATE l SET g = 1
+! 3105 HY000 The value specified for generated column 'g' in table 'l' is not allowed.

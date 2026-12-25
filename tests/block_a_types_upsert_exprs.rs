@@ -97,13 +97,13 @@ fn assert_indexed_range_matches_oracle(
     let explain_rows = query_rows(session, &explain_sql);
     assert_eq!(explain_rows.len(), 1, "expected single EXPLAIN row: {sql}");
     assert_eq!(
-        explain_rows[0][3],
+        explain_rows[0][4],
         Value::Text("range".to_owned()),
         "expected range scan plan for: {sql}, got EXPLAIN row: {:?}",
         explain_rows[0]
     );
     assert_eq!(
-        explain_rows[0][5],
+        explain_rows[0][6],
         Value::Text(expected_index.to_owned()),
         "expected index '{expected_index}' for: {sql}, got EXPLAIN row: {:?}",
         explain_rows[0]
@@ -425,9 +425,9 @@ fn block_a_new_types_crud_indexes_persistence_and_dump_roundtrip() {
             .expect("SHOW CREATE TABLE DDL text");
         for expected_fragment in [
             "bigint NOT NULL AUTO_INCREMENT",
-            "tinyint NOT NULL DEFAULT 1",
+            "tinyint(1) NOT NULL DEFAULT '1'",
             "`flag` tinyint",
-            "decimal(10,2) NOT NULL DEFAULT 0.00",
+            "decimal(10,2) NOT NULL DEFAULT '0.00'",
             "`born` date",
             "datetime NOT NULL DEFAULT CURRENT_TIMESTAMP",
             "timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP",
@@ -1093,13 +1093,10 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
         Value::Text("ok".to_owned())
     );
     // Prove the untaken branch would error if evaluated, then prove CASE short-circuits it.
-    assert!(s.execute_one("SELECT YEAR('not-a-date')").is_err());
+    assert!(s.execute_one("SELECT EXP(1000)").is_err());
     assert_eq!(
-        query_scalar(
-            &mut s,
-            "SELECT CASE WHEN TRUE THEN 1 ELSE YEAR('not-a-date') END"
-        ),
-        Value::BigInt(1)
+        query_scalar(&mut s, "SELECT CASE WHEN TRUE THEN 1 ELSE EXP(1000) END"),
+        Value::float(1.0)
     );
     assert_eq!(
         query_scalar(
@@ -1307,7 +1304,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
     )[0];
     assert_eq!(
         ymd_date.as_slice(),
-        [Value::BigInt(2024), Value::BigInt(2), Value::BigInt(29)]
+        [Value::UInt(2024), Value::BigInt(2), Value::BigInt(29)]
     );
 
     let ymd_dt = &query_rows(
@@ -1316,7 +1313,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
     )[0];
     assert_eq!(
         ymd_dt.as_slice(),
-        [Value::BigInt(2026), Value::BigInt(12), Value::BigInt(17)]
+        [Value::UInt(2026), Value::BigInt(12), Value::BigInt(17)]
     );
 
     // Verify table-backed WHERE LIKE + YEAR/MONTH/DAY + DOUBLE / 0 -> NULL.
@@ -1338,7 +1335,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
         ),
         vec![vec![
             Value::Int(2),
-            Value::BigInt(2026),
+            Value::UInt(2026),
             Value::BigInt(12),
             Value::BigInt(17),
             Value::Null,
@@ -2037,7 +2034,8 @@ fn block_a_wire_protocol_last_insert_id_and_prepared_types() {
         other => panic!("binary INSERT #1 unexpected reply: {other:?}"),
     }
 
-    // Binary insert #2 -> last_insert_id == 4, with NULL DATE/TEXT and microsecond DATETIME.
+    // Binary insert #2 -> last_insert_id == 4, with NULL DATE/TEXT and microseconds that the
+    // DATETIME column rounds.
     match client.execute(
         ins_stmt,
         &[
@@ -2160,7 +2158,7 @@ fn block_a_wire_protocol_last_insert_id_and_prepared_types() {
                         BinVal::Tiny(127),
                         BinVal::Decimal("-0.50".to_owned()),
                         BinVal::Null,
-                        BinVal::DateTime("2026-12-17 20:15:30.123456".to_owned()),
+                        BinVal::DateTime("2026-12-17 20:15:30".to_owned()),
                         BinVal::Null,
                     ],
                 ]
@@ -2311,7 +2309,7 @@ fn block_a_pr4_review_regressions() {
     let temp_sql = "SELECT l.id, r.id FROM day_l l JOIN ts_r r ON r.dt = l.d";
     let temp_plan = query_rows(&mut s, &format!("EXPLAIN {temp_sql}"));
     assert_eq!(
-        temp_plan[1][5],
+        temp_plan[1][6],
         Value::Text("idx_dt".to_owned()),
         "DATE -> indexed DATETIME join must keep index probe: {temp_plan:?}"
     );
@@ -2330,15 +2328,17 @@ fn block_a_pr4_review_regressions() {
     assert_eq!(
         rows,
         vec![vec![
-            Value::Decimal(DecimalVal::new(125, 2)),
-            Value::Decimal(DecimalVal::new(13, 1)),
+            // MySQL 8.4.9 gives a DOUBLE: `ABS('1.50')` is 1.5.
+            Value::Float(1.25),
+            // MySQL rounds a string as a DOUBLE, half to even: 1.2.
+            Value::Float(1.2),
         ]]
     );
     let bin = rustsql::binary_proto::encode_binary_row(&cols, &rows[0]);
     // Binary row: 0x00 header + 1-byte NULL bitmap + two IEEE-754 LE f64 values.
     assert_eq!(bin.len(), 2 + 8 + 8);
     assert_eq!(f64::from_le_bytes(bin[2..10].try_into().unwrap()), 1.25);
-    assert_eq!(f64::from_le_bytes(bin[10..18].try_into().unwrap()), 1.3);
+    assert_eq!(f64::from_le_bytes(bin[10..18].try_into().unwrap()), 1.2);
 
     // 3. Logical export/import preserves zero-valued AUTO_INCREMENT IDs without rewriting them.
     let dump_dir = TempDirGuard::new("zero_ai_dump");

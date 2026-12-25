@@ -4,6 +4,7 @@
 //! into catalog/storage/lock subsystems.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
@@ -16,6 +17,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use crate::binary_proto::PreparedStmtGauge;
 use crate::catalog::SharedCatalog;
 use crate::json::write_json_escaped_str;
 use crate::lexer::{Lexer, TokenKind};
@@ -725,28 +727,33 @@ fn normalize_sql_digest_parts(sql: &str, no_backslash_escapes: bool) -> ([u8; 16
         lex_and_normalize_sql(&sanitized, no_backslash_escapes)
     };
 
-    let digest_bytes: [u8; 16] = {
-        let mut hasher = Sha256::new();
-        hasher.update(normalized.as_bytes());
-        let hash: [u8; 32] = hasher.finalize().into();
-        let mut prefix = [0u8; 16];
-        prefix.copy_from_slice(&hash[..16]);
-        prefix
-    };
+    let digest_bytes = digest_of(&normalized);
     truncate_in_place(&mut normalized, MAX_DIGEST_TEXT_BYTES);
     (digest_bytes, normalized)
+}
+
+fn digest_of(normalized: &str) -> [u8; 16] {
+    thread_local! {
+        /// The last statement of this thread: a connection often repeats one with other values.
+        static LAST: RefCell<(String, [u8; 16])> = const { RefCell::new((String::new(), [0; 16])) };
+    }
+    LAST.with_borrow_mut(|(text, digest)| {
+        if text.is_empty() || text != normalized {
+            let hash: [u8; 32] = Sha256::digest(normalized.as_bytes()).into();
+            digest.copy_from_slice(&hash[..16]);
+            text.clear();
+            if normalized.len() <= MAX_DIGEST_TEXT_BYTES {
+                text.push_str(normalized);
+            }
+        }
+        *digest
+    })
 }
 
 fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
     #[derive(Clone, Copy)]
     enum LitPrefix {
         None,
-        /// Preceding `IntLit` or `DecLit` ended at this byte offset.
-        Num(usize),
-        /// Preceding scientific exponent `e`/`E` adjacent to a number ended at this byte offset.
-        Exp(usize),
-        /// Preceding `+`/`-` adjacent to `e`/`E` ended at this byte offset (tentatively pushed).
-        ExpSign(usize),
         /// Preceding 1-char `b`/`B`/`x`/`X` prefix ended at this byte offset (tentatively pushed).
         BitOrHex(usize),
     }
@@ -756,70 +763,34 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
     let mut prefix = LitPrefix::None;
     let mut lex_failed = false;
 
+    // Rows after the first of a `VALUES` list are dropped as they are read, so that a bulk
+    // insert does not cost a token per value. What is left is bounded like MySQL's
+    // `max_digest_length` bounds its digests.
+    let mut rows = RowList::Outside;
     loop {
         match lexer.next_token() {
             Ok(tok) => {
-                if matches!(tok.kind, TokenKind::Eof) {
+                if matches!(tok.kind, TokenKind::Eof) || tokens.len() >= MAX_DIGEST_TOKENS {
                     break;
                 }
-                match (prefix, &tok.kind) {
-                    // Merge adjacent scientific exponents (`1e10`, `1.5E-3`), uppercase hex
-                    // (`0X...`), and bit literals (`0b...`/`0B...`) into the already-emitted `?`.
-                    (LitPrefix::Num(prev_end), TokenKind::Word(w))
-                        if tok.span.start == prev_end && !w.is_empty() =>
-                    {
-                        let b0 = w.as_bytes()[0];
-                        let tail = &w.as_bytes()[1..];
-                        if matches!(b0, b'e' | b'E')
-                            && (tail.is_empty() || tail.iter().all(u8::is_ascii_digit))
-                        {
-                            prefix = if tail.is_empty() {
-                                LitPrefix::Exp(tok.span.end)
-                            } else {
-                                LitPrefix::None
-                            };
-                            continue;
-                        }
-                        if (matches!(b0, b'x' | b'X')
-                            && !tail.is_empty()
-                            && tail.iter().all(u8::is_ascii_hexdigit))
-                            || (matches!(b0, b'b' | b'B')
-                                && !tail.is_empty()
-                                && tail.iter().all(u8::is_ascii_digit))
-                        {
-                            prefix = LitPrefix::None;
-                            continue;
-                        }
-                    }
-                    // Signed scientific exponent (`1.5E-3` / `1e+10`): tentatively record sign.
-                    (LitPrefix::Exp(prev_end), TokenKind::Plus | TokenKind::Minus)
-                        if tok.span.start == prev_end =>
-                    {
-                        tokens.push(Cow::Borrowed(if matches!(tok.kind, TokenKind::Plus) {
-                            "+"
-                        } else {
-                            "-"
-                        }));
-                        prefix = LitPrefix::ExpSign(tok.span.end);
-                        continue;
-                    }
-                    (LitPrefix::ExpSign(prev_end), TokenKind::IntLit(_))
-                        if tok.span.start == prev_end =>
-                    {
-                        tokens.pop(); // drop tentative `+`/`-`
-                        prefix = LitPrefix::None;
-                        continue;
-                    }
-                    // Bit/hex quoted literals (`b'0101'`, `B'...'`, `x'...'`, `X'...'`).
-                    (LitPrefix::BitOrHex(prev_end), TokenKind::StrLit(_))
-                        if tok.span.start == prev_end =>
-                    {
-                        tokens.pop(); // replace prefix letter with `?`
-                        tokens.push(Cow::Borrowed("?"));
-                        prefix = LitPrefix::None;
-                        continue;
-                    }
-                    _ => {}
+                if let RowList::Skipping(depth) = rows {
+                    rows = match tok.kind {
+                        TokenKind::LParen => RowList::Skipping(depth + 1),
+                        TokenKind::RParen if depth == 1 => RowList::Between,
+                        TokenKind::RParen => RowList::Skipping(depth - 1),
+                        _ => rows,
+                    };
+                    prefix = LitPrefix::None;
+                    continue;
+                }
+                // Bit/hex quoted literals (`b'0101'`, `B'...'`, `x'...'`, `X'...'`).
+                if let (LitPrefix::BitOrHex(prev_end), TokenKind::StrLit(_)) = (prefix, &tok.kind)
+                    && tok.span.start == prev_end
+                {
+                    tokens.pop(); // replace prefix letter with `?`
+                    tokens.push(Cow::Borrowed("?"));
+                    prefix = LitPrefix::None;
+                    continue;
                 }
 
                 prefix = LitPrefix::None;
@@ -845,13 +816,11 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
                             Cow::Owned(format!("`{id}`"))
                         }
                     }
-                    TokenKind::IntLit(_) | TokenKind::DecLit(_) => {
-                        prefix = LitPrefix::Num(tok.span.end);
-                        Cow::Borrowed("?")
-                    }
-                    TokenKind::HexLit(_) | TokenKind::BitLit(_, _) | TokenKind::StrLit(_) => {
-                        Cow::Borrowed("?")
-                    }
+                    TokenKind::IntLit(_)
+                    | TokenKind::DecLit(_)
+                    | TokenKind::HexLit(_)
+                    | TokenKind::BitLit(_)
+                    | TokenKind::StrLit(_) => Cow::Borrowed("?"),
                     TokenKind::LParen => Cow::Borrowed("("),
                     TokenKind::RParen => Cow::Borrowed(")"),
                     TokenKind::Comma => Cow::Borrowed(","),
@@ -871,11 +840,40 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
                     TokenKind::Slash => Cow::Borrowed("/"),
                     TokenKind::Percent => Cow::Borrowed("%"),
                     TokenKind::Question => Cow::Borrowed("?"),
+                    TokenKind::AndAnd => Cow::Borrowed("&&"),
+                    TokenKind::PipePipe => Cow::Borrowed("||"),
+                    TokenKind::Amp => Cow::Borrowed("&"),
+                    TokenKind::Pipe => Cow::Borrowed("|"),
+                    TokenKind::Caret => Cow::Borrowed("^"),
+                    TokenKind::Tilde => Cow::Borrowed("~"),
+                    TokenKind::Bang => Cow::Borrowed("!"),
+                    TokenKind::Shl => Cow::Borrowed("<<"),
+                    TokenKind::Shr => Cow::Borrowed(">>"),
                     TokenKind::AtAt => Cow::Borrowed("@@"),
                     TokenKind::At => Cow::Borrowed("@"),
                     TokenKind::ColonEq => Cow::Borrowed(":="),
                     TokenKind::Dot => Cow::Borrowed("."),
+                    TokenKind::LBrace => Cow::Borrowed("{"),
+                    TokenKind::RBrace => Cow::Borrowed("}"),
                     TokenKind::Eof => unreachable!(),
+                };
+                rows = match (rows, &tok.kind) {
+                    (RowList::Expected, TokenKind::LParen) => RowList::First(1),
+                    (RowList::First(depth), TokenKind::LParen) => RowList::First(depth + 1),
+                    (RowList::First(1), TokenKind::RParen) => RowList::Between,
+                    (RowList::First(depth), TokenKind::RParen) => RowList::First(depth - 1),
+                    (RowList::First(depth), _) => RowList::First(depth),
+                    (RowList::Expected, TokenKind::Semicolon) => RowList::Outside,
+                    (RowList::Expected, _) => RowList::Expected,
+                    (RowList::Between, TokenKind::Comma) => RowList::Comma,
+                    (RowList::Comma, TokenKind::LParen) => {
+                        // Drop the comma again, and this row.
+                        tokens.pop();
+                        rows = RowList::Skipping(1);
+                        continue;
+                    }
+                    _ if piece == "VALUES" => RowList::Expected,
+                    _ => RowList::Outside,
                 };
                 tokens.push(piece);
             }
@@ -892,6 +890,25 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
     } else {
         collapse_digest_tokens(&tokens)
     }
+}
+
+/// Longest token list a digest is made of.
+const MAX_DIGEST_TOKENS: usize = 16 * 1024;
+
+/// Where the digest lexer is in a `VALUES (..), (..)` list.
+#[derive(Clone, Copy)]
+enum RowList {
+    Outside,
+    /// After `VALUES`.
+    Expected,
+    /// Inside the first row, this many parentheses deep.
+    First(u32),
+    /// After a row.
+    Between,
+    /// After the comma that follows a row.
+    Comma,
+    /// Inside a further row.
+    Skipping(u32),
 }
 
 /// Joins normalized tokens with single spaces, collapsing `IN ( [+-]? ? , ... )` literal lists to
@@ -1055,6 +1072,7 @@ struct ObservabilityInner {
     slow_log_file: Option<PathBuf>,
     digests: Mutex<DigestTable>,
     slow_log: Mutex<Option<SlowLogSink>>,
+    prepared_stmts: Arc<PreparedStmtGauge>,
 }
 
 /// Streaming Prometheus 0.0.4 text writer (auto-prefixed with `rustsql_`, zero intermediate
@@ -1118,6 +1136,7 @@ impl ObservabilityRegistry {
                 slow_log_file: path,
                 digests: Mutex::new(DigestTable::default()),
                 slow_log: Mutex::new(sink),
+                prepared_stmts: Arc::default(),
             }),
         })
     }
@@ -1125,6 +1144,11 @@ impl ObservabilityRegistry {
     /// Infallible registry with the slow-query log disabled (embedded sessions and unit tests).
     pub fn new_default() -> Self {
         Self::new(None).expect("slow-log-free registry construction is infallible")
+    }
+
+    /// The count of prepared statements shared by the connections of the server.
+    pub(crate) fn prepared_stmt_gauge(&self) -> Arc<PreparedStmtGauge> {
+        Arc::clone(&self.inner.prepared_stmts)
     }
 
     pub fn uptime_seconds(&self) -> f64 {
@@ -1361,6 +1385,7 @@ impl ObservabilityRegistry {
             spill_operations_total: c.spill_operations_total.load(Relaxed),
             created_tmp_disk_tables_total: c.created_tmp_disk_tables_total.load(Relaxed),
             sort_merge_passes_total: c.sort_merge_passes_total.load(Relaxed),
+            prepared_stmt_count: self.inner.prepared_stmts.count(),
         }
     }
 
@@ -1576,6 +1601,7 @@ impl ObservabilityRegistry {
         push("Innodb_row_lock_waits", locks.total_lock_waits);
         push("Max_used_connections", snap.max_used_connections);
         push("Plan_cache_hits", snap.plan_cache_hits_total);
+        push("Prepared_stmt_count", snap.prepared_stmt_count as u64);
         push("Plan_cache_misses", snap.plan_cache_misses_total);
         push("Queries", snap.queries_total);
         push("Questions", snap.questions_total);
@@ -1647,6 +1673,7 @@ pub struct RegistryCounterSnapshot {
     pub spill_operations_total: u64,
     pub created_tmp_disk_tables_total: u64,
     pub sort_merge_passes_total: u64,
+    pub prepared_stmt_count: usize,
 }
 
 impl RegistryCounterSnapshot {

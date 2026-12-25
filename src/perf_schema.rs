@@ -24,16 +24,29 @@ pub const INFO_SCHEMA_TABLES: &[&str] = &[
     "CHARACTER_SETS",
     "CHECK_CONSTRAINTS",
     "COLLATIONS",
+    "COLLATION_CHARACTER_SET_APPLICABILITY",
     "COLUMNS",
+    "COLUMN_PRIVILEGES",
+    "COLUMN_STATISTICS",
+    "ENGINES",
+    "EVENTS",
     "FILES",
     "KEY_COLUMN_USAGE",
+    "PARAMETERS",
+    "PARTITIONS",
+    "PLUGINS",
     "REFERENTIAL_CONSTRAINTS",
     "ROUTINES",
     "SCHEMATA",
+    "SCHEMA_PRIVILEGES",
     "STATISTICS",
     "TABLES",
     "TABLE_CONSTRAINTS",
+    "TABLE_PRIVILEGES",
+    "TRIGGERS",
+    "USER_PRIVILEGES",
     "VIEWS",
+    "VIEW_TABLE_USAGE",
 ];
 
 /// Canonical alphabetically sorted list of `performance_schema` virtual tables.
@@ -42,9 +55,11 @@ pub const PERF_SCHEMA_TABLES: &[&str] = &[
     "data_locks",
     "events_statements_summary_by_digest",
     "global_status",
+    "global_variables",
     "persisted_variables",
     "rustsql_storage_metrics",
     "session_status",
+    "session_variables",
 ];
 
 /// Per-session counters backing `SHOW SESSION STATUS` and `performance_schema.session_status`.
@@ -377,6 +392,8 @@ fn make_perf_schema(name: &str, cols: &[(&str, ColumnType, u8, bool)]) -> TableS
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            extra: None,
+            generated: None,
         })
         .collect();
     let column_defaults = vec![None; columns.len()];
@@ -390,6 +407,7 @@ fn make_perf_schema(name: &str, cols: &[(&str, ColumnType, u8, bool)]) -> TableS
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
         default_collation: crate::collation::Collation::Utf8mb4Bin,
+        extra: None,
     }
 }
 
@@ -468,6 +486,17 @@ pub fn performance_schema_table_schema(table_name: &str) -> Option<TableSchema> 
                 ("VARIABLE_VALUE", ColumnType::Varchar(1024), 0, false),
             ],
         ))
+    } else if let Some(name) = ["global_variables", "session_variables"]
+        .into_iter()
+        .find(|name| table_name.eq_ignore_ascii_case(name))
+    {
+        Some(make_perf_schema(
+            name,
+            &[
+                ("VARIABLE_NAME", ColumnType::Varchar(64), 0, true),
+                ("VARIABLE_VALUE", ColumnType::Varchar(1024), 0, false),
+            ],
+        ))
     } else if table_name.eq_ignore_ascii_case("persisted_variables") {
         Some(make_perf_schema(
             "persisted_variables",
@@ -491,7 +520,16 @@ pub fn performance_schema_table_schema(table_name: &str) -> Option<TableSchema> 
     }
 }
 
-/// Builds empty schema-only `Table` stubs for all seven `performance_schema` tables (zero row
+/// `performance_schema.global_variables` or `session_variables` with its rows.
+pub(crate) fn variables_table(name: &str, rows: Vec<(&'static str, String)>) -> Table {
+    let rows = rows
+        .into_iter()
+        .map(|(n, v)| vec![Value::Text(n.to_owned()), Value::Text(v)])
+        .collect();
+    build_virtual_table(name, rows)
+}
+
+/// Builds empty schema-only `Table` stubs for all `performance_schema` tables (zero row
 /// materialization, zero lock acquisition — used for `PREPARE` / validation).
 pub fn build_performance_schema_empty_tables() -> BTreeMap<String, Table> {
     let mut out = BTreeMap::new();
@@ -763,7 +801,7 @@ fn storage_metric_rows(snap: &StorageStatusSnapshot) -> Vec<Vec<Value>> {
     rows
 }
 
-/// Materializes all seven `performance_schema` virtual tables from live observability, runtime
+/// Materializes all `performance_schema` virtual tables from live observability, runtime
 /// config, and storage state. Callers must enforce `SUPER` / admin access upstream (and set
 /// `VirtualSchemas::perf_schema_denied` for unprivileged sessions).
 ///
@@ -848,16 +886,22 @@ pub fn build_performance_schema_tables(
         let mode = match l.mode {
             LockMode::Shared => "S",
             LockMode::Exclusive => "X",
+            LockMode::IntentExclusive => "IX",
+        };
+        let (lock_type, lock_data) = if l.of_table {
+            ("TABLE", Value::Null)
+        } else {
+            ("RECORD", Value::Text(l.pk_display.clone()))
         };
         lock_rows.push(vec![
             Value::Text("RustSQL".to_owned()),
             Value::BigInt(u64_to_i64_clamped(l.tx_id)),
             schema_v,
             name_v,
-            Value::Text("RECORD".to_owned()),
+            Value::Text(lock_type.to_owned()),
             Value::Text(mode.to_owned()),
             Value::Text(l.status.to_owned()),
-            Value::Text(l.pk_display.clone()),
+            lock_data,
         ]);
     }
     out.insert(
@@ -901,6 +945,11 @@ pub fn build_performance_schema_tables(
         build_virtual_table("session_status", session_rows),
     );
 
+    // The session fills these: their values are its own.
+    for name in ["global_variables", "session_variables"] {
+        out.insert(name.to_owned(), build_virtual_table(name, Vec::new()));
+    }
+
     // 6. persisted_variables (Block N1, SUPER-only via perf_schema_denied).
     let persisted_rows = runtime_cfg
         .map(crate::runtime_config::RuntimeConfig::snapshot_persisted_variables)
@@ -933,10 +982,10 @@ mod tests {
 
     #[test]
     fn canonical_table_lists_are_sorted_and_complete() {
-        assert_eq!(INFO_SCHEMA_TABLES.len(), 13);
+        assert_eq!(INFO_SCHEMA_TABLES.len(), 26);
         assert!(INFO_SCHEMA_TABLES.windows(2).all(|w| w[0] < w[1]));
 
-        assert_eq!(PERF_SCHEMA_TABLES.len(), 7);
+        assert_eq!(PERF_SCHEMA_TABLES.len(), 9);
         assert!(PERF_SCHEMA_TABLES.windows(2).all(|w| w[0] < w[1]));
 
         for &name in PERF_SCHEMA_TABLES {

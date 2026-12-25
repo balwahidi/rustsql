@@ -1,0 +1,48 @@
+# A string among the numbers of a subquery, in writes with the default settings of MySQL's optimizer.
+SET SESSION optimizer_switch='semijoin=on'
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), n INT DEFAULT 0)
+INSERT INTO t VALUES (1,'2',0),(2,'1x',0),(3,NULL,0),(4,'zz',0)
+CREATE TABLE t2 (id INT PRIMARY KEY, a INT, u INT UNIQUE)
+INSERT INTO t2 VALUES (1,2,2),(2,1,1)
+CREATE TABLE o (v INT)
+SELECT @@optimizer_switch LIKE '%semijoin=on%'
+= 1
+START TRANSACTION
+UPDATE t SET n = n + 1 WHERE s IN (SELECT a FROM t2)
+! 1292 22007 Truncated incorrect DOUBLE value: '1x'
+UPDATE t SET n = n + 1 WHERE s IN (SELECT u FROM t2)
+! 1292 22007 Truncated incorrect DOUBLE value: '1x'
+UPDATE t SET n = n + 1 WHERE s IN (SELECT id FROM t2)
+! 1292 22007 Truncated incorrect DOUBLE value: '1x'
+UPDATE t SET n = n + 1 WHERE s NOT IN (SELECT a FROM t2)
+UPDATE t SET n = n + 1 WHERE s NOT IN (SELECT id FROM t2)
+UPDATE t SET n = n + 1 WHERE s = ANY (SELECT a FROM t2)
+! 1292 22007 Truncated incorrect DOUBLE value: '1x'
+UPDATE t SET n = s IN (SELECT a FROM t2)
+UPDATE t SET n = s NOT IN (SELECT a FROM t2)
+UPDATE t SET n = 1 WHERE id = 9 OR s IN (SELECT a FROM t2)
+DELETE FROM t WHERE s IN (SELECT a FROM t2) AND id > 1
+! 1292 22007 Truncated incorrect DOUBLE value: '1x'
+DELETE FROM t WHERE (s IN (SELECT a FROM t2)) IS NULL
+INSERT INTO o SELECT id FROM t WHERE s IN (SELECT a FROM t2)
+! 1292 22007 Truncated incorrect DOUBLE value: '1x'
+INSERT INTO o SELECT s IN (SELECT a FROM t2) FROM t
+INSERT INTO o SELECT id FROM t WHERE s NOT IN (SELECT a FROM t2)
+ROLLBACK
+START TRANSACTION
+UPDATE t SET n = n + 1 WHERE s IN (SELECT MAX(a) FROM t2)
+UPDATE t SET n = n + 1 WHERE s IN (SELECT a FROM t2 GROUP BY a)
+! 1292 22007 Truncated incorrect DOUBLE value: '1x'
+UPDATE t SET n = n + 1 WHERE s IN (SELECT a FROM t2 UNION SELECT 7)
+ROLLBACK
+START TRANSACTION
+UPDATE t SET n = n + 1 WHERE s IN (SELECT DISTINCT a FROM t2)
+! 1292 22007 Truncated incorrect DOUBLE value: '1x'
+UPDATE t SET n = n + 1 WHERE s IN (SELECT a FROM t2) ORDER BY id
+UPDATE t SET n = n + 1 WHERE s IN (SELECT a FROM t2) LIMIT 9
+DELETE FROM t WHERE s IN (SELECT a FROM t2) ORDER BY id
+DELETE x FROM t x JOIN t2 y ON x.id = y.id WHERE x.s IN (SELECT a FROM t2)
+UPDATE t x JOIN t2 y ON x.id = y.id SET x.n = 5 WHERE x.s IN (SELECT a FROM t2)
+SELECT * FROM t ORDER BY id
+= 3 | NULL | 0
+= 4 | zz | 0

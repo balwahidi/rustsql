@@ -1,0 +1,976 @@
+# Weights of texts: order, equality, LIKE, WEIGHT_STRING, keys and ranges of the collations.
+CREATE TABLE w_0900_ai_ci(id INT PRIMARY KEY, t VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, KEY k(t))
+INSERT INTO w_0900_ai_ci VALUES (1,'a'),(2,'A'),(3,'á'),(4,'Å'),(5,'ä'),(6,'ab'),(7,'aB'),(8,'b'),(9,'B'),(10,'Z'),(11,'z'),(12,'['),(13,'\\'),(14,'^'),(15,'_'),(16,'`'),(17,'{'),(18,'0'),(19,'9'),(20,'½'),(21,'1⁄2'),(22,'!'),(23,'-'),(24,'ø'),(25,'Ø'),(26,'o'),(27,'ö'),(28,'œ'),(29,'oe'),(30,'ß'),(31,'ss'),(32,'s'),(33,'SS'),(34,'æ'),(35,'ae'),(36,'AE'),(37,'ł'),(38,'l'),(39,'ı'),(40,'i'),(41,'İ'),(42,'ñ'),(43,'n~'),(44,'n'),(45,'ĳ'),(46,'ij'),(47,'ﬁ'),(48,'fi'),(49,'я'),(50,'Я'),(51,'ё'),(52,'е'),(53,'ж'),(54,'σ'),(55,'ς'),(56,'Σ'),(57,'ά'),(58,'α'),(59,'中'),(60,'文'),(61,'あ'),(62,'ア'),(63,'ｱ'),(64,'が'),(65,'か'),(66,'가'),(67,'각'),(68,'힣'),(69,'🎉'),(70,'🎊'),(71,'€'),(72,'$'),(73,' '),(74,'a '),(75,'a b'),(76,'a!'),(77,'á b'),(78,'ab '),(79,'ﷺ'),(80,'ก'),(81,'א'),(82,'ا'),(83,'⅓'),(84,'²'),(85,'2'),(86,'Ⅷ'),(87,'VIII')
+SET group_concat_max_len = 100000
+SELECT GROUP_CONCAT(id ORDER BY t, id) FROM w_0900_ai_ci IGNORE INDEX(k)
+= 73,15,23,22,12,17,13,16,14,69,70,72,71,18,20,21,83,84,85,19,1,2,3,4,5,74,75,77,76,6,7,78,34,35,36,8,9,47,48,40,41,45,46,39,37,38,42,44,43,24,25,26,27,28,29,32,30,31,33,86,87,10,11,57,58,54,55,56,51,52,53,49,50,81,82,79,80,66,67,68,61,62,63,64,65,59,60
+SELECT id FROM w_0900_ai_ci FORCE INDEX(k) ORDER BY t DESC, id DESC LIMIT 12
+= 60
+= 59
+= 65
+= 64
+= 63
+= 62
+= 61
+= 68
+= 67
+= 66
+= 80
+= 79
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci GROUP BY t HAVING COUNT(*) > 1 ORDER BY MIN(id)
+= 1,2,3,4,5
+= 6,7
+= 8,9
+= 10,11
+= 20,21
+= 24,25,26,27
+= 28,29
+= 30,31,33
+= 34,35,36
+= 37,38
+= 40,41
+= 42,44
+= 45,46
+= 47,48
+= 49,50
+= 51,52
+= 54,55,56
+= 57,58
+= 61,62,63
+= 64,65
+= 75,77
+= 84,85
+= 86,87
+SELECT COUNT(DISTINCT t) FROM w_0900_ai_ci
+= 55
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'a') FROM w_0900_ai_ci WHERE t = 'a'
+= 1,2,3,4,5 | 1,2,3,4,5
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'ss') FROM w_0900_ai_ci WHERE t = 'ss'
+= 30,31,33 | 31,33
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'ø') FROM w_0900_ai_ci WHERE t = 'ø'
+= 24,25,26,27 | 24,25,26,27
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'oe') FROM w_0900_ai_ci WHERE t = 'oe'
+= 28,29 | 29
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE '1/2') FROM w_0900_ai_ci WHERE t = '1/2'
+= NULL | NULL
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'σ') FROM w_0900_ai_ci WHERE t = 'σ'
+= 54,55,56 | 54,55,56
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE '가') FROM w_0900_ai_ci WHERE t = '가'
+= 66 | 66
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'か') FROM w_0900_ai_ci WHERE t = 'か'
+= 64,65 | 64,65
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'ij') FROM w_0900_ai_ci WHERE t = 'ij'
+= 45,46 | 46
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'i') FROM w_0900_ai_ci WHERE t = 'i'
+= 40,41 | 40,41
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE '2') FROM w_0900_ai_ci WHERE t = '2'
+= 84,85 | 84,85
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE '🎉') FROM w_0900_ai_ci WHERE t = '🎉'
+= 69 | 69
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'a%'
+= 1,2,3,4,5,6,7,35,36,74,75,76,77,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 's%'
+= 31,32,33
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'o%'
+= 24,25,26,27,29
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'A%'
+= 1,2,3,4,5,6,7,35,36,74,75,76,77,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'I%'
+= 40,41,46
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'я%'
+= 49,50
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'f%'
+= 48
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE 'か%'
+= 64,65
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE '1%'
+= 21
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t LIKE '%a%'
+= 1,2,3,4,5,6,7,35,36,74,75,76,77,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t > 'Z' AND t < 'α'
+= NULL
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t BETWEEN 'o' AND 'ß'
+= 24,25,26,27,28,29,30,31,32,33
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_ai_ci WHERE t IN ('ñ','STRASSE','ж','SS','α')
+= 30,31,33,42,44,53,57,58
+SELECT id, HEX(WEIGHT_STRING(t)) FROM w_0900_ai_ci ORDER BY id
+= 1 | 1C47
+= 2 | 1C47
+= 3 | 1C47
+= 4 | 1C47
+= 5 | 1C47
+= 6 | 1C471C60
+= 7 | 1C471C60
+= 8 | 1C60
+= 9 | 1C60
+= 10 | 1F21
+= 11 | 1F21
+= 12 | 0319
+= 13 | 0395
+= 14 | 0485
+= 15 | 020B
+= 16 | 0482
+= 17 | 031B
+= 18 | 1C3D
+= 19 | 1C46
+= 20 | 1C3E06261C3F
+= 21 | 1C3E06261C3F
+= 22 | 0260
+= 23 | 020D
+= 24 | 1DDD
+= 25 | 1DDD
+= 26 | 1DDD
+= 27 | 1DDD
+= 28 | 1DDD1CAA
+= 29 | 1DDD1CAA
+= 30 | 1E711E71
+= 31 | 1E711E71
+= 32 | 1E71
+= 33 | 1E711E71
+= 34 | 1C471CAA
+= 35 | 1C471CAA
+= 36 | 1C471CAA
+= 37 | 1D77
+= 38 | 1D77
+= 39 | 1D36
+= 40 | 1D32
+= 41 | 1D32
+= 42 | 1DB9
+= 43 | 1DB90620
+= 44 | 1DB9
+= 45 | 1D321D4C
+= 46 | 1D321D4C
+= 47 | 1CE51D32
+= 48 | 1CE51D32
+= 49 | 21AF
+= 50 | 21AF
+= 51 | 205A
+= 52 | 205A
+= 53 | 2062
+= 54 | 1FD7
+= 55 | 1FD7
+= 56 | 1FD7
+= 57 | 1FB9
+= 58 | 1FB9
+= 59 | FB40CE2D
+= 60 | FB40E587
+= 61 | 3D5A
+= 62 | 3D5A
+= 63 | 3D5A
+= 64 | 3D60
+= 65 | 3D60
+= 66 | 3BF53C73
+= 67 | 3BF53C733CD1
+= 68 | 3C073C873CEB
+= 69 | 1332
+= 70 | 1333
+= 71 | 1C2A
+= 72 | 1C12
+= 73 | 0209
+= 74 | 1C470209
+= 75 | 1C4702091C60
+= 76 | 1C470260
+= 77 | 1C4702091C60
+= 78 | 1C471C600209
+= 79 | 2364239C23C50209230B239C239C23B1
+= 80 | 2D73
+= 81 | 22B7
+= 82 | 230B
+= 83 | 1C3E06261C40
+= 84 | 1C3F
+= 85 | 1C3F
+= 86 | 1EE31D321D321D32
+= 87 | 1EE31D321D321D32
+SELECT HEX(WEIGHT_STRING('aé' COLLATE utf8mb4_0900_ai_ci AS CHAR(4))), HEX(WEIGHT_STRING('aéx' COLLATE utf8mb4_0900_ai_ci AS CHAR(2)))
+= 1C471CAA | 1C471CAA
+SELECT LOCATE('E','xyé' COLLATE utf8mb4_0900_ai_ci), INSTR('Straße' COLLATE utf8mb4_0900_ai_ci,'SS'), LOCATE('ø','foo ø' COLLATE utf8mb4_0900_ai_ci), FIELD('É' COLLATE utf8mb4_0900_ai_ci,'e','é'), STRCMP('a' COLLATE utf8mb4_0900_ai_ci,'á'), STRCMP('a' COLLATE utf8mb4_0900_ai_ci,'a '), GREATEST('ä' COLLATE utf8mb4_0900_ai_ci,'b','Z'), LEAST('_' COLLATE utf8mb4_0900_ai_ci,'a','Z'), FIND_IN_SET('É','a,é' COLLATE utf8mb4_0900_ai_ci), REPLACE('aAá' COLLATE utf8mb4_0900_ai_ci,'a','x')
+= 0 | 5 | 5 | 1 | 0 | -1 | Z | _ | 2 | xAá
+CREATE TABLE u_0900_ai_ci(t VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PRIMARY KEY)
+INSERT INTO u_0900_ai_ci VALUES ('Straße')
+INSERT INTO u_0900_ai_ci VALUES ('STRASSE')
+! 1062 23000 Duplicate entry 'STRASSE' for key 'u_0900_ai_ci.PRIMARY'
+INSERT INTO u_0900_ai_ci VALUES ('a')
+INSERT INTO u_0900_ai_ci VALUES ('a ')
+INSERT INTO u_0900_ai_ci VALUES ('á')
+! 1062 23000 Duplicate entry 'á' for key 'u_0900_ai_ci.PRIMARY'
+INSERT INTO u_0900_ai_ci VALUES ('🎉')
+INSERT INTO u_0900_ai_ci VALUES ('🎊')
+INSERT INTO u_0900_ai_ci VALUES ('o')
+INSERT INTO u_0900_ai_ci VALUES ('ø')
+! 1062 23000 Duplicate entry 'ø' for key 'u_0900_ai_ci.PRIMARY'
+INSERT INTO u_0900_ai_ci VALUES ('σας')
+INSERT INTO u_0900_ai_ci VALUES ('ΣΑΣ')
+! 1062 23000 Duplicate entry 'ΣΑΣ' for key 'u_0900_ai_ci.PRIMARY'
+INSERT INTO u_0900_ai_ci VALUES ('İ')
+INSERT INTO u_0900_ai_ci VALUES ('i')
+! 1062 23000 Duplicate entry 'i' for key 'u_0900_ai_ci.PRIMARY'
+INSERT INTO u_0900_ai_ci VALUES ('ĳ')
+INSERT INTO u_0900_ai_ci VALUES ('ij')
+! 1062 23000 Duplicate entry 'ij' for key 'u_0900_ai_ci.PRIMARY'
+SELECT t FROM u_0900_ai_ci ORDER BY t
+= 🎉
+= 🎊
+= a
+= a 
+= İ
+= ĳ
+= o
+= Straße
+= σας
+SELECT t FROM u_0900_ai_ci WHERE t = 'STRAßE'
+= Straße
+UPDATE u_0900_ai_ci SET t = 'A' WHERE t = 'a'
+CREATE TABLE l_0900_ai_ci(id INT PRIMARY KEY, t VARCHAR(768) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, UNIQUE KEY k(t))
+INSERT INTO l_0900_ai_ci VALUES (1,CONCAT(REPEAT('x',767),'a')),(2,CONCAT(REPEAT('x',767),'b')),(3,CONCAT(REPEAT('中',767),'a')),(4,CONCAT(REPEAT('中',767),'b')),(5,REPEAT('🎉',768)),(6,REPEAT('가',768))
+SELECT id FROM l_0900_ai_ci FORCE INDEX(k) WHERE t = CONCAT(REPEAT('中',767),'b')
+= 4
+SELECT id FROM l_0900_ai_ci FORCE INDEX(k) WHERE t > REPEAT('x',700) AND t < REPEAT('y',10) ORDER BY t
+= 1
+= 2
+SELECT id FROM l_0900_ai_ci ORDER BY t
+= 5
+= 1
+= 2
+= 6
+= 3
+= 4
+CREATE TABLE f_0900_ai_ci(id INT PRIMARY KEY, t VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, FULLTEXT KEY k(t))
+INSERT INTO f_0900_ai_ci VALUES (1,'привет мир'),(2,'ПРИВЕТ'),(3,'Straße nach Süden'),(4,'strasse sued'),(5,'café'),(6,'CAFE'),(7,'smørrebrød')
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_ai_ci WHERE MATCH(t) AGAINST('Привет')
+= 1,2
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_ai_ci WHERE MATCH(t) AGAINST('STRASSE')
+= 3,4
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_ai_ci WHERE MATCH(t) AGAINST('cafe')
+= 5,6
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_ai_ci WHERE MATCH(t) AGAINST('CAFÉ')
+= 5,6
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_ai_ci WHERE MATCH(t) AGAINST('smorrebrod')
+= 7
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_ai_ci WHERE MATCH(t) AGAINST('SMØRREBRØD')
+= 7
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_ai_ci WHERE MATCH(t) AGAINST('suden')
+= 3
+CREATE TABLE w_0900_as_cs(id INT PRIMARY KEY, t VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs, KEY k(t))
+INSERT INTO w_0900_as_cs VALUES (1,'a'),(2,'A'),(3,'á'),(4,'Å'),(5,'ä'),(6,'ab'),(7,'aB'),(8,'b'),(9,'B'),(10,'Z'),(11,'z'),(12,'['),(13,'\\'),(14,'^'),(15,'_'),(16,'`'),(17,'{'),(18,'0'),(19,'9'),(20,'½'),(21,'1⁄2'),(22,'!'),(23,'-'),(24,'ø'),(25,'Ø'),(26,'o'),(27,'ö'),(28,'œ'),(29,'oe'),(30,'ß'),(31,'ss'),(32,'s'),(33,'SS'),(34,'æ'),(35,'ae'),(36,'AE'),(37,'ł'),(38,'l'),(39,'ı'),(40,'i'),(41,'İ'),(42,'ñ'),(43,'n~'),(44,'n'),(45,'ĳ'),(46,'ij'),(47,'ﬁ'),(48,'fi'),(49,'я'),(50,'Я'),(51,'ё'),(52,'е'),(53,'ж'),(54,'σ'),(55,'ς'),(56,'Σ'),(57,'ά'),(58,'α'),(59,'中'),(60,'文'),(61,'あ'),(62,'ア'),(63,'ｱ'),(64,'が'),(65,'か'),(66,'가'),(67,'각'),(68,'힣'),(69,'🎉'),(70,'🎊'),(71,'€'),(72,'$'),(73,' '),(74,'a '),(75,'a b'),(76,'a!'),(77,'á b'),(78,'ab '),(79,'ﷺ'),(80,'ก'),(81,'א'),(82,'ا'),(83,'⅓'),(84,'²'),(85,'2'),(86,'Ⅷ'),(87,'VIII')
+SET group_concat_max_len = 100000
+SELECT GROUP_CONCAT(id ORDER BY t, id) FROM w_0900_as_cs IGNORE INDEX(k)
+= 73,15,23,22,12,17,13,16,14,69,70,72,71,18,21,20,83,85,84,19,1,2,3,4,5,74,75,77,76,6,7,78,35,36,34,8,9,48,47,40,41,46,45,39,38,37,44,42,43,26,27,24,25,29,28,32,31,33,30,87,86,11,10,58,57,54,56,55,52,51,53,49,50,81,82,79,80,66,67,68,61,62,63,65,64,59,60
+SELECT id FROM w_0900_as_cs FORCE INDEX(k) ORDER BY t DESC, id DESC LIMIT 12
+= 60
+= 59
+= 64
+= 65
+= 63
+= 62
+= 61
+= 68
+= 67
+= 66
+= 80
+= 79
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs GROUP BY t HAVING COUNT(*) > 1 ORDER BY MIN(id)
+SELECT COUNT(DISTINCT t) FROM w_0900_as_cs
+= 87
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'a') FROM w_0900_as_cs WHERE t = 'a'
+= 1 | 1
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'ss') FROM w_0900_as_cs WHERE t = 'ss'
+= 31 | 31
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'ø') FROM w_0900_as_cs WHERE t = 'ø'
+= 24 | 24
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'oe') FROM w_0900_as_cs WHERE t = 'oe'
+= 29 | 29
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE '1/2') FROM w_0900_as_cs WHERE t = '1/2'
+= NULL | NULL
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'σ') FROM w_0900_as_cs WHERE t = 'σ'
+= 54 | 54
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE '가') FROM w_0900_as_cs WHERE t = '가'
+= 66 | 66
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'か') FROM w_0900_as_cs WHERE t = 'か'
+= 65 | 65
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'ij') FROM w_0900_as_cs WHERE t = 'ij'
+= 46 | 46
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'i') FROM w_0900_as_cs WHERE t = 'i'
+= 40 | 40
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE '2') FROM w_0900_as_cs WHERE t = '2'
+= 85 | 85
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE '🎉') FROM w_0900_as_cs WHERE t = '🎉'
+= 69 | 69
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'a%'
+= 1,6,7,35,74,75,76,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 's%'
+= 31,32
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'o%'
+= 26,29
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'A%'
+= 2,36
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'I%'
+= NULL
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'я%'
+= 49
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'f%'
+= 48
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE 'か%'
+= 65
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE '1%'
+= 21
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t LIKE '%a%'
+= 1,6,7,35,74,75,76,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t > 'Z' AND t < 'α'
+= NULL
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t BETWEEN 'o' AND 'ß'
+= 24,25,26,27,28,29,30,31,32,33
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_0900_as_cs WHERE t IN ('ñ','STRASSE','ж','SS','α')
+= 33,42,53,58
+SELECT id, HEX(WEIGHT_STRING(t)) FROM w_0900_as_cs ORDER BY id
+= 1 | 1C470000002000000002
+= 2 | 1C470000002000000008
+= 3 | 1C47000000200024000000020002
+= 4 | 1C47000000200029000000080002
+= 5 | 1C4700000020002B000000020002
+= 6 | 1C471C60000000200020000000020002
+= 7 | 1C471C60000000200020000000020008
+= 8 | 1C600000002000000002
+= 9 | 1C600000002000000008
+= 10 | 1F210000002000000008
+= 11 | 1F210000002000000002
+= 12 | 03190000002000000002
+= 13 | 03950000002000000002
+= 14 | 04850000002000000002
+= 15 | 020B0000002000000002
+= 16 | 04820000002000000002
+= 17 | 031B0000002000000002
+= 18 | 1C3D0000002000000002
+= 19 | 1C460000002000000002
+= 20 | 1C3E06261C3F00000020002000200000001E001E001E
+= 21 | 1C3E06261C3F00000020002000200000000200020002
+= 22 | 02600000002000000002
+= 23 | 020D0000002000000002
+= 24 | 1DDD00000020002F000000020002
+= 25 | 1DDD00000020002F000000080002
+= 26 | 1DDD0000002000000002
+= 27 | 1DDD00000020002B000000020002
+= 28 | 1DDD1CAA00000020011000200000000400040004
+= 29 | 1DDD1CAA000000200020000000020002
+= 30 | 1E711E7100000020011000200000000400040004
+= 31 | 1E711E71000000200020000000020002
+= 32 | 1E710000002000000002
+= 33 | 1E711E71000000200020000000080008
+= 34 | 1C471CAA00000020011000200000000400040004
+= 35 | 1C471CAA000000200020000000020002
+= 36 | 1C471CAA000000200020000000080008
+= 37 | 1D77000000200039000000020002
+= 38 | 1D770000002000000002
+= 39 | 1D360000002000000002
+= 40 | 1D320000002000000002
+= 41 | 1D3200000020002E000000080002
+= 42 | 1DB900000020002D000000020002
+= 43 | 1DB90620000000200020000000020002
+= 44 | 1DB90000002000000002
+= 45 | 1D321D4C000000200020000000040004
+= 46 | 1D321D4C000000200020000000020002
+= 47 | 1CE51D32000000200020000000040004
+= 48 | 1CE51D32000000200020000000020002
+= 49 | 21AF0000002000000002
+= 50 | 21AF0000002000000008
+= 51 | 205A00000020002B000000020002
+= 52 | 205A0000002000000002
+= 53 | 20620000002000000002
+= 54 | 1FD70000002000000002
+= 55 | 1FD70000002000000019
+= 56 | 1FD70000002000000008
+= 57 | 1FB9000000200024000000020002
+= 58 | 1FB90000002000000002
+= 59 | FB40CE2D0000002000000002
+= 60 | FB40E5870000002000000002
+= 61 | 3D5A000000200000000E
+= 62 | 3D5A0000002000000011
+= 63 | 3D5A0000002000000012
+= 64 | 3D600000002000370000000E0002
+= 65 | 3D60000000200000000E
+= 66 | 3BF53C73000000200020000000020002
+= 67 | 3BF53C733CD100000020002000200000000200020002
+= 68 | 3C073C873CEB00000020002000200000000300030003
+= 69 | 13320000002000000002
+= 70 | 13330000002000000002
+= 71 | 1C2A0000002000000002
+= 72 | 1C120000002000000002
+= 73 | 02090000002000000002
+= 74 | 1C470209000000200020000000020002
+= 75 | 1C4702091C6000000020002000200000000200020002
+= 76 | 1C470260000000200020000000020002
+= 77 | 1C4702091C600000002000240020002000000002000200020002
+= 78 | 1C471C60020900000020002000200000000200020002
+= 79 | 2364239C23C50209230B239C239C23B10000002000200020002000200020002000200000001A001A001A001A001A001A001A001A
+= 80 | 2D730000002000000002
+= 81 | 22B70000002000000002
+= 82 | 230B0000002000000002
+= 83 | 1C3E06261C4000000020002000200000001E001E001E
+= 84 | 1C3F0000002000000014
+= 85 | 1C3F0000002000000002
+= 86 | 1EE31D321D321D32000000200020002000200000000A000A000A000A
+= 87 | 1EE31D321D321D320000002000200020002000000008000800080008
+SELECT HEX(WEIGHT_STRING('aé' COLLATE utf8mb4_0900_as_cs AS CHAR(4))), HEX(WEIGHT_STRING('aéx' COLLATE utf8mb4_0900_as_cs AS CHAR(2)))
+= 1C471CAA00000020002000240000000200020002 | 1C471CAA00000020002000240000000200020002
+SELECT LOCATE('E','xyé' COLLATE utf8mb4_0900_as_cs), INSTR('Straße' COLLATE utf8mb4_0900_as_cs,'SS'), LOCATE('ø','foo ø' COLLATE utf8mb4_0900_as_cs), FIELD('É' COLLATE utf8mb4_0900_as_cs,'e','é'), STRCMP('a' COLLATE utf8mb4_0900_as_cs,'á'), STRCMP('a' COLLATE utf8mb4_0900_as_cs,'a '), GREATEST('ä' COLLATE utf8mb4_0900_as_cs,'b','Z'), LEAST('_' COLLATE utf8mb4_0900_as_cs,'a','Z'), FIND_IN_SET('É','a,é' COLLATE utf8mb4_0900_as_cs), REPLACE('aAá' COLLATE utf8mb4_0900_as_cs,'a','x')
+= 0 | 0 | 5 | 0 | -1 | -1 | Z | _ | 0 | xAá
+CREATE TABLE u_0900_as_cs(t VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs PRIMARY KEY)
+INSERT INTO u_0900_as_cs VALUES ('Straße')
+INSERT INTO u_0900_as_cs VALUES ('STRASSE')
+INSERT INTO u_0900_as_cs VALUES ('a')
+INSERT INTO u_0900_as_cs VALUES ('a ')
+INSERT INTO u_0900_as_cs VALUES ('á')
+INSERT INTO u_0900_as_cs VALUES ('🎉')
+INSERT INTO u_0900_as_cs VALUES ('🎊')
+INSERT INTO u_0900_as_cs VALUES ('o')
+INSERT INTO u_0900_as_cs VALUES ('ø')
+INSERT INTO u_0900_as_cs VALUES ('σας')
+INSERT INTO u_0900_as_cs VALUES ('ΣΑΣ')
+INSERT INTO u_0900_as_cs VALUES ('İ')
+INSERT INTO u_0900_as_cs VALUES ('i')
+INSERT INTO u_0900_as_cs VALUES ('ĳ')
+INSERT INTO u_0900_as_cs VALUES ('ij')
+SELECT t FROM u_0900_as_cs ORDER BY t
+= 🎉
+= 🎊
+= a
+= á
+= a 
+= i
+= İ
+= ij
+= ĳ
+= o
+= ø
+= STRASSE
+= Straße
+= σας
+= ΣΑΣ
+SELECT t FROM u_0900_as_cs WHERE t = 'STRAßE'
+UPDATE u_0900_as_cs SET t = 'A' WHERE t = 'a'
+CREATE TABLE l_0900_as_cs(id INT PRIMARY KEY, t VARCHAR(768) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs, UNIQUE KEY k(t))
+INSERT INTO l_0900_as_cs VALUES (1,CONCAT(REPEAT('x',767),'a')),(2,CONCAT(REPEAT('x',767),'b')),(3,CONCAT(REPEAT('中',767),'a')),(4,CONCAT(REPEAT('中',767),'b')),(5,REPEAT('🎉',768)),(6,REPEAT('가',768))
+SELECT id FROM l_0900_as_cs FORCE INDEX(k) WHERE t = CONCAT(REPEAT('中',767),'b')
+= 4
+SELECT id FROM l_0900_as_cs FORCE INDEX(k) WHERE t > REPEAT('x',700) AND t < REPEAT('y',10) ORDER BY t
+= 1
+= 2
+SELECT id FROM l_0900_as_cs ORDER BY t
+= 5
+= 1
+= 2
+= 6
+= 3
+= 4
+CREATE TABLE f_0900_as_cs(id INT PRIMARY KEY, t VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs, FULLTEXT KEY k(t))
+INSERT INTO f_0900_as_cs VALUES (1,'привет мир'),(2,'ПРИВЕТ'),(3,'Straße nach Süden'),(4,'strasse sued'),(5,'café'),(6,'CAFE'),(7,'smørrebrød')
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_as_cs WHERE MATCH(t) AGAINST('Привет')
+= 1,2
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_as_cs WHERE MATCH(t) AGAINST('STRASSE')
+= 4
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_as_cs WHERE MATCH(t) AGAINST('cafe')
+= 6
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_as_cs WHERE MATCH(t) AGAINST('CAFÉ')
+= 5
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_as_cs WHERE MATCH(t) AGAINST('smorrebrod')
+= NULL
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_as_cs WHERE MATCH(t) AGAINST('SMØRREBRØD')
+= 7
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_0900_as_cs WHERE MATCH(t) AGAINST('suden')
+= NULL
+CREATE TABLE w_unicode_ci(id INT PRIMARY KEY, t VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci, KEY k(t))
+INSERT INTO w_unicode_ci VALUES (1,'a'),(2,'A'),(3,'á'),(4,'Å'),(5,'ä'),(6,'ab'),(7,'aB'),(8,'b'),(9,'B'),(10,'Z'),(11,'z'),(12,'['),(13,'\\'),(14,'^'),(15,'_'),(16,'`'),(17,'{'),(18,'0'),(19,'9'),(20,'½'),(21,'1⁄2'),(22,'!'),(23,'-'),(24,'ø'),(25,'Ø'),(26,'o'),(27,'ö'),(28,'œ'),(29,'oe'),(30,'ß'),(31,'ss'),(32,'s'),(33,'SS'),(34,'æ'),(35,'ae'),(36,'AE'),(37,'ł'),(38,'l'),(39,'ı'),(40,'i'),(41,'İ'),(42,'ñ'),(43,'n~'),(44,'n'),(45,'ĳ'),(46,'ij'),(47,'ﬁ'),(48,'fi'),(49,'я'),(50,'Я'),(51,'ё'),(52,'е'),(53,'ж'),(54,'σ'),(55,'ς'),(56,'Σ'),(57,'ά'),(58,'α'),(59,'中'),(60,'文'),(61,'あ'),(62,'ア'),(63,'ｱ'),(64,'が'),(65,'か'),(66,'가'),(67,'각'),(68,'힣'),(69,'🎉'),(70,'🎊'),(71,'€'),(72,'$'),(73,' '),(74,'a '),(75,'a b'),(76,'a!'),(77,'á b'),(78,'ab '),(79,'ﷺ'),(80,'ก'),(81,'א'),(82,'ا'),(83,'⅓'),(84,'²'),(85,'2'),(86,'Ⅷ'),(87,'VIII')
+SET group_concat_max_len = 100000
+SELECT GROUP_CONCAT(id ORDER BY t, id) FROM w_unicode_ci IGNORE INDEX(k)
+= 73,16,14,15,23,22,12,17,13,72,71,18,20,21,83,84,85,19,1,2,3,4,5,74,75,77,76,6,7,78,35,36,34,8,9,47,48,40,41,45,46,39,38,37,42,44,43,26,27,28,29,24,25,32,30,31,33,86,87,10,11,57,58,54,55,56,51,52,53,49,50,81,82,80,61,62,63,64,65,59,60,66,67,68,79,69,70
+SELECT id FROM w_unicode_ci FORCE INDEX(k) ORDER BY t DESC, id DESC LIMIT 12
+= 70
+= 69
+= 79
+= 68
+= 67
+= 66
+= 60
+= 59
+= 65
+= 64
+= 63
+= 62
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci GROUP BY t HAVING COUNT(*) > 1 ORDER BY MIN(id)
+= 1,2,3,4,5,74
+= 6,7,78
+= 8,9
+= 10,11
+= 20,21
+= 24,25
+= 26,27
+= 28,29
+= 30,31,33
+= 35,36
+= 40,41
+= 42,44
+= 45,46
+= 47,48
+= 49,50
+= 51,52
+= 54,55,56
+= 57,58
+= 61,62,63
+= 64,65
+= 69,70
+= 75,77
+= 84,85
+= 86,87
+SELECT COUNT(DISTINCT t) FROM w_unicode_ci
+= 55
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'a') FROM w_unicode_ci WHERE t = 'a'
+= 1,2,3,4,5,74 | 1,2,3,4,5
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'ss') FROM w_unicode_ci WHERE t = 'ss'
+= 30,31,33 | 31,33
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'ø') FROM w_unicode_ci WHERE t = 'ø'
+= 24,25 | 24,25
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'oe') FROM w_unicode_ci WHERE t = 'oe'
+= 28,29 | 29
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE '1/2') FROM w_unicode_ci WHERE t = '1/2'
+= NULL | NULL
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'σ') FROM w_unicode_ci WHERE t = 'σ'
+= 54,55,56 | 54,55,56
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE '가') FROM w_unicode_ci WHERE t = '가'
+= 66 | 66
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'か') FROM w_unicode_ci WHERE t = 'か'
+= 64,65 | 64,65
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'ij') FROM w_unicode_ci WHERE t = 'ij'
+= 45,46 | 46
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'i') FROM w_unicode_ci WHERE t = 'i'
+= 40,41 | 40,41
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE '2') FROM w_unicode_ci WHERE t = '2'
+= 84,85 | 84,85
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE '🎉') FROM w_unicode_ci WHERE t = '🎉'
+= 69,70 | 69
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'a%'
+= 1,2,3,4,5,6,7,35,36,74,75,76,77,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 's%'
+= 31,32,33
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'o%'
+= 26,27,29
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'A%'
+= 1,2,3,4,5,6,7,35,36,74,75,76,77,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'I%'
+= 40,41,46
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'я%'
+= 49,50
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'f%'
+= 48
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE 'か%'
+= 64,65
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE '1%'
+= 21
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t LIKE '%a%'
+= 1,2,3,4,5,6,7,35,36,74,75,76,77,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t > 'Z' AND t < 'α'
+= NULL
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t BETWEEN 'o' AND 'ß'
+= 24,25,26,27,28,29,30,31,32,33
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_unicode_ci WHERE t IN ('ñ','STRASSE','ж','SS','α')
+= 30,31,33,42,44,53,57,58
+SELECT id, HEX(WEIGHT_STRING(t)) FROM w_unicode_ci ORDER BY id
+= 1 | 0E33
+= 2 | 0E33
+= 3 | 0E33
+= 4 | 0E33
+= 5 | 0E33
+= 6 | 0E330E4A
+= 7 | 0E330E4A
+= 8 | 0E4A
+= 9 | 0E4A
+= 10 | 106A
+= 11 | 106A
+= 12 | 028A
+= 13 | 02CE
+= 14 | 020F
+= 15 | 021B
+= 16 | 020C
+= 17 | 028C
+= 18 | 0E29
+= 19 | 0E32
+= 20 | 0E2A02CD0E2B
+= 21 | 0E2A02CD0E2B
+= 22 | 0251
+= 23 | 0221
+= 24 | 0F8D
+= 25 | 0F8D
+= 26 | 0F82
+= 27 | 0F82
+= 28 | 0F820E8B
+= 29 | 0F820E8B
+= 30 | 0FEA0FEA
+= 31 | 0FEA0FEA
+= 32 | 0FEA
+= 33 | 0FEA0FEA
+= 34 | 0E38
+= 35 | 0E330E8B
+= 36 | 0E330E8B
+= 37 | 0F36
+= 38 | 0F2E
+= 39 | 0EFF
+= 40 | 0EFB
+= 41 | 0EFB
+= 42 | 0F64
+= 43 | 0F640433
+= 44 | 0F64
+= 45 | 0EFB0F10
+= 46 | 0EFB0F10
+= 47 | 0EB90EFB
+= 48 | 0EB90EFB
+= 49 | 12AD
+= 50 | 12AD
+= 51 | 1152
+= 52 | 1152
+= 53 | 115E
+= 54 | 1102
+= 55 | 1102
+= 56 | 1102
+= 57 | 10E8
+= 58 | 10E8
+= 59 | FB40CE2D
+= 60 | FB40E587
+= 61 | 1E52
+= 62 | 1E52
+= 63 | 1E52
+= 64 | 1E57
+= 65 | 1E57
+= 66 | FBC1AC00
+= 67 | FBC1AC01
+= 68 | FBC1D7A3
+= 69 | FFFD
+= 70 | FFFD
+= 71 | 0E23
+= 72 | 0E0F
+= 73 | 0209
+= 74 | 0E330209
+= 75 | 0E3302090E4A
+= 76 | 0E330251
+= 77 | 0E3302090E4A
+= 78 | 0E330E4A0209
+= 79 | FBC1FDFA
+= 80 | 17E4
+= 81 | 1331
+= 82 | 1350
+= 83 | 0E2A02CD0E2C
+= 84 | 0E2B
+= 85 | 0E2B
+= 86 | 10440EFB0EFB0EFB
+= 87 | 10440EFB0EFB0EFB
+SELECT HEX(WEIGHT_STRING('aé' COLLATE utf8mb4_unicode_ci AS CHAR(4))), HEX(WEIGHT_STRING('aéx' COLLATE utf8mb4_unicode_ci AS CHAR(2)))
+= 0E330E8B02090209 | 0E330E8B
+SELECT LOCATE('E','xyé' COLLATE utf8mb4_unicode_ci), INSTR('Straße' COLLATE utf8mb4_unicode_ci,'SS'), LOCATE('ø','foo ø' COLLATE utf8mb4_unicode_ci), FIELD('É' COLLATE utf8mb4_unicode_ci,'e','é'), STRCMP('a' COLLATE utf8mb4_unicode_ci,'á'), STRCMP('a' COLLATE utf8mb4_unicode_ci,'a '), GREATEST('ä' COLLATE utf8mb4_unicode_ci,'b','Z'), LEAST('_' COLLATE utf8mb4_unicode_ci,'a','Z'), FIND_IN_SET('É','a,é' COLLATE utf8mb4_unicode_ci), REPLACE('aAá' COLLATE utf8mb4_unicode_ci,'a','x')
+= 0 | 5 | 5 | 1 | 0 | 0 | Z | _ | 2 | xAá
+CREATE TABLE u_unicode_ci(t VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci PRIMARY KEY)
+INSERT INTO u_unicode_ci VALUES ('Straße')
+INSERT INTO u_unicode_ci VALUES ('STRASSE')
+! 1062 23000 Duplicate entry 'STRASSE' for key 'u_unicode_ci.PRIMARY'
+INSERT INTO u_unicode_ci VALUES ('a')
+INSERT INTO u_unicode_ci VALUES ('a ')
+! 1062 23000 Duplicate entry 'a ' for key 'u_unicode_ci.PRIMARY'
+INSERT INTO u_unicode_ci VALUES ('á')
+! 1062 23000 Duplicate entry 'á' for key 'u_unicode_ci.PRIMARY'
+INSERT INTO u_unicode_ci VALUES ('🎉')
+INSERT INTO u_unicode_ci VALUES ('o')
+INSERT INTO u_unicode_ci VALUES ('ø')
+INSERT INTO u_unicode_ci VALUES ('σας')
+INSERT INTO u_unicode_ci VALUES ('ΣΑΣ')
+! 1062 23000 Duplicate entry 'ΣΑΣ' for key 'u_unicode_ci.PRIMARY'
+INSERT INTO u_unicode_ci VALUES ('İ')
+INSERT INTO u_unicode_ci VALUES ('i')
+! 1062 23000 Duplicate entry 'i' for key 'u_unicode_ci.PRIMARY'
+INSERT INTO u_unicode_ci VALUES ('ĳ')
+INSERT INTO u_unicode_ci VALUES ('ij')
+! 1062 23000 Duplicate entry 'ij' for key 'u_unicode_ci.PRIMARY'
+SELECT t FROM u_unicode_ci ORDER BY t
+= a
+= İ
+= ĳ
+= o
+= ø
+= Straße
+= σας
+= 🎉
+SELECT t FROM u_unicode_ci WHERE t = 'STRAßE'
+= Straße
+UPDATE u_unicode_ci SET t = 'A' WHERE t = 'a'
+CREATE TABLE l_unicode_ci(id INT PRIMARY KEY, t VARCHAR(768) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci, UNIQUE KEY k(t))
+INSERT INTO l_unicode_ci VALUES (1,CONCAT(REPEAT('x',767),'a')),(2,CONCAT(REPEAT('x',767),'b')),(3,CONCAT(REPEAT('中',767),'a')),(4,CONCAT(REPEAT('中',767),'b')),(5,REPEAT('🎉',768)),(6,REPEAT('가',768))
+SELECT id FROM l_unicode_ci FORCE INDEX(k) WHERE t = CONCAT(REPEAT('中',767),'b')
+= 4
+SELECT id FROM l_unicode_ci FORCE INDEX(k) WHERE t > REPEAT('x',700) AND t < REPEAT('y',10) ORDER BY t
+= 1
+= 2
+SELECT id FROM l_unicode_ci ORDER BY t
+= 1
+= 2
+= 3
+= 4
+= 6
+= 5
+CREATE TABLE f_unicode_ci(id INT PRIMARY KEY, t VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci, FULLTEXT KEY k(t))
+INSERT INTO f_unicode_ci VALUES (1,'привет мир'),(2,'ПРИВЕТ'),(3,'Straße nach Süden'),(4,'strasse sued'),(5,'café'),(6,'CAFE'),(7,'smørrebrød')
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_unicode_ci WHERE MATCH(t) AGAINST('Привет')
+= 1,2
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_unicode_ci WHERE MATCH(t) AGAINST('STRASSE')
+= 3,4
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_unicode_ci WHERE MATCH(t) AGAINST('cafe')
+= 5,6
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_unicode_ci WHERE MATCH(t) AGAINST('CAFÉ')
+= 5,6
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_unicode_ci WHERE MATCH(t) AGAINST('smorrebrod')
+= NULL
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_unicode_ci WHERE MATCH(t) AGAINST('SMØRREBRØD')
+= 7
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_unicode_ci WHERE MATCH(t) AGAINST('suden')
+= 3
+CREATE TABLE w_general_ci(id INT PRIMARY KEY, t VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci, KEY k(t))
+INSERT INTO w_general_ci VALUES (1,'a'),(2,'A'),(3,'á'),(4,'Å'),(5,'ä'),(6,'ab'),(7,'aB'),(8,'b'),(9,'B'),(10,'Z'),(11,'z'),(12,'['),(13,'\\'),(14,'^'),(15,'_'),(16,'`'),(17,'{'),(18,'0'),(19,'9'),(20,'½'),(21,'1⁄2'),(22,'!'),(23,'-'),(24,'ø'),(25,'Ø'),(26,'o'),(27,'ö'),(28,'œ'),(29,'oe'),(30,'ß'),(31,'ss'),(32,'s'),(33,'SS'),(34,'æ'),(35,'ae'),(36,'AE'),(37,'ł'),(38,'l'),(39,'ı'),(40,'i'),(41,'İ'),(42,'ñ'),(43,'n~'),(44,'n'),(45,'ĳ'),(46,'ij'),(47,'ﬁ'),(48,'fi'),(49,'я'),(50,'Я'),(51,'ё'),(52,'е'),(53,'ж'),(54,'σ'),(55,'ς'),(56,'Σ'),(57,'ά'),(58,'α'),(59,'中'),(60,'文'),(61,'あ'),(62,'ア'),(63,'ｱ'),(64,'が'),(65,'か'),(66,'가'),(67,'각'),(68,'힣'),(69,'🎉'),(70,'🎊'),(71,'€'),(72,'$'),(73,' '),(74,'a '),(75,'a b'),(76,'a!'),(77,'á b'),(78,'ab '),(79,'ﷺ'),(80,'ก'),(81,'א'),(82,'ا'),(83,'⅓'),(84,'²'),(85,'2'),(86,'Ⅷ'),(87,'VIII')
+SET group_concat_max_len = 100000
+SELECT GROUP_CONCAT(id ORDER BY t, id) FROM w_general_ci IGNORE INDEX(k)
+= 73,22,72,23,18,21,85,19,1,2,3,4,5,74,75,77,76,6,7,78,35,36,8,9,48,39,40,41,46,38,42,44,43,26,27,29,30,32,31,33,87,10,11,12,13,14,15,16,17,84,20,34,24,25,45,37,28,57,58,54,55,56,51,52,53,49,50,81,82,80,71,83,86,61,65,64,62,59,60,66,67,68,47,79,63,69,70
+SELECT id FROM w_general_ci FORCE INDEX(k) ORDER BY t DESC, id DESC LIMIT 12
+= 70
+= 69
+= 63
+= 79
+= 47
+= 68
+= 67
+= 66
+= 60
+= 59
+= 62
+= 64
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci GROUP BY t HAVING COUNT(*) > 1 ORDER BY MIN(id)
+= 1,2,3,4,5,74
+= 6,7,78
+= 8,9
+= 10,11
+= 24,25
+= 26,27
+= 30,32
+= 31,33
+= 35,36
+= 39,40,41
+= 42,44
+= 49,50
+= 51,52
+= 54,55,56
+= 57,58
+= 69,70
+= 75,77
+SELECT COUNT(DISTINCT t) FROM w_general_ci
+= 63
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'a') FROM w_general_ci WHERE t = 'a'
+= 1,2,3,4,5,74 | 1,2,3,4,5
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'ss') FROM w_general_ci WHERE t = 'ss'
+= 31,33 | 31,33
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'ø') FROM w_general_ci WHERE t = 'ø'
+= 24,25 | 24,25
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'oe') FROM w_general_ci WHERE t = 'oe'
+= 29 | 29
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE '1/2') FROM w_general_ci WHERE t = '1/2'
+= NULL | NULL
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'σ') FROM w_general_ci WHERE t = 'σ'
+= 54,55,56 | 54,55,56
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE '가') FROM w_general_ci WHERE t = '가'
+= 66 | 66
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'か') FROM w_general_ci WHERE t = 'か'
+= 65 | 65
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'ij') FROM w_general_ci WHERE t = 'ij'
+= 46 | 46
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'i') FROM w_general_ci WHERE t = 'i'
+= 39,40,41 | 39,40,41
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE '2') FROM w_general_ci WHERE t = '2'
+= 85 | 85
+SELECT GROUP_CONCAT(id ORDER BY id), (SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE '🎉') FROM w_general_ci WHERE t = '🎉'
+= 69,70 | 69,70
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'a%'
+= 1,2,3,4,5,6,7,35,36,74,75,76,77,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 's%'
+= 30,31,32,33
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'o%'
+= 26,27,29
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'A%'
+= 1,2,3,4,5,6,7,35,36,74,75,76,77,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'I%'
+= 39,40,41,46
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'я%'
+= 49,50
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'f%'
+= 48
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE 'か%'
+= 65
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE '1%'
+= 21
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t LIKE '%a%'
+= 1,2,3,4,5,6,7,35,36,74,75,76,77,78
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t > 'Z' AND t < 'α'
+= 12,13,14,15,16,17,20,24,25,28,34,37,45,84
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t BETWEEN 'o' AND 'ß'
+= 26,27,29,30,32
+SELECT GROUP_CONCAT(id ORDER BY id) FROM w_general_ci WHERE t IN ('ñ','STRASSE','ж','SS','α')
+= 31,33,42,44,53,57,58
+SELECT id, HEX(WEIGHT_STRING(t)) FROM w_general_ci ORDER BY id
+= 1 | 0041
+= 2 | 0041
+= 3 | 0041
+= 4 | 0041
+= 5 | 0041
+= 6 | 00410042
+= 7 | 00410042
+= 8 | 0042
+= 9 | 0042
+= 10 | 005A
+= 11 | 005A
+= 12 | 005B
+= 13 | 005C
+= 14 | 005E
+= 15 | 005F
+= 16 | 0060
+= 17 | 007B
+= 18 | 0030
+= 19 | 0039
+= 20 | 00BD
+= 21 | 003120440032
+= 22 | 0021
+= 23 | 002D
+= 24 | 00D8
+= 25 | 00D8
+= 26 | 004F
+= 27 | 004F
+= 28 | 0152
+= 29 | 004F0045
+= 30 | 0053
+= 31 | 00530053
+= 32 | 0053
+= 33 | 00530053
+= 34 | 00C6
+= 35 | 00410045
+= 36 | 00410045
+= 37 | 0141
+= 38 | 004C
+= 39 | 0049
+= 40 | 0049
+= 41 | 0049
+= 42 | 004E
+= 43 | 004E007E
+= 44 | 004E
+= 45 | 0132
+= 46 | 0049004A
+= 47 | FB01
+= 48 | 00460049
+= 49 | 042F
+= 50 | 042F
+= 51 | 0415
+= 52 | 0415
+= 53 | 0416
+= 54 | 03A3
+= 55 | 03A3
+= 56 | 03A3
+= 57 | 0391
+= 58 | 0391
+= 59 | 4E2D
+= 60 | 6587
+= 61 | 3042
+= 62 | 30A2
+= 63 | FF71
+= 64 | 304C
+= 65 | 304B
+= 66 | AC00
+= 67 | AC01
+= 68 | D7A3
+= 69 | FFFD
+= 70 | FFFD
+= 71 | 20AC
+= 72 | 0024
+= 73 | 0020
+= 74 | 00410020
+= 75 | 004100200042
+= 76 | 00410021
+= 77 | 004100200042
+= 78 | 004100420020
+= 79 | FDFA
+= 80 | 0E01
+= 81 | 05D0
+= 82 | 0627
+= 83 | 2153
+= 84 | 00B2
+= 85 | 0032
+= 86 | 2167
+= 87 | 0056004900490049
+SELECT HEX(WEIGHT_STRING('aé' COLLATE utf8mb4_general_ci AS CHAR(4))), HEX(WEIGHT_STRING('aéx' COLLATE utf8mb4_general_ci AS CHAR(2)))
+= 0041004500200020 | 00410045
+SELECT LOCATE('E','xyé' COLLATE utf8mb4_general_ci), INSTR('Straße' COLLATE utf8mb4_general_ci,'SS'), LOCATE('ø','foo ø' COLLATE utf8mb4_general_ci), FIELD('É' COLLATE utf8mb4_general_ci,'e','é'), STRCMP('a' COLLATE utf8mb4_general_ci,'á'), STRCMP('a' COLLATE utf8mb4_general_ci,'a '), GREATEST('ä' COLLATE utf8mb4_general_ci,'b','Z'), LEAST('_' COLLATE utf8mb4_general_ci,'a','Z'), FIND_IN_SET('É','a,é' COLLATE utf8mb4_general_ci), REPLACE('aAá' COLLATE utf8mb4_general_ci,'a','x')
+= 0 | 0 | 5 | 1 | 0 | 0 | Z | a | 2 | xAá
+CREATE TABLE u_general_ci(t VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci PRIMARY KEY)
+INSERT INTO u_general_ci VALUES ('Straße')
+INSERT INTO u_general_ci VALUES ('STRASSE')
+INSERT INTO u_general_ci VALUES ('a')
+INSERT INTO u_general_ci VALUES ('a ')
+! 1062 23000 Duplicate entry 'a ' for key 'u_general_ci.PRIMARY'
+INSERT INTO u_general_ci VALUES ('á')
+! 1062 23000 Duplicate entry 'á' for key 'u_general_ci.PRIMARY'
+INSERT INTO u_general_ci VALUES ('🎉')
+INSERT INTO u_general_ci VALUES ('o')
+INSERT INTO u_general_ci VALUES ('ø')
+INSERT INTO u_general_ci VALUES ('σας')
+INSERT INTO u_general_ci VALUES ('ΣΑΣ')
+! 1062 23000 Duplicate entry 'ΣΑΣ' for key 'u_general_ci.PRIMARY'
+INSERT INTO u_general_ci VALUES ('İ')
+INSERT INTO u_general_ci VALUES ('i')
+! 1062 23000 Duplicate entry 'i' for key 'u_general_ci.PRIMARY'
+INSERT INTO u_general_ci VALUES ('ĳ')
+INSERT INTO u_general_ci VALUES ('ij')
+SELECT t FROM u_general_ci ORDER BY t
+= a
+= İ
+= ij
+= o
+= Straße
+= STRASSE
+= ø
+= ĳ
+= σας
+= 🎉
+SELECT t FROM u_general_ci WHERE t = 'STRAßE'
+= Straße
+UPDATE u_general_ci SET t = 'A' WHERE t = 'a'
+CREATE TABLE l_general_ci(id INT PRIMARY KEY, t VARCHAR(768) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci, UNIQUE KEY k(t))
+INSERT INTO l_general_ci VALUES (1,CONCAT(REPEAT('x',767),'a')),(2,CONCAT(REPEAT('x',767),'b')),(3,CONCAT(REPEAT('中',767),'a')),(4,CONCAT(REPEAT('中',767),'b')),(5,REPEAT('🎉',768)),(6,REPEAT('가',768))
+SELECT id FROM l_general_ci FORCE INDEX(k) WHERE t = CONCAT(REPEAT('中',767),'b')
+= 4
+SELECT id FROM l_general_ci FORCE INDEX(k) WHERE t > REPEAT('x',700) AND t < REPEAT('y',10) ORDER BY t
+= 1
+= 2
+SELECT id FROM l_general_ci ORDER BY t
+= 1
+= 2
+= 3
+= 4
+= 6
+= 5
+CREATE TABLE f_general_ci(id INT PRIMARY KEY, t VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci, FULLTEXT KEY k(t))
+INSERT INTO f_general_ci VALUES (1,'привет мир'),(2,'ПРИВЕТ'),(3,'Straße nach Süden'),(4,'strasse sued'),(5,'café'),(6,'CAFE'),(7,'smørrebrød')
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_general_ci WHERE MATCH(t) AGAINST('Привет')
+= 1,2
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_general_ci WHERE MATCH(t) AGAINST('STRASSE')
+= 4
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_general_ci WHERE MATCH(t) AGAINST('cafe')
+= 5,6
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_general_ci WHERE MATCH(t) AGAINST('CAFÉ')
+= 5,6
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_general_ci WHERE MATCH(t) AGAINST('smorrebrod')
+= NULL
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_general_ci WHERE MATCH(t) AGAINST('SMØRREBRØD')
+= 7
+SELECT GROUP_CONCAT(id ORDER BY id) FROM f_general_ci WHERE MATCH(t) AGAINST('suden')
+= 3
+SELECT HEX(WEIGHT_STRING('a' COLLATE utf8mb4_bin AS CHAR(3))), HEX(WEIGHT_STRING('ab' AS BINARY(3))), HEX(WEIGHT_STRING(1)), WEIGHT_STRING(1.5), HEX(WEIGHT_STRING(NULL))
+= 000061000020000020 | 616200 | 8000000000000001 | NULL | NULL
+SELECT 'a' COLLATE utf8mb4_bin < 'B', 'a' COLLATE utf8mb4_0900_bin = 'a ', 'ab' COLLATE utf8mb4_bin LIKE 'a_', 'é' COLLATE utf8mb4_bin LIKE '_'
+= 0 | 0 | 1 | 1

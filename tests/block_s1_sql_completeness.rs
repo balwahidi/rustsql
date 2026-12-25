@@ -488,7 +488,7 @@ fn s1_natural_using_joins_and_right_join_lateral() {
         );
         assert_eq!(
             ucols,
-            vec!["id", "lv", "shared", "rv", "shared"],
+            vec!["id", "rv", "shared", "lv", "shared"],
             "backend={backend}"
         );
         assert_eq!(
@@ -496,34 +496,35 @@ fn s1_natural_using_joins_and_right_join_lateral() {
             vec![
                 vec![
                     Value::Null,
-                    Value::Null,
-                    Value::Null,
                     Value::Text("RN".into()),
                     Value::Int(300),
+                    Value::Null,
+                    Value::Null,
                 ],
                 vec![
                     Value::Int(1),
-                    Value::Text("L1".into()),
-                    Value::Int(100),
                     Value::Text("R1".into()),
+                    Value::Int(100),
+                    Value::Text("L1".into()),
                     Value::Int(100),
                 ],
                 vec![
                     Value::Int(3),
-                    Value::Null,
-                    Value::Null,
                     Value::Text("R3".into()),
                     Value::Int(300),
+                    Value::Null,
+                    Value::Null,
                 ],
             ],
             "RIGHT JOIN USING backend={backend}"
         );
 
         // Chained USING: a RIGHT JOIN b USING (id) JOIN c USING (id)
+        // (`ORDER BY id` is ambiguous here in MySQL 8.4: four select items are named `id`.)
         assert_eq!(
             query_rows(
                 s,
-                "SELECT id, l.id, r.id, r2.id FROM l RIGHT JOIN r USING (id) JOIN r2 USING (id) ORDER BY id;"
+                "SELECT id, l.id, r.id, r2.id FROM l RIGHT JOIN r USING (id) JOIN r2 USING (id) ORDER BY 1;"
             ),
             vec![
                 vec![Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(1)],
@@ -803,7 +804,11 @@ fn s1_range_window_frames_numeric_desc_nulls_overflow_and_temporal() {
             ),
             vec![
                 vec![Value::Int(1), Value::Null, Value::Null],
-                vec![Value::Int(2), Value::Int(10), Value::BigInt(10)],
+                vec![
+                    Value::Int(2),
+                    Value::Int(10),
+                    Value::Decimal(rustsql::DecimalVal::new(10, 0))
+                ],
                 vec![Value::Int(3), Value::Null, Value::Null],
                 vec![Value::Int(4), Value::Null, Value::Null],
             ],
@@ -1275,7 +1280,8 @@ fn s1_r1_track_a_regressions() {
             );
         }
 
-        // [HIGH-2] Nested correlated (SELECT t1.s_bin) = ANY (SELECT t3.s_ci FROM t3) raises 1267
+        // [HIGH-2] Nested correlated (SELECT t1.s_bin) = ANY (SELECT t3.s_ci FROM t3): `_bin`
+        // wins over `_ci` as in MySQL 8.4, so 'a' does not match 'A'.
         s.execute_one("CREATE TABLE c1 (s_bin VARCHAR(16) COLLATE utf8mb4_bin);")
             .unwrap();
         s.execute_one("CREATE TABLE c2 (k INT);").unwrap();
@@ -1284,18 +1290,18 @@ fn s1_r1_track_a_regressions() {
         s.execute_one("INSERT INTO c1 VALUES ('a');").unwrap();
         s.execute_one("INSERT INTO c2 VALUES (1);").unwrap();
         s.execute_one("INSERT INTO c3 VALUES ('A');").unwrap();
-        assert_err_code(
-            s,
-            "SELECT * FROM c1 WHERE EXISTS (SELECT 1 FROM c2 WHERE (SELECT c1.s_bin) = ANY (SELECT c3.s_ci FROM c3));",
-            1267,
-            backend,
-        );
-        assert_err_code(
-            s,
-            "SELECT * FROM c1 WHERE EXISTS (SELECT 1 FROM c2 WHERE (SELECT c1.s_bin) IN (SELECT c3.s_ci FROM c3));",
-            1267,
-            backend,
-        );
+        for op in ["= ANY", "IN"] {
+            assert_eq!(
+                query_rows(
+                    s,
+                    &format!(
+                        "SELECT * FROM c1 WHERE EXISTS (SELECT 1 FROM c2 WHERE (SELECT c1.s_bin) {op} (SELECT c3.s_ci FROM c3));"
+                    ),
+                ),
+                Vec::<Vec<Value>>::new(),
+                "{op} backend={backend}"
+            );
+        }
 
         // [MEDIUM-1] IN (...) with nested parenthesized scalar subqueries
         assert_eq!(
@@ -1409,24 +1415,30 @@ fn s1_r1_track_b_regressions() {
         ] {
             assert_err_code(s, bad_sql, 1054, backend);
         }
-        // Qualified LHS in ON DUPLICATE KEY UPDATE is rejected at parse time (1064) as well as
-        // validated in rewrite_insert_for_view.
+        // A qualifier that names neither the target nor the row alias is an unknown column (1054),
+        // through a view as well.
         assert_err_code(
             s,
             "INSERT INTO v_acc (id, vname) VALUES (1, 'z') ON DUPLICATE KEY UPDATE bogus.vname = 'z';",
-            1064,
+            1054,
             backend,
         );
 
-        // [HIGH-4] row_alias == outer_view_name on ON DUPLICATE KEY UPDATE
-        s.execute_one(
+        // [HIGH-4] row_alias == outer_view_name on ON DUPLICATE KEY UPDATE is refused, as in MySQL.
+        assert_err_code(
+            s,
             "INSERT INTO v_acc (id, vname) VALUES (1, 'NEW') AS v_acc ON DUPLICATE KEY UPDATE vname = CONCAT(vname, ':', v_acc.vname);",
+            1066,
+            backend,
+        );
+        s.execute_one(
+            "INSERT INTO v_acc (id, vname) VALUES (1, 'NEW') AS n ON DUPLICATE KEY UPDATE vname = CONCAT(v_acc.vname, ':', n.vname);",
         )
         .unwrap();
         assert_eq!(
             query_rows(s, "SELECT vname FROM v_acc WHERE id = 1;"),
             vec![vec![Value::Text("alice:NEW".into())]],
-            "row_alias == outer_view_name backend={backend}"
+            "row alias beside a view backend={backend}"
         );
 
         // [HIGH-2] Correlated WHERE subquery in updatable view preserves table qualifier when `other` shares column name `id`

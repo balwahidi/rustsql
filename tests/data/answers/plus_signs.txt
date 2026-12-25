@@ -1,0 +1,53 @@
+# A plus sign changes nothing, not even an ENUM.
+CREATE TABLE e (en ENUM('zebra','a'), st SET('q','p'))
+INSERT INTO e VALUES (1,3),(2,1),(NULL,NULL)
+CREATE TABLE ct AS SELECT +en AS c, +st AS d, IF(1,en,en) AS f, -en AS g, MIN(+en) AS h FROM e GROUP BY 1,2,3,4
+SELECT * FROM ct ORDER BY g
+= NULL | NULL | NULL | NULL | NULL
+= a | q | a | -2 | a
+= zebra | q,p | zebra | -1 | zebra
+SELECT +en AS c FROM e UNION SELECT 'x'
+= zebra
+= a
+= NULL
+= x
+SELECT +en AS c FROM e UNION SELECT +st FROM e
+= zebra
+= a
+= NULL
+= q,p
+= q
+SELECT GROUP_CONCAT(+en ORDER BY +en) FROM e
+= zebra,a
+SELECT MAX(+en), MIN(+st), SUM(+en) FROM e
+= zebra | q | 3
+SELECT +en FROM e ORDER BY +en
+= NULL
+= zebra
+= a
+SELECT +en FROM e ORDER BY 1
+= NULL
+= zebra
+= a
+SELECT COUNT(DISTINCT +en) FROM e WHERE +en = 'a'
+= 1
+SELECT +en+0, CONCAT(+en,'!'), +en = 2, +en IN ('a'), +en > 'b' FROM e
+= 1 | zebra! | 0 | 0 | 1
+= 2 | a! | 1 | 1 | 0
+= NULL | NULL | NULL | NULL | NULL
+SELECT * FROM (SELECT +en AS x FROM e) y WHERE x = 'zebra'
+= zebra
+SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'ct' ORDER BY ORDINAL_POSITION
+= c | enum('zebra','a')
+= d | set('q','p')
+= f | varchar(5)
+= g | double
+= h | enum('zebra','a')
+CREATE TABLE n (a INT NOT NULL DEFAULT 5, s VARCHAR(5) DEFAULT 'q', d DECIMAL(5,2) UNSIGNED)
+CREATE TABLE m AS SELECT +a AS a, +s AS t, +d AS u, +(+a) AS v, +(a+1) AS w FROM n
+SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'm' ORDER BY ORDINAL_POSITION
+= a | int | NO | 5
+= t | varchar(5) | YES | q
+= u | decimal(5,2) unsigned | YES | NULL
+= v | int | NO | 5
+= w | bigint | NO | 0

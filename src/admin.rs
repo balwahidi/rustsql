@@ -1,4 +1,8 @@
 mod backup_sort;
+mod delimiter;
+mod key_collation;
+mod private_files;
+mod refused_rows;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -10,21 +14,31 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use crate::ast::{AlterTableAction, ForeignKeyAst, QualifiedTable, Statement};
+pub use private_files::write_private_file;
+use private_files::{create_private_dir_all, create_private_file};
+
+use crate::ast::{
+    AlterTableAction, ForeignKeyAst, QualifiedTable, SetAssignmentTarget, SetScope, SetStmt,
+    Statement,
+};
 use crate::auth::AccountStore;
 use crate::catalog::{
-    Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
-    SharedCatalog, TABLE_KEY_SEP, TableSchema, encode_storage_table_key, format_sql_literal,
+    Catalog, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, IndexKeyPart, SharedCatalog,
+    TABLE_KEY_SEP, TableSchema, encode_storage_table_key, format_sql_literal,
     format_storage_key_for_stats, split_storage_table_key,
 };
 use crate::error::SqlError;
-use crate::exec::EvalCtx;
-use crate::lexer::split_statements;
+use crate::exec::{EvalCtx, change_check, resolve_constraint};
+use crate::lexer::{QuoteRules, take_next_statement};
 use crate::parser::parse_statement;
+use crate::session::{
+    Reshape, check_dependencies, column_extra, implicit_default, reshape, try_alter,
+};
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
 };
+use crate::storage::decimal_codec;
 use crate::storage::format::{
     PAGE_SIZE, StorageError, Superblock, encode_index_prefix, encode_row,
 };
@@ -34,16 +48,17 @@ use crate::storage::pager::{
     check_restore_marker,
 };
 use crate::storage::wal::{
-    ArchivePruneReport, ArchivedSegmentMeta, PitrRecoveryReport, PitrTarget, RecoveryReport,
-    WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore, inspect_wal_bytes,
-    prune_wal_archive, verify_wal_archive,
+    ArchivePruneReport, ArchivedSegmentMeta, FileWalStore, PitrRecoveryReport, PitrTarget,
+    RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore,
+    check_log_present, inspect_wal_bytes, list_archived_segments, mark_wal_archive,
+    prune_wal_archive, read_wal_archive_marker, verify_wal_archive,
 };
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
-    archive_live_wal_snapshot_bytes, build_secondary_index_key, create_dir_all_durable,
+    archive_live_wal_snapshot_bytes, build_secondary_index_key_for_def, create_dir_all_durable,
     format_timeline_id_hex, generate_distinct_timeline_id, load_persisted_wal_archive_config,
-    parse_timeline_id_hex, remove_persisted_wal_archive_config, select_layout_mode,
-    sync_dir_best_effort, write_file_atomic_replace,
+    parse_timeline_id_hex, recover_with_expected_timeline, remove_persisted_wal_archive_config,
+    select_layout_mode, sync_dir_best_effort, write_file_atomic_replace,
 };
 use crate::types::{
     ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, format_datetime,
@@ -59,11 +74,15 @@ pub const BACKUP_FORMAT_VERSION_V1: u32 = 1;
 /// Legacy Block A–B3 backup manifest format version (Block A+ flags + composite PK digest).
 pub const BACKUP_FORMAT_VERSION_V2: u32 = 2;
 
-/// Current backup manifest JSON schema version (collision-free multi-DB table digest keys).
-pub const BACKUP_FORMAT_VERSION: u32 = 3;
+/// Backup manifest format with collision-free multi-DB table digest keys.
+pub const BACKUP_FORMAT_VERSION_V3: u32 = 3;
+/// Current backup manifest format: row digests leave out `VIRTUAL` columns, which are computed when
+/// a row is read and can have other values in a later version.
+pub const BACKUP_FORMAT_VERSION: u32 = 4;
 
-/// Maximum SQL statement byte budget used during logical dump import (supports wide rows).
-const IMPORT_MAX_SQL_BYTES: usize = 1024 * 1024;
+/// Maximum SQL statement byte budget used during logical dump import. A dump writes binary values
+/// in hex, so the statement for a value the server took is up to twice as long as the value.
+const IMPORT_MAX_SQL_BYTES: usize = 2 * crate::runtime_config::MAX_MAX_ALLOWED_PACKET + (1 << 20);
 
 static VERIFY_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -219,6 +238,8 @@ pub struct PitrRestoreReport {
     pub table_digests: BTreeMap<String, TableDigest>,
     pub integrity_ok: bool,
     pub fk_integrity_ok: bool,
+    /// Empty if `fk_integrity_ok`.
+    pub broken_foreign_keys: Vec<BrokenForeignKey>,
     pub verified: bool,
 }
 
@@ -256,7 +277,8 @@ impl fmt::Display for PitrRestoreReport {
         writeln!(f, "total_rows: {}", self.total_rows)?;
         writeln!(f, "integrity_ok: {}", self.integrity_ok)?;
         writeln!(f, "fk_integrity_ok: {}", self.fk_integrity_ok)?;
-        writeln!(f, "verified: {}", self.verified)
+        writeln!(f, "verified: {}", self.verified)?;
+        write_broken_foreign_keys(f, &self.broken_foreign_keys)
     }
 }
 
@@ -302,6 +324,8 @@ pub struct RestoreReport {
     pub table_digests: BTreeMap<String, TableDigest>,
     pub integrity_ok: bool,
     pub fk_integrity_ok: bool,
+    /// Empty if `fk_integrity_ok`.
+    pub broken_foreign_keys: Vec<BrokenForeignKey>,
     pub verified: bool,
 }
 
@@ -314,7 +338,8 @@ impl fmt::Display for RestoreReport {
         writeln!(f, "total_rows: {}", self.total_rows)?;
         writeln!(f, "integrity_ok: {}", self.integrity_ok)?;
         writeln!(f, "fk_integrity_ok: {}", self.fk_integrity_ok)?;
-        writeln!(f, "verified: {}", self.verified)
+        writeln!(f, "verified: {}", self.verified)?;
+        write_broken_foreign_keys(f, &self.broken_foreign_keys)
     }
 }
 
@@ -380,6 +405,50 @@ pub struct ForeignKeyViolation {
     pub parent_table: String,
     pub parent_column: String,
     pub orphan_value: String,
+}
+
+/// A foreign key that the rows of a backup break. `SET foreign_key_checks = 0` allows such rows, so
+/// they are no damage: backups and restores report them and go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenForeignKey {
+    pub child_table: String,
+    pub fk_name: String,
+    pub child_columns: String,
+    pub parent_table: String,
+    pub parent_columns: String,
+    /// Rows without their parent row; 0 if the key as a whole has a [`Self::problem`].
+    pub rows: u64,
+    /// Why the rows cannot be checked.
+    pub problem: Option<&'static str>,
+}
+
+impl fmt::Display for BrokenForeignKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "foreign key '{}' of {}: ",
+            self.fk_name, self.child_table
+        )?;
+        match self.problem {
+            Some(problem) => write!(f, "{problem}")?,
+            None => write!(f, "{} row(s) without a parent row", self.rows)?,
+        }
+        write!(
+            f,
+            " ({}) -> {} ({})",
+            self.child_columns, self.parent_table, self.parent_columns
+        )
+    }
+}
+
+fn write_broken_foreign_keys(
+    f: &mut fmt::Formatter<'_>,
+    broken: &[BrokenForeignKey],
+) -> fmt::Result {
+    for key in broken {
+        writeln!(f, "warning: {key}")?;
+    }
+    Ok(())
 }
 
 /// Full storage + referential integrity report produced by `integrity_check`.
@@ -938,6 +1007,7 @@ fn open_readonly_catalog_internal(
         )));
     }
 
+    check_log_present(dir).map_err(SqlError::from)?;
     let wal_store = ReadOnlyFileWalStore::open_if_exists(&dir.join(WAL_FILE_NAME))?;
     let page_store = ReadOnlyFileOverlayPageStore::new(db_file, base_raw_len, lock_file);
     let (store, report) = PersistentStore::open_with_stores(
@@ -1054,8 +1124,9 @@ fn hash_value(hasher: &mut Sha256, val: &Value) {
             hasher.update([*v as u8]);
         }
         Value::Decimal(d) => {
-            hasher.update([6u8, d.scale()]);
-            hasher.update(d.unscaled().to_le_bytes());
+            let mut bytes = vec![6u8];
+            decimal_codec::append(&mut bytes, *d);
+            hasher.update(bytes);
         }
         Value::Date(days) => {
             hasher.update([7u8]);
@@ -1166,12 +1237,40 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
             ColumnType::Set => h.update([28u8, 0, 0, 0, 0]),
         }
         h.update([u8::from(col.not_null), u8::from(col.primary_key)]);
-        match schema.column_default(idx) {
+        if let Some(extra) = &col.extra {
+            h.update([u8::from(extra.on_update_now)]);
+            for text in [extra.default_expr.as_deref().unwrap_or(""), &extra.comment] {
+                h.update((text.len() as u32).to_le_bytes());
+                h.update(text.as_bytes());
+            }
+            if extra.invisible {
+                h.update(b"INVISIBLE");
+            }
+            if extra.default_is_moment {
+                h.update(b"MOMENT");
+            }
+            if extra.no_default {
+                h.update(b"NO DEFAULT");
+            }
+        }
+        match schema.stored_default(idx) {
             None => h.update([0u8]),
             Some(v) => {
                 h.update([1u8]);
                 hash_value(&mut h, v);
             }
+        }
+        if let Some(ref g) = col.generated {
+            h.update(b"GEN");
+            h.update([g.storage as u8]);
+            h.update((g.expr_sql.len() as u32).to_le_bytes());
+            h.update(g.expr_sql.as_bytes());
+        }
+        let c = col.comment();
+        if !c.is_empty() {
+            h.update(b"CMT");
+            h.update((c.len() as u32).to_le_bytes());
+            h.update(c.as_bytes());
         }
     }
 
@@ -1266,12 +1365,40 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
         if col.default_current_timestamp && col.default_current_timestamp_fsp > 0 {
             h.update([col.default_current_timestamp_fsp]);
         }
-        match schema.column_default(idx) {
+        if let Some(extra) = &col.extra {
+            h.update([u8::from(extra.on_update_now)]);
+            for text in [extra.default_expr.as_deref().unwrap_or(""), &extra.comment] {
+                h.update((text.len() as u32).to_le_bytes());
+                h.update(text.as_bytes());
+            }
+            if extra.invisible {
+                h.update(b"INVISIBLE");
+            }
+            if extra.default_is_moment {
+                h.update(b"MOMENT");
+            }
+            if extra.no_default {
+                h.update(b"NO DEFAULT");
+            }
+        }
+        match schema.stored_default(idx) {
             None => h.update([0u8]),
             Some(v) => {
                 h.update([1u8]);
                 hash_value(&mut h, v);
             }
+        }
+        if let Some(ref g) = col.generated {
+            h.update(b"GEN");
+            h.update([g.storage as u8]);
+            h.update((g.expr_sql.len() as u32).to_le_bytes());
+            h.update(g.expr_sql.as_bytes());
+        }
+        let c = col.comment();
+        if !c.is_empty() {
+            h.update(b"CMT");
+            h.update((c.len() as u32).to_le_bytes());
+            h.update(c.as_bytes());
         }
     }
 
@@ -1306,11 +1433,36 @@ fn hash_schema_indexes_and_fks(h: &mut Sha256, schema: &TableSchema) {
         h.update((iname.len() as u32).to_le_bytes());
         h.update(iname);
         h.update([u8::from(idx.unique)]);
-        h.update((idx.columns.len() as u32).to_le_bytes());
-        for &c in &idx.columns {
-            let cn = schema.columns[c].name.as_bytes();
-            h.update((cn.len() as u32).to_le_bytes());
-            h.update(cn);
+        if idx.is_plain_col_index() {
+            h.update((idx.columns.len() as u32).to_le_bytes());
+            for &c in &idx.columns {
+                let cn = schema.columns[c].name.as_bytes();
+                h.update((cn.len() as u32).to_le_bytes());
+                h.update(cn);
+            }
+        } else {
+            h.update([0xFFu8, idx.kind as u8]);
+            h.update((idx.key_parts.len() as u32).to_le_bytes());
+            for part in &idx.key_parts {
+                match part {
+                    IndexKeyPart::Column {
+                        col_idx,
+                        prefix_len,
+                    } => {
+                        h.update([0u8]);
+                        let cn = schema.columns[*col_idx].name.as_bytes();
+                        h.update((cn.len() as u32).to_le_bytes());
+                        h.update(cn);
+                        h.update(prefix_len.unwrap_or(0).to_le_bytes());
+                    }
+                    IndexKeyPart::Expr { expr_sql, .. } => {
+                        h.update([1u8]);
+                        let eb = expr_sql.as_bytes();
+                        h.update((eb.len() as u32).to_le_bytes());
+                        h.update(eb);
+                    }
+                }
+            }
         }
     }
 
@@ -1367,6 +1519,9 @@ fn hash_schema_indexes_and_fks(h: &mut Sha256, schema: &TableSchema) {
             let eb = chk.expr_sql.as_bytes();
             h.update((eb.len() as u32).to_le_bytes());
             h.update(eb);
+            if !chk.enforced {
+                h.update(b"NOT ENFORCED");
+            }
         }
     }
 }
@@ -1406,6 +1561,15 @@ fn compute_table_digests_for_version(
             hash_logical_schema(&schema)
         };
         let mut rows = scan_catalog_table_rows(catalog, &name)?;
+        if format_version > BACKUP_FORMAT_VERSION_V3 && schema.has_virtual_column() {
+            for row in &mut rows {
+                for (value, column) in row.iter_mut().zip(&schema.columns) {
+                    if column.is_virtual() {
+                        *value = Value::Null;
+                    }
+                }
+            }
+        }
         rows.sort();
 
         let mut rh = Sha256::new();
@@ -1419,16 +1583,8 @@ fn compute_table_digests_for_version(
         }
         let rows_sha256 = hex_lower(&rh.finalize());
 
-        let digest_key = if format_version <= BACKUP_FORMAT_VERSION_V2 {
-            match name.split_once(TABLE_KEY_SEP) {
-                Some((db, tbl)) => format!("{db}.{tbl}"),
-                None => name.clone(),
-            }
-        } else {
-            format_storage_key_for_stats(&name)
-        };
         digests.insert(
-            digest_key,
+            table_digest_key(&name, format_version),
             TableDigest {
                 schema_sha256,
                 rows_sha256,
@@ -1440,15 +1596,110 @@ fn compute_table_digests_for_version(
     Ok(digests)
 }
 
+/// The digests of the tables, if they are the ones of the backup.
+fn check_table_digests(
+    catalog: &mut Catalog,
+    manifest: &BackupManifest,
+    what: &str,
+) -> Result<BTreeMap<String, TableDigest>, SqlError> {
+    let mut actual = compute_table_digests_for_version(catalog, manifest.format_version)?;
+    if manifest.format_version <= BACKUP_FORMAT_VERSION_V3 {
+        // These include the values that the older version computed for `VIRTUAL` columns. The rows
+        // themselves are also covered by the checksum of the database file.
+        let names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
+        for name in names {
+            if !catalog.get_schema(&name)?.has_virtual_column() {
+                continue;
+            }
+            let key = table_digest_key(&name, manifest.format_version);
+            if let (Some(actual), Some(expected)) =
+                (actual.get_mut(&key), manifest.table_digests.get(&key))
+            {
+                actual.rows_sha256.clone_from(&expected.rows_sha256);
+            }
+        }
+    }
+    if actual != manifest.table_digests {
+        return Err(SqlError::storage(format!(
+            "{what} table schema/row digests do not match backup manifest"
+        )));
+    }
+    Ok(actual)
+}
+
+fn table_digest_key(name: &str, format_version: u32) -> String {
+    if format_version <= BACKUP_FORMAT_VERSION_V2 {
+        match name.split_once(TABLE_KEY_SEP) {
+            Some((db, tbl)) => format!("{db}.{tbl}"),
+            None => name.to_owned(),
+        }
+    } else {
+        format_storage_key_for_stats(name)
+    }
+}
+
 /// Verifies every declared foreign key across all tables in `catalog`.
 pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolation>, SqlError> {
-    verify_fk_inner(catalog, None)
+    let mut violations = Vec::new();
+    verify_fk_inner(catalog, None, &mut |found| match found {
+        FkFinding::Rows(violation, _) | FkFinding::Problem(violation, _) => {
+            violations.push(violation);
+            Ok(())
+        }
+        FkFinding::Incompatible(_, error) => Err(error),
+    })?;
+    Ok(violations)
+}
+
+/// The foreign keys that the rows of `catalog` break, one entry for each however many rows it is.
+fn broken_foreign_keys(
+    catalog: &mut Catalog,
+    hot: Option<(&Path, BackupCancel<'_>)>,
+) -> Result<Vec<BrokenForeignKey>, SqlError> {
+    let mut broken: Vec<BrokenForeignKey> = Vec::new();
+    verify_fk_inner(catalog, hot, &mut |found| {
+        let (at, rows, problem) = match found {
+            FkFinding::Rows(at, rows) => (at, rows, None),
+            FkFinding::Problem(at, problem) => (at, 0, Some(problem)),
+            FkFinding::Incompatible(at, _) => (at, 0, Some("the columns have incompatible types")),
+        };
+        // The rows of one key come one after the other.
+        if let Some(last) = broken.last_mut()
+            && last.child_table == at.child_table
+            && last.fk_name == at.fk_name
+        {
+            last.rows += rows;
+            return Ok(());
+        }
+        broken.push(BrokenForeignKey {
+            child_table: at.child_table,
+            fk_name: at.fk_name,
+            child_columns: at.child_column,
+            parent_table: at.parent_table,
+            parent_columns: at.parent_column,
+            rows,
+            problem,
+        });
+        Ok(())
+    })?;
+    Ok(broken)
+}
+
+/// What the check of a foreign key found.
+enum FkFinding {
+    /// So many rows without a parent row.
+    Rows(ForeignKeyViolation, u64),
+    /// Nothing to compare the rows with.
+    Problem(ForeignKeyViolation, &'static str),
+    /// Columns that cannot be compared.
+    Incompatible(ForeignKeyViolation, SqlError),
 }
 
 fn verify_fk_inner(
     catalog: &mut Catalog,
     hot: Option<(&Path, BackupCancel<'_>)>,
-) -> Result<Vec<ForeignKeyViolation>, SqlError> {
+    report: &mut dyn FnMut(FkFinding) -> Result<(), SqlError>,
+) -> Result<(), SqlError> {
     let eff_default = catalog.effective_default_db().to_owned();
     let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
     let mut schemas: BTreeMap<String, TableSchema> = BTreeMap::new();
@@ -1456,13 +1707,14 @@ fn verify_fk_inner(
         schemas.insert(name.clone(), catalog.get_schema(name)?.clone());
     }
 
-    let mut violations = Vec::new();
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum FkColKeyMode {
         Int,
         Decimal,
         Float,
         Text(crate::collation::Collation),
+        /// The number of an `ENUM` or `SET` member.
+        Member,
         Other,
     }
     let fk_col_key_mode = |pcol: &crate::catalog::ColumnDef,
@@ -1483,6 +1735,10 @@ fn verify_fk_inner(
             FkColKeyMode::Float
         } else if pcol.col_type.is_text_like() && ccol.col_type.is_text_like() {
             FkColKeyMode::Text(pcol.collation)
+        } else if pcol.col_type == ccol.col_type
+            && matches!(pcol.col_type, ColumnType::Enum | ColumnType::Set)
+        {
+            FkColKeyMode::Member
         } else {
             FkColKeyMode::Other
         }
@@ -1505,11 +1761,8 @@ fn verify_fk_inner(
                 }
                 FkColKeyMode::Decimal => {
                     if let Some(d) = v.as_decimal() {
-                        let (m, s) = crate::hash_join::canonicalize_decimal(d);
-                        let mut b = Vec::with_capacity(18);
-                        b.push(2u8);
-                        b.extend_from_slice(&m.to_le_bytes());
-                        b.push(s);
+                        let mut b = vec![2u8];
+                        decimal_codec::append(&mut b, d.normalized());
                         b
                     } else {
                         let mut h = Sha256::new();
@@ -1552,6 +1805,16 @@ fn verify_fk_inner(
                         h.finalize().to_vec()
                     }
                 },
+                FkColKeyMode::Member => {
+                    let number = match v {
+                        Value::Enum { idx, .. } => u64::from(*idx),
+                        Value::Set { bits, .. } => *bits,
+                        _ => u64::MAX,
+                    };
+                    let mut b = vec![5u8];
+                    b.extend_from_slice(&number.to_le_bytes());
+                    b
+                }
                 FkColKeyMode::Other => {
                     let mut h = Sha256::new();
                     hash_value(&mut h, v);
@@ -1600,7 +1863,7 @@ fn verify_fk_inner(
                     })
                 });
             let Some((parent_key, parent_schema)) = parent_found else {
-                violations.push(ForeignKeyViolation {
+                let violation = ForeignKeyViolation {
                     child_table: child_display.clone(),
                     fk_name: fk.name.clone(),
                     child_column: child_col_name,
@@ -1610,14 +1873,24 @@ fn verify_fk_inner(
                     },
                     parent_column: parent_col_disp,
                     orphan_value: "<missing parent table>".to_owned(),
-                });
+                };
+                report(FkFinding::Problem(violation, "the parent table is missing"))?;
                 continue;
             };
             let parent_display = format_storage_key_for_stats(parent_key);
+            let violation = |parent_column: String, orphan_value: String| ForeignKeyViolation {
+                child_table: child_display.clone(),
+                fk_name: fk.name.clone(),
+                child_column: child_col_name.clone(),
+                parent_table: parent_display.clone(),
+                parent_column,
+                orphan_value,
+            };
 
             let mut pcol_indices = Vec::with_capacity(fk.ref_columns.len());
             let mut pcol_names = Vec::with_capacity(fk.ref_columns.len());
             let mut missing_col = None;
+            let mut incompatible = None;
             for (pos, rc) in fk.ref_columns.iter().enumerate() {
                 if let Some((pidx, pcol)) = parent_schema.find_column(rc) {
                     // A forward reference can bypass DDL collation checks during import.
@@ -1627,12 +1900,13 @@ fn verify_fk_inner(
                             && pcol.col_type.is_text_like()
                             && child.collation != pcol.collation
                         {
-                            return Err(SqlError::foreign_key_incompatible_types(
+                            incompatible = Some(SqlError::foreign_key_incompatible_types(
                                 &child.name,
-                                &parent_display,
                                 &pcol.name,
+                                &fk.name,
                                 None,
                             ));
+                            break;
                         }
                     }
                     pcol_indices.push(pidx);
@@ -1641,6 +1915,11 @@ fn verify_fk_inner(
                     missing_col = Some(rc.clone());
                     break;
                 }
+            }
+            if let Some(error) = incompatible {
+                let at = violation(parent_col_disp, "<incompatible types>".to_owned());
+                report(FkFinding::Incompatible(at, error))?;
+                continue;
             }
             if let Some((dir, cancel)) = hot
                 && missing_col.is_none()
@@ -1655,33 +1934,36 @@ fn verify_fk_inner(
                         )
                     })
                 {
-                    return Err(SqlError::storage(format!(
-                        "hot backup failed foreign key integrity check: {child_display}.{} has incompatible column types",
+                    let error = SqlError::storage(format!(
+                        "{child_display}.{} has incompatible column types",
                         fk.name
-                    )));
+                    ));
+                    let at = violation(parent_col_disp, "<incompatible types>".to_owned());
+                    report(FkFinding::Incompatible(at, error))?;
+                    continue;
                 }
                 let store = catalog
                     .persistent_store_mut()
                     .ok_or_else(|| SqlError::storage("expected persistent backup"))?;
-                backup_sort::check_fk(
+                let orphans = backup_sort::count_orphans(
                     store,
                     dir,
                     cancel,
                     (parent_key, &pcol_indices),
                     (child_key, &fk.columns),
-                    &fk.name,
                 )?;
+                if orphans > 0 {
+                    // Sorted keys, whose values do not say more than the number.
+                    report(FkFinding::Rows(
+                        violation(parent_col_disp, String::new()),
+                        orphans,
+                    ))?;
+                }
                 continue;
             }
             if let Some(mc) = missing_col {
-                violations.push(ForeignKeyViolation {
-                    child_table: child_display.clone(),
-                    fk_name: fk.name.clone(),
-                    child_column: child_col_name,
-                    parent_table: parent_display,
-                    parent_column: mc,
-                    orphan_value: "<missing parent column>".to_owned(),
-                });
+                let at = violation(mc, "<missing parent column>".to_owned());
+                report(FkFinding::Problem(at, "a parent column is missing"))?;
                 continue;
             }
 
@@ -1726,20 +2008,16 @@ fn verify_fk_inner(
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    violations.push(ForeignKeyViolation {
-                        child_table: child_display.clone(),
-                        fk_name: fk.name.clone(),
-                        child_column: child_col_name.clone(),
-                        parent_table: parent_display.clone(),
-                        parent_column: pcol_joined.clone(),
-                        orphan_value: orphan_val,
-                    });
+                    report(FkFinding::Rows(
+                        violation(pcol_joined.clone(), orphan_val),
+                        1,
+                    ))?;
                 }
             }
         }
     }
 
-    Ok(violations)
+    Ok(())
 }
 
 // ============================================================================
@@ -1786,11 +2064,18 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
     let mut agg_lock_risk = LockRisk::MetadataOnly;
     let mut agg_warnings = Vec::new();
     let mut agg_precheck_errors = Vec::new();
-    let mut agg_safe = true;
+    if let Err(error) = check_dependencies(&sim_schema, &alter.actions) {
+        agg_precheck_errors.push(error.message);
+    }
 
     for action in &alter.actions {
         let mut warnings = Vec::new();
         let mut precheck_errors = Vec::new();
+        let resolved = resolve_constraint(&sim_schema, action);
+        let action = resolved.as_ref().unwrap_or_else(|error| {
+            precheck_errors.push(error.message.clone());
+            action
+        });
         let row_count = sim_rows.len() as u64;
         let layout_mode = select_layout_mode(&sim_schema);
         let eval_ctx = EvalCtx {
@@ -1803,27 +2088,94 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             active_views: &[],
             string_wire_params: &[],
             user_vars: None,
-            file_byte_vars: None,
             dml_target_db: Some(sim_db.as_str()),
             live_database: None,
             database_collation: catalog.database_collation(&sim_db),
             spill_arena: None,
+            text_rows: None,
+            trigger_rows: None,
         };
 
         let step: Result<MigrationPreview, SqlError> = match action {
+            AlterTableAction::MoveColumn { .. }
+            | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::CheckTable
+            | AlterTableAction::SetColumnVisibility { .. }
+            | AlterTableAction::AddCheck(_)
+            | AlterTableAction::DropCheck { .. }
+            | AlterTableAction::AlterCheck { .. }
+            | AlterTableAction::AddPrimaryKey { .. }
+            | AlterTableAction::SetIndexVisibility { .. }
+            | AlterTableAction::RenameIndex { .. } => {
+                let operation = match action {
+                    AlterTableAction::MoveColumn { name, .. } => {
+                        format!("MOVE COLUMN {}", name.name)
+                    }
+                    AlterTableAction::AlterColumnDefault { name, .. } => {
+                        format!("ALTER COLUMN DEFAULT {}", name.name)
+                    }
+                    AlterTableAction::SetColumnVisibility { name, .. } => {
+                        format!("ALTER COLUMN VISIBILITY {}", name.name)
+                    }
+                    AlterTableAction::RenameIndex { old, .. } => {
+                        format!("RENAME INDEX {}", old.name)
+                    }
+                    AlterTableAction::SetIndexVisibility { name, .. } => {
+                        format!("ALTER INDEX VISIBILITY {}", name.name)
+                    }
+                    AlterTableAction::AddCheck(check) => match &check.name {
+                        Some(name) => format!("ADD CHECK {}", name.name),
+                        None => format!("ADD CHECK {}_chk", sim_schema.name),
+                    },
+                    AlterTableAction::DropCheck { name, .. } => {
+                        format!("DROP CHECK {}", name.name)
+                    }
+                    AlterTableAction::AlterCheck { name, .. } => {
+                        format!("ALTER CHECK {}", name.name)
+                    }
+                    _ => "ADD PRIMARY KEY".to_owned(),
+                };
+                let mut requires_table_rewrite = false;
+                if precheck_errors.is_empty() {
+                    match reshape(&sim_schema, action, || Ok(sim_rows.clone()), eval_ctx) {
+                        Ok(Reshape::Nothing) => {}
+                        Ok(Reshape::Schema(schema)) => sim_schema = schema,
+                        Ok(Reshape::Rows(schema, rows)) => {
+                            sim_schema = schema;
+                            sim_rows = rows;
+                            requires_table_rewrite = row_count > 0;
+                        }
+                        Err(error) => precheck_errors.push(error.message.clone()),
+                    }
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
+                }
+                let est_bytes: u64 = sim_rows.iter().map(|r| encode_row(r).len() as u64).sum();
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite,
+                    affected_rows: if requires_table_rewrite { row_count } else { 0 },
+                    estimated_rewrite_bytes: if requires_table_rewrite { est_bytes } else { 0 },
+                    lock_risk: if requires_table_rewrite {
+                        LockRisk::ExclusiveTableRewrite
+                    } else {
+                        LockRisk::MetadataOnly
+                    },
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
             AlterTableAction::AddColumn(col_ast) => {
                 let col_name = col_ast.name.name.as_ref();
                 let operation = format!("ADD COLUMN {col_name}");
                 if sim_schema.find_column(col_name).is_some() {
                     precheck_errors.push(format!("Duplicate column name '{col_name}'"));
-                }
-                if col_ast.primary_key {
-                    if sim_schema.has_pk() {
-                        precheck_errors.push("Multiple primary key defined".to_owned());
-                    } else {
-                        precheck_errors
-                            .push("ALTER TABLE ADD COLUMN PRIMARY KEY is not supported".to_owned());
-                    }
                 }
                 let col_def = ColumnDef {
                     name: col_name.to_owned(),
@@ -1844,6 +2196,13 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
+                    extra: column_extra(col_ast, eval_ctx).unwrap_or_default(),
+                    generated: col_ast.generated.as_ref().map(|g| {
+                        crate::catalog::GeneratedColDef {
+                            expr_sql: g.expr_sql.clone().into_owned(),
+                            storage: g.storage,
+                        }
+                    }),
                 };
                 if col_ast.auto_increment {
                     if !col_ast.col_type.is_integer() {
@@ -1888,8 +2247,19 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         Err(err) => precheck_errors.push(err.message),
                     }
                 }
+                let is_computed = col_def.is_generated() || col_def.default_expr().is_some();
                 let has_default = default_val.is_some() || col_def.default_current_timestamp;
-                if row_count > 0 && col_def.not_null && !has_default && !col_def.auto_increment {
+                // Other types get MySQL's implicit default; a zero date cannot be stored.
+                let needs_zero_date = matches!(
+                    col_def.col_type,
+                    ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                );
+                if row_count > 0
+                    && col_def.not_null
+                    && !has_default
+                    && needs_zero_date
+                    && !is_computed
+                {
                     precheck_errors.push(format!(
                     "Cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{sim_table}' ({row_count} existing rows)"
                 ));
@@ -1908,6 +2278,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         ColumnType::BigInt => Value::BigInt(1),
                         _ => Value::Null,
                     }
+                } else if col_def.not_null && row_count > 0 {
+                    implicit_default(&col_def).unwrap_or(Value::Null)
                 } else {
                     Value::Null
                 };
@@ -1921,37 +2293,54 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     backfill
                 ));
                 }
-                let inline_fk_ast = col_ast.references.as_ref().map(|inline_ref| ForeignKeyAst {
-                    name: None,
-                    columns: vec![col_ast.name.clone()],
-                    ref_table: inline_ref.ref_table.clone(),
-                    ref_columns: vec![inline_ref.ref_column.clone()],
-                    on_delete: inline_ref.on_delete,
-                    on_update: inline_ref.on_update,
-                    span: inline_ref.span,
-                });
-                if let Some(ref fk_ast) = inline_fk_ast {
-                    preview_check_fk(
-                        catalog,
-                        &sim_all_tables,
-                        &sim_db,
-                        &eff_default,
-                        &sim_table_key,
-                        &sim_rows,
-                        &sim_schema,
-                        Some(&col_def),
-                        fk_ast,
-                        if row_count > 0 { Some(&backfill) } else { None },
-                        &mut precheck_errors,
-                    )?;
+                let mut generated_rows = None;
+                if is_computed && precheck_errors.is_empty() {
+                    let mut prospective = sim_schema.clone();
+                    let position = prospective.columns.len();
+                    prospective.columns.push(col_def.clone());
+                    let rebuilt = (|| -> Result<Vec<Vec<Value>>, SqlError> {
+                        if let Some(default) = &col_ast.default_expr {
+                            crate::exec::check_added_default(default)?;
+                        }
+                        crate::exec::check_default_exprs(&prospective, eval_ctx)?;
+                        crate::session::validate_generated_col_ast(col_ast)?;
+                        crate::session::validate_all_generated_columns(
+                            &prospective,
+                            Some(col_ast.name.span),
+                        )?;
+                        let mut rows = sim_rows.clone();
+                        for (at, row) in rows.iter_mut().enumerate() {
+                            row.push(Value::Null);
+                            crate::exec::fill_added_column(&prospective, row, at + 1, eval_ctx)?;
+                        }
+                        if col_ast.unique {
+                            let index =
+                                IndexDef::plain(col_name.to_owned(), vec![position], true, 0);
+                            crate::session::validate_unique_backfill_rows(
+                                &prospective,
+                                &index,
+                                &rows,
+                            )?;
+                        }
+                        Ok(rows)
+                    })();
+                    match rebuilt {
+                        Ok(rows) => generated_rows = Some(rows),
+                        Err(err) => precheck_errors.push(err.message),
+                    }
                 }
-
-                let mut est_bytes = 0u64;
-                for row in &sim_rows {
-                    let mut r2 = row.clone();
-                    r2.push(backfill.clone());
-                    est_bytes = est_bytes.saturating_add(encode_row(&r2).len() as u64);
-                }
+                let est_bytes = if let Some(rows) = &generated_rows {
+                    rows.iter().map(|row| encode_row(row).len() as u64).sum()
+                } else {
+                    sim_rows
+                        .iter()
+                        .map(|row| {
+                            let mut expanded = row.clone();
+                            expanded.push(backfill.clone());
+                            encode_row(&expanded).len() as u64
+                        })
+                        .sum()
+                };
                 if precheck_errors.is_empty() {
                     let new_col_idx = sim_schema.columns.len();
                     sim_schema.columns.push(col_def.clone());
@@ -1961,42 +2350,23 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     sim_schema.column_defaults.push(default_val);
                     if col_ast.unique {
                         let u_name = allocate_auto_index_name(&col_def.name, &sim_schema.indexes);
-                        sim_schema.indexes.push(IndexDef {
-                            name: u_name,
-                            columns: vec![new_col_idx],
-                            unique: true,
-                            root_page_id: 0,
-                        });
+                        sim_schema.indexes.push(IndexDef::plain(
+                            u_name,
+                            vec![new_col_idx],
+                            true,
+                            0,
+                        ));
                     }
-                    if let Some(ref fk_ast) = inline_fk_ast
-                        && let Some(fk_def) = build_sim_fk_def(
-                            &sim_all_tables,
-                            &sim_db,
-                            &eff_default,
-                            &sim_schema,
-                            fk_ast,
-                        )
-                    {
-                        sim_schema.foreign_keys.push(fk_def);
+                    for check in &col_ast.checks {
+                        let action = AlterTableAction::AddCheck(check.clone());
+                        match change_check(&sim_schema, &action, || Ok(Vec::new()), eval_ctx) {
+                            Ok(changed) => sim_schema = changed.unwrap_or(sim_schema),
+                            Err(error) => precheck_errors.push(error.message),
+                        }
                     }
-                    for chk in &col_ast.checks {
-                        let cname = chk
-                            .name
-                            .as_ref()
-                            .map(|i| i.name.as_ref().to_owned())
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "{}_chk_{}",
-                                    sim_schema.name,
-                                    sim_schema.check_constraints.len() + 1
-                                )
-                            });
-                        sim_schema.check_constraints.push(CheckConstraintDef {
-                            name: cname,
-                            expr_sql: chk.expr_sql.as_ref().to_owned(),
-                        });
-                    }
-                    if col_def.auto_increment {
+                    if let Some(rows) = generated_rows {
+                        sim_rows = rows;
+                    } else if col_def.auto_increment {
                         for (idx, row) in sim_rows.iter_mut().enumerate() {
                             let seq = (idx as i64) + 1;
                             let v = match col_def.col_type {
@@ -2051,10 +2421,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                                 .to_owned(),
                         );
                     }
-                    if sim_schema.pk_cols().contains(&col_idx) {
-                        precheck_errors
-                            .push(format!("Cannot drop PRIMARY KEY column '{col_name}'"));
-                    }
                     for fk in &sim_schema.foreign_keys {
                         if fk.columns.contains(&col_idx) {
                             precheck_errors.push(format!(
@@ -2096,35 +2462,69 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             ));
                         }
                     }
+                    for (gcol_idx, gcol) in sim_schema.columns.iter().enumerate() {
+                        if gcol_idx != col_idx
+                            && let Some(ref g) = gcol.generated
+                            && crate::exec::check_constraint_references_column(
+                                &g.expr_sql,
+                                &col_def.name,
+                            )
+                        {
+                            precheck_errors.push(format!(
+                                "Column '{col_name}' has a generated column dependency '{}'",
+                                gcol.name
+                            ));
+                        }
+                    }
                     for idx in &sim_schema.indexes {
-                        if idx.columns.contains(&col_idx) {
-                            if idx.columns.len() == 1 {
+                        if idx.key_parts.iter().any(|p| {
+                            matches!(
+                                p,
+                                IndexKeyPart::Expr { expr_sql, .. }
+                                    if crate::exec::check_constraint_references_column(
+                                        expr_sql,
+                                        &col_def.name,
+                                    )
+                            )
+                        }) {
+                            precheck_errors.push(format!(
+                                "Column '{col_name}' is used in functional index '{}'",
+                                idx.name
+                            ));
+                        } else if idx.columns.contains(&col_idx) {
+                            if idx.key_parts.len() == 1 {
                                 warnings.push(format!(
                                     "Secondary index '{}' on ({col_name}) will be dropped",
                                     idx.name
                                 ));
                             } else {
                                 warnings.push(format!(
-                                "Composite index '{}' will be rebuilt without column '{col_name}'",
-                                idx.name
-                            ));
+                                    "Composite index '{}' will be rebuilt without column '{col_name}'",
+                                    idx.name
+                                ));
                                 if idx.unique {
-                                    let rem: Vec<usize> = idx
-                                        .columns
-                                        .iter()
-                                        .copied()
-                                        .filter(|&c| c != col_idx)
-                                        .collect();
+                                    let mut rem_idx = idx.clone();
+                                    rem_idx.key_parts.retain(|p| {
+                                        !matches!(
+                                            p,
+                                            IndexKeyPart::Column { col_idx: c, .. } if *c == col_idx
+                                        )
+                                    });
+                                    rem_idx.sync_columns_from_key_parts();
                                     let mut seen = HashSet::new();
                                     for row in &sim_rows {
                                         let (prefix, has_null) =
-                                            encode_index_prefix(row, &sim_schema.columns, &rem)
-                                                .map_err(SqlError::from)?;
+                                            crate::storage::encode_index_prefix_for_def(
+                                                &sim_schema,
+                                                &rem_idx,
+                                                row,
+                                            )
+                                            .map_err(SqlError::from)?;
                                         if !has_null && !seen.insert(prefix) {
                                             precheck_errors.push(format!(
-                                            "Dropping '{col_name}' causes duplicate keys in UNIQUE index '{}'",
-                                            idx.name
-                                        ));
+                                                "Dropping '{col_name}' causes duplicate keys in UNIQUE index '{}'",
+                                                idx.name
+                                            ));
                                             break;
                                         }
                                     }
@@ -2162,13 +2562,18 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     }
                     let mut next_indexes = Vec::with_capacity(sim_schema.indexes.len());
                     for mut ix in std::mem::take(&mut sim_schema.indexes) {
-                        ix.columns.retain(|&c| c != col_idx);
-                        if !ix.columns.is_empty() {
-                            for c in &mut ix.columns {
-                                if *c > col_idx {
+                        ix.key_parts.retain(|p| {
+                            !matches!(p, IndexKeyPart::Column { col_idx: c, .. } if *c == col_idx)
+                        });
+                        if !ix.key_parts.is_empty() {
+                            for p in &mut ix.key_parts {
+                                if let IndexKeyPart::Column { col_idx: c, .. } = p
+                                    && *c > col_idx
+                                {
                                     *c -= 1;
                                 }
                             }
+                            ix.sync_columns_from_key_parts();
                             next_indexes.push(ix);
                         }
                     }
@@ -2284,6 +2689,24 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             new_name,
                         );
                     }
+                    for col in &mut sim_schema.columns {
+                        if let Some(ref mut g) = col.generated {
+                            g.expr_sql = crate::exec::rewrite_check_constraint_table(
+                                &g.expr_sql,
+                                &old_name,
+                                new_name,
+                            );
+                        }
+                    }
+                    for idx in &mut sim_schema.indexes {
+                        for part in &mut idx.key_parts {
+                            if let IndexKeyPart::Expr { expr_sql, .. } = part {
+                                *expr_sql = crate::exec::rewrite_check_constraint_table(
+                                    expr_sql, &old_name, new_name,
+                                );
+                            }
+                        }
+                    }
                     sync_sim_all_tables(&mut sim_all_tables, &old_key, &sim_table_key, &sim_schema);
                     for (other_key, other) in &mut sim_all_tables {
                         if other_key == &sim_table_key {
@@ -2324,27 +2747,25 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             }
             AlterTableAction::AddIndex {
                 name,
-                columns,
+                key_parts,
                 unique,
+                kind,
+                span,
                 ..
             } => {
-                let mut col_indices = Vec::with_capacity(columns.len());
-                for c_ident in columns {
-                    match sim_schema.find_column(c_ident.name.as_ref()) {
-                        Some((pos, _)) => {
-                            if col_indices.contains(&pos) {
-                                precheck_errors.push(format!(
-                                    "Duplicate column '{}' in index definition",
-                                    c_ident.name
-                                ));
-                            } else {
-                                col_indices.push(pos);
-                            }
-                        }
-                        None => precheck_errors
-                            .push(format!("Unknown column '{}' in key list", c_ident.name)),
+                let (built_parts, col_indices) = match crate::session::validate_index_key_parts(
+                    &sim_schema,
+                    name.as_ref(),
+                    key_parts,
+                    *kind,
+                    &SessionConfig::default(),
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        precheck_errors.push(err.message);
+                        (Vec::new(), Vec::new())
                     }
-                }
+                };
                 let idx_name = match name {
                     Some(ident) => {
                         if ident.name.eq_ignore_ascii_case("PRIMARY")
@@ -2362,7 +2783,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                                 &sim_schema.indexes,
                             )
                         })
-                        .unwrap_or_else(|| "idx".to_owned()),
+                        .unwrap_or_else(|| "functional_index".to_owned()),
                 };
                 let operation = if *unique {
                     format!("ADD UNIQUE INDEX {idx_name}")
@@ -2370,11 +2791,27 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     format!("ADD INDEX {idx_name}")
                 };
 
+                let mut new_idx = IndexDef {
+                    name: idx_name.clone(),
+                    columns: col_indices.clone(),
+                    unique: *unique,
+                    root_page_id: 0,
+                    kind: *kind,
+                    key_parts: built_parts,
+                };
+                let config = SessionConfig::default();
+                if let Err(err) =
+                    crate::session::limit_index(&sim_schema, &mut new_idx, &config, *span)
+                {
+                    precheck_errors.push(err.message);
+                }
+
                 let mut est_bytes = 0u64;
-                if precheck_errors.is_empty() {
+                if precheck_errors.is_empty() && !new_idx.is_fulltext() {
                     // Check redundant / duplicate index warning.
                     let pk_cols = sim_schema.pk_cols();
-                    if !pk_cols.is_empty() && col_indices == pk_cols {
+                    if new_idx.is_plain_col_index() && !pk_cols.is_empty() && col_indices == pk_cols
+                    {
                         let pk_names = pk_cols
                             .iter()
                             .map(|&c| sim_schema.columns[c].name.as_str())
@@ -2385,7 +2822,9 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         ));
                     }
                     for existing_idx in &sim_schema.indexes {
-                        if existing_idx.columns == col_indices {
+                        if existing_idx.kind == new_idx.kind
+                            && existing_idx.key_parts == new_idx.key_parts
+                        {
                             warnings.push(format!(
                                 "Index '{idx_name}' duplicates existing index '{}'",
                                 existing_idx.name
@@ -2397,10 +2836,10 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     let mut seen_unique = HashSet::new();
                     let mut dup_found = false;
                     for row in &sim_rows {
-                        let (sk, prefix, has_null) = build_secondary_index_key(
+                        let (sk, prefix, has_null) = build_secondary_index_key_for_def(
                             layout_mode,
                             &sim_schema,
-                            &col_indices,
+                            &new_idx,
                             row,
                             dummy_rid,
                         )
@@ -2408,11 +2847,15 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         est_bytes = est_bytes.saturating_add(sk.len() as u64);
                         if *unique && !has_null && !seen_unique.insert(prefix) && !dup_found {
                             dup_found = true;
-                            let disp = col_indices
-                                .iter()
-                                .map(|&c| row[c].to_string())
-                                .collect::<Vec<_>>()
-                                .join("-");
+                            let disp = if !new_idx.is_plain_col_index() {
+                                new_idx.render_key_parts_sql(&sim_schema)
+                            } else {
+                                col_indices
+                                    .iter()
+                                    .map(|&c| row[c].to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("-")
+                            };
                             precheck_errors.push(format!(
                                 "Duplicate entry '{disp}' would violate UNIQUE index '{idx_name}'"
                             ));
@@ -2420,12 +2863,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     }
                 }
                 if precheck_errors.is_empty() {
-                    sim_schema.indexes.push(IndexDef {
-                        name: idx_name,
-                        columns: col_indices,
-                        unique: *unique,
-                        root_page_id: 0,
-                    });
+                    sim_schema.indexes.push(new_idx);
                     sync_sim_all_tables(
                         &mut sim_all_tables,
                         &sim_table_key,
@@ -2493,18 +2931,13 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     });
                 let operation = format!("ADD FOREIGN KEY {fk_name}");
                 preview_check_fk(
-                    catalog,
                     &sim_all_tables,
                     &sim_db,
                     &eff_default,
-                    &sim_table_key,
-                    &sim_rows,
                     &sim_schema,
-                    None,
                     fk_ast,
-                    None,
                     &mut precheck_errors,
-                )?;
+                );
                 if precheck_errors.is_empty()
                     && let Some((parent_key, parent_schema)) = find_preview_parent_table(
                         &sim_all_tables,
@@ -2639,8 +3072,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     &sim_all_tables,
                     sim_rows.clone(),
                     0,
+                    crate::session::copies_rows(&sim_schema, action, eval_ctx.config),
                     eval_ctx,
-                    None,
                 ) {
                     Ok((new_schema, new_rows, _, _)) => {
                         if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
@@ -2703,8 +3136,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     &sim_all_tables,
                     sim_rows.clone(),
                     0,
+                    crate::session::copies_rows(&sim_schema, action, eval_ctx.config),
                     eval_ctx,
-                    None,
                 ) {
                     Ok((new_schema, new_rows, _, col_rename)) => {
                         if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
@@ -2795,6 +3228,28 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             &new_c,
                         );
                     }
+                    for col in &mut sim_schema.columns {
+                        if let Some(ref mut g) = col.generated {
+                            g.expr_sql = crate::exec::rewrite_check_constraint_column(
+                                &g.expr_sql,
+                                &sim_schema.name,
+                                &old_c,
+                                &new_c,
+                            );
+                        }
+                    }
+                    for idx in &mut sim_schema.indexes {
+                        for part in &mut idx.key_parts {
+                            if let IndexKeyPart::Expr { expr_sql, .. } = part {
+                                *expr_sql = crate::exec::rewrite_check_constraint_column(
+                                    expr_sql,
+                                    &sim_schema.name,
+                                    &old_c,
+                                    &new_c,
+                                );
+                            }
+                        }
+                    }
                     sync_sim_all_tables(
                         &mut sim_all_tables,
                         &sim_table_key,
@@ -2860,88 +3315,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     precheck_errors,
                 })
             }
-            AlterTableAction::AddCheck(chk_ast) => {
-                let name = chk_ast
-                    .name
-                    .as_ref()
-                    .map(|i| i.name.as_ref().to_owned())
-                    .unwrap_or_else(|| format!("{}_chk", sim_schema.name));
-                let operation = format!("ADD CHECK {name}");
-                let mut canonical_expr: Option<String> = None;
-                match crate::exec::validate_check_constraint_expr(
-                    &name,
-                    chk_ast.expr_sql.as_ref(),
-                    &sim_schema,
-                    eval_ctx,
-                    None,
-                ) {
-                    Ok(canonical) => canonical_expr = Some(canonical),
-                    Err(err) => precheck_errors.push(err.message),
-                }
-                if precheck_errors.is_empty() {
-                    sim_schema.check_constraints.push(CheckConstraintDef {
-                        name,
-                        expr_sql: canonical_expr
-                            .unwrap_or_else(|| chk_ast.expr_sql.as_ref().to_owned()),
-                    });
-                    sync_sim_all_tables(
-                        &mut sim_all_tables,
-                        &sim_table_key,
-                        &sim_table_key,
-                        &sim_schema,
-                    );
-                }
-                Ok(MigrationPreview {
-                    table: String::new(),
-                    operation,
-                    requires_table_rewrite: false,
-                    affected_rows: row_count,
-                    estimated_rewrite_bytes: 0,
-                    lock_risk: LockRisk::MetadataOnly,
-                    warnings,
-                    safe_to_execute: precheck_errors.is_empty(),
-                    precheck_errors,
-                })
-            }
-            AlterTableAction::DropCheck { name, .. } => {
-                let operation = format!("DROP CHECK {}", name.name);
-                let chk_pos = sim_schema
-                    .find_check_constraint(name.name.as_ref())
-                    .map(|(p, _)| p);
-                let fk_pos = sim_schema
-                    .find_foreign_key(name.name.as_ref())
-                    .map(|(p, _)| p);
-                if chk_pos.is_none() && fk_pos.is_none() {
-                    precheck_errors.push(format!(
-                        "Check constraint '{}' is not found in the table",
-                        name.name
-                    ));
-                }
-                if precheck_errors.is_empty() {
-                    if let Some(pos) = chk_pos {
-                        sim_schema.check_constraints.remove(pos);
-                    } else if let Some(pos) = fk_pos {
-                        sim_schema.foreign_keys.remove(pos);
-                    }
-                    sync_sim_all_tables(
-                        &mut sim_all_tables,
-                        &sim_table_key,
-                        &sim_table_key,
-                        &sim_schema,
-                    );
-                }
-                Ok(MigrationPreview {
-                    table: String::new(),
-                    operation,
-                    requires_table_rewrite: false,
-                    affected_rows: 0,
-                    estimated_rewrite_bytes: 0,
-                    lock_risk: LockRisk::MetadataOnly,
-                    warnings,
-                    safe_to_execute: precheck_errors.is_empty(),
-                    precheck_errors,
-                })
-            }
             AlterTableAction::DisableKeys => {
                 warnings.push(format!(
                     "Table storage engine for '{sim_table}' doesn't have this option (no-op)"
@@ -2974,7 +3347,18 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     precheck_errors,
                 })
             }
-            AlterTableAction::SetDefaultCollation(coll) => {
+            AlterTableAction::Option(_) | AlterTableAction::NumberRows(_) => Ok(MigrationPreview {
+                table: String::new(),
+                operation: "TABLE OPTION".to_owned(),
+                requires_table_rewrite: false,
+                affected_rows: 0,
+                estimated_rewrite_bytes: 0,
+                lock_risk: LockRisk::MetadataOnly,
+                warnings,
+                safe_to_execute: true,
+                precheck_errors,
+            }),
+            AlterTableAction::SetDefaultCollation(coll, _) => {
                 sim_schema.default_collation = *coll;
                 Ok(MigrationPreview {
                     table: String::new(),
@@ -2988,7 +3372,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     precheck_errors,
                 })
             }
-            AlterTableAction::ConvertToCharset { collation } => {
+            AlterTableAction::ConvertToCharset { collation, .. } => {
                 sim_schema.default_collation = *collation;
                 for col in &mut sim_schema.columns {
                     if col.col_type.is_text_like() {
@@ -3024,7 +3408,14 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         }
         agg_warnings.extend(step.warnings);
         agg_precheck_errors.extend(step.precheck_errors);
-        agg_safe &= step.safe_to_execute;
+    }
+    // The steps say what the statement does; whether it can run only the statement itself knows.
+    let failure = try_alter(catalog, &alter, &config).err();
+    let agg_safe = failure.is_none();
+    match failure {
+        Some(error) if agg_precheck_errors.is_empty() => agg_precheck_errors.push(error.message),
+        Some(_) => {}
+        None => agg_precheck_errors.clear(),
     }
 
     Ok(MigrationPreview {
@@ -3167,20 +3558,14 @@ fn find_preview_parent_table<'a>(
         .map(|(k, s)| (k.as_str(), s))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn preview_check_fk(
-    catalog: &mut Catalog,
     all_tables: &[(String, TableSchema)],
     target_db: &str,
     eff_default: &str,
-    sim_table_key: &str,
-    sim_rows: &[Vec<Value>],
     schema: &TableSchema,
-    new_col: Option<&ColumnDef>,
     fk_ast: &ForeignKeyAst<'_>,
-    backfill_check: Option<&Value>,
     precheck_errors: &mut Vec<String>,
-) -> Result<(), SqlError> {
+) {
     if let Some(ref ident) = fk_ast.name
         && schema.find_foreign_key(ident.name.as_ref()).is_some()
     {
@@ -3188,11 +3573,11 @@ fn preview_check_fk(
     }
     if fk_ast.columns.is_empty() || fk_ast.columns.len() != fk_ast.ref_columns.len() {
         precheck_errors.push("Foreign key column count mismatch".to_owned());
-        return Ok(());
+        return;
     }
 
     let parent = find_preview_parent_table(all_tables, target_db, &fk_ast.ref_table, eff_default);
-    let Some((parent_key, parent_schema)) = parent else {
+    let Some((_, parent_schema)) = parent else {
         let missing_disp = match fk_ast.ref_table.schema_name() {
             Some(db) => format!("{db}.{}", fk_ast.ref_table.table_name()),
             None => fk_ast.ref_table.table_name().to_owned(),
@@ -3200,20 +3585,12 @@ fn preview_check_fk(
         precheck_errors.push(format!(
             "Referenced parent table '{missing_disp}' does not exist"
         ));
-        return Ok(());
+        return;
     };
-    let mut pcol_indices = Vec::with_capacity(fk_ast.ref_columns.len());
     for (c_ident, rc_ident) in fk_ast.columns.iter().zip(fk_ast.ref_columns.iter()) {
-        let child_col = if let Some(nc) = new_col
-            && nc.name.eq_ignore_ascii_case(c_ident.name.as_ref())
-        {
-            Some(nc)
-        } else {
-            schema.find_column(c_ident.name.as_ref()).map(|(_, c)| c)
-        };
-        let Some(cc) = child_col else {
+        let Some((_, cc)) = schema.find_column(c_ident.name.as_ref()) else {
             precheck_errors.push(format!("Unknown foreign key column '{}'", c_ident.name));
-            return Ok(());
+            return;
         };
         if (fk_ast.on_delete == crate::catalog::OnDeleteAction::SetNull
             || fk_ast.on_update == crate::catalog::OnDeleteAction::SetNull)
@@ -3224,40 +3601,21 @@ fn preview_check_fk(
                 cc.name
             ));
         }
-        let Some((pcol_idx, pcol)) = parent_schema.find_column(rc_ident.name.as_ref()) else {
+        let Some((_, pcol)) = parent_schema.find_column(rc_ident.name.as_ref()) else {
             precheck_errors.push(format!(
                 "Referenced column '{}.{}' does not exist",
                 parent_schema.name, rc_ident.name
             ));
-            return Ok(());
+            return;
         };
         if !fk_column_types_compatible(cc.col_type, pcol.col_type) {
             precheck_errors.push(format!(
                 "Incompatible column types between '{}.{}' and '{}.{}'",
                 schema.name, c_ident.name, parent_schema.name, pcol.name
             ));
-            return Ok(());
-        }
-        pcol_indices.push(pcol_idx);
-    }
-    if let Some(bf) = backfill_check
-        && !matches!(bf, Value::Null)
-        && pcol_indices.len() == 1
-    {
-        let pcol_idx = pcol_indices[0];
-        let parent_rows = if parent_key == sim_table_key {
-            sim_rows.to_vec()
-        } else {
-            scan_catalog_table_rows(catalog, parent_key)?
-        };
-        if !parent_rows.iter().any(|r| r[pcol_idx] == *bf) {
-            precheck_errors.push(format!(
-                "Backfill default value '{bf}' does not exist in parent '{}.{}'",
-                parent_schema.name, parent_schema.columns[pcol_idx].name
-            ));
+            return;
         }
     }
-    Ok(())
 }
 
 /// Strictly read-only `migrate-preview` entry point operating directly on a data directory.
@@ -3478,44 +3836,11 @@ fn copy_sync_and_sha256_file(src: &Path, dst: &Path) -> Result<String, SqlError>
 }
 
 fn copy_and_sync_file(src: &Path, dst: &Path) -> Result<(), SqlError> {
-    let mut src_file = File::open(src).map_err(|e| {
-        SqlError::storage(format!("failed to open '{}' for copy: {e}", src.display()))
-    })?;
-    let src_perms = src_file.metadata().ok().map(|m| m.permissions());
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    // Restrict newly created files to owner-only (0600) before writing any bytes so
-    // secret files like `rustsql.auth` are never momentarily world-readable.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut dst_file = opts.open(dst).map_err(|e| {
-        SqlError::storage(format!(
-            "failed to create '{}' for copy: {e}",
-            dst.display()
-        ))
-    })?;
-    std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
-        SqlError::storage(format!(
-            "failed to copy '{}' to '{}': {e}",
-            src.display(),
-            dst.display()
-        ))
-    })?;
-    dst_file
-        .sync_all()
-        .map_err(|e| SqlError::storage(format!("failed to sync '{}': {e}", dst.display())))?;
-    // Preserve source permissions AFTER syncing so read-only files (e.g. mode 0400 rustsql.auth)
-    // can be backed up and restored cleanly without blocking `sync_all()`.
-    if let Some(perms) = src_perms {
-        dst_file.set_permissions(perms).map_err(|e| {
-            SqlError::storage(format!(
-                "failed to preserve permissions on '{}': {e}",
-                dst.display()
-            ))
-        })?;
+    if !copy_and_sync_file_private_if_exists(src, dst)? {
+        return Err(SqlError::storage(format!(
+            "failed to open '{}' for copy: it does not exist",
+            src.display()
+        )));
     }
     Ok(())
 }
@@ -3856,6 +4181,7 @@ fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
     };
     if format_version != BACKUP_FORMAT_VERSION_V1
         && format_version != BACKUP_FORMAT_VERSION_V2
+        && format_version != BACKUP_FORMAT_VERSION_V3
         && format_version != BACKUP_FORMAT_VERSION
     {
         return Err(SqlError::storage(format!(
@@ -4040,14 +4366,26 @@ pub fn backup_data_dir(
 /// Creates a quiescent, checksummed snapshot backup of `src_dir` into a fresh empty `backup_dir`,
 /// writing `backup-manifest.json` with `verified: false` (never claiming verified without a restore check).
 ///
-/// When `wal_archive_dir` is `Some(arch)`, opens the source catalog with WAL archiving enabled so
-/// the pre-backup checkpoint archives any pending uncheckpointed WAL generation into `arch` before
-/// recycling `rustsql.wal`, preventing archive gaps in an active PITR chain.
+/// Without a WAL archive the source is only read: committed WAL is replayed into the copy. This
+/// matters for replicas, whose position a checkpoint of the source would invalidate.
+///
+/// With one (`wal_archive_dir`, or a persisted binding), opens the source catalog with WAL
+/// archiving enabled so the pre-backup checkpoint archives any pending uncheckpointed WAL
+/// generation before recycling `rustsql.wal`, preventing archive gaps in an active PITR chain.
 pub fn backup_data_dir_with_wal_archive(
     src_dir: impl AsRef<Path>,
     backup_dir: impl AsRef<Path>,
     wal_archive_dir: Option<&Path>,
 ) -> Result<BackupManifest, SqlError> {
+    backup_data_dir_with_report(src_dir, backup_dir, wal_archive_dir).map(|(manifest, _)| manifest)
+}
+
+/// As [`backup_data_dir_with_wal_archive`], and names the foreign keys that the copied rows break.
+pub fn backup_data_dir_with_report(
+    src_dir: impl AsRef<Path>,
+    backup_dir: impl AsRef<Path>,
+    wal_archive_dir: Option<&Path>,
+) -> Result<(BackupManifest, Vec<BrokenForeignKey>), SqlError> {
     let src = src_dir.as_ref();
     let dst = backup_dir.as_ref();
 
@@ -4077,11 +4415,20 @@ pub fn backup_data_dir_with_wal_archive(
         }
     }
 
-    // 1. Open, checkpoint cleanly so rustsql.db is self-contained, verify integrity + FKs, and digest.
-    //    Validate any effective WAL archive binding (explicit OR persisted `rustsql.archive.json`)
-    //    against `src` and `dst` under the exclusive source lock BEFORE WAL recovery/recycle or
-    //    creating/writing anything inside `dst`.
-    let (table_digests, total_rows) = {
+    // 1. With a WAL archive: open, checkpoint so rustsql.db is self-contained and the WAL is
+    //    archived, verify and digest. Validate any effective archive binding (explicit OR
+    //    persisted `rustsql.archive.json`) against `src` and `dst` under the exclusive source lock
+    //    BEFORE WAL recovery/recycle or creating/writing anything inside `dst`.
+    //    Without one: hold the shared lock (no writer) and leave the source untouched.
+    let archived = wal_archive_dir.is_some() || load_persisted_wal_archive_config(src)?.is_some();
+    let mut checkpointed = None;
+    let mut _source_lock = None;
+    if archived {
+        if crate::storage::standby::is_standby_dir(src)? {
+            return Err(SqlError::storage(
+                "a replica cannot archive WAL: back it up without --wal-archive-dir",
+            ));
+        }
         let cfg = PersistentStoreConfig {
             wal_archive_dir: wal_archive_dir.map(Path::to_path_buf),
             ..PersistentStoreConfig::default()
@@ -4104,44 +4451,73 @@ pub fn backup_data_dir_with_wal_archive(
             Ok(())
         })?;
         catalog.flush()?;
-        catalog.verify_integrity().map_err(SqlError::from)?;
-        let fk_violations = verify_foreign_keys(&mut catalog)?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "refusing to back up database with {} foreign key violation(s) (first: {}.{} value '{}')",
-                fk_violations.len(),
-                fk_violations[0].child_table,
-                fk_violations[0].child_column,
-                fk_violations[0].orphan_value
-            )));
+        checkpointed = Some(verify_and_digest(&mut catalog)?);
+        // A backup taken before anything was archived: say whose archive the empty one is.
+        let archive = match wal_archive_dir {
+            Some(dir) => Some(dir.to_path_buf()),
+            None => load_persisted_wal_archive_config(src)?.map(|config| config.archive_dir),
+        };
+        if let Some(archive) = archive
+            && list_archived_segments(&archive)?.is_empty()
+        {
+            let superblock = read_db_superblock(&src_db)?;
+            let timeline = format_timeline_id_hex(superblock.timeline_id);
+            if let Some(generation) = read_wal_file_generation(&src.join(WAL_FILE_NAME))? {
+                mark_wal_archive(
+                    &archive,
+                    timeline.as_deref().unwrap_or_default(),
+                    generation,
+                )?;
+            }
         }
-        let digests = compute_table_digests(&mut catalog)?;
-        let total_rows = digests.values().map(|d| d.row_count).sum();
-        (digests, total_rows)
-    }; // Catalog dropped & OS directory lock released cleanly!
+    } else {
+        check_restore_marker(src, false)?;
+        _source_lock = acquire_shared_dir_lock(src)?;
+        check_log_present(src)?;
+    }
 
     // 2. Copy rustsql.db and rustsql.wal into fresh backup_dir and hash every copied file.
-    fs::create_dir_all(dst).map_err(|e| {
+    create_private_dir_all(dst).map_err(|e| {
         SqlError::storage(format!(
             "failed to create backup directory '{}': {e}",
             dst.display()
         ))
     })?;
 
-    let mut file_sha256 = BTreeMap::new();
     let dst_db = dst.join(DB_FILE_NAME);
     copy_and_sync_file(&src_db, &dst_db)?;
-    file_sha256.insert(DB_FILE_NAME.to_owned(), sha256_file_hex(&dst_db)?);
-
-    let sb = read_db_superblock(&dst_db)?;
-    let backup_lsn = Some(sb.checkpoint_lsn);
-    let timeline_id = format_timeline_id_hex(sb.timeline_id);
-
-    let mut wal_generation = None;
     let src_wal = src.join(WAL_FILE_NAME);
+    let dst_wal = dst.join(WAL_FILE_NAME);
     if src_wal.exists() {
-        let dst_wal = dst.join(WAL_FILE_NAME);
         copy_and_sync_file(&src_wal, &dst_wal)?;
+    }
+
+    let (verified, backup_lsn) = match checkpointed {
+        Some(digests) => (digests, read_db_superblock(&dst_db)?.checkpoint_lsn),
+        None => {
+            // Replay the copied WAL into the copied database, then verify the copy.
+            let recovery = {
+                let mut pages = StagingFilePageStore::open(&dst_db)?;
+                let mut wal = FileWalStore::open(dst)?;
+                recover_with_expected_timeline(&mut pages, &mut wal, None)?
+            };
+            if recovery.needs_wal_init {
+                write_fresh_wal_header(dst, recovery.wal_generation)?;
+            }
+            let lsn = recovery
+                .last_lsn
+                .max(read_db_superblock(&dst_db)?.checkpoint_lsn);
+            let (mut copy, _) =
+                open_readonly_catalog_internal(dst, DEFAULT_MAX_CACHED_PAGES, None)?;
+            (verify_and_digest(&mut copy)?, lsn)
+        }
+    };
+
+    let mut file_sha256 = BTreeMap::new();
+    file_sha256.insert(DB_FILE_NAME.to_owned(), sha256_file_hex(&dst_db)?);
+    let timeline_id = format_timeline_id_hex(read_db_superblock(&dst_db)?.timeline_id);
+    let mut wal_generation = None;
+    if dst_wal.exists() {
         file_sha256.insert(WAL_FILE_NAME.to_owned(), sha256_file_hex(&dst_wal)?);
         wal_generation = read_wal_file_generation(&dst_wal)?;
     }
@@ -4157,10 +4533,10 @@ pub fn backup_data_dir_with_wal_archive(
     let manifest = BackupManifest {
         format_version: BACKUP_FORMAT_VERSION,
         file_sha256,
-        table_digests,
-        total_rows,
+        table_digests: verified.digests,
+        total_rows: verified.total_rows,
         verified: false,
-        backup_lsn,
+        backup_lsn: Some(backup_lsn),
         wal_generation,
         backup_ts_us: Some(current_utc_datetime_us_precise()),
         timeline_id,
@@ -4168,7 +4544,7 @@ pub fn backup_data_dir_with_wal_archive(
 
     let manifest_path = dst.join(BACKUP_MANIFEST_FILE);
     let json = serialize_manifest_json(&manifest);
-    let mut manifest_file = File::create(&manifest_path).map_err(|e| {
+    let mut manifest_file = create_private_file(&manifest_path).map_err(|e| {
         SqlError::storage(format!(
             "failed to write backup manifest '{}': {e}",
             manifest_path.display()
@@ -4188,13 +4564,34 @@ pub fn backup_data_dir_with_wal_archive(
     })?;
     sync_dir_if_unix(dst)?;
 
-    Ok(manifest)
+    Ok((manifest, verified.broken_foreign_keys))
+}
+
+/// What [`verify_and_digest`] found in the data of a backup.
+struct Verified {
+    digests: BTreeMap<String, TableDigest>,
+    total_rows: u64,
+    broken_foreign_keys: Vec<BrokenForeignKey>,
+}
+
+/// Integrity and foreign-key check, then per-table digests and the total row count.
+fn verify_and_digest(catalog: &mut Catalog) -> Result<Verified, SqlError> {
+    catalog.verify_integrity().map_err(SqlError::from)?;
+    let broken_foreign_keys = broken_foreign_keys(catalog, None)?;
+    let digests = compute_table_digests(catalog)?;
+    let total_rows = digests.values().map(|d| d.row_count).sum();
+    Ok(Verified {
+        digests,
+        total_rows,
+        broken_foreign_keys,
+    })
 }
 
 /// Summary returned by [`hot_backup_shared_catalog`] and `BACKUP DATABASE TO '<dir>'`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotBackupReport {
     pub manifest: BackupManifest,
+    pub broken_foreign_keys: Vec<BrokenForeignKey>,
     pub output_dir: PathBuf,
     pub bytes_copied: u64,
     pub wal_segments_replayed: usize,
@@ -4223,7 +4620,8 @@ impl fmt::Display for HotBackupReport {
         writeln!(f, "wal_segments_replayed: {}", self.wal_segments_replayed)?;
         writeln!(f, "replayed_txs: {}", self.replayed_txs)?;
         writeln!(f, "replayed_pages: {}", self.replayed_pages)?;
-        writeln!(f, "duration_ms: {}", self.duration_ms)
+        writeln!(f, "duration_ms: {}", self.duration_ms)?;
+        write_broken_foreign_keys(f, &self.broken_foreign_keys)
     }
 }
 
@@ -5094,7 +5492,7 @@ pub(crate) fn hot_backup_with_deadline(
     // Open strictly read-only in-memory overlay so verification never mutates rustsql.db,
     // never writes frames into rustsql.wal (preserving PITR chaining at end_wal_gen), and never
     // creates rustsql.lock inside the backup directory.
-    let (table_digests, total_rows) = {
+    let (table_digests, total_rows, broken_foreign_keys) = {
         check_backup_cancelled(cancel)?;
         let (mut ro_catalog, _rec) =
             open_readonly_catalog_internal(work, DEFAULT_MAX_CACHED_PAGES, None)?;
@@ -5102,21 +5500,12 @@ pub(crate) fn hot_backup_with_deadline(
         check_backup_cancelled(cancel)?;
         let sort_dir = work.join(".verify");
         create_dir_private(&sort_dir).map_err(StorageError::from)?;
-        let fk_violations = verify_fk_inner(&mut ro_catalog, Some((&sort_dir, cancel)))?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "hot backup failed foreign key integrity check ({} violation(s); first: {}.{} value '{}')",
-                fk_violations.len(),
-                fk_violations[0].child_table,
-                fk_violations[0].child_column,
-                fk_violations[0].orphan_value
-            )));
-        }
+        let broken = broken_foreign_keys(&mut ro_catalog, Some((&sort_dir, cancel)))?;
         check_backup_cancelled(cancel)?;
         let digests = backup_sort::digests(&mut ro_catalog, &sort_dir, cancel)?;
         fs::remove_dir(&sort_dir).map_err(StorageError::from)?;
         let rows = digests.values().map(|d| d.row_count).sum();
-        (digests, rows)
+        (digests, rows, broken)
     };
 
     let mut file_sha256 = BTreeMap::new();
@@ -5156,6 +5545,7 @@ pub(crate) fn hot_backup_with_deadline(
     let duration_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     Ok(HotBackupReport {
         manifest,
+        broken_foreign_keys,
         output_dir: out,
         bytes_copied,
         wal_segments_replayed,
@@ -5173,7 +5563,8 @@ fn write_fresh_wal_header(dst: &Path, wal_generation: u64) -> Result<(), SqlErro
 }
 
 /// Restores a snapshot backup from `backup_dir` into a fresh empty `target_dir`, failing closed on
-/// non-empty targets, SHA-256 mismatch, page/B+tree/WAL corruption, FK violations, or digest drift.
+/// non-empty targets, SHA-256 mismatch, page/B+tree/WAL corruption, or digest drift. Broken foreign keys
+/// are reported.
 ///
 /// After verifying integrity and durably checkpointing recovered pages, forks the restored database
 /// onto a fresh distinct 128-bit `timeline_id` and resets `rustsql.wal` cleanly so future writes
@@ -5243,27 +5634,19 @@ pub fn restore_backup(
     for filename in manifest.file_sha256.keys() {
         copy_and_sync_file(&src.join(filename), &work.join(filename))?;
     }
+    // A backup made without a log needs none: its digests, checked below, are of the database file.
+    if !manifest.file_sha256.contains_key(WAL_FILE_NAME) {
+        write_fresh_wal_header(work, manifest.wal_generation.unwrap_or(1))?;
+    }
     sync_dir_if_unix(work)?;
 
     // 3. Open staged catalog (running full WAL recovery), verify page/B+tree/index integrity,
     //    verify FK referential integrity, assert 100% digest match, and durably checkpoint!
-    let (actual_digests, actual_total_rows) = {
+    let (actual_digests, actual_total_rows, broken_foreign_keys) = {
         let mut catalog = Catalog::open(work)?;
         catalog.verify_integrity().map_err(SqlError::from)?;
-        let fk_violations = verify_foreign_keys(&mut catalog)?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "restored database failed foreign key integrity check ({} violations)",
-                fk_violations.len()
-            )));
-        }
-        let actual_digests =
-            compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
-        if actual_digests != manifest.table_digests {
-            return Err(SqlError::storage(
-                "restored database table schema/row digests do not match backup manifest",
-            ));
-        }
+        let broken = broken_foreign_keys(&mut catalog, None)?;
+        let actual_digests = check_table_digests(&mut catalog, &manifest, "restored database")?;
         let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
         if actual_total_rows != manifest.total_rows {
             return Err(SqlError::storage(format!(
@@ -5272,7 +5655,7 @@ pub fn restore_backup(
             )));
         }
         catalog.flush()?;
-        (actual_digests, actual_total_rows)
+        (actual_digests, actual_total_rows, broken)
     }; // Catalog dropped & staging lock released cleanly!
 
     // 4. Fork staged Page 0 onto a fresh distinct 128-bit timeline ID and reset rustsql.wal
@@ -5315,7 +5698,8 @@ pub fn restore_backup(
         total_rows: actual_total_rows,
         table_digests: actual_digests,
         integrity_ok: true,
-        fk_integrity_ok: true,
+        fk_integrity_ok: broken_foreign_keys.is_empty(),
+        broken_foreign_keys,
         verified: true,
     })
 }
@@ -5412,12 +5796,15 @@ pub fn seed_replica_from_backup(
     if manifest.file_sha256.contains_key("rustsql.auth") {
         fs::remove_file(&copied_auth).map_err(|err| SqlError::storage(err.to_string()))?;
     }
+    if !manifest.file_sha256.contains_key(WAL_FILE_NAME) {
+        write_fresh_wal_header(work, wal_gen)?;
+    }
     sync_dir_if_unix(work)?;
 
     // 3. Verify integrity, foreign keys, and digests strictly read-only via
     //    `open_readonly_catalog_internal` so `rustsql.db`, `rustsql.wal`, `timeline_id`, and
     //    `wal_generation` remain bit-for-bit untouched.
-    let (actual_digests, actual_total_rows) = {
+    let (actual_digests, actual_total_rows, broken_foreign_keys) = {
         let (mut ro_catalog, recovery) =
             open_readonly_catalog_internal(work, DEFAULT_MAX_CACHED_PAGES, None)?;
         let checkpoint_lsn = read_db_superblock(&work.join(DB_FILE_NAME))?.checkpoint_lsn;
@@ -5428,20 +5815,8 @@ pub fn seed_replica_from_backup(
             )));
         }
         ro_catalog.verify_integrity().map_err(SqlError::from)?;
-        let fk_violations = verify_foreign_keys(&mut ro_catalog)?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "replica seed failed foreign key integrity check ({} violations)",
-                fk_violations.len()
-            )));
-        }
-        let actual_digests =
-            compute_table_digests_for_version(&mut ro_catalog, manifest.format_version)?;
-        if actual_digests != manifest.table_digests {
-            return Err(SqlError::storage(
-                "replica seed table schema/row digests do not match backup manifest",
-            ));
-        }
+        let broken = broken_foreign_keys(&mut ro_catalog, None)?;
+        let actual_digests = check_table_digests(&mut ro_catalog, &manifest, "replica seed")?;
         let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
         if actual_total_rows != manifest.total_rows {
             return Err(SqlError::storage(format!(
@@ -5449,10 +5824,10 @@ pub fn seed_replica_from_backup(
                 manifest.total_rows
             )));
         }
-        (actual_digests, actual_total_rows)
+        (actual_digests, actual_total_rows, broken)
     };
 
-    // 4. Verify staged WAL file (if present) still matches manifest wal_generation and DB timeline
+    // 4. Verify staged WAL file still matches manifest wal_generation and DB timeline
     //    matches manifest timeline_id, then publish atomically.
     let db_sb = read_db_superblock(&work.join(DB_FILE_NAME))?;
     let expected_tid = manifest
@@ -5467,17 +5842,25 @@ pub fn seed_replica_from_backup(
             "replica seed timeline mismatch: database has '{db_tid}', manifest has '{expected_tid}'"
         )));
     }
-    let work_wal = work.join(WAL_FILE_NAME);
-    if work_wal.exists() {
-        let disk_gen = read_wal_file_generation(&work_wal)?.unwrap_or(0);
-        if disk_gen != wal_gen {
-            return Err(SqlError::storage(format!(
-                "replica seed WAL generation mismatch: rustsql.wal has {disk_gen}, manifest has {wal_gen}"
-            )));
-        }
-    } else {
-        write_fresh_wal_header(work, wal_gen)?;
+    let disk_gen = read_wal_file_generation(&work.join(WAL_FILE_NAME))?.unwrap_or(0);
+    if disk_gen != wal_gen {
+        return Err(SqlError::storage(format!(
+            "replica seed WAL generation mismatch: rustsql.wal has {disk_gen}, manifest has {wal_gen}"
+        )));
     }
+    // A replica directory from the start: it must not open writable except through promotion.
+    crate::storage::standby::write_standby_marker(
+        work,
+        &crate::storage::standby::StandbyMarker {
+            timeline_id: db_sb.timeline_id,
+            wal_generation: wal_gen,
+            history: manifest
+                .backup_ts_us
+                .map_or(crate::storage::standby::HistoryPoint::Unknown, |ts_us| {
+                    crate::storage::standby::HistoryPoint::Before { ts_us }
+                }),
+        },
+    )?;
 
     staging.publish()?;
 
@@ -5489,7 +5872,8 @@ pub fn seed_replica_from_backup(
         total_rows: actual_total_rows,
         table_digests: actual_digests,
         integrity_ok: true,
-        fk_integrity_ok: true,
+        fk_integrity_ok: broken_foreign_keys.is_empty(),
+        broken_foreign_keys,
         verified: true,
     })
 }
@@ -5668,7 +6052,7 @@ fn verify_segment_timeline_matches(
                 && (has_timeline_bearing_frames || seg_timeline_hex.is_some())
             {
                 return Err(SqlError::storage(format!(
-                    "WAL archive timeline mismatch: {source_desc} has timeline_id '{}' but base backup has '{expected_hex}'",
+                    "WAL archive timeline mismatch: {source_desc} has timeline_id '{}' but the database has '{expected_hex}'",
                     seg_timeline_hex.unwrap_or("<legacy-unbound>")
                 )));
             }
@@ -5685,8 +6069,91 @@ fn verify_segment_timeline_matches(
 }
 
 /// Verifies every archived WAL segment's SHA-256, frame CRCs, and generation/LSN continuity.
+/// A directory without segments is verified only if a database is bound to it as its archive.
 pub fn verify_wal_archive_dir(archive_dir: impl AsRef<Path>) -> Result<WalArchiveReport, SqlError> {
-    verify_wal_archive(archive_dir.as_ref()).map_err(SqlError::from)
+    let mut report = verify_wal_archive(archive_dir.as_ref()).map_err(SqlError::from)?;
+    if report.segments.is_empty() && read_wal_archive_marker(&report.archive_dir).is_none() {
+        report
+            .continuity_errors
+            .push("the directory holds no WAL segments and is no database's archive".to_owned());
+        report.verified = false;
+    }
+    Ok(report)
+}
+
+/// [`verify_wal_archive_dir`], and that the archive belongs to the database in `database_dir`, a
+/// data directory or a backup, and holds everything before the log that the database is writing.
+pub fn verify_wal_archive_for(
+    archive_dir: impl AsRef<Path>,
+    database_dir: impl AsRef<Path>,
+) -> Result<WalArchiveReport, SqlError> {
+    let database_dir = database_dir.as_ref();
+    let report = verify_wal_archive_dir(archive_dir)?;
+    if !report.verified {
+        return Ok(report);
+    }
+    let superblock = read_db_superblock(&database_dir.join(DB_FILE_NAME))?;
+    let timeline = format_timeline_id_hex(superblock.timeline_id);
+    for meta in &report.segments {
+        verify_segment_timeline_matches(
+            timeline.as_deref(),
+            meta.timeline_id.as_deref(),
+            meta.committed_txs > 0 || meta.ended_with_checkpoint,
+            &format!("archived segment '{}'", meta.file_name),
+        )?;
+    }
+    let mut bound_at = None;
+    if report.segments.is_empty()
+        && let Some((marker, generation)) = read_wal_archive_marker(&report.archive_dir)
+    {
+        if marker != timeline.as_deref().unwrap_or_default() {
+            return Err(SqlError::storage(format!(
+                "WAL archive timeline mismatch: the archive was bound to timeline_id '{marker}' but the database has '{}'",
+                timeline.as_deref().unwrap_or("<legacy-unbound>")
+            )));
+        }
+        bound_at = Some(generation);
+    }
+    let manifest_path = database_dir.join(BACKUP_MANIFEST_FILE);
+    let from_manifest = if manifest_path.exists() {
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to read backup manifest '{}': {e}",
+                manifest_path.display()
+            ))
+        })?;
+        parse_manifest_json(&raw)?.wal_generation
+    } else {
+        None
+    };
+    let generation = match from_manifest {
+        Some(generation) => Some(generation),
+        None => read_wal_file_generation(&database_dir.join(WAL_FILE_NAME))?,
+    };
+    check_archive_reaches(&report.segments, bound_at, generation)?;
+    Ok(report)
+}
+
+/// Every log generation before `generation` must have reached the archive, from the one that was
+/// current at `bound_at` on for an archive that has no segment.
+fn check_archive_reaches(
+    segments: &[ArchivedSegmentMeta],
+    bound_at: Option<u64>,
+    generation: Option<u64>,
+) -> Result<(), SqlError> {
+    let first_missing = segments
+        .last()
+        .map(|last| last.wal_generation.saturating_add(1))
+        .or(bound_at);
+    if let (Some(first_missing), Some(generation)) = (first_missing, generation)
+        && first_missing < generation
+    {
+        return Err(SqlError::storage(format!(
+            "WAL archive is short: the database is at generation {generation} and generations {first_missing} to {} are missing",
+            generation - 1
+        )));
+    }
+    Ok(())
 }
 
 /// Safely removes the oldest contiguous prefix of archived WAL segments strictly older than
@@ -6617,6 +7084,21 @@ pub fn restore_backup_pitr(
         }
     }
 
+    // With nothing to replay, the archive must at least reach the backup. Otherwise it is a wrong
+    // or stale directory, and the restore would quietly give back the backup alone.
+    if selected_metas.is_empty() && live_tail_expected.is_none() {
+        if !archive_report.segments.is_empty() {
+            check_archive_reaches(&archive_report.segments, None, base_wal_gen)?;
+        } else if read_wal_archive_marker(arch).map(|(timeline, _)| timeline)
+            != Some(base_timeline_hex.clone().unwrap_or_default())
+        {
+            return Err(SqlError::storage(format!(
+                "WAL archive '{}' holds no WAL segments and is not the archive of this backup's database; to restore the backup alone, leave out the archive",
+                arch.display()
+            )));
+        }
+    }
+
     // Ensure no generation gap right after base backup's WAL generation!
     let first_gen = match (
         selected_metas.first().map(|m| m.wal_generation),
@@ -6736,19 +7218,13 @@ pub fn restore_backup_pitr(
     write_fresh_wal_header(work, recovery.next_wal_generation)?;
 
     // 9. Open staged Catalog and verify full page, B+ tree, secondary index, and FK integrity!
-    let (table_digests, total_rows) = {
+    let (table_digests, total_rows, broken_foreign_keys) = {
         let mut catalog = Catalog::open(work)?;
         catalog.verify_integrity().map_err(SqlError::from)?;
-        let fk_violations = verify_foreign_keys(&mut catalog)?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "PITR-restored database failed foreign key integrity check ({} violations)",
-                fk_violations.len()
-            )));
-        }
+        let broken = broken_foreign_keys(&mut catalog, None)?;
         let table_digests = compute_table_digests(&mut catalog)?;
         let total_rows: u64 = table_digests.values().map(|d| d.row_count).sum();
-        (table_digests, total_rows)
+        (table_digests, total_rows, broken)
     }; // Catalog dropped & staging handles closed before atomic publish!
 
     // 10. Publish the verified, timeline-forked database atomically into `target_dir`.
@@ -6765,7 +7241,8 @@ pub fn restore_backup_pitr(
         total_rows,
         table_digests,
         integrity_ok: true,
-        fk_integrity_ok: true,
+        fk_integrity_ok: broken_foreign_keys.is_empty(),
+        broken_foreign_keys,
         verified: true,
     })
 }
@@ -6782,7 +7259,7 @@ fn quote_ident(name: &str) -> String {
 fn topological_table_order(
     schemas: &BTreeMap<String, TableSchema>,
     eff_default: &str,
-) -> (Vec<String>, Vec<(String, ForeignKeyDef)>) {
+) -> Vec<String> {
     let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -6846,36 +7323,24 @@ fn topological_table_order(
         }
     }
 
-    // If a mutual FK cycle exists, append remaining tables deterministically and defer cyclic FKs.
-    let mut deferred_fks = Vec::new();
+    // Tables in or below a foreign key cycle have no such order; the dump turns the checks off.
     if order.len() < schemas.len() {
         let placed: HashSet<String> = order.iter().cloned().collect();
-        let mut remaining: Vec<String> = schemas
-            .keys()
-            .filter(|k| !placed.contains(*k))
-            .cloned()
-            .collect();
-        remaining.sort();
-        for t in remaining {
-            let s = &schemas[&t];
-            for fk in &s.foreign_keys {
-                if let Some(parent_key) = resolve_parent_key(&t, fk)
-                    && parent_key != t
-                    && !placed.contains(&parent_key)
-                {
-                    deferred_fks.push((t.clone(), fk.clone()));
-                }
-            }
-            order.push(t);
-        }
+        order.extend(schemas.keys().filter(|k| !placed.contains(*k)).cloned());
     }
 
-    (order, deferred_fks)
+    order
 }
 
 /// Exports the entire logical database (all databases and tables in FK parent-before-child
 /// topological order, secondary/unique indexes, and deterministic `INSERT` rows) as pure SQL text.
 pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
+    export_with_warnings(catalog).map(|(sql, _)| sql)
+}
+
+/// [`export_logical_sql`], and a warning for each key and row that an import would refuse.
+fn export_with_warnings(catalog: &mut Catalog) -> Result<(String, Vec<String>), SqlError> {
+    let mut warnings = Vec::new();
     let eff_default = catalog.effective_default_db().to_owned();
     let databases = catalog.databases();
     let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
@@ -6890,22 +7355,20 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         schemas.insert(name.clone(), catalog.get_schema(name)?.clone());
     }
 
-    let (order, deferred_fks) = topological_table_order(&schemas, &eff_default);
-    let deferred_set: HashSet<(String, String)> = deferred_fks
-        .iter()
-        .map(|(t, fk)| (t.clone(), fk.name.clone()))
-        .collect();
+    let order = topological_table_order(&schemas, &eff_default);
 
     let mut out = String::with_capacity(1024);
     out.push_str("-- RustSQL logical SQL export\n");
     out.push_str(
         "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO';\n",
     );
+    // Rows that point at later rows or at tables not loaded yet are restored as they are.
+    out.push_str("SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS;\nSET FOREIGN_KEY_CHECKS=0;\n");
 
     if is_multi_db {
         for db in &databases {
             let db_coll = catalog.database_collation(db);
-            if db_coll != crate::collation::Collation::Utf8mb4Bin {
+            if db_coll != crate::catalog::NamedCollation::DEFAULT {
                 let _ = writeln!(
                     out,
                     "CREATE DATABASE IF NOT EXISTS {} DEFAULT CHARACTER SET {} COLLATE {};",
@@ -6926,7 +7389,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         }
     } else {
         let db_coll = catalog.database_collation(&eff_default);
-        if db_coll != crate::collation::Collation::Utf8mb4Bin {
+        if db_coll != crate::catalog::NamedCollation::DEFAULT {
             let _ = writeln!(
                 out,
                 "ALTER DATABASE DEFAULT CHARACTER SET {} COLLATE {};",
@@ -6945,61 +7408,35 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             active_db = Some(table_db.to_owned());
         }
 
-        let mut schema = schemas[table_key].clone();
-        schema
-            .foreign_keys
-            .retain(|fk| !deferred_set.contains(&(table_key.clone(), fk.name.clone())));
+        let schema = &schemas[table_key];
 
         let next_ai = catalog.get_table_next_auto_inc(table_key);
         out.push('\n');
-        out.push_str(&schema.render_create_table_ddl_with_auto_inc(false, next_ai));
-        out.push_str(";\n");
-
-        let mut idxs: Vec<&IndexDef> = schema.indexes.iter().collect();
-        idxs.sort_by(|a, b| a.name.cmp(&b.name));
-        for idx in idxs {
-            let unique_kw = if idx.unique { "UNIQUE " } else { "" };
-            let col_list = idx
-                .columns
-                .iter()
-                .map(|&c| quote_ident(&schema.columns[c].name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = writeln!(
-                out,
-                "CREATE {unique_kw}INDEX {} ON {} ({col_list});",
-                quote_ident(&idx.name),
-                quote_ident(&schema.name)
-            );
-        }
+        out.push_str(&key_collation::create_table(schema, next_ai)?);
 
         let mut rows = scan_catalog_table_rows(catalog, table_key)?;
         rows.sort();
-        // If table has a self-referencing FK, place NULL-FK rows before non-NULL-FK rows.
-        if let Some(self_fk) = schema.foreign_keys.iter().find(|fk| {
-            fk.ref_db
-                .as_deref()
-                .is_none_or(|d| d.eq_ignore_ascii_case(table_db))
-                && fk.ref_table == schema.name
-        }) {
-            let cols = self_fk.columns.clone();
-            rows.sort_by_key(|r| u8::from(!cols.iter().any(|&c| matches!(r[c], Value::Null))));
-        }
-
+        let full_name = format!("{}.{}", quote_ident(table_db), quote_ident(&schema.name));
+        warnings.extend(refused_rows::warnings(&full_name, schema, &rows)?);
         if !rows.is_empty() {
-            let col_list = schema
+            let write_cols: Vec<usize> = schema
                 .columns
                 .iter()
-                .map(|c| quote_ident(&c.name))
+                .enumerate()
+                .filter_map(|(i, c)| (!c.is_generated()).then_some(i))
+                .collect();
+            let col_list = write_cols
+                .iter()
+                .map(|&i| quote_ident(&schema.columns[i].name))
                 .collect::<Vec<_>>()
                 .join(", ");
             for row in &rows {
-                let vals = row
+                let vals = write_cols
                     .iter()
-                    .map(|value| match value {
+                    .map(|&i| match &row[i] {
                         // Empty and comma-containing SET members cannot round-trip as labels.
                         Value::Set { bits, .. } => bits.to_string(),
-                        _ => format_sql_literal(value),
+                        value => format_sql_literal(value),
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -7010,43 +7447,6 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                 );
             }
         }
-    }
-
-    for (tkey, fk) in &deferred_fks {
-        let (table_db, _) = split_storage_table_key(tkey, &eff_default);
-        if is_multi_db && active_db.as_deref() != Some(table_db) {
-            let _ = writeln!(out, "\nUSE {};", quote_ident(table_db));
-            active_db = Some(table_db.to_owned());
-        }
-        let schema = &schemas[tkey];
-        let local_cols = fk
-            .columns
-            .iter()
-            .map(|&c| quote_ident(&schema.columns[c].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ref_cols = fk
-            .ref_columns
-            .iter()
-            .map(|c| quote_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ref_target = match &fk.ref_db {
-            Some(db) => format!("{}.{}", quote_ident(db), quote_ident(&fk.ref_table)),
-            None => quote_ident(&fk.ref_table),
-        };
-        let update_clause = if fk.on_update != crate::catalog::OnDeleteAction::Restrict {
-            format!(" ON UPDATE {}", fk.on_update.as_sql())
-        } else {
-            String::new()
-        };
-        let _ = writeln!(
-            out,
-            "\nALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({local_cols}) REFERENCES {ref_target} ({ref_cols}) ON DELETE {}{update_clause};",
-            quote_ident(&schema.name),
-            quote_ident(&fk.name),
-            fk.on_delete.as_sql()
-        );
     }
 
     // Export views in dependency order using real AST table-ref extraction (resolving each
@@ -7133,14 +7533,55 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             out.push_str(";\n");
         }
     }
+    out.push_str("\nSET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;\n");
 
-    Ok(out)
+    // Export triggers AFTER tables, rows, deferred FKs, and views, grouped by DB and ordered by
+    // (table_name, timing, event, action_order) so FOLLOWS/PRECEDES order is preserved identically.
+    let mut triggers: Vec<(String, crate::catalog::TriggerDef)> = catalog.triggers_entries_cloned();
+    if !triggers.is_empty() {
+        triggers.sort_by(|(ka, ta), (kb, tb)| {
+            let (dba, _) = split_storage_table_key(ka, &eff_default);
+            let (dbb, _) = split_storage_table_key(kb, &eff_default);
+            dba.cmp(dbb)
+                .then_with(|| ta.table_name.cmp(&tb.table_name))
+                .then_with(|| (ta.timing as u8).cmp(&(tb.timing as u8)))
+                .then_with(|| (ta.event as u8).cmp(&(tb.event as u8)))
+                .then_with(|| ta.action_order.cmp(&tb.action_order))
+                .then_with(|| ta.name.cmp(&tb.name))
+        });
+        for (tk, trig) in &triggers {
+            let (tdb, _) = split_storage_table_key(tk, &eff_default);
+            if is_multi_db && active_db.as_deref() != Some(tdb) {
+                let _ = writeln!(out, "\nUSE {};", quote_ident(tdb));
+                active_db = Some(tdb.to_owned());
+            }
+            out.push('\n');
+            let _ = writeln!(out, "SET SESSION sql_mode='{}';", trig.sql_mode);
+            if let Some(collation) =
+                crate::collation::Collation::from_name(&trig.collation_connection)
+                    .filter(|c| c.charset_name() == "utf8mb4")
+            {
+                let _ = writeln!(out, "SET NAMES utf8mb4 COLLATE {};", collation.name());
+            }
+            out.push_str(&trig.render_create_trigger_ddl());
+            out.push_str(";\n");
+        }
+    }
+
+    Ok((out, warnings))
 }
 
 /// Read-only logical SQL export directly from a persistent data directory.
 pub fn export_logical_sql_from_dir(data_dir: impl AsRef<Path>) -> Result<String, SqlError> {
+    export_logical_sql_with_warnings(data_dir).map(|(sql, _)| sql)
+}
+
+/// [`export_logical_sql_from_dir`], and a warning for each key and row that an import would refuse.
+pub fn export_logical_sql_with_warnings(
+    data_dir: impl AsRef<Path>,
+) -> Result<(String, Vec<String>), SqlError> {
     let (mut catalog, _) = open_readonly_catalog(data_dir)?;
-    export_logical_sql(&mut catalog)
+    export_with_warnings(&mut catalog)
 }
 
 /// Lightweight token emitted by the unsupported-clause import pre-scanner with exact 1-based line.
@@ -7150,11 +7591,15 @@ struct ScanTok {
     is_symbol: bool,
 }
 
-fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
+fn scan_sql_for_unsupported_clauses(
+    sql: &str,
+    mut line: usize,
+    quotes: QuoteRules,
+) -> Vec<UnsupportedClause> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut line = 1usize;
+    let mut in_exec_comment = false;
     let mut unsupported = Vec::new();
     let mut stmt_tokens: Vec<ScanTok> = Vec::new();
 
@@ -7173,14 +7618,16 @@ fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
             b if b.is_ascii_whitespace() => {
                 i += 1;
             }
-            b'\'' => {
+            quote @ (b'\'' | b'"') => {
+                let escapes =
+                    !quotes.no_backslash_escapes && !(quote == b'"' && quotes.ansi_quotes);
                 i += 1;
                 while i < len {
                     let c = bytes[i];
                     if c == b'\n' {
                         line += 1;
                         i += 1;
-                    } else if c == b'\\' {
+                    } else if c == b'\\' && escapes {
                         i += 1;
                         if i < len {
                             if bytes[i] == b'\n' {
@@ -7188,8 +7635,8 @@ fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
                             }
                             i += 1;
                         }
-                    } else if c == b'\'' {
-                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                    } else if c == quote {
+                        if bytes.get(i + 1) == Some(&quote) {
                             i += 2;
                         } else {
                             i += 1;
@@ -7234,21 +7681,31 @@ fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
                     i += 1;
                 }
             }
+            b'*' if in_exec_comment && bytes.get(i + 1) == Some(&b'/') => {
+                in_exec_comment = false;
+                i += 2;
+            }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
                 let start_line = line;
-                let is_mysql_exec = bytes.get(i + 2) == Some(&b'!');
+                // The engine runs the body of `/*!NNNNN ... */` up to its own MySQL version, so
+                // scan that body like ordinary SQL. Later versions are plain comments.
+                if bytes.get(i + 2) == Some(&b'!') && !in_exec_comment {
+                    match crate::lexer::parse_exec_comment_version(bytes, i + 3) {
+                        Some((ver, _)) if ver > crate::lexer::MYSQL_EXEC_COMMENT_VERSION => {}
+                        version => {
+                            in_exec_comment = true;
+                            i += 3 + version.map_or(0, |(_, digits)| digits);
+                            continue;
+                        }
+                    }
+                }
                 let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
                     && bytes.get(i + 3) == Some(&b'!');
-                if is_mysql_exec || is_maria_exec {
-                    let clause = if is_mysql_exec {
-                        "/*!...*/"
-                    } else {
-                        "/*M!...*/"
-                    };
+                if is_maria_exec {
                     unsupported.push(UnsupportedClause {
                         line: start_line,
-                        clause: clause.to_owned(),
-                        detail: "MySQL/MariaDB version-gated executable comments are not supported"
+                        clause: "/*M!...*/".to_owned(),
+                        detail: "MariaDB version-gated executable comments are not supported"
                             .to_owned(),
                     });
                 }
@@ -7321,19 +7778,6 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
         return;
     }
 
-    if (first == "LOCK" || first == "UNLOCK") && tokens.get(1).is_some_and(|t| t.word == "TABLES") {
-        out.push(UnsupportedClause {
-            line: tokens[0].line,
-            clause: if first == "LOCK" {
-                "LOCK TABLES".to_owned()
-            } else {
-                "UNLOCK TABLES".to_owned()
-            },
-            detail: "Explicit table locking clauses from mysqldump are not supported".to_owned(),
-        });
-        return;
-    }
-
     // Detect CREATE/DROP/ALTER TRIGGER | PROCEDURE | FUNCTION | EVENT (and ALTER VIEW).
     if matches!(first, "CREATE" | "DROP" | "ALTER") {
         let mut paren_depth = 0usize;
@@ -7348,12 +7792,24 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
             }
             if paren_depth == 0 {
                 match tok.word.as_str() {
-                    "TRIGGER" | "PROCEDURE" | "FUNCTION" | "EVENT" => {
+                    "TRIGGER" if first == "ALTER" => {
                         out.push(UnsupportedClause {
                             line: tok.line,
                             clause: tok.word.clone(),
                             detail: format!(
                                 "Stored object / DDL clause '{}' is not supported in RustSQL",
+                                tok.word
+                            ),
+                        });
+                        break;
+                    }
+                    "PROCEDURE" | "FUNCTION" | "EVENT" => {
+                        out.push(UnsupportedClause {
+                            line: tok.line,
+                            clause: tok.word.clone(),
+                            detail: format!(
+                                "Stored routines and events are not supported ({}); \
+                                 dump without them: no --routines or --events",
                                 tok.word
                             ),
                         });
@@ -7376,20 +7832,13 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
         }
     }
 
-    // Scan remaining tokens inside statement for FULLTEXT, SPATIAL, PARTITION, and ENGINE=<...>.
+    // Scan remaining tokens inside statement for SPATIAL, PARTITION, and ENGINE=<...>.
     for idx in 0..tokens.len() {
         let tok = &tokens[idx];
         if tok.is_symbol {
             continue;
         }
         match tok.word.as_str() {
-            "FULLTEXT" => {
-                out.push(UnsupportedClause {
-                    line: tok.line,
-                    clause: "FULLTEXT".to_owned(),
-                    detail: "FULLTEXT indexes/search are not supported".to_owned(),
-                });
-            }
             "SPATIAL" => {
                 out.push(UnsupportedClause {
                     line: tok.line,
@@ -7408,7 +7857,12 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
                     detail: "Table PARTITION clauses are not supported".to_owned(),
                 });
             }
-            "ENGINE" if tokens.get(idx + 1).is_some_and(|n| n.word == "=") => {
+            "ENGINE"
+                if tokens.get(idx + 1).is_some_and(|n| n.word == "=")
+                    && !tokens
+                        .get(idx + 2)
+                        .is_some_and(|n| n.word == "INNODB" || n.word == "RUSTSQL") =>
+            {
                 let engine_name = tokens
                     .get(idx + 2)
                     .map(|n| n.word.as_str())
@@ -7431,28 +7885,76 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
     }
 }
 
+/// Lines of blank space and comments that lead a statement.
+fn lines_before_code(statement: &str) -> usize {
+    statement
+        .lines()
+        .take_while(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with("--") || line.starts_with('#')
+        })
+        .count()
+}
+
 /// Pre-scans ALL SQL statements BEFORE executing anything, detecting unsupported mysqldump
 /// clauses with exact 1-based line numbers as well as any syntax errors.
 pub fn check_import_sql(sql: &str) -> ImportPrecheck {
-    let unsupported_clauses = scan_sql_for_unsupported_clauses(sql);
-    let statements = split_statements(sql, false);
-    let total_statements = statements.len();
+    check_import_sql_with_config(sql, SessionConfig::default())
+}
 
-    let parse_cfg = SessionConfig {
-        max_sql_bytes: IMPORT_MAX_SQL_BYTES,
-        ..SessionConfig::default()
-    };
-
+fn check_import_sql_with_config(sql: &str, mut config: SessionConfig) -> ImportPrecheck {
+    config.max_sql_bytes = IMPORT_MAX_SQL_BYTES;
+    // Runs nothing of the file but what sets the `sql_mode`.
+    let mut session = Session::with_config(config);
+    let mut unsupported_clauses = Vec::new();
     let mut syntax_errors = Vec::new();
-    // Only parse-check statements if no unsupported clauses were already found on them,
-    // or still parse every statement that doesn't already carry an unsupported clause.
-    for (idx, stmt_sql) in statements.iter().enumerate() {
-        let stmt_unsupported = scan_sql_for_unsupported_clauses(stmt_sql);
-        if !stmt_unsupported.is_empty() {
+    let sql = delimiter::without_delimiter_commands(sql);
+    let mut remaining = sql.as_ref();
+    let mut first_line = 1;
+    let mut total_statements = 0;
+    // The pieces of a trigger body after `DELIMITER` are not statements of their own.
+    let mut has_delimiter = false;
+    while let Some((stmt_sql, rest)) = take_next_statement(remaining, session.config()) {
+        total_statements += 1;
+        // An empty statement is not a part of `remaining`.
+        let offset = if stmt_sql.is_empty() {
+            0
+        } else {
+            stmt_sql.as_ptr().addr() - remaining.as_ptr().addr()
+        };
+        let line = first_line
+            + remaining.as_bytes()[..offset]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+        first_line += remaining.as_bytes()[..remaining.len() - rest.len()]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        remaining = rest;
+        let clauses = scan_sql_for_unsupported_clauses(stmt_sql, line, session.config().into());
+        has_delimiter |= clauses.iter().any(|c| c.clause == "DELIMITER");
+        if !clauses.is_empty() {
+            unsupported_clauses.extend(clauses);
             continue;
         }
-        if let Err(err) = parse_statement(stmt_sql, &parse_cfg) {
-            syntax_errors.push(format!("statement #{}: {}", idx + 1, err.message));
+        if has_delimiter {
+            continue;
+        }
+        match parse_statement(stmt_sql, session.config()) {
+            Ok(stmt) => {
+                if let Err(err) = follow_import_mode(&stmt, &mut session) {
+                    syntax_errors.push(format!("statement #{total_statements}: {}", err.message));
+                    break;
+                }
+            }
+            Err(err) => {
+                let line = line + lines_before_code(stmt_sql);
+                syntax_errors.push(format!(
+                    "statement #{total_statements} (line {line}): {}",
+                    err.message
+                ));
+            }
         }
     }
 
@@ -7465,11 +7967,50 @@ pub fn check_import_sql(sql: &str) -> ImportPrecheck {
     }
 }
 
+/// How many consecutive inserts `import` commits together, and their most SQL text.
+const IMPORT_BATCH_STATEMENTS: usize = 1_000;
+const IMPORT_BATCH_SQL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Runs in `session` what decides the `sql_mode` of the statements that follow. A dump also saves the
+/// mode in a user variable and sets it back from there.
+fn follow_import_mode(stmt: &Statement<'_>, session: &mut Session) -> Result<(), SqlError> {
+    let Statement::Set(SetStmt::Assignments(assignments)) = stmt else {
+        return Ok(());
+    };
+    let (modes, variables): (Vec<_>, Vec<_>) = assignments
+        .iter()
+        .filter(|assignment| match &assignment.target {
+            SetAssignmentTarget::UserVar(_) => true,
+            SetAssignmentTarget::SysVar { name, scope } => {
+                *scope == SetScope::Session && name.eq_ignore_ascii_case("sql_mode")
+            }
+        })
+        .cloned()
+        .partition(|a| matches!(a.target, SetAssignmentTarget::SysVar { .. }));
+    let mut run = |assignments| {
+        let set = Statement::Set(SetStmt::Assignments(assignments));
+        session.execute_statement(&set, &[]).map(drop)
+    };
+    if run([&variables[..], &modes[..]].concat()).is_ok() {
+        return Ok(());
+    }
+    // The value of a variable can need the data, which only the import has.
+    match run(modes) {
+        Err(err) if err.errno == 1231 => Err(err),
+        _ => Ok(()),
+    }
+}
+
 /// Pre-scans and imports a logical SQL dump into `session`.
 ///
 /// Refuses to execute ANY statement if `check_import_sql` finds unsupported clauses or syntax errors.
+/// Values are checked strictly even where the file, as every `mysqldump` file does, sets a `sql_mode`
+/// that is not strict: nobody would see the warnings about changed values.
+/// Expects to be the only writer, as the `import` command is: it holds the directory's lock.
 pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportReport, SqlError> {
-    let precheck = check_import_sql(sql);
+    let mut config = SessionConfig::default();
+    config.restore_sql_modes(session.config().saved_sql_modes());
+    let precheck = check_import_sql_with_config(sql, config);
     if !precheck.ok {
         let mut details = Vec::new();
         for c in &precheck.unsupported_clauses {
@@ -7487,11 +8028,15 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
         ));
     }
 
-    let statements = split_statements(sql, session.config().no_backslash_escapes);
     let prev_max_bytes = session.config().max_sql_bytes;
     let prev_no_backslash_escapes = session.config().no_backslash_escapes;
     let prev_no_auto_value_on_zero = session.config().no_auto_value_on_zero;
+    let prev_sql_modes = session.config().sql_modes;
+    let prev_strict_mode = session.config().strict_mode;
     let prev_database = session.config().database.clone();
+    let prev_foreign_key_checks = session.config().foreign_key_checks;
+    let prev_collation = session.config().collation_connection.clone();
+    let prev_character_set_results = session.config().character_set_results.clone();
     if prev_max_bytes < IMPORT_MAX_SQL_BYTES {
         session.config_mut().max_sql_bytes = IMPORT_MAX_SQL_BYTES;
     }
@@ -7503,14 +8048,58 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
         rows_inserted: 0,
     };
 
-    let exec_res: Result<(), SqlError> = (|| {
-        for stmt_sql in statements {
+    // Consecutive inserts share a transaction, so that a commit is not paid for every row. That
+    // transaction is committed whenever the loop stops, on an error too: a failed statement has
+    // been rolled back by itself, so what is left after a failure is what committing row by row
+    // left, every statement before the failing one. A process that is killed leaves the
+    // statements up to the end of the last full batch.
+    let mut batch_open = false;
+    let mut failed_statement = None;
+    let mut exec_res: Result<(), SqlError> = (|| {
+        let (mut batched, mut batched_bytes) = (0usize, 0usize);
+        let sql = delimiter::without_delimiter_commands(sql);
+        let mut remaining = sql.as_ref();
+        let mut number = 0usize;
+        while let Some((stmt_sql, rest)) = take_next_statement(remaining, session.config()) {
+            remaining = rest;
+            number += 1;
+            failed_statement = Some(number);
             let parsed = parse_statement(stmt_sql, session.config())?;
-            let out = session.execute_statement(&parsed, &[])?;
+            let is_insert = matches!(parsed, Statement::Insert(_));
+            if batch_open && !is_insert {
+                session.execute_one("COMMIT")?;
+                batch_open = false;
+            }
+            // A transaction that the file itself opened is left to the file.
+            if is_insert && !batch_open && session.autocommit() && !session.in_transaction() {
+                session.execute_one("BEGIN")?;
+                batch_open = true;
+                (batched, batched_bytes) = (0, 0);
+            }
+            if matches!(parsed, Statement::CreateTrigger(_)) {
+                // A trigger keeps the mode of the file.
+                let modes = session.config().sql_modes;
+                session.config_mut().set_sql_modes(modes);
+            }
+            let mut result = session.execute_statement(&parsed, &[]);
+            // Too large to share a transaction: commit the others and run it on its own.
+            if batch_open && result.as_ref().is_err_and(|err| err.errno == 1197) {
+                session.execute_one("COMMIT")?;
+                batch_open = false;
+                result = session.execute_statement(&parsed, &[]);
+            }
+            let out = result?;
             report.statements_executed += 1;
             match parsed {
-                Statement::CreateTable(_) => report.tables_created += 1,
+                Statement::CreateTable(create) => {
+                    report.tables_created += 1;
+                    let unique_columns = create.columns.iter().filter(|c| c.unique).count();
+                    report.indexes_created += create.table_indexes.len() + unique_columns;
+                }
                 Statement::CreateIndex(_) => report.indexes_created += 1,
+                Statement::Set(_) | Statement::CreateTrigger(_) => {
+                    session.config_mut().strict_mode = true;
+                }
                 Statement::Insert(_) => {
                     if let QueryOutput::Exec { affected_rows, .. } = out {
                         report.rows_inserted = report.rows_inserted.saturating_add(affected_rows);
@@ -7518,14 +8107,37 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
                 }
                 _ => {}
             }
+            if batch_open {
+                batched += 1;
+                batched_bytes += stmt_sql.len();
+                if batched >= IMPORT_BATCH_STATEMENTS || batched_bytes >= IMPORT_BATCH_SQL_BYTES {
+                    session.execute_one("COMMIT")?;
+                    batch_open = false;
+                }
+            }
         }
-        session.flush()?;
+        failed_statement = None;
         Ok(())
     })();
+    if let Err(err) = &mut exec_res
+        && let Some(number) = failed_statement
+    {
+        err.message = format!("{} (import statement #{number})", err.message);
+    }
+    if batch_open {
+        let committed = session.execute_one("COMMIT").map(drop);
+        exec_res = exec_res.and(committed);
+    }
+    exec_res = exec_res.and_then(|()| session.flush());
 
     session.config_mut().max_sql_bytes = prev_max_bytes;
+    session.config_mut().set_sql_modes(prev_sql_modes);
+    session.config_mut().strict_mode = prev_strict_mode;
     session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
     session.config_mut().no_auto_value_on_zero = prev_no_auto_value_on_zero;
+    session.config_mut().foreign_key_checks = prev_foreign_key_checks;
+    session.config_mut().collation_connection = prev_collation;
+    session.config_mut().character_set_results = prev_character_set_results;
     if let Some(ref prev_db) = prev_database
         && session.with_catalog(|c| c.has_database(prev_db))
     {
@@ -7540,14 +8152,17 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
 // ============================================================================
 
 /// Runs a full read-only integrity check (WAL recovery verification, Page 0 superblock & CRC32,
-/// every B+ tree structure & overflow chain, index-to-row count parity, zero page leaks, and
-/// foreign-key referential integrity).
+/// every B+ tree structure & overflow chain, the entries of every index against the rows, zero page
+/// leaks, and foreign-key referential integrity).
 pub fn integrity_check(data_dir: impl AsRef<Path>) -> Result<IntegrityReport, SqlError> {
     let (mut catalog, recovery) = open_readonly_catalog(data_dir)?;
     let stats = catalog
         .verify_integrity()
         .map_err(SqlError::from)?
         .ok_or_else(|| SqlError::storage("expected persistent catalog for integrity check"))?;
+    if let Some(store) = catalog.persistent_store_mut() {
+        store.compare_all_indexes()?;
+    }
 
     let fk_violations = verify_foreign_keys(&mut catalog)?;
 
@@ -7763,7 +8378,10 @@ fn find_duplicate_indexes(schema: &TableSchema) -> Vec<DuplicateIndexFinding> {
     let pk_cols = schema.pk_cols();
     if !pk_cols.is_empty() {
         for idx in &schema.indexes {
-            if idx.columns == pk_cols && flagged.insert(idx.name.clone()) {
+            if idx.is_plain_col_index()
+                && idx.columns == pk_cols
+                && flagged.insert(idx.name.clone())
+            {
                 let reason = if pk_cols.len() == 1 {
                     format!(
                         "Index '{}' duplicates PRIMARY KEY on column '{}'",
@@ -7796,17 +8414,15 @@ fn find_duplicate_indexes(schema: &TableSchema) -> Vec<DuplicateIndexFinding> {
             if i == j {
                 continue;
             }
+            if idx_a.kind != idx_b.kind {
+                continue;
+            }
             // Exact duplicate: flag the later (or non-unique if one is unique) index.
-            if idx_a.columns == idx_b.columns {
+            if idx_a.key_parts == idx_b.key_parts {
                 let a_is_redundant =
                     (!idx_a.unique && idx_b.unique) || (idx_a.unique == idx_b.unique && i > j);
                 if a_is_redundant && flagged.insert(idx_a.name.clone()) {
-                    let cols = idx_a
-                        .columns
-                        .iter()
-                        .map(|&c| schema.columns[c].name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let cols = idx_a.render_key_parts_sql(schema);
                     findings.push(DuplicateIndexFinding {
                         table: schema.name.clone(),
                         index_name: idx_a.name.clone(),
@@ -7818,22 +8434,13 @@ fn find_duplicate_indexes(schema: &TableSchema) -> Vec<DuplicateIndexFinding> {
                     });
                 }
             } else if !idx_a.unique
-                && idx_a.columns.len() < idx_b.columns.len()
-                && idx_b.columns.starts_with(&idx_a.columns)
+                && !idx_a.is_fulltext()
+                && idx_a.key_parts.len() < idx_b.key_parts.len()
+                && idx_b.key_parts.starts_with(&idx_a.key_parts)
                 && flagged.insert(idx_a.name.clone())
             {
-                let a_cols = idx_a
-                    .columns
-                    .iter()
-                    .map(|&c| schema.columns[c].name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let b_cols = idx_b
-                    .columns
-                    .iter()
-                    .map(|&c| schema.columns[c].name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let a_cols = idx_a.render_key_parts_sql(schema);
+                let b_cols = idx_b.render_key_parts_sql(schema);
                 findings.push(DuplicateIndexFinding {
                     table: schema.name.clone(),
                     index_name: idx_a.name.clone(),
@@ -8202,6 +8809,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
+                    generated: None,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -8216,6 +8825,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
+                    generated: None,
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -8230,6 +8841,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
+                    generated: None,
                 },
             ],
             pk_index,
@@ -8239,6 +8852,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: crate::collation::Collation::Utf8mb4Bin,
+            extra: None,
         }
     }
 
@@ -8272,6 +8886,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
+                generated: None,
             }],
             pk_index: None,
             pk_columns: Vec::new(),
@@ -8280,6 +8896,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: crate::collation::Collation::Utf8mb4Bin,
+            extra: None,
         };
 
         let dt0 = make_ts_schema(ColumnType::DateTime, 0);
@@ -8299,12 +8916,12 @@ mod tests {
     #[test]
     fn preview_alter_and_duplicate_index_check_handle_composite_pk() {
         let mut schema = composite_pk_schema(vec![0, 1]);
-        schema.indexes.push(IndexDef {
-            name: "idx_dup_pk".to_owned(),
-            columns: vec![0, 1],
-            unique: false,
-            root_page_id: 0,
-        });
+        schema.indexes.push(IndexDef::plain(
+            "idx_dup_pk".to_owned(),
+            vec![0, 1],
+            false,
+            0,
+        ));
         let dups = find_duplicate_indexes(&schema);
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].index_name, "idx_dup_pk");
@@ -8320,13 +8937,8 @@ mod tests {
             "ALTER TABLE memberships DROP COLUMN member_id",
         )
         .expect("preview drop pk");
-        assert!(!drop_pk.safe_to_execute);
-        assert!(
-            drop_pk
-                .precheck_errors
-                .iter()
-                .any(|e| e.contains("PRIMARY KEY"))
-        );
+        // The key keeps its other column, as in MySQL.
+        assert!(drop_pk.safe_to_execute, "{drop_pk:?}");
 
         let add_pk = preview_alter(
             &mut catalog,
@@ -8430,6 +9042,51 @@ mod tests {
         assert_eq!(restored.total_rows, 2);
     }
 
+    /// An older version may have computed other values for `VIRTUAL` columns than this one.
+    #[test]
+    fn older_backups_with_virtual_columns_restore() {
+        let src = TestTempDir::new("virtual_src");
+        let bkp = TestTempDir::new("virtual_bkp");
+        let dst = TestTempDir::new("virtual_dst");
+        let refused = TestTempDir::new("virtual_refused");
+        let mut session = Session::open(src.path()).unwrap();
+        for sql in [
+            "CREATE TABLE v (id INT PRIMARY KEY, d INT AS (id * 2) VIRTUAL, KEY d (d))",
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "INSERT INTO v (id) VALUES (1), (2)",
+            "INSERT INTO p VALUES (1)",
+        ] {
+            session.execute_one(sql).unwrap();
+        }
+        session.flush().unwrap();
+        drop(session);
+        let mut manifest = backup_data_dir(src.path(), bkp.path()).unwrap();
+        let mut catalog = Catalog::open(src.path()).unwrap();
+        let old = compute_table_digests_for_version(&mut catalog, BACKUP_FORMAT_VERSION_V3);
+        drop(catalog);
+        let old = old.unwrap();
+        // Only the table with the computed column has another digest than in the current format.
+        assert_eq!(old["p"], manifest.table_digests["p"]);
+        assert_ne!(old["v"], manifest.table_digests["v"]);
+        manifest.format_version = BACKUP_FORMAT_VERSION_V3;
+        manifest.table_digests = old;
+        let write = |manifest: &BackupManifest| {
+            let json = serialize_manifest_json(manifest);
+            fs::write(bkp.path().join(BACKUP_MANIFEST_FILE), json).unwrap();
+        };
+        let other = "0".repeat(64);
+        manifest.table_digests.get_mut("v").unwrap().rows_sha256 = other.clone();
+        write(&manifest);
+        assert_eq!(
+            restore_backup(bkp.path(), dst.path()).unwrap().total_rows,
+            3
+        );
+        manifest.table_digests.get_mut("p").unwrap().rows_sha256 = other;
+        write(&manifest);
+        let err = restore_backup(bkp.path(), refused.path()).unwrap_err();
+        assert!(err.message.contains("digests do not match"), "{err}");
+    }
+
     #[test]
     fn logical_dump_and_import_preserve_auto_increment_after_deleting_highest_id() {
         let src_dir = TestTempDir::new("ai_src");
@@ -8527,6 +9184,7 @@ mod tests {
             table_digests: BTreeMap::new(),
             integrity_ok: true,
             fk_integrity_ok: true,
+            broken_foreign_keys: Vec::new(),
             verified: true,
         };
         let rendered = report.to_string();

@@ -1,19 +1,24 @@
 use std::fmt;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::ServerConfig as RustlsServerConfig;
 
 use crate::admin::{HotBackupReport, hot_backup_shared_catalog};
-use crate::auth::{AccountStore, CancelRegistry};
+use crate::auth::{AccountStore, CancelRegistry, Privilege};
 use crate::binary_proto::TlsServerConfig;
 use crate::catalog::{Catalog, SharedCatalog};
 use crate::error::SqlError;
+use crate::log::{self, LogLevel};
+use crate::memory::{MemoryLimits, MemoryPool, SessionMemory};
 use crate::metrics_http::MetricsHttpServer;
 use crate::observability::{
     DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_MAX_SLOW_LOG_BYTES, ObservabilityRegistry, SlowQueryConfig,
@@ -22,34 +27,76 @@ use crate::protocol::{
     ConnectionContext, DEFAULT_MAX_PACKET_BYTES, ServerTelemetry, encode_err_packet,
     serve_connection, write_packet,
 };
+use crate::spill::DEFAULT_MAX_SPILL_BYTES;
 use crate::storage::PersistentStoreConfig;
 
 /// Default hard cap on concurrent authenticated/handshaking connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
-/// Worker thread stack size (256 KiB in release, 1 MiB in debug) to keep idle-connection RSS
-/// minimal while providing ample headroom for recursive SQL parsing, planning, and storage calls.
-#[cfg(debug_assertions)]
-pub const CONNECTION_THREAD_STACK_BYTES: usize = 1024 * 1024;
-#[cfg(not(debug_assertions))]
-pub const CONNECTION_THREAD_STACK_BYTES: usize = 256 * 1024;
+/// MySQL's default `connect_timeout`.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Configuration for the Stage 2 loopback-only MySQL protocol listener.
+/// Stack reserved for each connection thread. Parsing, binding and evaluation recurse along the
+/// syntax tree, up to `parser::MAX_EXPR_DEPTH` levels for a statement and as many again through
+/// views, at about 4 KiB a level (6 KiB for nested parentheses). Stacks are committed only as they
+/// are used, so an idle connection pays in address space, not memory.
+///
+/// Unoptimized builds reserve more for the same limits: they give every `match` arm's locals their
+/// own slot, so one level of nested function calls takes about 170 KiB.
+pub const CONNECTION_THREAD_STACK_BYTES: usize = if cfg!(debug_assertions) {
+    512 * 1024 * 1024
+} else {
+    32 * 1024 * 1024
+};
+
+/// Translates wildcard listener addresses (`0.0.0.0:p`, `[::]:p`) to loopback for Windows-safe
+/// self-connect accept wakeups during shutdown.
+pub(crate) fn wakeup_connect_addr(local_addr: SocketAddr) -> SocketAddr {
+    match local_addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, v4.port()))
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => SocketAddr::V6(SocketAddrV6::new(
+            std::net::Ipv6Addr::LOCALHOST,
+            v6.port(),
+            0,
+            0,
+        )),
+        other => other,
+    }
+}
+
+/// Configuration for the MySQL protocol listener (defaults to loopback `127.0.0.1`).
 #[derive(Clone)]
 pub struct ServerConfig {
+    pub bind_address: IpAddr,
+    pub replication_bind_address: Option<IpAddr>,
+    pub allow_insecure_non_loopback: bool,
     pub port: u16,
     pub user: String,
     password: String,
     pub database: String,
     pub max_connections: usize,
     pub max_packet_bytes: usize,
+    /// Bound on the row history kept for open snapshots (`None` = the catalog's own).
+    pub max_undo_bytes: Option<usize>,
+    /// Bound on what one transaction may change (`None` = the catalog's own).
+    pub max_transaction_bytes: Option<usize>,
+    /// What one query, and all of them together, may hold in memory.
+    pub memory_limits: MemoryLimits,
+    /// What the temporary files of one query may take on disk.
+    pub max_spill_bytes: u64,
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
+    /// How long a client may take from connecting to having logged in.
+    pub connect_timeout: Duration,
     pub data_dir: Option<PathBuf>,
     pub wal_archive_dir: Option<PathBuf>,
-    // Stage 7: TLS configuration and query execution timeout budget.
+    // Stage 7 + Block N2: TLS / mTLS configuration and query execution timeout budget.
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub tls_ca: Option<PathBuf>,
+    pub tls_require_client_cert: bool,
     pub tls_config: Option<Arc<RustlsServerConfig>>,
     pub max_execution_time_ms: Option<u64>,
     // Block O: observability configuration.
@@ -65,8 +112,11 @@ pub struct ServerConfig {
     // `--secure-file-priv <DIR>` directory (`None` disables server-side `LOAD DATA INFILE`).
     pub local_infile: bool,
     pub secure_file_priv: Option<PathBuf>,
+    /// Start although the file with the accounts of the database is missing. The configured
+    /// administrator is then the only account.
+    pub new_accounts: bool,
     // Block R3: Async WAL-streaming replication settings.
-    /// Optional loopback replication listener port (`None` = disabled, `Some(0)` = ephemeral).
+    /// Optional replication listener port (`None` = disabled, `Some(0)` = ephemeral).
     pub replication_port: Option<u16>,
     /// Maximum concurrent replicas connected to this primary.
     pub max_replicas: usize,
@@ -80,24 +130,41 @@ pub struct ServerConfig {
     replica_password: Option<String>,
     /// Optional PEM CA certificate path enabling TLS verification to `--replica-of`.
     pub replica_tls_ca: Option<PathBuf>,
+    /// What to log on standard error (nothing by default).
+    pub log_level: LogLevel,
+    /// Optional standby client certificate/key paths enabling mTLS to `--replica-of`.
+    pub replica_tls_cert: Option<PathBuf>,
+    pub replica_tls_key: Option<PathBuf>,
 }
 
 impl fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerConfig")
-            .field("host", &"127.0.0.1")
+            .field("bind_address", &self.bind_address)
+            .field("replication_bind_address", &self.replication_bind_address)
+            .field(
+                "allow_insecure_non_loopback",
+                &self.allow_insecure_non_loopback,
+            )
             .field("port", &self.port)
             .field("user", &self.user)
             .field("password", &"<redacted>")
             .field("database", &self.database)
             .field("max_connections", &self.max_connections)
             .field("max_packet_bytes", &self.max_packet_bytes)
+            .field("max_undo_bytes", &self.max_undo_bytes)
+            .field("max_transaction_bytes", &self.max_transaction_bytes)
+            .field("memory_limits", &self.memory_limits)
+            .field("max_spill_bytes", &self.max_spill_bytes)
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
+            .field("connect_timeout", &self.connect_timeout)
             .field("data_dir", &self.data_dir)
             .field("wal_archive_dir", &self.wal_archive_dir)
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key)
+            .field("tls_ca", &self.tls_ca)
+            .field("tls_require_client_cert", &self.tls_require_client_cert)
             .field("tls_config_loaded", &self.tls_config.is_some())
             .field("max_execution_time_ms", &self.max_execution_time_ms)
             .field("metrics_port", &self.metrics_port)
@@ -116,6 +183,9 @@ impl fmt::Debug for ServerConfig {
                 &self.replica_password.as_ref().map(|_| "<redacted>"),
             )
             .field("replica_tls_ca", &self.replica_tls_ca)
+            .field("log_level", &self.log_level)
+            .field("replica_tls_cert", &self.replica_tls_cert)
+            .field("replica_tls_key", &self.replica_tls_key)
             .finish()
     }
 }
@@ -128,18 +198,28 @@ impl ServerConfig {
         database: impl Into<String>,
     ) -> Self {
         Self {
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            replication_bind_address: None,
+            allow_insecure_non_loopback: false,
             port,
             user: user.into(),
             password: password.into(),
             database: database.into(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_packet_bytes: DEFAULT_MAX_PACKET_BYTES,
+            max_undo_bytes: None,
+            max_transaction_bytes: None,
+            memory_limits: MemoryLimits::of_machine(),
+            max_spill_bytes: DEFAULT_MAX_SPILL_BYTES,
             read_timeout: None,
             write_timeout: Some(Duration::from_secs(30)),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             data_dir: None,
             wal_archive_dir: None,
             tls_cert: None,
             tls_key: None,
+            tls_ca: None,
+            tls_require_client_cert: false,
             tls_config: None,
             max_execution_time_ms: None,
             metrics_port: None,
@@ -148,6 +228,7 @@ impl ServerConfig {
             backup_base_dir: None,
             local_infile: false,
             secure_file_priv: None,
+            new_accounts: false,
             replication_port: None,
             max_replicas: crate::replication::DEFAULT_MAX_REPLICAS,
             wal_keep_bytes: None,
@@ -155,7 +236,51 @@ impl ServerConfig {
             replica_user: None,
             replica_password: None,
             replica_tls_ca: None,
+            log_level: LogLevel::Off,
+            replica_tls_cert: None,
+            replica_tls_key: None,
         }
+    }
+
+    /// Block N2: overrides the MySQL listener bind IP (default `127.0.0.1`).
+    pub fn with_bind_address(mut self, addr: IpAddr) -> Self {
+        self.bind_address = addr;
+        self
+    }
+
+    /// Block N2: overrides the replication listener bind IP (default `127.0.0.1`).
+    pub fn with_replication_bind_address(mut self, addr: IpAddr) -> Self {
+        self.replication_bind_address = Some(addr);
+        self
+    }
+
+    /// Block N2: explicitly permits plaintext listeners on non-loopback interfaces.
+    pub fn with_allow_insecure_non_loopback(mut self, allow: bool) -> Self {
+        self.allow_insecure_non_loopback = allow;
+        self
+    }
+
+    /// Block N2: configures a PEM CA bundle for verifying client certificates (mTLS).
+    pub fn with_tls_ca(mut self, ca: impl Into<PathBuf>) -> Self {
+        self.tls_ca = Some(ca.into());
+        self
+    }
+
+    /// Block N2: requires every TLS client to present a CA-verified certificate.
+    pub fn with_tls_require_client_cert(mut self, required: bool) -> Self {
+        self.tls_require_client_cert = required;
+        self
+    }
+
+    /// Block N2: configures standby mTLS client certificate and private key for `--replica-of`.
+    pub fn with_replica_tls_client_cert(
+        mut self,
+        cert: impl Into<PathBuf>,
+        key: impl Into<PathBuf>,
+    ) -> Self {
+        self.replica_tls_cert = Some(cert.into());
+        self.replica_tls_key = Some(key.into());
+        self
     }
 
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
@@ -168,8 +293,41 @@ impl ServerConfig {
         self
     }
 
+    /// Logs events of the server and its storage on standard error. The level is process-wide.
+    pub fn with_log_level(mut self, level: LogLevel) -> Self {
+        self.log_level = level;
+        self
+    }
+
+    pub fn with_max_undo_bytes(mut self, max_undo_bytes: usize) -> Self {
+        self.max_undo_bytes = Some(max_undo_bytes);
+        self
+    }
+
+    pub fn with_max_transaction_bytes(mut self, max_transaction_bytes: usize) -> Self {
+        self.max_transaction_bytes = Some(max_transaction_bytes);
+        self
+    }
+
+    /// Limits what queries hold in memory.
+    pub fn with_memory_limits(mut self, limits: MemoryLimits) -> Self {
+        self.memory_limits = limits;
+        self
+    }
+
+    /// Limits the temporary files of one query.
+    pub fn with_max_spill_bytes(mut self, bytes: u64) -> Self {
+        self.max_spill_bytes = bytes;
+        self
+    }
+
     pub fn with_read_timeout(mut self, read_timeout: Option<Duration>) -> Self {
         self.read_timeout = read_timeout;
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
         self
     }
 
@@ -233,6 +391,12 @@ impl ServerConfig {
         self
     }
 
+    /// Starts with new accounts if the file with those of the database is missing.
+    pub fn with_new_accounts(mut self, enabled: bool) -> Self {
+        self.new_accounts = enabled;
+        self
+    }
+
     /// Block N1: confines server-side `LOAD DATA INFILE` reads to existing non-symlink `dir`.
     pub fn with_secure_file_priv(mut self, dir: impl Into<PathBuf>) -> Self {
         self.secure_file_priv = Some(dir.into());
@@ -282,6 +446,9 @@ impl ServerConfig {
     }
 }
 
+/// How long [`LoopbackServer::shutdown`] waits for connections that are about to end.
+const LEAVING_GRACE: Duration = Duration::from_millis(500);
+
 struct ActiveConnGuard {
     counter: Arc<AtomicUsize>,
 }
@@ -305,6 +472,17 @@ fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
     }
 }
 
+/// Creating this file in the data directory asks the server to stop.
+pub const STOP_FILE_NAME: &str = "rustsql.stop";
+
+/// How often `AUTO_INCREMENT` values of uncommitted and rolled-back rows are written down. A
+/// server that is killed can hand out again only those that it handed out within this time.
+const AUTO_INC_SAVE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long shutdown waits for connections to end before it closes their sockets, and again
+/// before it goes on without them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Loopback-only (`127.0.0.1`) MySQL 8.4 classic protocol server for Stage 2.
 pub struct LoopbackServer {
     local_addr: SocketAddr,
@@ -317,6 +495,8 @@ pub struct LoopbackServer {
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    /// Saves `AUTO_INCREMENT` marks every [`AUTO_INC_SAVE_INTERVAL`]; dropping the sender ends it.
+    auto_inc_saver: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     /// Block O: server-wide observability registry shared with every connection.
     observability: ObservabilityRegistry,
     /// Block O: optional loopback metrics/health HTTP server.
@@ -330,10 +510,121 @@ pub struct LoopbackServer {
     replication_server: Option<Arc<crate::replication::ReplicationServer>>,
 }
 
+fn validate_network_and_tls_config(config: &ServerConfig) -> io::Result<()> {
+    match (&config.tls_cert, &config.tls_key) {
+        (Some(_), Some(_)) | (None, None) => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Both --tls-cert and --tls-key must be specified together",
+            ));
+        }
+    }
+    let has_tls_files = config.tls_cert.is_some() && config.tls_key.is_some();
+    let has_tls = config.tls_config.is_some() || has_tls_files;
+    if config.tls_ca.is_some() && !has_tls_files {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--tls-ca requires --tls-cert and --tls-key",
+        ));
+    }
+    if config.tls_require_client_cert && config.tls_ca.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--tls-require-client-cert requires --tls-ca",
+        ));
+    }
+    match (&config.replica_tls_cert, &config.replica_tls_key) {
+        (Some(_), Some(_)) | (None, None) => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Both --replica-tls-cert and --replica-tls-key must be specified together",
+            ));
+        }
+    }
+    if config.replica_tls_cert.is_some()
+        && (config.replica_of.is_none() || config.replica_tls_ca.is_none())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--replica-tls-cert and --replica-tls-key require --replica-of and --replica-tls-ca",
+        ));
+    }
+    if !crate::auth::normalize_ip(config.bind_address).is_loopback()
+        && !has_tls
+        && !config.allow_insecure_non_loopback
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-loopback --bind-address requires TLS (--tls-cert and --tls-key) unless --allow-insecure-non-loopback is set",
+        ));
+    }
+    if let Some(repl_ip) = config.replication_bind_address {
+        if config.replication_port.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--replication-bind-address requires --replication-port",
+            ));
+        }
+        if !crate::auth::normalize_ip(repl_ip).is_loopback()
+            && !has_tls
+            && !config.allow_insecure_non_loopback
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-loopback --replication-bind-address requires TLS (--tls-cert and --tls-key) unless --allow-insecure-non-loopback is set",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn load_server_tls(config: &ServerConfig) -> io::Result<Option<Arc<RustlsServerConfig>>> {
+    validate_network_and_tls_config(config)?;
+    if let Some(tls) = &config.tls_config {
+        if config.tls_cert.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a prebuilt TLS configuration or TLS files",
+            ));
+        }
+        return Ok(Some(Arc::clone(tls)));
+    }
+    let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) else {
+        return Ok(None);
+    };
+    match &config.tls_ca {
+        Some(ca) => TlsServerConfig::from_pem_files_with_client_ca(
+            cert,
+            key,
+            ca,
+            config.tls_require_client_cert,
+        )
+        .map(Some),
+        None => TlsServerConfig::from_pem_files(cert, key).map(Some),
+    }
+}
+
+/// From where the administrator must be able to log in: from loopback, and if the server listens on
+/// one other address, from that one, which is where connections of the same machine come from.
+fn bootstrap_addresses(bind_address: IpAddr) -> Vec<IpAddr> {
+    let mut addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    if bind_address.is_ipv6() {
+        addresses.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    }
+    let bind_address = crate::auth::normalize_ip(bind_address);
+    if !bind_address.is_unspecified() && !bind_address.is_loopback() {
+        addresses.push(bind_address);
+    }
+    addresses
+}
+
 impl LoopbackServer {
     /// Binds a `LoopbackServer`, opening a persistent `SharedCatalog` when `config.data_dir` is
     /// set or an empty in-memory `SharedCatalog` otherwise.
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
+        let tls_config = load_server_tls(&config)?;
         // Opening the store can persist a new archive binding. Reject invalid output roots first.
         let mut pre_archive = config.wal_archive_dir.clone();
         if pre_archive.is_none()
@@ -382,10 +673,29 @@ impl LoopbackServer {
                 "--replication-port requires --data-dir",
             ));
         }
+        if config.log_level != LogLevel::Off {
+            log::set_level(config.log_level);
+        }
+        log::write(
+            LogLevel::Info,
+            &format!(
+                "starting RustSQL {}, {}",
+                env!("CARGO_PKG_VERSION"),
+                config.data_dir.as_ref().map_or_else(
+                    || "in memory".to_owned(),
+                    |dir| format!("data directory '{}'", dir.display())
+                )
+            ),
+        );
         let standby_mode = config.replica_of.is_some();
         let wal_keep_bytes = config.wal_keep_bytes.unwrap_or_else(|| {
             if config.replication_port.is_some() {
-                crate::storage::tx::DEFAULT_WAL_KEEP_BYTES
+                // Room for the largest commit a replica may still have to fetch.
+                let largest = config
+                    .max_transaction_bytes
+                    .unwrap_or(crate::storage::tx::DEFAULT_MAX_TRANSACTION_BYTES)
+                    as u64;
+                crate::storage::tx::DEFAULT_WAL_KEEP_BYTES.max(largest.saturating_mul(2))
             } else {
                 0
             }
@@ -411,11 +721,44 @@ impl LoopbackServer {
             }
             None => SharedCatalog::new(),
         };
-        Self::bind_with_catalog(config, catalog)
+        if let Some(metrics) = catalog.recovery_metrics() {
+            log::write(
+                LogLevel::Info,
+                &format!(
+                    "recovery: replayed {} transactions ({} pages), discarded {} uncommitted and {} bytes of torn log in {} ms",
+                    metrics.replayed_txs,
+                    metrics.replayed_pages,
+                    metrics.discarded_uncommitted_txs,
+                    metrics.truncated_tail_bytes,
+                    metrics.duration_us / 1_000
+                ),
+            );
+        }
+        let removed = crate::spill::remove_abandoned_spill_dirs(&std::env::temp_dir());
+        if removed > 0 {
+            log::write(
+                LogLevel::Info,
+                &format!("removed {removed} spill directories left by processes that have ended"),
+            );
+        }
+        // A stop file left from before is not a request. The catalog holds the directory's lock.
+        if let Some(dir) = &config.data_dir {
+            let _ = std::fs::remove_file(dir.join(STOP_FILE_NAME));
+        }
+        Self::bind_configured(config, catalog, tls_config)
     }
 
     /// Binds a `LoopbackServer` sharing `catalog` across all connections.
-    pub fn bind_with_catalog(mut config: ServerConfig, catalog: SharedCatalog) -> io::Result<Self> {
+    pub fn bind_with_catalog(config: ServerConfig, catalog: SharedCatalog) -> io::Result<Self> {
+        let tls_config = load_server_tls(&config)?;
+        Self::bind_configured(config, catalog, tls_config)
+    }
+
+    fn bind_configured(
+        mut config: ServerConfig,
+        catalog: SharedCatalog,
+        tls_config: Option<Arc<RustlsServerConfig>>,
+    ) -> io::Result<Self> {
         // The attached store owns the auth/config files and defines import containment.
         if let Some(actual) = catalog.data_dir() {
             if let Some(requested) = &config.data_dir
@@ -465,6 +808,12 @@ impl LoopbackServer {
         // Block N1: validate `--secure-file-priv` and load `rustsql.auto.cnf` BEFORE touching
         // `AccountStore::open_or_init` so invalid startup configs fail cleanly without creating
         // side-effect files.
+        if let Some(bytes) = config.max_undo_bytes {
+            catalog.mvcc().set_max_undo_bytes(bytes);
+        }
+        if let Some(bytes) = config.max_transaction_bytes {
+            catalog.set_max_transaction_bytes(bytes);
+        }
         let runtime_config = crate::runtime_config::RuntimeConfig::from_server_config(
             &config,
             effective_wal_archive_dir.as_deref(),
@@ -490,6 +839,22 @@ impl LoopbackServer {
                 "--wal-archive-dir cannot be used on a standby replica (--replica-of)",
             ));
         }
+        // A seeded standby has no accounts before its first start.
+        if let Some(dir) = &config.data_dir
+            && !standby_mode
+            && !config.new_accounts
+            && catalog.has_accounts()
+            && !dir.join("rustsql.auth").exists()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "rustsql.auth is missing in '{}': it held the accounts and privileges of this database. Put it back, or restore the directory from a backup. To start with '{}' as the only account, use --new-accounts",
+                    dir.display(),
+                    config.user
+                ),
+            ));
+        }
         catalog
             .ensure_startup_database(&config.database, !standby_mode)
             .map_err(|err| io::Error::other(err.to_string()))?;
@@ -502,47 +867,59 @@ impl LoopbackServer {
                         let cat_guard = catalog.lock();
                         store.validate_or_upgrade_legacy_table_grants(&cat_guard)?;
                     }
-                    store.ensure_bootstrap_admin(&config.user, &config.password)?;
                     store
                 } else {
-                    let store =
-                        AccountStore::open_or_init(auth_path, &config.user, &config.password)?;
-                    if standby_mode {
-                        store
-                            .grant(
-                                &config.user,
-                                None,
-                                None,
-                                None,
-                                crate::auth::Privilege::SUPER,
-                                None,
-                            )
-                            .map_err(|err| io::Error::other(err.message))?;
+                    // The rows are there, so accounts may have been too. A database that the
+                    // command line made has none, so this is no reason to refuse the start.
+                    if !standby_mode && catalog.lock().table_names().next().is_some() {
+                        log::write(
+                            LogLevel::Warn,
+                            &format!(
+                                "the database has tables but no rustsql.auth: only the account \
+                                 '{}' of the command line exists; if there were others, stop the \
+                                 server and restore the file from a backup",
+                                config.user
+                            ),
+                        );
                     }
-                    store
+                    AccountStore::new_file(auth_path)?
                 }
             }
             None => AccountStore::new_in_memory(&config.user, &config.password)
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
         };
-
-        let tls_config: Option<Arc<RustlsServerConfig>> = if let Some(cfg) = config.tls_config {
-            Some(cfg)
-        } else {
-            match (&config.tls_cert, &config.tls_key) {
-                (Some(cert), Some(key)) => Some(TlsServerConfig::from_pem_files(cert, key)?),
-                (None, None) => None,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Both --tls-cert and --tls-key must be specified together",
-                    ));
-                }
-            }
+        // Without `SUPER` nobody could promote a standby or create accounts on it.
+        let privileges = match standby_mode {
+            true => Privilege::ALL_WITH_GRANT | Privilege::SUPER,
+            false => Privilege::ALL_WITH_GRANT,
         };
+        for address in bootstrap_addresses(config.bind_address) {
+            let created = accounts.ensure_bootstrap_host(
+                &config.user,
+                &config.password,
+                address,
+                privileges,
+            )?;
+            if created && !address.is_loopback() {
+                log::write(
+                    LogLevel::Info,
+                    &format!(
+                        "created the account '{}'@'{address}' for the address that the server \
+                         listens on",
+                        config.user
+                    ),
+                );
+            }
+        }
+        if config.data_dir.is_some() && !standby_mode {
+            catalog
+                .note_accounts()
+                .map_err(|err| io::Error::other(err.to_string()))?;
+        }
+
         let tls_enabled = tls_config.is_some();
 
-        let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
+        let bind_addr = SocketAddr::new(config.bind_address, config.port);
         let listener = TcpListener::bind(bind_addr)?;
         let local_addr = listener.local_addr()?;
         let bound_port = local_addr.port();
@@ -584,8 +961,15 @@ impl LoopbackServer {
                         .wal_keep_bytes
                         .unwrap_or(crate::storage::tx::DEFAULT_WAL_KEEP_BYTES);
                     wal.set_wal_keep_bytes(keep);
+                    if let Some(dir) = catalog.data_dir() {
+                        crate::storage::replwal::enable(dir, keep).map_err(io::Error::other)?;
+                    }
                 }
-                Some(Arc::new(crate::replication::ReplicationServer::bind(
+                let repl_bind_ip = config
+                    .replication_bind_address
+                    .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                Some(Arc::new(crate::replication::ReplicationServer::bind_on(
+                    repl_bind_ip,
                     rport,
                     config.max_replicas,
                     catalog.clone(),
@@ -611,6 +995,10 @@ impl LoopbackServer {
                 if let Some(ref ca) = config.replica_tls_ca {
                     rcfg = rcfg.with_tls_ca(ca.clone());
                 }
+                if let (Some(cert), Some(key)) = (&config.replica_tls_cert, &config.replica_tls_key)
+                {
+                    rcfg = rcfg.with_tls_client_cert(cert.clone(), key.clone());
+                }
                 crate::replication::ReplicaController::standby(
                     rcfg,
                     catalog.clone(),
@@ -628,6 +1016,9 @@ impl LoopbackServer {
         let accept_accounts = accounts.clone();
         let accept_cancel = cancel_registry.clone();
         let accept_tls = tls_config;
+        let require_secure_transport = config.tls_require_client_cert
+            || (!crate::auth::normalize_ip(config.bind_address).is_loopback()
+                && !config.allow_insecure_non_loopback);
         let accept_active = Arc::clone(&active_connections);
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_observability = observability.clone();
@@ -638,6 +1029,10 @@ impl LoopbackServer {
         let database_for_loop = config.database.clone();
         let read_timeout = config.read_timeout;
         let write_timeout = config.write_timeout;
+        let memory_limits = config.memory_limits;
+        let max_spill_bytes = config.max_spill_bytes;
+        let query_memory = Arc::new(MemoryPool::new(memory_limits.total));
+        let connect_timeout = config.connect_timeout;
 
         let accept_thread = thread::Builder::new()
             .name("rustsql-accept".to_owned())
@@ -660,11 +1055,13 @@ impl LoopbackServer {
                         break;
                     }
 
-                    if !try_acquire_slot(&accept_active, accept_runtime_config.max_connections()) {
+                    // One more is let in, and refused after its login unless it is an administrator.
+                    let limit = accept_runtime_config.max_connections().saturating_add(1);
+                    if !try_acquire_slot(&accept_active, limit) {
                         accept_telemetry.record_rejected_limit();
                         accept_observability.record_connection_rejected();
                         let err = SqlError::too_many_connections();
-                        let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                        let pkt = encode_err_packet(err.errno, &err.sqlstate, &err.message);
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         if write_packet(&mut stream, 0, &pkt).is_ok() {
                             accept_observability.record_bytes_out((pkt.len() + 4) as u64);
@@ -685,6 +1082,7 @@ impl LoopbackServer {
                     };
                     let ctx = ConnectionContext {
                         connection_id,
+                        peer_ip: crate::auth::normalize_ip(peer.ip()),
                         peer_addr: peer.to_string(),
                         server_port: bound_port,
                         database: database_for_loop.clone(),
@@ -693,6 +1091,8 @@ impl LoopbackServer {
                         catalog: accept_catalog.clone(),
                         telemetry: accept_telemetry.clone(),
                         tls_config: accept_tls.clone(),
+                        require_secure_transport,
+                        connect_timeout,
                         cancel_registry: accept_cancel.clone(),
                         max_execution_time_ms: {
                             let ms = accept_runtime_config.max_execution_time_ms();
@@ -703,6 +1103,12 @@ impl LoopbackServer {
                         runtime_config: accept_runtime_config.clone(),
                         replica_controller: Some(Arc::clone(&accept_replica_ctrl)),
                         replication_server: accept_repl_server.clone(),
+                        open_connections: Arc::clone(&accept_active),
+                        max_spill_bytes,
+                        memory: SessionMemory::new(
+                            memory_limits.query,
+                            Some(Arc::clone(&query_memory)),
+                        ),
                     };
 
                     let spawn_res = thread::Builder::new()
@@ -720,6 +1126,28 @@ impl LoopbackServer {
                 }
             })?;
 
+        let auto_inc_saver = if catalog.data_dir().is_some() {
+            let (stop, stopped) = mpsc::channel::<()>();
+            let counters = catalog.clone();
+            let saver = thread::Builder::new()
+                .name("rustsql-auto-inc".to_owned())
+                .spawn(move || {
+                    while stopped.recv_timeout(AUTO_INC_SAVE_INTERVAL)
+                        == Err(RecvTimeoutError::Timeout)
+                    {
+                        if let Err(err) = counters.persist_auto_inc() {
+                            log::write(
+                                LogLevel::Warn,
+                                &format!("AUTO_INCREMENT values were not saved: {}", err.message),
+                            );
+                        }
+                    }
+                })?;
+            Some((stop, saver))
+        } else {
+            None
+        };
+
         let server = Self {
             local_addr,
             database: config.database,
@@ -731,6 +1159,7 @@ impl LoopbackServer {
             active_connections,
             shutdown,
             accept_thread: Some(accept_thread),
+            auto_inc_saver,
             observability,
             metrics_server,
             backup_base_dir,
@@ -743,6 +1172,10 @@ impl LoopbackServer {
                 .replica_controller
                 .start()
                 .map_err(|e| io::Error::other(e.message))?;
+        }
+        log::write(LogLevel::Info, &format!("listening on {local_addr}"));
+        if let Some(address) = server.replication_addr() {
+            log::write(LogLevel::Info, &format!("replication listens on {address}"));
         }
         Ok(server)
     }
@@ -835,7 +1268,134 @@ impl LoopbackServer {
 
     /// Signals the listener to stop accepting new connections, joins the accept thread, and
     /// flushes/syncs the catalog cleanly.
+    ///
+    /// Connections whose client has left still hold the data directory until their thread is done,
+    /// so this waits a moment for them. It does not end connections that are in use.
     pub fn shutdown(&mut self) {
+        let first = !self.shutdown.load(Ordering::Acquire);
+        self.stop_listening();
+        let started = Instant::now();
+        while first && self.active_connections() > 0 && started.elapsed() < LEAVING_GRACE {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.save_auto_inc();
+        let _ = self.catalog.flush();
+    }
+
+    fn save_auto_inc(&self) {
+        if let Err(err) = self.catalog.persist_auto_inc() {
+            log::write(
+                LogLevel::Warn,
+                &format!("AUTO_INCREMENT values were not saved: {}", err.message),
+            );
+        }
+    }
+
+    /// Writes a line to the server's log.
+    pub fn log(&self, level: LogLevel, message: &str) {
+        log::write(level, message);
+    }
+
+    /// Waits for `SHUTDOWN` or the stop file and says which asked.
+    /// Meanwhile logs changes of the replication state.
+    pub fn wait_for_shutdown_request(&self) -> String {
+        self.wait_for_shutdown_request_or(|| None)
+    }
+
+    /// [`Self::wait_for_shutdown_request`] that also ends when `other` names a reason to.
+    pub fn wait_for_shutdown_request_or(&self, other: impl Fn() -> Option<String>) -> String {
+        let stop_file = self.catalog.data_dir().map(|dir| dir.join(STOP_FILE_NAME));
+        let mut replication = String::new();
+        loop {
+            if let Some(now) = self.replication_summary()
+                && now != replication
+            {
+                log::write(LogLevel::Info, &now);
+                replication = now;
+            }
+            if let Some(requested_by) = self.cancel_registry.shutdown_requested().or_else(&other) {
+                return requested_by;
+            }
+            if let Some(file) = stop_file.as_ref().filter(|file| file.exists()) {
+                let _ = std::fs::remove_file(file);
+                return format!("{STOP_FILE_NAME} in the data directory");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Who replicates from this server, or what this replica follows. `None` without replication.
+    fn replication_summary(&self) -> Option<String> {
+        if self.replication_server.is_some() {
+            let mut replicas: Vec<String> = self
+                .connected_replicas()
+                .into_iter()
+                .map(|r| format!("{} at {}", r.replica_id, r.peer_addr))
+                .collect();
+            replicas.sort();
+            return Some(format!(
+                "replication: {} connected replicas [{}]",
+                replicas.len(),
+                replicas.join(", ")
+            ));
+        }
+        let status = self.replica_controller.status();
+        if status.role == crate::replication::ReplicaRole::Primary {
+            return None;
+        }
+        let mut summary = format!(
+            "replication: {} of {}, {}",
+            status.role.as_str(),
+            status.primary_addr,
+            if status.connected {
+                "connected"
+            } else {
+                "not connected"
+            }
+        );
+        if let Some(error) = status.last_error {
+            summary.push_str(": ");
+            summary.push_str(&error);
+        }
+        Some(summary)
+    }
+
+    /// Stops accepting, interrupts running statements and closes every connection, which rolls
+    /// back its open transaction, then checkpoints.
+    pub fn shutdown_gracefully(&mut self) -> Result<(), SqlError> {
+        self.stop_listening();
+        let open = self.active_connections();
+        if open > 0 {
+            log::write(LogLevel::Info, &format!("ending {open} connections"));
+        }
+        let started = Instant::now();
+        // Running statements end first, while idle transactions keep their row locks: one that
+        // waits for such a lock must not be given it by the shutdown, and then commit.
+        while self.cancel_registry.interrupt_running() > 0 && started.elapsed() < SHUTDOWN_GRACE {
+            thread::sleep(Duration::from_millis(10));
+        }
+        while self.active_connections() > 0 && started.elapsed() < 2 * SHUTDOWN_GRACE {
+            // Repeated, for a connection that was still signing in.
+            self.cancel_registry.interrupt_all();
+            if started.elapsed() >= SHUTDOWN_GRACE {
+                self.cancel_registry.close_all();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if self.active_connections() > 0 {
+            log::write(
+                LogLevel::Warn,
+                &format!(
+                    "{} connections did not end; their open transactions are not committed",
+                    self.active_connections()
+                ),
+            );
+        }
+        self.save_auto_inc();
+        self.catalog.flush()
+    }
+
+    fn stop_listening(&mut self) {
         // Flip the shutdown flag FIRST so any concurrent `/readyz` or `/metrics` scrape
         // observes `shutting_down: true`, then shut down the metrics HTTP server and wake
         // the blocking MySQL `TcpListener::accept()` call cleanly.
@@ -848,12 +1408,18 @@ impl LoopbackServer {
             r.shutdown();
         }
         if first {
-            let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(250));
+            let _ = TcpStream::connect_timeout(
+                &wakeup_connect_addr(self.local_addr),
+                Duration::from_millis(250),
+            );
         }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
-        let _ = self.catalog.flush();
+        if let Some((stop, saver)) = self.auto_inc_saver.take() {
+            drop(stop);
+            let _ = saver.join();
+        }
     }
 }
 

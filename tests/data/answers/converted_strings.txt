@@ -1,0 +1,41 @@
+# The collation of CAST and CONVERT beside columns, with a connection of another collation.
+SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci
+CREATE TABLE a (id INT PRIMARY KEY, s VARCHAR(20), KEY (s)) COLLATE utf8mb4_0900_ai_ci
+CREATE TABLE u (id INT PRIMARY KEY, s VARCHAR(20), KEY (s)) COLLATE utf8mb4_unicode_ci
+CREATE TABLE b (id INT PRIMARY KEY, s VARCHAR(20), KEY (s)) COLLATE utf8mb4_bin
+INSERT INTO a VALUES (1,'a'),(2,'B')
+INSERT INTO u VALUES (1,'a'),(2,'B')
+INSERT INTO b VALUES (1,'a'),(2,'B')
+SELECT id FROM a WHERE s = CONVERT('A' USING utf8mb4)
+= 1
+SELECT id FROM a WHERE s = CAST('A' AS CHAR CHARACTER SET utf8mb4)
+= 1
+SELECT id FROM u WHERE s = CAST('A' AS CHAR)
+= 1
+SELECT id FROM b WHERE s = CONVERT('A' USING utf8mb4)
+SELECT id FROM b WHERE s = CAST('a' AS CHAR)
+= 1
+SELECT id FROM a WHERE s IN (CONVERT('A' USING utf8mb4), 'b') ORDER BY id
+= 1
+= 2
+SELECT id FROM u WHERE s IN (CAST('A' AS CHAR), 'b') ORDER BY id
+= 1
+= 2
+SELECT id FROM a WHERE s BETWEEN CONVERT('A' USING utf8mb4) AND 'b' ORDER BY id
+= 1
+= 2
+SELECT id FROM u WHERE s LIKE CAST('A%' AS CHAR)
+= 1
+SELECT CONVERT('a' USING utf8mb4) = 'A', CAST('a' AS CHAR) = 'A', CONVERT('a' USING utf8mb4) = CAST('A' AS CHAR) COLLATE utf8mb4_bin
+= 1 | 1 | 0
+SELECT CONCAT(CONVERT(s USING utf8mb4), 'x') FROM u ORDER BY 1
+= ax
+= Bx
+SELECT a.id, d.x FROM a JOIN (SELECT CONVERT(s USING utf8mb4) AS x FROM u) d ON a.s = d.x ORDER BY 1
+= 1 | a
+= 2 | B
+SELECT u.id FROM u JOIN (SELECT CAST(id AS CHAR) AS x FROM a) d ON u.s = d.x
+UPDATE u SET s = 'c' WHERE s = CAST('A' AS CHAR)
+SELECT * FROM u ORDER BY id
+= 1 | c
+= 2 | B

@@ -1,0 +1,54 @@
+# Dates and years next to numbers, in BETWEEN and as the result of IF and CASE.
+CREATE TABLE t (id INT PRIMARY KEY, i INT, c DECIMAL(6,2), y YEAR, d DATE, h DATETIME, tm TIME, s VARCHAR(20))
+INSERT INTO t VALUES (1, 5, 2.50, 2005, '2024-01-01', '2024-01-01 00:00:00', '00:00:05', '5'), (2, -1, 0, 1999, '2024-02-01', '2024-02-01 10:00:00', '12:30:00', 'x'), (3, 20240101, 7, 2024, '2024-01-01', '2024-01-01 12:30:00', '-01:00:00', '2024-01-01'), (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+SELECT id, y BETWEEN i AND 5, y BETWEEN c AND '5', y BETWEEN 5 AND i, y BETWEEN tm AND 24, y NOT BETWEEN i AND 5 FROM t
+= 1 | 1 | 1 | 0 | 1 | 0
+= 2 | 1 | 1 | 0 | 0 | 0
+= 3 | 0 | 0 | 1 | 1 | 1
+= 4 | NULL | NULL | NULL | NULL | NULL
+SELECT id FROM t WHERE y BETWEEN i AND 5
+= 1
+= 2
+SELECT id FROM t WHERE y NOT BETWEEN c AND 24
+SELECT id, d BETWEEN h AND 20240101, h BETWEEN d AND 20240101, h BETWEEN 20240101 AND h, d BETWEEN 20240101 AND s FROM t
+= 1 | 1 | 1 | 1 | 0
+= 2 | 0 | 0 | 1 | 0
+= 3 | 0 | 0 | 1 | 0
+= 4 | NULL | NULL | NULL | NULL
+SELECT id FROM t WHERE d BETWEEN h AND 20240101
+= 1
+SELECT id, tm BETWEEN tm AND '5', tm BETWEEN '5' AND tm, tm BETWEEN '5' AND s FROM t
+= 1 | 1 | 1 | 0
+= 2 | 0 | 1 | 0
+= 3 | 1 | 0 | 0
+= 4 | NULL | NULL | NULL
+SELECT id FROM t WHERE tm BETWEEN tm AND '5'
+= 1
+= 3
+SELECT id, IF(id < 4, i, 0) < d, IF(id < 4, i, 0) = d, IF(id < 4, c, 0) < h, IF(id < 4, s, '') < d, IF(id < 4, '5', '2024-01-01') < d, IF(id < 4, '5', NULL) < d FROM t WHERE id <> 2
+= 1 | 1 | 0 | 1 | NULL | 1 | NULL
+= 3 | 0 | 1 | 1 | 0 | 1 | NULL
+= 4 | NULL | NULL | NULL | NULL | NULL | NULL
+SELECT id FROM t WHERE IF(id < 4, i, 0) < d
+= 1
+= 2
+SELECT id FROM t WHERE CASE WHEN id < 3 THEN i ELSE 0 END < '2024-01-01' - INTERVAL 1 DAY
+= 1
+= 2
+= 3
+= 4
+SELECT id FROM t WHERE CASE WHEN id < 3 THEN i ELSE 0 END < DATE('2024-01-01')
+= 1
+= 2
+= 3
+= 4
+SELECT id FROM t WHERE DATE('2024-01-01') = IF(id = 3, i, 0)
+= 3
+SELECT a.id, b.id FROM t a JOIN t b ON IF(a.id < 4, a.i, 0) = b.d ORDER BY 1, 2
+= 3 | 1
+= 3 | 3
+SELECT id, IF(id < 4, i, 0) IN (d, 7), IF(id < 4, i, 0) BETWEEN 0 AND d FROM t
+= 1 | 0 | 1
+= 2 | 0 | 0
+= 3 | 1 | 1
+= 4 | NULL | NULL
