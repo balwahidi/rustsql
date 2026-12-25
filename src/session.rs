@@ -1606,7 +1606,8 @@ impl SessionSchemaCache {
                             Some(target.span()),
                         )
                     } else {
-                        SqlError::unknown_table(target.table_name(), Some(target.span()))
+                        let name = target.table_name();
+                        SqlError::unknown_table_in(&canonical_db, name, Some(target.span()))
                     }
                 })?;
                 let has_referencing_fks =
@@ -1637,7 +1638,8 @@ impl SessionSchemaCache {
                                 Some(target.span()),
                             )
                         } else {
-                            SqlError::unknown_table(target.table_name(), Some(target.span()))
+                            let name = target.table_name();
+                            SqlError::unknown_table_in(&canonical_db, name, Some(target.span()))
                         }
                     })?;
                 let has_referencing_fks =
@@ -4756,14 +4758,7 @@ impl Session {
                 }),
             };
         found.ok_or_else(|| {
-            if target.schema.is_some() {
-                SqlError::unknown_table(
-                    &format!("{req_db}.{}", target.table_name()),
-                    Some(target.span()),
-                )
-            } else {
-                SqlError::unknown_table(target.table_name(), Some(target.span()))
-            }
+            SqlError::unknown_table_in(req_db, target.table_name(), Some(target.span()))
         })
     }
 
@@ -12483,7 +12478,8 @@ impl Session {
                 && !cat.has_table(&target.storage_key)
                 && !cat.has_view_in_db(&target.db, &view_name)
             {
-                return Err(SqlError::unknown_table(&view_name, Some(stmt.name.span())));
+                let span = Some(stmt.name.span());
+                return Err(SqlError::unknown_table_in(&target.db, &view_name, span));
             }
             // Namespace check: cannot collide with an existing base table in target DB.
             if cat.has_table(&target.storage_key) {
@@ -12842,7 +12838,8 @@ impl Session {
                     vdb.eq_ignore_ascii_case(&old_t.db) && vname == old_qt.table_name()
                 });
                 if table.is_none() && view.is_none() {
-                    return Err(SqlError::unknown_table(
+                    return Err(SqlError::unknown_table_in(
+                        &old_t.db,
                         old_qt.table_name(),
                         Some(old_qt.span()),
                     ));
@@ -21201,7 +21198,9 @@ fn validate_truncate_table_safety(
     let (_, target_schema) = all_tables
         .iter()
         .find(|(k, _)| k == &target.storage_key)
-        .ok_or_else(|| SqlError::unknown_table(table.table_name(), Some(table.span())))?;
+        .ok_or_else(|| {
+            SqlError::unknown_table_in(&target.db, table.table_name(), Some(table.span()))
+        })?;
 
     if !foreign_key_checks {
         return Ok(target.storage_key);
@@ -23276,7 +23275,7 @@ fn exec_alter_table_persistent(
     let schema = overlay
         .staged_entries
         .get(&storage_key)
-        .ok_or_else(|| SqlError::unknown_table(table_name, Some(table_span)))?
+        .ok_or_else(|| SqlError::unknown_table_in(&target_db, table_name, Some(table_span)))?
         .schema
         .clone();
     let row_count = store
@@ -23367,7 +23366,9 @@ fn exec_alter_table_action_persistent(
     let entry = overlay
         .staged_entries
         .get(&storage_key)
-        .ok_or_else(|| SqlError::unknown_table(initial_table_name, Some(table_span)))?
+        .ok_or_else(|| {
+            SqlError::unknown_table_in(&target_db, initial_table_name, Some(table_span))
+        })?
         .clone();
     let schema = entry.schema;
     let existing_next_auto_inc = entry.next_auto_inc;
@@ -24151,7 +24152,11 @@ fn exec_alter_table_in_memory(
     let table_name = stmt.table.table_name();
     let table_span = stmt.table.span();
     let Some(table) = tables.get(&storage_key) else {
-        return Err(SqlError::unknown_table(table_name, Some(table_span)));
+        return Err(SqlError::unknown_table_in(
+            &target_db,
+            table_name,
+            Some(table_span),
+        ));
     };
     let row_count = table.row_count() as u64;
     let plan = plan_alter(&table.schema, &stmt.actions, ctx.config)?;
@@ -24264,7 +24269,9 @@ fn exec_alter_table_action_in_memory(
     let (schema, existing_next_auto_inc) = tables
         .get(&storage_key)
         .map(|t| (t.schema.clone(), t.next_auto_inc))
-        .ok_or_else(|| SqlError::unknown_table(initial_table_name, Some(table_span)))?;
+        .ok_or_else(|| {
+            SqlError::unknown_table_in(&target_db, initial_table_name, Some(table_span))
+        })?;
 
     let mut renamed: Option<(String, String)> = None;
     let affected: u64 = {
@@ -28135,7 +28142,8 @@ fn exec_insert_in_memory(
             .ok_or_else(|| SqlError::unknown_table(&target.storage_key, Some(stmt.table.span())))?;
         (table.schema.clone(), table.layout_mode, table.next_auto_inc)
     } else {
-        return Err(SqlError::unknown_table(
+        return Err(SqlError::unknown_table_in(
+            &target.db,
             stmt.table.table_name(),
             Some(stmt.table.span()),
         ));
@@ -28938,7 +28946,8 @@ fn exec_insert_persistent(
                         SqlError::unknown_table(&target.storage_key, Some(stmt.table.span()))
                     })?
             } else {
-                return Err(SqlError::unknown_table(
+                return Err(SqlError::unknown_table_in(
+                    &target.db,
                     stmt.table.table_name(),
                     Some(stmt.table.span()),
                 ));
@@ -30702,7 +30711,8 @@ fn exec_update_in_memory(
             .ok_or_else(|| SqlError::unknown_table(&target.storage_key, Some(stmt.table.span())))?;
         (table.schema.clone(), table.layout_mode)
     } else {
-        return Err(SqlError::unknown_table(
+        return Err(SqlError::unknown_table_in(
+            &target.db,
             stmt.table.table_name(),
             Some(stmt.table.span()),
         ));
@@ -30994,7 +31004,8 @@ fn exec_update_persistent(
                         SqlError::unknown_table(&target.storage_key, Some(stmt.table.span()))
                     })?
             } else {
-                return Err(SqlError::unknown_table(
+                return Err(SqlError::unknown_table_in(
+                    &target.db,
                     stmt.table.table_name(),
                     Some(stmt.table.span()),
                 ));
@@ -31274,7 +31285,8 @@ fn exec_delete_in_memory(
                         SqlError::unknown_table(&target.storage_key, Some(stmt.table.span()))
                     })?
             } else {
-                return Err(SqlError::unknown_table(
+                return Err(SqlError::unknown_table_in(
+                    &target.db,
                     stmt.table.table_name(),
                     Some(stmt.table.span()),
                 ));
@@ -31445,7 +31457,8 @@ fn exec_delete_persistent(
                         SqlError::unknown_table(&target.storage_key, Some(stmt.table.span()))
                     })?
             } else {
-                return Err(SqlError::unknown_table(
+                return Err(SqlError::unknown_table_in(
+                    &target.db,
                     stmt.table.table_name(),
                     Some(stmt.table.span()),
                 ));
@@ -40944,7 +40957,13 @@ impl Session {
             check_target_not_view(cat, &ct.table, session_db.as_deref())?;
             let schema = cat
                 .get_schema(&tbl_target.storage_key)
-                .map_err(|_| SqlError::unknown_table(ct.table.table_name(), Some(ct.table.span())))?
+                .map_err(|_| {
+                    SqlError::unknown_table_in(
+                        &tbl_target.db,
+                        ct.table.table_name(),
+                        Some(ct.table.span()),
+                    )
+                })?
                 .clone();
             let tr_ctx = TriggerRowCtx {
                 schema: Arc::new(schema.clone()),

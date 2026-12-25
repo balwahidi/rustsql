@@ -277,7 +277,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1142` | `42000` | Command/privilege denied to user for table |
 | `1143` | `42000` | No privilege on a column, also of the target that an `UPDATE`, `DELETE` or `INSERT` reads |
 | `1144` | `42000` | A privilege that does not exist for a table or column |
-| `1146` | `42S02` | `Table doesn't exist` |
+| `1146` | `42S02` | `Table 'db.t' doesn't exist` |
 | `1147` | `42000` | No such grant on the table (`REVOKE`) |
 | `1153` | `08S01` | Packet larger than `max_allowed_packet` |
 | `1159` | `08S01` | The client did not log in within 10 seconds of connecting |

@@ -324,6 +324,11 @@ impl SqlError {
         )
     }
 
+    /// The table of a statement, which MySQL names together with its database.
+    pub fn unknown_table_in(db: &str, table: &str, span: Option<Span>) -> Self {
+        Self::unknown_table(&format!("{db}.{table}"), span)
+    }
+
     pub fn unknown_table_drop(table: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::UnknownTable,
