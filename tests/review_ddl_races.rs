@@ -265,3 +265,168 @@ fn ddl_gets_its_turn_while_transactions_fire_triggers() {
     let logged = "SELECT COUNT(*) FROM t JOIN log ON log.w = t.id";
     assert_eq!(number(&mut main, logged), written);
 }
+
+/// Other sessions create and drop other tables without a pause. That must not keep a statement from
+/// running, in a transaction or not.
+#[test]
+fn statements_finish_however_much_other_ddl_runs() {
+    let tmp = TempDir::new("storm");
+    let sc = SharedCatalog::open(&tmp.0).unwrap();
+    let mut main = session(&sc);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT)",
+        "CREATE TABLE s (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO s VALUES (1, 1), (2, 2)",
+        "CREATE TABLE fires (id INT PRIMARY KEY AUTO_INCREMENT, a INT)",
+        "CREATE TABLE log (id INT PRIMARY KEY AUTO_INCREMENT, a INT)",
+        "CREATE TRIGGER logs AFTER INSERT ON fires FOR EACH ROW INSERT INTO log (a) VALUES (NEW.a)",
+        "CREATE VIEW v AS SELECT * FROM t",
+    ] {
+        run(&mut main, sql);
+    }
+    let statements = [
+        "INSERT INTO t (a) VALUES ((SELECT MAX(a) FROM s))",
+        "INSERT INTO t SET a = (SELECT MAX(a) FROM s)",
+        "INSERT INTO v (a) VALUES ((SELECT MAX(a) FROM s))",
+        "INSERT INTO fires (a) VALUES ((SELECT MAX(a) FROM s))",
+        "REPLACE INTO t (id, a) VALUES (1, (SELECT MAX(a) FROM s))",
+        "INSERT INTO t (id, a) VALUES (1, (SELECT 5)) ON DUPLICATE KEY UPDATE a = a + 1",
+        "INSERT INTO t (id, a) VALUES (1, 1) ON DUPLICATE KEY UPDATE a = (SELECT MAX(a) FROM s)",
+        "INSERT INTO t (id, a) SELECT id, a FROM s ON DUPLICATE KEY UPDATE a = VALUES(a)",
+        "INSERT INTO fires (a) SELECT a FROM s",
+        "UPDATE t SET a = (SELECT MAX(a) FROM s) WHERE id = 1",
+        "UPDATE t JOIN s ON s.id = t.id SET t.a = s.a + 1",
+        "DELETE t FROM t JOIN s ON s.id = t.id WHERE t.a > (SELECT MAX(a) FROM s)",
+        "DELETE FROM v WHERE id > (SELECT MAX(id) FROM s)",
+        "SELECT COUNT(*) FROM v",
+    ];
+    // The other sessions stop by themselves, so that a statement that waits for them fails here.
+    let end = Instant::now() + Duration::from_secs(60);
+    let limit = Duration::from_secs(5);
+    let slow = with_writers(
+        &sc,
+        4,
+        |session, writer| {
+            if Instant::now() < end {
+                session.execute_one(&format!("CREATE TABLE other_{writer} (a INT)"))?;
+                session.execute_one(&format!("DROP TABLE other_{writer}"))?;
+            }
+            Ok(())
+        },
+        || {
+            let mut slow = Vec::new();
+            for begin in ["DO 0", "BEGIN", "SET autocommit = 0"] {
+                for sql in statements {
+                    for _ in 0..4 {
+                        run(&mut main, begin);
+                        let started = Instant::now();
+                        run(&mut main, sql);
+                        if started.elapsed() > limit {
+                            slow.push(format!("{begin}; {sql}"));
+                        }
+                        run(&mut main, "COMMIT");
+                    }
+                }
+            }
+            slow
+        },
+    );
+    assert!(slow.is_empty(), "{slow:#?}");
+}
+
+/// A statement that has to look up its tables again writes to those that it then finds.
+#[test]
+fn a_statement_follows_the_views_and_triggers_that_change_under_it() {
+    let tmp = TempDir::new("follow");
+    let sc = SharedCatalog::open(&tmp.0).unwrap();
+    let mut main = session(&sc);
+    for sql in [
+        "CREATE TABLE one (id INT PRIMARY KEY AUTO_INCREMENT, a INT)",
+        "CREATE TABLE two (id INT PRIMARY KEY AUTO_INCREMENT, a INT)",
+        "CREATE TABLE log (n INT)",
+        "CREATE TABLE s (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO s VALUES (1, 1), (2, 2)",
+        "CREATE VIEW v AS SELECT * FROM one",
+    ] {
+        run(&mut main, sql);
+    }
+    let written = AtomicU64::new(0);
+    let sources = ["VALUES ((SELECT MAX(a) FROM s))", "SELECT MAX(a) FROM s"];
+    with_writers(
+        &sc,
+        4,
+        |session, writer| {
+            if writer % 2 == 0 {
+                session.execute_one("BEGIN")?;
+            }
+            let insert = format!("INSERT INTO v (a) {}", sources[writer / 2]);
+            let inserted = session.execute_one(&insert);
+            session.execute_one("COMMIT")?;
+            if inserted.is_ok() {
+                written.fetch_add(1, Ordering::Relaxed);
+            }
+            inserted.map(drop)
+        },
+        || {
+            for _ in 0..40 {
+                for table in ["two", "one"] {
+                    for sql in [
+                        "DROP TRIGGER IF EXISTS logs",
+                        &format!("CREATE OR REPLACE VIEW v AS SELECT * FROM {table}"),
+                        &format!(
+                            "CREATE TRIGGER logs AFTER INSERT ON {table} FOR EACH ROW \
+                             INSERT INTO log VALUES (NEW.a)"
+                        ),
+                    ] {
+                        run(&mut main, sql);
+                    }
+                }
+            }
+        },
+    );
+    let written = i64::try_from(written.into_inner()).unwrap();
+    assert!(written > 0);
+    let stored = "SELECT (SELECT COUNT(*) FROM one) + (SELECT COUNT(*) FROM two)";
+    assert_eq!(number(&mut main, stored), written);
+    let logged = number(&mut main, "SELECT COUNT(*) FROM log WHERE n = 2");
+    assert!(0 < logged && logged <= written, "{logged} of {written}");
+}
+
+/// An open transaction keeps the definitions that its inserts used, and no others.
+#[test]
+fn an_insert_that_reads_locks_the_definitions_it_needs() {
+    let tmp = TempDir::new("needs");
+    let sc = SharedCatalog::open(&tmp.0).unwrap();
+    let (mut main, mut other) = (session(&sc), session(&sc));
+    for sql in [
+        "CREATE TABLE p (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE)",
+        "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT)",
+        "INSERT INTO p VALUES (1, 1)",
+    ] {
+        run(&mut main, sql);
+    }
+    run(&mut other, "SET lock_wait_timeout = 1");
+    let reads = "INSERT INTO t (a) VALUES ((SELECT MAX(id) FROM p))";
+    let inserts = "INSERT INTO p VALUES ((SELECT COUNT(*) + 5 FROM t), 1)";
+    let replaces = "REPLACE INTO p VALUES (9, (SELECT COUNT(*) FROM t))";
+    for (sql, changed, is_locked) in [
+        (reads, "t", true),
+        (reads, "p", true),
+        (reads, "c", false),
+        (inserts, "p", true),
+        (inserts, "t", true),
+        (inserts, "c", false),
+        (replaces, "c", true),
+    ] {
+        run(&mut main, "BEGIN");
+        run(&mut main, sql);
+        let altered = other.execute_one(&format!("ALTER TABLE {changed} COMMENT 'x'"));
+        assert_eq!(
+            altered.err().map(|e| e.errno),
+            is_locked.then_some(1205),
+            "{sql} {changed}"
+        );
+        run(&mut main, "ROLLBACK");
+    }
+}

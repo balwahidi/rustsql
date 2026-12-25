@@ -303,6 +303,7 @@ pub(super) fn below_windows<'a>(
         into: Vec::new(),
         outfile: None,
         calc_found_rows: false,
+        buffer_result: false,
         ..stmt.clone()
     };
     Ok(Some(SelectStmt {

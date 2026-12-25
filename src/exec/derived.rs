@@ -4,7 +4,7 @@ use super::*;
 
 /// Whether MySQL makes `query` a part of the query that reads its rows. It keeps the rows of any
 /// other one in a temporary table, where a quotient loses the digits that it does not show.
-pub(super) fn is_merged(query: &QueryBody<'_>) -> bool {
+pub(crate) fn is_merged(query: &QueryBody<'_>) -> bool {
     let QueryBody::Select(stmt) = query else {
         return false;
     };
@@ -63,6 +63,16 @@ pub(super) fn keep_details(
             extra.searched = None;
         }
     }
+}
+
+/// Rows with the columns `columns` as the table `name`. The columns have their numbers as names.
+pub(crate) fn numbered_columns(name: &str, columns: &[ColumnMeta]) -> TableSchema {
+    let numbered = columns.iter().enumerate().map(|(at, column)| ColumnMeta {
+        name: at.to_string(),
+        ..column.clone()
+    });
+    schema_from_column_metas(name, &Vec::from_iter(numbered), None, false)
+        .expect("only names that are there twice are an error")
 }
 
 /// `result` of `query` as the query that reads it sees it.

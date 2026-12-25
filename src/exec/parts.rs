@@ -19,7 +19,7 @@ pub(crate) fn has_part(expr: &Expr<'_>, test: Test<'_>) -> bool {
 }
 
 /// Whether `test` holds for anything in `query`.
-pub(super) fn query_has_part(query: &QueryBody<'_>, test: Test<'_>) -> bool {
+pub(crate) fn query_has_part(query: &QueryBody<'_>, test: Test<'_>) -> bool {
     match query {
         QueryBody::Select(select) => select_has_part(select, test),
         QueryBody::Union(union) => {

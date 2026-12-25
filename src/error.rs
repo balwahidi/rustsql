@@ -926,7 +926,6 @@ impl SqlError {
         )
     }
 
-    /// A consistent read cannot reach back before a DDL statement on the table.
     /// A definition changed after a statement was planned. The session plans it again, so no client
     /// sees this error.
     pub(crate) fn outdated_plan() -> Self {
@@ -945,6 +944,7 @@ impl SqlError {
         self.errno == Self::OUTDATED_PLAN
     }
 
+    /// A consistent read cannot reach back before a DDL statement on the table.
     pub fn table_definition_changed() -> Self {
         Self::new(
             ErrorCategory::Unsupported,

@@ -743,6 +743,8 @@ pub struct SelectStmt<'a> {
     pub outfile: Option<Box<IntoFile<'a>>>,
     /// `SQL_CALC_FOUND_ROWS`.
     pub calc_found_rows: bool,
+    /// `SQL_BUFFER_RESULT`.
+    pub buffer_result: bool,
     /// `INTO` stands before the locking clause, which MySQL warns of.
     pub into_before_lock: bool,
     /// All locking clauses, if one has `OF` or there are several. `lock` is the first one.
@@ -2122,6 +2124,7 @@ impl SelectStmt<'_> {
                 })
             }),
             calc_found_rows: self.calc_found_rows,
+            buffer_result: self.buffer_result,
             into_before_lock: self.into_before_lock,
             lock_of: (self.lock_of.into_iter())
                 .map(|locks| TableLocks {

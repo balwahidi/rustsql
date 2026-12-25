@@ -2423,14 +2423,16 @@ impl<'a> Parser<'a> {
         let mut saw_quantifier = false;
         let mut saw_sql_no_cache = false;
         let mut calc_found_rows = false;
+        let mut buffer_result = false;
         loop {
             if self.consume_kw("STRAIGHT_JOIN")?
                 || self.consume_kw("HIGH_PRIORITY")?
                 || self.consume_kw("SQL_SMALL_RESULT")?
                 || self.consume_kw("SQL_BIG_RESULT")?
-                || self.consume_kw("SQL_BUFFER_RESULT")?
             {
                 // These only advise MySQL's optimizer.
+            } else if self.consume_kw("SQL_BUFFER_RESULT")? {
+                buffer_result = true;
             } else if self.is_kw("SQL_CALC_FOUND_ROWS") {
                 let option = self.advance()?;
                 if !is_first {
@@ -2699,6 +2701,7 @@ impl<'a> Parser<'a> {
             json_table: None,
             outfile,
             calc_found_rows,
+            buffer_result,
             into_before_lock: false,
             lock_of,
         })
@@ -8376,6 +8379,7 @@ fn one_row_table<'a>(span: Span) -> TableRef<'a> {
         json_table: None,
         outfile: None,
         calc_found_rows: false,
+        buffer_result: false,
         into_before_lock: false,
         lock_of: Vec::new(),
     };
