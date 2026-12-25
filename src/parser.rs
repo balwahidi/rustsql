@@ -129,7 +129,6 @@ pub fn parse_expr_standalone<'a>(
     Ok(expr)
 }
 
-/// Parses a standalone SQL query body (`SELECT` / `WITH` / `UNION`) for persisted `VIEW` expansion.
 /// Parses a standalone trigger body (either a single statement or `BEGIN ... END`) into owned AST.
 pub fn parse_trigger_body_standalone(
     body_sql: &str,
@@ -144,9 +143,16 @@ pub fn parse_trigger_body_standalone(
     if !matches!(parser.current.kind, TokenKind::Eof) {
         return Err(parser.unexpected_token("end of trigger body"));
     }
+    if TRIGGER_HEIGHT.get() > 0 {
+        if TRIGGER_HEIGHT.get() + parser.peak > MAX_EXPR_DEPTH {
+            return Err(SqlError::stack_overrun(MAX_EXPR_DEPTH, None));
+        }
+        STATEMENT_HEIGHT.set(parser.peak);
+    }
     Ok(stmts.into_iter().map(TriggerStmt::into_owned).collect())
 }
 
+/// Parses a standalone SQL query body (`SELECT` / `WITH` / `UNION`) for persisted `VIEW` expansion.
 pub fn parse_query_body_standalone<'a>(
     sql: &'a str,
     config: &SessionConfig,
@@ -182,6 +188,37 @@ thread_local! {
     static STATEMENT_HEIGHT: Cell<usize> = const { Cell::new(0) };
     /// Views being expanded on this thread, and the summed tree heights of their bodies.
     static VIEW_EXPANSION: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// The height that the triggers running on this thread count for.
+    static TRIGGER_HEIGHT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A trigger inside another one takes at most as much of the stack as so many levels of a tree.
+const HEIGHT_OF_TRIGGER: usize = 16;
+
+/// One trigger that runs; leaving its scope ends it.
+pub(crate) struct RunningTrigger {
+    /// Of the statement that fired it.
+    statement_height: usize,
+}
+
+impl Drop for RunningTrigger {
+    fn drop(&mut self) {
+        TRIGGER_HEIGHT.set(TRIGGER_HEIGHT.get() - HEIGHT_OF_TRIGGER);
+        STATEMENT_HEIGHT.set(self.statement_height);
+    }
+}
+
+/// Triggers fire each other, so no single parse bounds them: a chain of them shares the tree height
+/// limit with the statements in their bodies.
+pub(crate) fn enter_trigger() -> Result<RunningTrigger, SqlError> {
+    let height = TRIGGER_HEIGHT.get() + HEIGHT_OF_TRIGGER;
+    if height > MAX_EXPR_DEPTH {
+        return Err(SqlError::stack_overrun(MAX_EXPR_DEPTH, None));
+    }
+    TRIGGER_HEIGHT.set(height);
+    Ok(RunningTrigger {
+        statement_height: STATEMENT_HEIGHT.get(),
+    })
 }
 
 /// Height of the tree of the statement parsed last on this thread.
@@ -220,7 +257,7 @@ pub(crate) fn enter_view(
     if levels >= config.max_nesting {
         return Err(SqlError::select_nesting(span));
     }
-    if STATEMENT_HEIGHT.get() + total + height > MAX_EXPR_DEPTH {
+    if TRIGGER_HEIGHT.get() + STATEMENT_HEIGHT.get() + total + height > MAX_EXPR_DEPTH {
         return Err(SqlError::stack_overrun(MAX_EXPR_DEPTH, span));
     }
     VIEW_EXPANSION.with(|v| v.set((levels + 1, total + height)));

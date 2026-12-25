@@ -165,8 +165,9 @@ use crate::exec::{
 };
 use crate::exec::{describe_count, describe_query_values, describe_value};
 use crate::parser::{
-    enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
-    parse_trigger_body_standalone, parse_view_body, set_statement_height, statement_height,
+    enter_trigger, enter_view, parse_query_body_standalone, parse_statement,
+    parse_statement_with_param_count, parse_trigger_body_standalone, parse_view_body,
+    set_statement_height, statement_height,
 };
 pub use crate::perf_schema::SessionStatusCounters;
 use crate::row_stream::RowStream;
@@ -1273,8 +1274,6 @@ struct TriggerExecStack {
     has_strict_caller: bool,
     warnings_before: trigger_rules::WarningsBefore,
 }
-
-const MAX_TRIGGER_DEPTH: usize = 16;
 
 #[derive(Debug, Clone)]
 struct CachedTableMeta {
@@ -41738,12 +41737,7 @@ impl Session {
         if triggers.is_empty() {
             return Ok((new_row, omitted_no_default));
         }
-        if self.trigger_stack.depth >= MAX_TRIGGER_DEPTH {
-            return Err(SqlError::limit_exceeded(
-                "Trigger recursion depth limit exceeded",
-                None,
-            ));
-        }
+        let _running = enter_trigger()?;
 
         // BEFORE triggers read the generated columns of the row as the statement gives it, also after
         // one of them has changed it. A value that cannot be computed is left to the write itself.

@@ -2,6 +2,7 @@
 //! of MySQL 8.4.10.
 
 use rustsql::auth::AccountStore;
+use rustsql::server::CONNECTION_THREAD_STACK_BYTES;
 use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog, Value};
 
 fn session() -> Session {
@@ -251,4 +252,53 @@ fn user_is_the_client_and_current_user_the_definer() {
         rows(&mut client, "SELECT @client, USER(), CURRENT_USER()"),
         [text(&["app_u@%", "app_u@%", "app_u@%"])]
     );
+}
+
+/// Runs `scenario` with the stack that a connection has.
+fn on_connection_stack(scenario: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(CONNECTION_THREAD_STACK_BYTES)
+        .spawn(scenario)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// As many triggers may fire each other as the stack takes, and one more is an error.
+#[test]
+fn a_long_chain_of_triggers_ends_before_the_stack_does() {
+    const TABLES: usize = 170;
+    on_connection_stack(|| {
+        let mut s = session();
+        run(&mut s, &["CREATE VIEW v AS SELECT MAX(id) AS id FROM src"]);
+        for i in 0..TABLES {
+            run(&mut s, &[&format!("CREATE TABLE c{i} (a INT, b INT)")]);
+        }
+        for i in 1..TABLES {
+            // Something at every level that needs stack of its own.
+            let sum = "1 + ".repeat(20);
+            run(
+                &mut s,
+                &[&format!(
+                    "CREATE TRIGGER t{i} BEFORE INSERT ON c{} FOR EACH ROW BEGIN IF NEW.a > 0 THEN \
+                     INSERT INTO c{i} SELECT NEW.a + 1, {sum} (SELECT id FROM v) FROM src WHERE id = 1; \
+                     END IF; END",
+                    i - 1
+                )],
+            );
+        }
+        let first = TABLES - 100;
+        run(&mut s, &[&format!("INSERT INTO c{first} VALUES (1, 1)")]);
+        let last = format!("SELECT a FROM c{}", TABLES - 1);
+        assert_eq!(numbers(&mut s, &last), [100]);
+
+        let err = s.execute_one("INSERT INTO c0 VALUES (1, 1)").unwrap_err();
+        assert_eq!(err.errno, 1436, "{err}");
+        assert_eq!(numbers(&mut s, &last), [100], "nothing of it is left");
+        run(
+            &mut s,
+            &["SELECT 1", &format!("INSERT INTO c{first} VALUES (1, 1)")],
+        );
+        assert_eq!(numbers(&mut s, &last), [100, 100]);
+    });
 }

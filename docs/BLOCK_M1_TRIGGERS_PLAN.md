@@ -39,7 +39,7 @@ Implementation plan and design record for **PR #23 — Block M1 (Triggers)**, st
   - `REPLACE`: `BI -> BD -> AD -> AI`.
   - `UPDATE` fires triggers even on unchanged matched rows.
   - `TRUNCATE TABLE` preserves triggers and does not fire `DELETE` triggers; FK cascades do not fire child triggers.
-  - Self-table mutation guard (`1442`) tracks active tables across direct DML, updatable views, and multi-table DML; recursion depth capped at `MAX_TRIGGER_DEPTH = 16`.
+  - Self-table mutation guard (`1442`) tracks active tables across direct DML, updatable views, and multi-table DML; a chain of triggers ends only where the stack does (`1436`, `enter_trigger` in `src/parser.rs`).
   - `run_in_trigger_atomic_boundary` guarantees atomic multi-table rollback on `SIGNAL`/error across all 4 backends (including `InMemory` autocommit) and releases `SharedCatalog` `L2` before firing trigger bodies.
 
 - **DDL Lifecycle & Logical Backup:**
@@ -63,7 +63,7 @@ Implementation plan and design record for **PR #23 — Block M1 (Triggers)**, st
 - `1442` (`HY000`): self-table mutation in trigger
 - `1449` (`HY000`): definer account does not exist
 - `1644` (`45000` / custom SQLSTATE): `SIGNAL` user-defined error (custom `MYSQL_ERRNO` supported)
-- `3045` (`HY000`): referenced trigger in `FOLLOWS`/`PRECEDES` does not exist
+- `3011` (`HY000`): referenced trigger in `FOLLOWS`/`PRECEDES` does not exist
 - `3105` (`HY000`): writing to generated column in trigger
 
 ## Verification

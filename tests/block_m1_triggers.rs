@@ -731,7 +731,7 @@ fn m1_atomic_rollback_on_signal_all_backends() {
 }
 
 #[test]
-fn m1_error_codes_guards_and_recursion_cap() {
+fn m1_error_codes_guards_and_long_chain() {
     let mut s = Session::new();
     exec_ok(&mut s, "CREATE DATABASE otherdb");
     exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
@@ -828,7 +828,7 @@ fn m1_error_codes_guards_and_recursion_cap() {
     exec_ok(&mut s, "SET GLOBAL super_read_only = OFF");
     exec_ok(&mut s, "SET GLOBAL read_only = OFF");
 
-    // Recursion cap (MAX_TRIGGER_DEPTH = 16).
+    // Only the stack ends a chain of triggers (1436, see `review_trigger_rows`), as in MySQL.
     let mut prev = String::from("chain_0");
     exec_ok(&mut s, "CREATE TABLE chain_0 (id INT PRIMARY KEY)");
     for i in 1..=18 {
@@ -842,13 +842,11 @@ fn m1_error_codes_guards_and_recursion_cap() {
         );
         prev = cur;
     }
-    let err = s
-        .execute_one("INSERT INTO chain_0 VALUES (1)")
-        .expect_err("recursion cap must trip");
-    assert!(
-        err.message.to_ascii_lowercase().contains("depth"),
-        "{err:?}"
-    );
+    exec_ok(&mut s, "INSERT INTO chain_0 VALUES (1)");
+    let QueryOutput::Rows { rows, .. } = s.execute_one("SELECT id FROM chain_18").unwrap() else {
+        panic!("rows");
+    };
+    assert_eq!(rows, [[Value::Int(1)]]);
 }
 
 #[test]

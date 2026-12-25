@@ -98,6 +98,10 @@ impl SharedCatalog {
         }
         assert_eq!(catalog.views_cloned(), names.catalog.views_cloned());
         assert_eq!(
+            catalog.triggers_entries_cloned(),
+            names.catalog.triggers_entries_cloned()
+        );
+        assert_eq!(
             catalog.effective_default_db(),
             names.catalog.effective_default_db()
         );
