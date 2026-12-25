@@ -1064,13 +1064,13 @@ fn run_fulltext_core_suite(s: &mut Session, label: &str) {
         "{label}: stopword-only query must match 0 rows"
     );
 
-    // 3. NULL query returns NULL (falsy in WHERE).
+    // 3. NULL query scores 0 (falsy in WHERE).
     assert_eq!(
         query_scalar(
             s,
             "SELECT MATCH(title, body) AGAINST(NULL) FROM articles WHERE id = 1"
         ),
-        Value::Null,
+        Value::Float(0.0),
         "{label}"
     );
     assert!(
@@ -1104,7 +1104,7 @@ fn run_fulltext_core_suite(s: &mut Session, label: &str) {
         QueryOutput::Rows { rows, .. } => rows,
         QueryOutput::Exec { .. } => panic!("expected Rows"),
     };
-    assert_eq!(prep_null, vec![vec![Value::Null]], "{label}");
+    assert_eq!(prep_null, vec![vec![Value::Float(0.0)]], "{label}");
 
     // 5. QUERY EXPANSION finds doc 4 ("transaction"/"database") from doc 1's pass-1 terms!
     let qe_rows = query_rows(
@@ -1504,7 +1504,7 @@ fn fulltext_errors_and_restrictions() {
     );
     exec_ok(&mut s, "CREATE VIEW v_t AS SELECT id, title, body FROM t");
 
-    // 1191: subset, cross-table, view, missing index.
+    // 1191: subset, also through a view; 1210: columns of two tables; 1054: no table.
     assert_err_code(
         &mut s,
         "SELECT id FROM t WHERE MATCH(title) AGAINST('x')",
@@ -1513,14 +1513,21 @@ fn fulltext_errors_and_restrictions() {
     assert_err_code(
         &mut s,
         "SELECT t.id FROM t JOIN other ON t.id = other.id WHERE MATCH(t.title, other.note) AGAINST('x')",
-        1191,
+        1210,
     );
     assert_err_code(
         &mut s,
-        "SELECT id FROM v_t WHERE MATCH(title, body) AGAINST('x')",
+        "SELECT id FROM v_t WHERE MATCH(title) AGAINST('x')",
         1191,
     );
-    assert_err_code(&mut s, "SELECT MATCH(title, body) AGAINST('x')", 1191);
+    assert!(
+        query_rows(
+            &mut s,
+            "SELECT id FROM v_t WHERE MATCH(title, body) AGAINST('x')"
+        )
+        .is_empty()
+    );
+    assert_err_code(&mut s, "SELECT MATCH(title, body) AGAINST('x')", 1054);
 
     // 1283: non-string columns.
     assert_err_code(&mut s, "CREATE FULLTEXT INDEX ft_id ON t (id)", 1283);

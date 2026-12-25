@@ -1,0 +1,134 @@
+# What MATCH ... AGAINST takes for its columns and for the words, and the order in which MySQL finds
+# fault with them.
+CREATE TABLE f(id INT PRIMARY KEY, a TEXT, b TEXT, n INT, FULLTEXT KEY(a), FULLTEXT KEY(a,b))
+INSERT INTO f VALUES (1,'quick brown fox','x lazy',1),(2,'lazy dog','quick',2),(3,'brown bear','none',3),(4,NULL,'quick',4),(5,'quick quick dog','',5)
+CREATE TABLE g(id INT PRIMARY KEY, a TEXT, FULLTEXT KEY(a))
+INSERT INTO g VALUES (1,'quick'),(2,'dog')
+CREATE TABLE p(id INT PRIMARY KEY, a TEXT)
+INSERT INTO p VALUES (1,'quick'),(2,'dog')
+SET @q='quick'
+SELECT id FROM f WHERE MATCH(a) AGAINST(a)
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM f WHERE MATCH(a) AGAINST(b)
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM f WHERE MATCH(a) AGAINST(CONCAT('qui','ck')) ORDER BY id
+= 1
+= 5
+SELECT id FROM f WHERE MATCH(a) AGAINST(CONCAT('quick',n))
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM f WHERE MATCH(a) AGAINST(@q) ORDER BY id
+= 1
+= 5
+SELECT id FROM f WHERE MATCH(a) AGAINST((SELECT 'quick')) ORDER BY id
+= 1
+= 5
+SELECT id FROM f WHERE MATCH(a) AGAINST((SELECT a FROM g WHERE id=1)) ORDER BY id
+= 1
+= 5
+SELECT id FROM f WHERE MATCH(a) AGAINST((SELECT g.a FROM g WHERE g.id=f.id))
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM f WHERE MATCH(a) AGAINST(RAND())
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM f WHERE MATCH(a) AGAINST(UUID())
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM f WHERE MATCH(a) AGAINST(NOW())
+SELECT id FROM f WHERE MATCH(a) AGAINST(NULL)
+SELECT id, MATCH(a) AGAINST(NULL) FROM f ORDER BY id
+= 1 | 0
+= 2 | 0
+= 3 | 0
+= 4 | 0
+= 5 | 0
+SELECT id FROM f WHERE MATCH(a) AGAINST(5)
+SELECT id FROM f WHERE MATCH(a) AGAINST(IF(1,'dog',a))
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM f WHERE MATCH(a) AGAINST(IF(1,'dog','x')) ORDER BY id
+= 2
+= 5
+SELECT id FROM f WHERE MATCH(a) AGAINST(LOWER('DOG')) ORDER BY id
+= 2
+= 5
+SELECT id FROM f WHERE MATCH(a) AGAINST(USER())
+SELECT id FROM f WHERE MATCH(a) AGAINST(DATABASE())
+SELECT id FROM f WHERE MATCH(a) AGAINST(MAX('quick'))
+! 1111 HY000 Invalid use of group function
+SELECT MATCH(a) AGAINST(MAX(a)) FROM f
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM f WHERE MATCH(a, f.b) AGAINST('quick') ORDER BY id
+= 1
+= 2
+= 4
+= 5
+SELECT f.id FROM f JOIN g ON f.id=g.id WHERE MATCH(f.a) AGAINST(g.a)
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT f.id FROM f JOIN g ON f.id=g.id WHERE MATCH(f.a, g.a) AGAINST('quick')
+! 1210 HY000 Incorrect arguments to MATCH
+SELECT id FROM g WHERE EXISTS (SELECT 1 FROM f WHERE f.id=g.id AND MATCH(f.a) AGAINST(g.a))
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM g WHERE EXISTS (SELECT 1 FROM f WHERE f.id=g.id AND MATCH(g.a) AGAINST('quick')) ORDER BY id
+! 1210 HY000 Incorrect arguments to MATCH
+SELECT id FROM g WHERE EXISTS (SELECT 1 FROM p WHERE p.id=g.id AND MATCH(g.a) AGAINST('quick')) ORDER BY id
+! 1210 HY000 Incorrect arguments to MATCH
+SELECT id, (SELECT MATCH(g.a) AGAINST('quick') > 0) x FROM g ORDER BY id
+! 1210 HY000 Incorrect arguments to MATCH
+SELECT id FROM p WHERE MATCH(a) AGAINST('quick')
+! 1191 HY000 Can't find FULLTEXT index matching the column list
+SELECT id FROM p WHERE MATCH(a) AGAINST('quick' IN BOOLEAN MODE)
+! 1191 HY000 Can't find FULLTEXT index matching the column list
+SELECT id FROM p WHERE MATCH(a) AGAINST(a)
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM p WHERE MATCH(nosuch) AGAINST(a)
+! 1054 42S22 Unknown column 'nosuch' in 'where clause'
+SELECT id FROM p WHERE MATCH(a) AGAINST(nosuch)
+! 1054 42S22 Unknown column 'nosuch' in 'where clause'
+SELECT id FROM p WHERE MATCH(nosuch) AGAINST(nosuch2)
+! 1054 42S22 Unknown column 'nosuch' in 'where clause'
+SELECT MATCH(TABLE_NAME) AGAINST('x') FROM information_schema.TABLES LIMIT 1
+! 1191 HY000 Can't find FULLTEXT index matching the column list
+SELECT MATCH(a) AGAINST('x')
+! 1054 42S22 Unknown column 'a' in 'field list'
+SELECT id FROM f HAVING MATCH(a) AGAINST('quick') ORDER BY id
+! 1054 42S22 Unknown column 'a' in 'having clause'
+SELECT id, a FROM f HAVING MATCH(a) AGAINST('quick') ORDER BY id
+= 1 | quick brown fox
+= 5 | quick quick dog
+SELECT id, UPPER(a) AS u FROM f HAVING MATCH(u) AGAINST('quick') ORDER BY id
+! 1210 HY000 Incorrect arguments to MATCH
+SELECT id, a AS u FROM f HAVING MATCH(u) AGAINST('quick') ORDER BY id
+= 1 | quick brown fox
+= 5 | quick quick dog
+SELECT id, a AS u FROM f WHERE MATCH(u) AGAINST('quick') ORDER BY id
+! 1054 42S22 Unknown column 'u' in 'where clause'
+SELECT id, a AS u FROM f ORDER BY MATCH(u) AGAINST('quick') DESC, id
+= 5 | quick quick dog
+= 1 | quick brown fox
+= 2 | lazy dog
+= 3 | brown bear
+= 4 | NULL
+SELECT id, a FROM f ORDER BY MATCH(a) AGAINST('dog') DESC, id
+= 2 | lazy dog
+= 5 | quick quick dog
+= 1 | quick brown fox
+= 3 | brown bear
+= 4 | NULL
+SELECT a, COUNT(*) FROM f GROUP BY a HAVING MATCH(a) AGAINST('quick') ORDER BY a
+= quick brown fox | 1
+= quick quick dog | 1
+SELECT a, COUNT(*) FROM f GROUP BY a HAVING MATCH(a) AGAINST('quick' IN BOOLEAN MODE) ORDER BY a
+= quick brown fox | 1
+= quick quick dog | 1
+SELECT COUNT(*) FROM f GROUP BY MATCH(a) AGAINST('quick') > 0 ORDER BY 1
+= 2
+= 3
+UPDATE f SET n=1 WHERE MATCH(a) AGAINST(b)
+! 1210 HY000 Incorrect arguments to AGAINST
+DELETE FROM f WHERE MATCH(a) AGAINST(b)
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT f.id FROM f JOIN g USING(id, a) WHERE MATCH(a) AGAINST('quick')
+SELECT f.id FROM f JOIN g USING(id) WHERE MATCH(f.a) AGAINST('quick')
+= 1
+INSERT INTO g VALUES (3,'a b') ON DUPLICATE KEY UPDATE id = MATCH(a) AGAINST('x')
+CREATE TABLE gg(id INT, a TEXT, x DOUBLE AS (MATCH(a) AGAINST('x')), FULLTEXT KEY(a))
+! 3763 HY000 Expression of generated column 'x' contains a disallowed function: match.
+CREATE TABLE gc(id INT, a TEXT, FULLTEXT KEY(a), CHECK (MATCH(a) AGAINST('x')))
+! 3812 HY000 An expression of non-boolean type specified to a check constraint 'gc_chk_1'.

@@ -395,7 +395,7 @@ fn selected_constant<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
     }
 }
 
-fn selected<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Expr<'e>> {
+pub(super) fn selected<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Expr<'e>> {
     let QueryBody::Select(select) = query else {
         return None;
     };

@@ -95,6 +95,8 @@ pub struct TableExtra {
     /// Not saved: the indexes with keys of an older version, by position or [`OLD_PRIMARY`]. Only a
     /// replica of an older primary has them for longer than its start takes.
     pub old_keys: Vec<usize>,
+    /// Not saved: MySQL keeps the rows of this view, derived table or CTE in a temporary table.
+    pub kept: bool,
 }
 
 /// A hash of the primary key of a row.

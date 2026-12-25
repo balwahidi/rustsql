@@ -191,8 +191,8 @@ use crate::storage::{
     encode_raw_pk_val, update_keeps_index_entry,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, lob_max_bytes, lob_type_name,
-    truncate_datetime_us_to_fsp,
+    ColumnMeta, ColumnType, DecimalVal, QueryOutput, SearchedColumn, Value, lob_max_bytes,
+    lob_type_name, truncate_datetime_us_to_fsp,
 };
 use cascades::Cascades;
 use dml_syntax::SetSubquery;
@@ -19754,7 +19754,23 @@ fn resolve_view_chain_from_overlay(
 }
 
 fn build_view_exposed_schema(view_name: &str, chain: &ResolvedViewChain) -> TableSchema {
-    build_view_scope_schema(view_name, &chain.col_map, &chain.base_schema)
+    let base = &chain.base_schema;
+    let mut schema = build_view_scope_schema(view_name, &chain.col_map, base);
+    if base.indexes.iter().any(IndexDef::is_fulltext) {
+        let base = Arc::new(base.clone());
+        for (column, (_, base_column)) in schema.columns.iter_mut().zip(&chain.col_map) {
+            column.extra.get_or_insert_default().searched = base_column.map(|column| {
+                Arc::new(SearchedColumn {
+                    db: Some(chain.base_db.clone()),
+                    table: chain.base_table_name.clone(),
+                    schema: Arc::clone(&base),
+                    column,
+                    places: Vec::new(),
+                })
+            });
+        }
+    }
+    schema
 }
 
 fn build_view_scope_schema(

@@ -4,14 +4,14 @@ use super::*;
 
 /// Whether MySQL makes `query` a part of the query that reads its rows. It keeps the rows of any
 /// other one in a temporary table, where a quotient loses the digits that it does not show.
-fn is_merged(query: &QueryBody<'_>) -> bool {
+pub(super) fn is_merged(query: &QueryBody<'_>) -> bool {
     let QueryBody::Select(stmt) = query else {
         return false;
     };
     let is_kept = |expr: &Expr<'_>| {
         expr_has_aggregate(expr)
             || expr_has_window(expr)
-            || expr_has_subquery(expr)
+            || scan::expr_any(expr, &reads_rows)
             || expr_has_user_var_assign(expr)
     };
     stmt.from.is_some()
@@ -24,6 +24,45 @@ fn is_merged(query: &QueryBody<'_>) -> bool {
             .iter()
             .any(|item| matches!(item, SelectProjectionItem::Expr { expr, .. } if is_kept(expr)))
         && !stmt.order_by.iter().any(|order| is_kept(&order.expr))
+}
+
+/// Whether an expression is a subquery. One without tables stands for what it selects.
+fn reads_rows(kind: &ExprKind<'_>) -> bool {
+    match kind {
+        ExprKind::ScalarSubquery(query) => match constants::selected(query) {
+            Some(selected) => scan::expr_any(selected, &reads_rows),
+            None => true,
+        },
+        ExprKind::Exists { .. }
+        | ExprKind::InSubquery { .. }
+        | ExprKind::QuantifiedSubquery { .. } => true,
+        _ => false,
+    }
+}
+
+/// Keeps in the columns of a view, a derived table or a CTE how strong their collations are, and
+/// whether MySQL has a temporary table with its rows, which has no full-text index.
+pub(super) fn keep_details(
+    schema: &mut TableSchema,
+    collations: impl IntoIterator<Item = DerivedCollation>,
+    is_kept: bool,
+) {
+    for (column, derived) in schema.columns.iter_mut().zip(collations) {
+        if column.col_type.is_text_like()
+            && matches!(
+                derived.coercibility,
+                Coercibility::Explicit | Coercibility::SysConst | Coercibility::Coercible
+            )
+        {
+            column.extra.get_or_insert_default().coercibility = Some(derived.coercibility);
+        }
+    }
+    if is_kept {
+        schema.extra.get_or_insert_default().kept = true;
+        for extra in schema.columns.iter_mut().flat_map(|c| &mut c.extra) {
+            extra.searched = None;
+        }
+    }
 }
 
 /// `result` of `query` as the query that reads it sees it.

@@ -83,8 +83,10 @@ macro_rules! answers {
 
 answers! {
     clipped_generated_values
+    full_text_arguments
     functional_index_collations
     json_in_columns
+    searches_in_views
     tables_from_generated_columns
     times_beside_numbers
 }

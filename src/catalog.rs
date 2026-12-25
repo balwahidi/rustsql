@@ -33,8 +33,8 @@ use crate::storage::{
     TableLayoutMode, build_secondary_index_key_for_def, encode_raw_pk, select_layout_mode,
 };
 use crate::types::{
-    ColumnMeta, ColumnSource, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime,
-    format_time, format_time_fsp, lob_type_name,
+    ColumnMeta, ColumnSource, ColumnType, SearchedColumn, Value, bit_to_be_bytes, format_date,
+    format_datetime, format_time, format_time_fsp, lob_type_name,
 };
 
 mod charsets;
@@ -134,6 +134,8 @@ pub struct ColumnExtra {
     /// How strong the collation of a column of a view, a derived table or a CTE is, if it is not that
     /// of a plain column. The catalog has no such columns.
     pub coercibility: Option<crate::collation::Coercibility>,
+    /// What such a column is in a table with a full-text index.
+    pub searched: Option<Arc<SearchedColumn>>,
 }
 
 impl ColumnSource {
@@ -144,6 +146,7 @@ impl ColumnSource {
             Arc::new(Self {
                 comment: extra.comment.clone(),
                 legacy_collation: extra.legacy_collation,
+                searched: None,
             })
         })
     }
@@ -154,6 +157,7 @@ impl ColumnSource {
             Arc::new(Self {
                 comment: String::new(),
                 legacy_collation: self.legacy_collation,
+                searched: None,
             })
         })
     }
