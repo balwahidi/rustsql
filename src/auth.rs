@@ -61,6 +61,19 @@ pub const DEFAULT_ACCOUNT_HOST: &str = "127.0.0.1";
 pub struct ClientCertInfo {
     pub issuer: String,
     pub subject: String,
+    /// The same as OpenSSL writes them; see [`append_openssl_value`].
+    openssl_issuer: Option<String>,
+    openssl_subject: Option<String>,
+}
+
+impl ClientCertInfo {
+    fn is_issued_by(&self, name: &str) -> bool {
+        self.issuer == name || self.openssl_issuer.as_deref() == Some(name)
+    }
+
+    fn is_for(&self, name: &str) -> bool {
+        self.subject == name || self.openssl_subject.as_deref() == Some(name)
+    }
 }
 
 impl RequireTls {
@@ -82,17 +95,8 @@ impl RequireTls {
                 let Some(cert) = client_cert else {
                     return false;
                 };
-                if let Some(exp_issuer) = issuer
-                    && cert.issuer != *exp_issuer
-                {
-                    return false;
-                }
-                if let Some(exp_subject) = subject
-                    && cert.subject != *exp_subject
-                {
-                    return false;
-                }
-                true
+                (issuer.as_deref()).is_none_or(|name| cert.is_issued_by(name))
+                    && (subject.as_deref()).is_none_or(|name| cert.is_for(name))
             }
         }
     }
@@ -291,19 +295,45 @@ fn decode_x509_attr_value(tag: u8, val: &[u8]) -> Option<String> {
     Some(s)
 }
 
-fn escape_dn_attr_value(value: &str, out: &mut String) {
-    for ch in value.chars() {
-        match ch {
-            '\\' | '/' | '=' | '+' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
+fn append_dn_attr_value(tag: u8, value: &[u8], out: &mut String) -> Option<()> {
+    for ch in decode_x509_attr_value(tag, value)?.chars() {
+        if matches!(ch, '\\' | '/' | '=' | '+') {
+            out.push('\\');
         }
+        out.push(ch);
     }
+    Some(())
 }
 
-fn parse_x509_name_slash(name_der: &[u8]) -> Option<String> {
+/// Writes a value like OpenSSL's `X509_NAME_oneline`, whose text MySQL compares with that of the
+/// account: the stored bytes, those that are not printable ASCII as `\xC3`, and a backslash before
+/// `/` and `+`, but not before `=` or another backslash. `None` if a backslash of the value could
+/// be taken for one that is added, here or in our own form: `/O=a\/CN=b` is both one attribute and
+/// two.
+fn append_openssl_value(_tag: u8, value: &[u8], out: &mut String) -> Option<()> {
+    let mut bytes = value.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\'
+                if (bytes.peek()).is_none_or(|next| {
+                    !matches!(next, b' '..=b'~') || br"/+=\x".contains(next)
+                }) =>
+            {
+                return None;
+            }
+            b'/' | b'+' => out.extend(['\\', char::from(byte)]),
+            b' '..=b'~' => out.push(char::from(byte)),
+            _ => out.push_str(&format!("\\x{byte:02X}")),
+        }
+    }
+    Some(())
+}
+
+/// The name in slash notation; `append_value` writes the value of an attribute, given with its tag.
+fn parse_x509_name_slash(
+    name_der: &[u8],
+    append_value: impl Fn(u8, &[u8], &mut String) -> Option<()>,
+) -> Option<String> {
     let mut pos = 0usize;
     let mut out = String::new();
     while pos < name_der.len() {
@@ -328,12 +358,11 @@ fn parse_x509_name_slash(name_der: &[u8]) -> Option<String> {
                 return None;
             }
             let key = format_der_oid(oid_val)?;
-            let value = decode_x509_attr_value(str_tag, str_val)?;
             out.push(if first_in_rdn { '/' } else { '+' });
             first_in_rdn = false;
             out.push_str(&key);
             out.push('=');
-            escape_dn_attr_value(&value, &mut out);
+            append_value(str_tag, str_val, &mut out)?;
         }
     }
     if out.is_empty() { None } else { Some(out) }
@@ -437,12 +466,14 @@ pub fn parse_x509_cert_dn_info(cert_der: &[u8]) -> Option<ClientCertInfo> {
     }
 
     Some(ClientCertInfo {
-        issuer: parse_x509_name_slash(issuer_der)?,
+        issuer: parse_x509_name_slash(issuer_der, append_dn_attr_value)?,
         // A certificate can name its holder in the alternative names alone.
         subject: match subject_der {
             [] => String::new(),
-            name => parse_x509_name_slash(name)?,
+            name => parse_x509_name_slash(name, append_dn_attr_value)?,
         },
+        openssl_issuer: parse_x509_name_slash(issuer_der, append_openssl_value),
+        openssl_subject: parse_x509_name_slash(subject_der, append_openssl_value),
     })
 }
 
@@ -2797,6 +2828,57 @@ mod tests {
             subject: Some("/CN=app".to_owned()),
         };
         assert!(!named.satisfied_by(true, Some(&parsed)));
+    }
+
+    /// MySQL 8.4.10 compares with what OpenSSL's `X509_NAME_oneline` writes, which is also what
+    /// `openssl x509 -subject -nameopt compat` shows. The expected names come from there.
+    #[test]
+    fn names_of_certificates_may_be_required_as_openssl_writes_them() {
+        let require = |cert: &[u8], name: &str| {
+            let of_cert = parse_x509_cert_dn_info(cert).unwrap();
+            let [issuer, subject] = [(Some(name), None), (None, Some(name))].map(|(i, s)| {
+                RequireTls::X509 {
+                    issuer: i.map(str::to_owned),
+                    subject: s.map(str::to_owned),
+                }
+                .satisfied_by(true, Some(&of_cert))
+            });
+            assert_eq!(issuer, subject, "{name}");
+            subject
+        };
+        let bmp: Vec<u8> = "Mü Ā".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for (tag, value, openssl, ours) in [
+            (0x0C, "Müller".as_bytes(), r"M\xC3\xBCller", "Müller"),
+            (0x0C, "Ф €~".as_bytes(), r"\xD0\xA4 \xE2\x82\xAC~", "Ф €~"),
+            (0x1E, &bmp, r"\x00M\x00\xFC\x00 \x01\x00", "Mü Ā"),
+            (0x0C, b"a=b", "a=b", r"a\=b"),
+            (0x13, b"a/b+c", r"a\/b\+c", r"a\/b\+c"),
+            (0x0C, br"a\b", r"a\b", r"a\\b"),
+        ] {
+            let mut name = der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x0A], tag, value));
+            name.extend(der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x03], 0x0C, b"app")));
+            let cert = der_cert_with_names(Some(2), &name, &name, 0, &[]);
+            for value in [openssl, ours] {
+                assert!(require(&cert, &format!("/O={value}/CN=app")), "{value}");
+            }
+            assert!(!require(&cert, "/O=Muller/CN=app"));
+            assert!(!require(&cert, "/O=a/b+c/CN=app"));
+            assert!(!require(&cert, r"/O=M\xc3\xbcller/CN=app"));
+        }
+
+        // These would look like other names: O=a/CN=app, O=ü, O=a=b and O=\xC3 with a byte more.
+        for (value, openssl, ours) in [
+            (&br"a\"[..], r"/O=a\/CN=app", r"/O=a\\/CN=app"),
+            (br"\xC3\xBC", r"/O=\xC3\xBC/CN=app", r"/O=\\xC3\\xBC/CN=app"),
+            (br"a\=b", r"/O=a\=b/CN=app", r"/O=a\\\=b/CN=app"),
+            (r"\ü".as_bytes(), r"/O=\\xC3\xBC/CN=app", r"/O=\\ü/CN=app"),
+        ] {
+            let mut name = der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x0A], 0x0C, value));
+            name.extend(der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x03], 0x0C, b"app")));
+            let cert = der_cert_with_names(Some(2), &name, &name, 0, &[]);
+            assert!(!require(&cert, openssl), "{openssl}");
+            assert!(require(&cert, ours), "{ours}");
+        }
     }
 
     /// The time of a login must not tell which names exist or how their passwords are stored.
