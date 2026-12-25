@@ -237,19 +237,38 @@ pub struct PageFlush {
     pages: Vec<(u32, PageRef)>,
     page0: Option<Box<[u8; PAGE_SIZE]>>,
     writer: Box<dyn PageWriter>,
+    /// What Page 0 was before `page0` was made, and whether it had to be written.
+    before: Option<(Superblock, bool)>,
 }
 
 impl PageFlush {
     /// Writes the pages in ascending order, then Page 0, and syncs them.
+    ///
+    /// [`StorageError::DiskFull`]: there was no room for one of the pages. Page 0 is as before and the
+    /// log still has all of them, so this can be tried again after [`Pager::cancel_flush`].
     pub fn write(&mut self) -> Result<(), StorageError> {
         for (page_id, page) in &self.pages {
-            self.writer.write_page(*page_id, page)?;
+            self.writer
+                .write_page(*page_id, page)
+                .map_err(|err| match err {
+                    StorageError::Io(err) if is_disk_full(&err) => {
+                        StorageError::DiskFull(err.to_string())
+                    }
+                    err => err,
+                })?;
         }
         if let Some(page0) = &self.page0 {
             self.writer.write_page(0, page0)?;
         }
         self.writer.sync()
     }
+}
+
+fn is_disk_full(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
 }
 
 /// Immutable reference-counted page image shared between the page cache and read views.
@@ -976,6 +995,7 @@ impl Pager {
         }
 
         debug_assert!(!self.frames.is_empty());
+        let mut is_full = false;
         let mut spared = 0;
         loop {
             if self.clock_hand >= self.frames.len() {
@@ -989,20 +1009,27 @@ impl Pager {
             }
 
             let old_pid = self.frames[h].page_id;
-            if self.frames[h].dirty && self.flushing {
+            if self.frames[h].dirty && !self.flushing && !is_full {
+                match self.store.write_page(old_pid, &self.frames[h].data) {
+                    Ok(()) => {
+                        self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+                        self.stats.dirty_evictions.fetch_add(1, Ordering::Relaxed);
+                        self.frames[h].dirty = false;
+                        self.dirty_count -= 1;
+                    }
+                    Err(StorageError::Io(err)) if is_disk_full(&err) => is_full = true,
+                    Err(err) => return Err(err),
+                }
+            }
+            if self.frames[h].dirty {
                 spared += 1;
                 self.clock_hand = (h + 1) % self.frames.len();
                 if spared > self.frames.len() {
-                    // Nothing else is left: keep more pages than usual until the flush is over.
+                    // Nothing else is left: keep more pages than usual until the flush is over, or
+                    // until there is room on the disk.
                     return Ok(self.push_frame(page_id, data, since_epoch, dirty));
                 }
                 continue;
-            }
-            if self.frames[h].dirty {
-                self.store.write_page(old_pid, &self.frames[h].data)?;
-                self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
-                self.stats.dirty_evictions.fetch_add(1, Ordering::Relaxed);
-                self.dirty_count -= 1;
             }
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             self.page_slots.clear_slot(old_pid);
@@ -1452,12 +1479,14 @@ impl Pager {
             .map(|frame| (frame.page_id, Arc::clone(&frame.data)))
             .collect();
         pages.sort_unstable_by_key(|(pid, _)| *pid);
+        let before = checkpoint_lsn.map(|_| (self.superblock, self.superblock_dirty));
         let page0 = checkpoint_lsn.and_then(|lsn| self.next_page0(lsn, !pages.is_empty()));
         self.flushing = true;
         Ok(Some(PageFlush {
             pages,
             page0,
             writer,
+            before,
         }))
     }
 
@@ -1482,6 +1511,16 @@ impl Pager {
         let written = flush.pages.len() as u64 + u64::from(flush.page0.is_some());
         self.stats.disk_writes.fetch_add(written, Ordering::Relaxed);
         self.publish_cache_gauges();
+    }
+
+    /// Takes back what [`Self::start_flush`] began, after a [`StorageError::DiskFull`]. All pages stay
+    /// dirty. Nothing may have been published since then if Page 0 was to follow them.
+    pub fn cancel_flush(&mut self, flush: &PageFlush) {
+        self.flushing = false;
+        if let Some((superblock, dirty)) = flush.before {
+            self.superblock = superblock;
+            self.superblock_dirty = dirty;
+        }
     }
 
     /// Page 0 as a checkpoint at `checkpoint_lsn` writes it, or `None` when it stays as it is.

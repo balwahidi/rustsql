@@ -6102,6 +6102,11 @@ impl PersistentStore {
         self.pager.finish_flush(flush);
     }
 
+    /// See [`Pager::cancel_flush`].
+    pub(crate) fn cancel_flush(&mut self, flush: &PageFlush) {
+        self.pager.cancel_flush(flush);
+    }
+
     /// Marks that the next commit in the newly recycled WAL generation should include Page 0
     /// and emit fresh first-touch `FpiPage` frames for every modified page.
     pub fn mark_wal_recycled(&mut self) {
