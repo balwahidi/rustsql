@@ -276,7 +276,10 @@ fn assign(
                     crate::exec::to_store(expr, value).into_owned()
                 }
             };
-            coerce_dml(value, column, row_num, ctx.config.strict_mode, ctx)?
+            match value {
+                EvalValue::Null if column.auto_increment => make_zero_int_for_col(column.col_type),
+                value => coerce_dml(value, column, row_num, ctx.config.strict_mode, ctx)?,
+            }
         };
     }
     // As without triggers, `ON UPDATE` values are set before they run.

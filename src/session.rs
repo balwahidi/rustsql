@@ -20190,6 +20190,9 @@ fn rewrite_insert_for_view(
         InsertSource::Query(q) => InsertSource::Query(Box::new((**q).clone().into_owned())),
     };
 
+    if let Some(alias) = &stmt.row_alias {
+        upsert_names::check_view_names(stmt, alias, chain, &new_cols)?;
+    }
     let row_alias = stmt.row_alias.as_ref().map(|a| a.clone().into_owned());
     let base_col_exprs: Vec<(String, Expr<'static>)> = chain
         .col_expr_map
@@ -20201,12 +20204,19 @@ fn rewrite_insert_for_view(
             )
         })
         .collect();
+    // The new row has the columns of the table, under their names there.
     let ra_exprs = row_alias.as_ref().map(|ra| {
-        qualify_base_col_exprs(
-            &chain.col_expr_map,
-            &chain.base_table_name,
-            ra.name.as_ref(),
-        )
+        let of_row = |column: &Ident<'static>| Expr {
+            kind: ExprKind::Column {
+                schema: None,
+                table: Some(ra.clone()),
+                column: column.clone(),
+            },
+            span: column.span,
+        };
+        (new_cols.iter())
+            .map(|column| (column.name.to_string(), of_row(column)))
+            .collect::<Vec<_>>()
     });
     let mut on_duplicate = Vec::with_capacity(stmt.on_duplicate.len());
     for assign in &stmt.on_duplicate {
@@ -28250,13 +28260,12 @@ fn compute_upsert_updated_row(
                 params,
                 &schema.columns[col_idx],
             )?;
-            coerce_dml(
-                crate::exec::to_store(&assign.value, eval_val),
-                &schema.columns[col_idx],
-                row_num,
-                strict_mode,
-                ctx,
-            )?
+            let column = &schema.columns[col_idx];
+            match crate::exec::to_store(&assign.value, eval_val) {
+                // An `AUTO_INCREMENT` column takes `NULL` in an insert, and only new rows a number.
+                EvalValue::Null if column.auto_increment => make_zero_int_for_col(column.col_type),
+                value => coerce_dml(value, column, row_num, strict_mode, ctx)?,
+            }
         };
         updated_row[col_idx] = coerced;
     }
@@ -43021,6 +43030,58 @@ impl Session {
         self.read_trigger_insert_conflicts(storage_key, table_id, schema, candidate_row, &maybe_pk)
     }
 
+    /// Checks the foreign keys of `row` that InnoDB checks before it finds `in_the_way`: those of
+    /// the keys up to the first one that both rows have in common.
+    fn check_earlier_references(
+        &mut self,
+        db: &str,
+        schema: &TableSchema,
+        row: &[Value],
+        in_the_way: &[Value],
+    ) -> Result<(), SqlError> {
+        if !self.config.foreign_key_checks || schema.foreign_keys.is_empty() {
+            return Ok(());
+        }
+        let is_same_primary =
+            schema.has_pk() && encode_raw_pk(schema, row)? == encode_raw_pk(schema, in_the_way)?;
+        let mut shared = None;
+        if !is_same_primary {
+            for (position, key) in schema.indexes.iter().enumerate().filter(|(_, k)| k.unique) {
+                let (own, has_null) = encode_index_prefix_for_def(schema, key, row)?;
+                if !has_null && own == encode_index_prefix_for_def(schema, key, in_the_way)?.0 {
+                    shared = Some(position);
+                    break;
+                }
+            }
+        }
+        let is_first =
+            |fk: &ForeignKeyDef| row_faults::key_of(schema, fk).is_some_and(|key| key <= shared);
+        if !schema.foreign_keys.iter().any(is_first) {
+            return Ok(());
+        }
+        let mut checked = schema.clone();
+        checked.foreign_keys.retain(is_first);
+        let rows = [(None, row.to_vec())];
+        let active = &mut self.active_tx.as_mut().expect("active tx").state;
+        match (&mut self.catalog, active) {
+            (CatalogBackend::Owned(cat), ActiveTxState::Persistent { overlay }) => {
+                let store = cat.persistent_store_mut().expect("persistent store");
+                check_insert_fks_persistent(store, overlay, db, &checked, &rows, true)
+            }
+            (CatalogBackend::Owned(cat), ActiveTxState::InMemory { tables, .. }) => {
+                let (_, _, _, default_db) = cat.in_memory_all_parts().expect("in-memory catalog");
+                let default_db = default_db.unwrap_or(DEFAULT_DATABASE);
+                check_insert_fks_in_memory(tables, db, &checked, &rows, default_db, true)
+            }
+            (CatalogBackend::Shared(sc), ActiveTxState::Concurrent(tx)) => {
+                let mut cat = sc.lock();
+                tx.observe_staged_epoch(&cat);
+                check_insert_fks_concurrent(&mut cat, tx, db, &checked, &rows, true)
+            }
+            _ => unreachable!("the transaction is one of the catalog's kind"),
+        }
+    }
+
     fn read_trigger_insert_conflicts(
         &mut self,
         storage_key: &str,
@@ -44009,16 +44070,19 @@ impl Session {
         resolved: ResolvedDmlTriggerTarget,
     ) -> Result<InsertOutcome, SqlError> {
         let mut owned_stmt: Option<InsertStmt<'static>> = None;
-        let view_checks: Vec<(String, String, Expr<'static>)> =
-            if let Some(ref chain) = resolved.view_chain {
-                let uf = self.make_basic_user_filter();
-                check_view_insert(Some(uf), chain, stmt)?;
-                let rewritten = rewrite_insert_for_view(stmt, chain, self.config.strict_mode)?;
-                owned_stmt = Some(rewritten);
-                chain.view_checks.clone()
-            } else {
-                Vec::new()
-            };
+        let view_checks: Vec<(String, String, Expr<'static>)> = if let Some(ref chain) =
+            resolved.view_chain
+        {
+            let uf = self.make_basic_user_filter();
+            check_view_insert(Some(uf), chain, stmt)?;
+            // A trigger may set a required column that the view lacks: checked below.
+            let is_strict = self.config.strict_mode && resolved.triggers.before_insert.is_empty();
+            let rewritten = rewrite_insert_for_view(stmt, chain, is_strict)?;
+            owned_stmt = Some(rewritten);
+            chain.view_checks.clone()
+        } else {
+            Vec::new()
+        };
         let eff_stmt: &InsertStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
         let target_indices = resolve_insert_column_indices(&resolved.schema, eff_stmt)?;
         let shown = Vec::from_iter(resolved.hidden_rows());
@@ -44245,10 +44309,22 @@ impl Session {
                         Some(c) == ai_col || omitted_no_default[c]
                     })?;
                     let mut probe_row = new_row.clone();
+                    let is_refused = sess.config.strict_mode && eff_stmt.mode != InsertMode::Ignore;
+                    if let Some(chain) = resolved.view_chain.as_ref().filter(|_| is_refused)
+                        && (0..schema.columns.len()).any(|idx| {
+                            omitted_no_default[idx]
+                                && matches!(new_row[idx], Value::Null)
+                                && is_required_column(&schema, idx)
+                        })
+                    {
+                        return Err(SqlError::view_field_no_default(
+                            &chain.outer_view_db,
+                            &chain.outer_view_name,
+                            None,
+                        ));
+                    }
                     if eff_stmt.mode == InsertMode::Replace || !eff_stmt.on_duplicate.is_empty() {
                         // The rows in its way are looked for with the whole key.
-                        let is_refused =
-                            sess.config.strict_mode && eff_stmt.mode != InsertMode::Ignore;
                         for (idx, col) in schema.columns.iter().enumerate() {
                             if omitted_no_default[idx] && matches!(probe_row[idx], Value::Null) {
                                 probe_row[idx] = omitted_default(col)
@@ -44282,7 +44358,7 @@ impl Session {
                         return Err(e);
                     }
                     if eff_stmt.mode == InsertMode::Replace {
-                        let conflicts = sess.probe_insert_conflicts_in_active_tx(
+                        let mut conflicts = sess.probe_insert_conflicts_in_active_tx(
                             &storage_key,
                             table_id,
                             &schema,
@@ -44294,7 +44370,9 @@ impl Session {
                             && !sess.with_catalog(|cat| {
                                 catalog_has_referencing_fks(cat, &target_db, &schema.name)
                             });
-                        for (old_ck, old_row) in conflicts {
+                        while !conflicts.is_empty() {
+                            let has_more = conflicts.len() > 1;
+                            let (old_ck, old_row) = conflicts.swap_remove(0);
                             sess.eval_view_checks_in_active_tx(
                                 &target_db, &shown, &schema, &old_row,
                             )
@@ -44330,6 +44408,15 @@ impl Session {
                                     TriggerEvent::Delete,
                                     Some(old_row),
                                     None,
+                                )?;
+                            }
+                            // The delete may have changed the others through foreign keys.
+                            if has_more {
+                                conflicts = sess.probe_insert_conflicts_in_active_tx(
+                                    &storage_key,
+                                    table_id,
+                                    &schema,
+                                    &probe_row,
                                 )?;
                             }
                         }
@@ -44371,6 +44458,15 @@ impl Session {
                             &probe_row,
                         )?;
                         if let Some((old_ck, old_row)) = conflicts.into_iter().next() {
+                            if let Err(e) = sess
+                                .check_earlier_references(&target_db, &schema, &probe_row, &old_row)
+                            {
+                                if eff_stmt.mode == InsertMode::Ignore {
+                                    warnings.push(warning_from_error(e));
+                                    continue;
+                                }
+                                return Err(e);
+                            }
                             let mut upd_row = sess.upserted_row(
                                 upsert.as_mut().expect("an upsert has assignments"),
                                 &old_row,
@@ -44380,7 +44476,6 @@ impl Session {
                                 !trigs.before_update.is_empty(),
                             )?;
                             if !trigs.before_update.is_empty() {
-                                let given = upd_row.clone();
                                 upd_row = sess
                                     .fire_triggers(
                                         &target_db,
@@ -44392,8 +44487,7 @@ impl Session {
                                         Some(upd_row),
                                     )?
                                     .expect("UPDATE trigger keeps new_row");
-                                let had_value = |idx: usize| !matches!(given[idx], Value::Null);
-                                if let Some(err) = null_from_trigger(&schema, &upd_row, had_value) {
+                                if let Some(err) = null_from_trigger(&schema, &upd_row, |_| true) {
                                     let ignore = eff_stmt.mode == InsertMode::Ignore;
                                     match AfterNull::of(err, ignore, sess) {
                                         AfterNull::Stop => {

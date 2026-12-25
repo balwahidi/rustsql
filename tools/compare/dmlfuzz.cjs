@@ -320,6 +320,19 @@ async function reduce(statements, first) {
 }
 const shown = (x) => JSON.stringify(x).slice(0, 700);
 
+/// Whether the rows are the same but for the first column, and that is one that generates numbers.
+function onlyIdsDiffer(found, history) {
+  const t = /^CONTENTS (\w)$/.exec(found?.[0] ?? '')?.[1];
+  if (!t || !history.some((h) => h.startsWith(`CREATE TABLE ${t} `) && h.includes('AUTO_INCREMENT'))) return false;
+  const rest = (o) => JSON.stringify(o.rows?.map?.((row) => String(row.slice(1))).sort());
+  return rest(found[1]) === rest(found[2]);
+}
+
+/// Whether MySQL counts more rows for an upsert with the same result: it counts a NULL assigned to a
+/// NULL as a change if the column has a default, and an assignment that a trigger takes back.
+function onlyCountsMore(found, sql) {
+  return found?.[0] === 'AFFECTED' && found[1].affected > found[2].affected && /ON DUPLICATE KEY UPDATE/.test(sql);
+}
 async function main() {
   const minors = {};
   const stats = { seed: SEED, statements: 0, errors: 0, differences: 0, loose: 0 };
@@ -345,6 +358,8 @@ async function main() {
           break;
         }
         if (m.errno !== r.errno) found = [`ERROR ${m.errno ?? 'none'} / ${r.errno ?? 'none'}`, m, r];
+        // Without one of its tables a round would only compare error 1146.
+        else if (m.errno !== undefined) refused = true;
       } else {
         const x = await step(cs, s.sql, tables);
         found = x.found;
@@ -355,7 +370,7 @@ async function main() {
         stats.statements++;
         if (x.m.errno !== undefined) stats.errors++;
       }
-      loose = !!s.loose || AUTO;
+      loose = !!s.loose || AUTO || onlyIdsDiffer(found, history) || onlyCountsMore(found, history.at(-1));
       if (found) history.length = i + 1;
     }
     for (const c of cs) c.destroy();

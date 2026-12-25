@@ -197,6 +197,7 @@ answers! {
     json_values
     negated_numbers
     nulls_for_required
+    plus_signs
     replaced_rows
     respelled_parents
     stored_times
@@ -204,6 +205,8 @@ answers! {
     times_in_choices
     unsigned_numbers
     upserted_rows
+    upserted_views
+    upserts_beside_triggers
     user_variables
     years_of_dates
     zerofill

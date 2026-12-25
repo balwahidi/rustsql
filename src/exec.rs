@@ -6444,6 +6444,11 @@ pub fn eval_single_table_where_with_cache_and_alias(
     .are_met(expr, EvalSource::Row(row), Some(&mut subq))
 }
 
+/// Whether `test` holds for any part of `expr` outside subqueries.
+pub(crate) fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) -> bool {
+    scan::expr_any(expr, test)
+}
+
 /// Whether `expr` names a column, outside subqueries.
 pub fn expr_reads_columns(expr: &Expr<'_>) -> bool {
     scan::expr_any(expr, &|kind| matches!(kind, ExprKind::Column { .. }))
@@ -11375,16 +11380,7 @@ fn infer_expr_type(
             "Select item reference outside its select list",
             Some(expr.span),
         )),
-        ExprKind::UnaryPos(e) => {
-            let (col, not_null) =
-                infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
-            let col = match col {
-                ColumnType::Enum => ColumnType::BigInt,
-                ColumnType::Set => ColumnType::BigIntUnsigned,
-                col => col,
-            };
-            Ok((col, not_null))
-        }
+        ExprKind::UnaryPos(e) => infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth),
         ExprKind::UnaryNeg(e) => {
             let (ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
             let out_ct = match ct {
@@ -16804,12 +16800,7 @@ fn apply_to_operand<'a>(
                 Ok(EvalValue::Text(Cow::Owned(eval_value_to_string(&value))))
             }
         }
-        // `+x` is `x`, except that an `ENUM` or a `SET` becomes its number.
-        ExprKind::UnaryPos(_) => Ok(match value {
-            EvalValue::Enum { idx, .. } => EvalValue::Int(idx.into()),
-            EvalValue::Set { bits, .. } => EvalValue::UInt(bits),
-            value => value,
-        }),
+        ExprKind::UnaryPos(_) => Ok(value),
         ExprKind::UnaryNeg(_) => {
             let value = convert::operand_number(operand, value);
             let is_time = matches!(
