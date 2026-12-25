@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use super::{Parser, is_reserved_keyword};
 use crate::ast::{
-    Expr, ExprKind, Ident, OrderByItem, QueryBody, SelectProjectionItem, SelectStmt, SetOpBranch,
-    SetOpKind, SetOpQuery, Statement, TableRef, TableSource, WindowSpec,
+    Expr, ExprKind, Ident, InsertSource, OrderByItem, QueryBody, SelectProjectionItem, SelectStmt,
+    SetOpBranch, SetOpKind, SetOpQuery, Statement, TableRef, TableSource, WindowSpec,
 };
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::lexer::TokenKind;
@@ -22,6 +22,40 @@ fn window_error(errno: u16, message: String, span: Span) -> SqlError {
         "HY000",
         message,
         Some(span),
+    )
+}
+
+/// Whether the first `SELECT` of the statement's own query says `SQL_CALC_FOUND_ROWS`, which no
+/// other may.
+pub(super) fn counts_found_rows(stmt: &Statement<'_>) -> bool {
+    fn first(query: &QueryBody<'_>) -> bool {
+        match query {
+            QueryBody::Select(select) => select.calc_found_rows,
+            QueryBody::Union(union) => first(&union.first),
+        }
+    }
+    match stmt {
+        Statement::Select(select) => select.calc_found_rows,
+        Statement::Union(union) => first(&union.first),
+        Statement::Explain { body, .. } => first(body),
+        Statement::Insert(insert) => {
+            matches!(&insert.source, InsertSource::Query(query) if first(query))
+        }
+        Statement::CreateTable(create) => {
+            (create.source.as_ref()).is_some_and(|source| first(&source.query))
+        }
+        Statement::CreateView(view) => first(&view.query),
+        _ => false,
+    }
+}
+
+pub(super) fn misplaced_found_rows() -> SqlError {
+    SqlError::new(
+        ErrorCategory::Syntax,
+        1234,
+        "42000",
+        "Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'",
+        None,
     )
 }
 

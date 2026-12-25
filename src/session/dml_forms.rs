@@ -4,7 +4,7 @@
 use std::io::Write as _;
 
 use super::*;
-use crate::ast::{IntoFile, LimitParam, PrepareSource};
+use crate::ast::{IntoFile, PrepareSource};
 
 /// One statement of `PREPARE`.
 #[derive(Debug)]
@@ -28,7 +28,7 @@ fn unknown_statement(name: &str, command: &str) -> SqlError {
     )
 }
 
-fn incorrect_execute_arguments() -> SqlError {
+pub(super) fn incorrect_execute_arguments() -> SqlError {
     SqlError::new(
         ErrorCategory::TypeError,
         1210,
@@ -291,40 +291,12 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         let mut plain = select.clone();
         plain.outfile = None;
-        plain.calc_found_rows = false;
-        if select.calc_found_rows {
-            plain.limit = None;
-        }
-        let mut output = if plain.into.is_empty() {
+        let output = if plain.into.is_empty() {
             self.warn_of_into(select);
-            self.exec_query_stmt(QueryRef::Select(&plain), params)?
+            self.exec_counting_select(&plain, params)?
         } else {
             self.exec_select_into(&plain, params)?
         };
-        if select.calc_found_rows {
-            self.last_warnings.push(WarningEntry {
-                level: "Warning",
-                code: 1287,
-                message: "SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future \
-                          release. Consider using two separate queries instead."
-                    .to_owned(),
-            });
-            if let QueryOutput::Rows { rows, .. } = &mut output {
-                self.config.functions.set_found_rows(rows.len() as u64);
-                if let Some(limit) = &select.limit {
-                    let number = |param: LimitParam| match param {
-                        LimitParam::Lit(n) => Ok(n),
-                        LimitParam::Placeholder(index, _) => params
-                            .get(index)
-                            .and_then(|value| value.to_string().parse::<usize>().ok())
-                            .ok_or_else(incorrect_execute_arguments),
-                    };
-                    let (offset, count) = (number(limit.offset)?, number(limit.count)?);
-                    rows.drain(..offset.min(rows.len()));
-                    rows.truncate(count);
-                }
-            }
-        }
         let Some(file) = &select.outfile else {
             return Ok(output);
         };
