@@ -1,6 +1,6 @@
 # Hand-over: branch `fix/audit-critical`
 
-State on 2026-12-24. Delete this file when its list is done.
+State on 2026-12-25. Delete this file when its list is done.
 
 ## What the branch holds
 
@@ -179,6 +179,8 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 - If a row has two errors, the other one may be reported (1364 before 1048, 1264, 1265 and 1366).
 - `DELETE ... WHERE x IN (SELECT ..) ORDER BY .. LIMIT` decides on all rows first; in MySQL a row's cascade changes what
   the subquery finds for the next one.
+- `REPLACE INTO p SELECT .. FROM c` reads all rows of `c` first; in MySQL a row can already show what the cascade of an
+  earlier one changed in `c`.
 - Gaps in `AUTO_INCREMENT` values differ after a rollback, so generated ids can differ.
 - `1 IN (1 COLLATE utf8mb4_bin, column with another explicit collation)` is refused with 1267.
 - A `BIGINT UNSIGNED` id can be 18446744073709551615; MySQL stops one before it with error 1467.

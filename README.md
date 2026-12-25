@@ -56,6 +56,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
+A release build takes several minutes, because the whole program is optimized as one unit.
+
 ### Local SQL Script Mode (CLI)
 
 Execute SQL from stdin against an in-memory session or a persistent `--data-dir`:
