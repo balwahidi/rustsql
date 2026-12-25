@@ -366,6 +366,16 @@ fn serializable_reads_lock_all_they_read() {
 /// Workers that take jobs with `SKIP LOCKED` get each job once and never wait.
 #[test]
 fn workers_share_a_queue() {
+    share_a_queue("job");
+}
+
+/// The same through a view.
+#[test]
+fn workers_share_a_view_of_a_queue() {
+    share_a_queue("open_job");
+}
+
+fn share_a_queue(from: &'static str) {
     const JOBS: i64 = 120;
     let tmp = TempDir::new("queue");
     for sc in [SharedCatalog::open(&tmp.0).unwrap(), SharedCatalog::new()] {
@@ -373,6 +383,11 @@ fn workers_share_a_queue() {
         setup
             .execute_one(
                 "CREATE TABLE job (id INT PRIMARY KEY, state INT, worker INT, KEY (state))",
+            )
+            .unwrap();
+        setup
+            .execute_one(
+                "CREATE VIEW open_job AS SELECT id, worker, state FROM job WHERE state < 1",
             )
             .unwrap();
         for id in 0..JOBS {
@@ -389,7 +404,7 @@ fn workers_share_a_queue() {
                         session.execute_one("BEGIN").unwrap();
                         let order = ["", "ORDER BY id DESC"][worker % 2];
                         let next = format!(
-                            "SELECT id, worker FROM job WHERE state = 0 {order} LIMIT 1 \
+                            "SELECT id, worker FROM {from} WHERE state = 0 {order} LIMIT 1 \
                              FOR UPDATE SKIP LOCKED"
                         );
                         let QueryOutput::Rows { rows, .. } = session.execute_one(&next).unwrap()

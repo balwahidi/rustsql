@@ -44,15 +44,17 @@ pub use written_tables::NamedColumn;
 use self::conditions::Conditions;
 pub(crate) use self::ignore::{coerce_dml, ignored_default, omitted_default};
 pub use self::json_table::JsonTablePlan;
-pub use self::param_types::ParamType;
-pub(crate) use self::param_types::bind_param_types;
+pub use self::param_types::{ParamKind, ParamType};
+pub(crate) use self::param_types::{
+    bind_param_types, describe_count, describe_query_values, describe_value,
+};
 use self::read_log::RowLimits;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
 use self::unique_rows::{TotalRows, UniqueRows, column_collations, distinct_rows, matched_rows};
 pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
-pub(crate) use functions::{NullRule, StatementOutcome};
+pub(crate) use functions::{NullRule, StatementOutcome, zlib_pack, zlib_unpack};
 pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
 pub(crate) use upsert_subquery::{UpsertScopes, VALUES_ROW};
@@ -6837,8 +6839,8 @@ pub fn materialize_ctes_for_select(
 /// Evaluates `from` + `joins` + optional `where_clause` carrying each base table's canonical row
 /// key alongside the combined column values.
 ///
-/// `table_rows_by_slot[i]` MUST be `Some(keyed_rows)` for user base tables and `None` for derived
-/// or virtual tables (which are materialized automatically from `store`).
+/// `table_rows_by_slot[i]` MUST be `Some(keyed_rows)` for user base tables, can be so for views, and
+/// is `None` for derived or virtual tables (which are materialized automatically from `store`).
 #[allow(clippy::too_many_arguments)]
 pub fn eval_keyed_join_with_store(
     store: &mut QueryStore<'_>,
@@ -6853,18 +6855,29 @@ pub fn eval_keyed_join_with_store(
     let mut tables = Vec::with_capacity(1 + joins.len());
     let mut offset = 0usize;
 
-    let base_bt = bind_table_ref_exec(
-        store,
-        active_ctes,
-        from,
-        offset,
-        table_nullable_from_joins(joins, 0),
-        None,
-        ctx,
-        params,
-        0,
-        None,
-    )?;
+    // The rows of a view can be given too, then it is not evaluated.
+    let mut bind = |slot: usize, table: &TableRef<'_>, offset: usize| {
+        let nullable = table_nullable_from_joins(joins, slot);
+        if matches!(table_rows_by_slot.get(slot), Some(Some(_))) {
+            let ctes = active_ctes;
+            return bind_table_ref_readonly(
+                store, ctes, table, offset, nullable, None, ctx, params, 0,
+            );
+        }
+        bind_table_ref_exec(
+            store,
+            active_ctes,
+            table,
+            offset,
+            nullable,
+            None,
+            ctx,
+            params,
+            0,
+            None,
+        )
+    };
+    let base_bt = bind(0, from, offset)?;
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
@@ -6876,18 +6889,7 @@ pub fn eval_keyed_join_with_store(
             ));
         }
         let t_idx = j_idx + 1;
-        let bt = bind_table_ref_exec(
-            store,
-            active_ctes,
-            &join.table,
-            offset,
-            table_nullable_from_joins(joins, t_idx),
-            None,
-            ctx,
-            params,
-            0,
-            None,
-        )?;
+        let bt = bind(t_idx, &join.table, offset)?;
         if has_duplicate_table_alias(&tables, &bt) {
             let span = join
                 .table
@@ -7253,7 +7255,7 @@ pub fn project_locked_rows(
     rows: Vec<Vec<Value>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
-) -> Result<QueryOutput, SqlError> {
+) -> Result<(Vec<ColumnMeta>, Vec<Vec<Value>>), SqlError> {
     let expanded = expand_select_projection(
         stmt,
         Some(scope),
@@ -7300,7 +7302,7 @@ pub fn project_locked_rows(
         memory.add(estimate_row_bytes(&proj))?;
         out_rows.push(proj);
     }
-    Ok(client_rows(columns, out_rows))
+    Ok((columns, out_rows))
 }
 
 /// Sorts `jrows` according to `stmt.order_by`, resolving table columns, expressions, projection
@@ -7418,7 +7420,7 @@ pub fn execute_select_from_locked_rows(
     combined_rows: Vec<Vec<Value>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
-) -> Result<QueryOutput, SqlError> {
+) -> Result<(Vec<ColumnMeta>, Vec<Vec<Value>>), SqlError> {
     let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let expanded = expand_select_projection(
         stmt,
@@ -7795,7 +7797,7 @@ pub fn execute_select_from_locked_rows(
     if let Some(lim) = resolved_limit {
         rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
     }
-    Ok(client_rows(columns, rows))
+    Ok((columns, rows))
 }
 
 /// Attempts to recognize a simple constant equality predicate `pk = <const>` for fast O(log N)
@@ -9705,6 +9707,7 @@ fn validate_expr_full(
             ctx,
             params,
             depth,
+            clause: context,
         }
         .note(expr);
     }
@@ -21954,7 +21957,7 @@ fn validate_or_infer_recursive_cte(
 ) -> Result<(TableSchema, Vec<ColumnMeta>, Vec<bool>), SqlError> {
     let (u, first_sel, flat_branches, rec_start) = split_recursive_cte_union(cte)?;
     if full_validate {
-        u.limit.map(|l| l.check_bound(params.len())).transpose()?;
+        param_types::check_limit(u.limit, ctx, params)?;
     }
     let cte_name = cte.name.name.as_ref();
 
@@ -22864,7 +22867,7 @@ fn resolve_named_table(
     })
 }
 
-fn view_cycle_key(view_db: &str, view_name: &str) -> String {
+pub(crate) fn view_cycle_key(view_db: &str, view_name: &str) -> String {
     format!("{}\0{view_name}", view_db.to_ascii_lowercase())
 }
 
@@ -22926,7 +22929,7 @@ fn apply_view_column_names(
     }
 }
 
-fn map_view_expand_err(view_name: &str, err: SqlError, span: Option<Span>) -> SqlError {
+pub(crate) fn map_view_expand_err(view_name: &str, err: SqlError, span: Option<Span>) -> SqlError {
     if matches!(err.errno, 1146 | 1054 | 1353) {
         SqlError::view_invalid(view_name, span)
     } else {
@@ -26127,27 +26130,6 @@ fn validate_union_order_by(
     Ok(())
 }
 
-fn reject_locking_read_on_views(
-    store: &QueryStore<'_>,
-    stmt: &SelectStmt<'_>,
-    active_ctes: Option<&CteScope>,
-    ctx: EvalCtx<'_>,
-) -> Result<(), SqlError> {
-    let clauses = lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
-    let tables = (stmt.from.iter()).chain(stmt.joins.iter().map(|join| &join.table));
-    for (tr, clause) in tables.zip(clauses) {
-        if let (TableSource::Named { schema, name }, Some(clause)) = (&tr.source, clause)
-            && lookup_named_view(store, active_ctes, schema.as_ref(), name, ctx).is_some()
-        {
-            return Err(SqlError::unsupported(
-                "Locking reads on views are not supported",
-                Some(clause.span),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn validate_select_inner(
     store: &QueryStore<'_>,
     stmt: &SelectStmt<'_>,
@@ -26181,9 +26163,7 @@ fn validate_select_inner(
         );
         return Ok(columns);
     }
-    stmt.limit
-        .map(|l| l.check_bound(params.len()))
-        .transpose()?;
+    param_types::check_limit(stmt.limit, ctx, params)?;
     let owned_ctes = if stmt.ctes.is_empty() {
         None
     } else {
@@ -26192,7 +26172,7 @@ fn validate_select_inner(
         )?)
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
-    reject_locking_read_on_views(store, stmt, active_ctes, ctx)?;
+    lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
     if stmt.from.is_none() {
         let expanded = expand_select_projection(
             stmt,
@@ -26415,9 +26395,7 @@ fn validate_union_inner(
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
     }
-    stmt.limit
-        .map(|l| l.check_bound(params.len()))
-        .transpose()?;
+    param_types::check_limit(stmt.limit, ctx, params)?;
     let owned_ctes = if stmt.ctes.is_empty() {
         None
     } else {
@@ -28175,7 +28153,7 @@ fn execute_select_once(
         )?)
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
-    reject_locking_read_on_views(store, stmt, active_ctes, ctx)?;
+    lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
     let uncorrelated =
         collect_uncorrelated_subqueries_for_select(stmt, store, active_ctes, ctx, params, depth);
     let mut subq_cache: HashMap<(usize, usize), CachedSubquery> = HashMap::new();
@@ -32676,6 +32654,8 @@ fn where_fully_covered_by_single_col(
     };
     let schema = &scope.tables[0].schema;
     let col_type = schema.columns[target_col].col_type;
+    // A range over the keys has no end where the key of the value is shortened, see `can_bound`.
+    let is_exact_bound = |bound: BoundConst| matches!(bound, BoundConst::Exact(value) if can_bound(&schema.columns[target_col], &value));
     let mut terms = Vec::new();
     flatten_and_terms(w, &mut terms);
     for term in &terms {
@@ -32744,10 +32724,7 @@ fn where_fully_covered_by_single_col(
                     params,
                     "where clause",
                 )?;
-                if !matches!(
-                    classify_bound_const(col_type, &ev, ctx, val_expr.span)?,
-                    BoundConst::Exact(_)
-                ) {
+                if !is_exact_bound(classify_bound_const(col_type, &ev, ctx, val_expr.span)?) {
                     return Ok(false);
                 }
             }
@@ -32815,13 +32792,9 @@ fn where_fully_covered_by_single_col(
                     params,
                     "where clause",
                 )?;
-                if !matches!(
-                    classify_bound_const(col_type, &lo_ev, ctx, low.span)?,
-                    BoundConst::Exact(_)
-                ) || !matches!(
-                    classify_bound_const(col_type, &hi_ev, ctx, high.span)?,
-                    BoundConst::Exact(_)
-                ) {
+                if !is_exact_bound(classify_bound_const(col_type, &lo_ev, ctx, low.span)?)
+                    || !is_exact_bound(classify_bound_const(col_type, &hi_ev, ctx, high.span)?)
+                {
                     return Ok(false);
                 }
             }
@@ -33039,6 +33012,11 @@ fn where_fully_covered_by_expr_key(
     let Some(target_key) = canonical_expr_key_from_sql(target_expr_sql, table_name) else {
         return Ok(false);
     };
+    let is_no_bound = |bound: BoundConst| match bound {
+        BoundConst::NonIndexable => true,
+        BoundConst::Exact(value) => !text_key::can_bound(idx_type, idx_coll, &value, None),
+        _ => false,
+    };
     let mut terms = Vec::new();
     flatten_and_terms(w, &mut terms);
     for term in &terms {
@@ -33078,10 +33056,7 @@ fn where_fully_covered_by_expr_key(
                     params,
                     "where clause",
                 )?;
-                if matches!(
-                    classify_bound_const(idx_type, &ev, ctx, val_expr.span)?,
-                    BoundConst::NonIndexable
-                ) {
+                if is_no_bound(classify_bound_const(idx_type, &ev, ctx, val_expr.span)?) {
                     return Ok(false);
                 }
             }
@@ -33124,13 +33099,9 @@ fn where_fully_covered_by_expr_key(
                     params,
                     "where clause",
                 )?;
-                if matches!(
-                    classify_bound_const(idx_type, &lo_ev, ctx, low.span)?,
-                    BoundConst::NonIndexable
-                ) || matches!(
-                    classify_bound_const(idx_type, &hi_ev, ctx, high.span)?,
-                    BoundConst::NonIndexable
-                ) {
+                if is_no_bound(classify_bound_const(idx_type, &lo_ev, ctx, low.span)?)
+                    || is_no_bound(classify_bound_const(idx_type, &hi_ev, ctx, high.span)?)
+                {
                     return Ok(false);
                 }
             }
@@ -33157,10 +33128,7 @@ fn where_fully_covered_by_expr_key(
                         params,
                         "where clause",
                     )?;
-                    if matches!(
-                        classify_bound_const(idx_type, &iv, ctx, item.span)?,
-                        BoundConst::NonIndexable
-                    ) {
+                    if is_no_bound(classify_bound_const(idx_type, &iv, ctx, item.span)?) {
                         return Ok(false);
                     }
                 }

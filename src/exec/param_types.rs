@@ -1,56 +1,141 @@
 //! The types of the parameters of a prepared statement.
 //!
-//! As in MySQL, the place of a `?` gives it a type when the statement is prepared, and a string
-//! bound to it is read as that type. `'2.50' + id` is a `DOUBLE`, but `? + id` with the same string
-//! is an exact number. Only places that change a result are looked at: arithmetic, `ROUND`,
-//! `TRUNCATE` and the functions that return one of their arguments.
+//! As in MySQL, the place of a `?` gives it a type when the statement is prepared, which the client
+//! is told. Some clients choose by it how they send a value.
+//!
+//! A string bound to a number is read as one where that changes a result: `'2.50' + id` is a
+//! `DOUBLE`, but `? + id` with the same string is an exact number. Those places are arithmetic,
+//! `ROUND`, `TRUNCATE`, the functions that return one of their arguments, and `LIMIT`.
 
 use super::*;
+use crate::ast::{LimitClause, LimitParam};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParamType {
-    Integer { unsigned: bool },
+/// What a client is told about a parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParamKind {
+    Integer {
+        unsigned: bool,
+    },
     Decimal,
+    Double,
+    #[default]
+    Text,
+    LongText,
+    Binary,
+    LongBinary,
+    DateTime,
+    Date,
+    Time,
+    Year,
+    Bit,
+    Json,
 }
 
-impl ParamType {
-    fn of(column: ColumnType) -> Option<Self> {
+impl From<ColumnType> for ParamKind {
+    fn from(column: ColumnType) -> Self {
         match column {
             ColumnType::TinyInt
             | ColumnType::SmallInt
             | ColumnType::MediumInt
             | ColumnType::Int
-            | ColumnType::BigInt => Some(Self::Integer { unsigned: false }),
+            | ColumnType::BigInt => INTEGER,
             ColumnType::TinyIntUnsigned
             | ColumnType::SmallIntUnsigned
             | ColumnType::MediumIntUnsigned
             | ColumnType::IntUnsigned
-            | ColumnType::BigIntUnsigned => Some(Self::Integer { unsigned: true }),
-            ColumnType::Decimal { .. } => Some(Self::Decimal),
-            _ => None,
+            | ColumnType::BigIntUnsigned => COUNT,
+            ColumnType::Decimal { .. } => Self::Decimal,
+            ColumnType::Float | ColumnType::Double => Self::Double,
+            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Enum | ColumnType::Set => {
+                Self::Text
+            }
+            ColumnType::Text => Self::LongText,
+            ColumnType::Binary(_) | ColumnType::VarBinary(_) => Self::Binary,
+            ColumnType::Blob => Self::LongBinary,
+            ColumnType::DateTime | ColumnType::Timestamp => Self::DateTime,
+            ColumnType::Date => Self::Date,
+            ColumnType::Time => Self::Time,
+            ColumnType::Year => Self::Year,
+            ColumnType::Bit(_) => Self::Bit,
+            ColumnType::Json => Self::Json,
         }
     }
+}
 
-    /// Reads a string bound to a parameter of this type. Text that is no number stays what it is;
-    /// MySQL uses the number it starts with, or 0, and warns.
+const INTEGER: ParamKind = ParamKind::Integer { unsigned: false };
+const COUNT: ParamKind = ParamKind::Integer { unsigned: true };
+
+/// What a string that is bound to a parameter becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextAs {
+    Text,
+    /// The number, if it is one. MySQL uses the number that other text starts with, or 0, and
+    /// warns.
+    Number,
+    /// The integer that it starts with, or 0.
+    Count,
+}
+
+/// The type of a parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamType {
+    pub kind: ParamKind,
+    text_as: TextAs,
+}
+
+impl ParamType {
+    /// Whether the parameter is the one of a `LIMIT`.
+    pub(crate) fn is_count(self) -> bool {
+        self.text_as == TextAs::Count
+    }
+
     fn bind(self, value: &mut Value) {
         let Value::Text(text) = value else {
             return;
         };
-        let Ok(number) = DecimalVal::parse_str(text) else {
-            return;
-        };
-        let integer = match self {
-            Self::Integer { unsigned } => number.to_i128_exact().and_then(|n| {
+        match self.text_as {
+            TextAs::Text => {}
+            TextAs::Number => {
+                if let Ok(number) = DecimalVal::parse_str(text) {
+                    *value = self.number(number);
+                }
+            }
+            TextAs::Count => *value = Value::UInt(leading_count(text)),
+        }
+    }
+
+    fn number(self, number: DecimalVal) -> Value {
+        let integer = match self.kind {
+            ParamKind::Integer { unsigned } => number.to_i128_exact().and_then(|n| {
                 if unsigned {
                     u64::try_from(n).ok().map(Value::UInt)
                 } else {
                     i64::try_from(n).ok().map(Value::BigInt)
                 }
             }),
-            Self::Decimal => None,
+            _ => None,
         };
-        *value = integer.unwrap_or(Value::Decimal(number.with_wide_type()));
+        integer.unwrap_or(Value::Decimal(number.with_wide_type()))
+    }
+}
+
+/// The integer that `text` starts with, as `LIMIT` reads it: a negative one is a very large one.
+fn leading_count(text: &str) -> u64 {
+    let text = text.trim_start();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    if end == 0 {
+        return 0;
+    }
+    match digits[..end].parse::<u64>() {
+        Ok(n) if negative => n.wrapping_neg(),
+        Ok(n) => n,
+        Err(_) => u64::MAX,
     }
 }
 
@@ -60,6 +145,84 @@ pub(crate) fn bind_param_types(types: &[Option<ParamType>], params: &mut [Value]
         if let Some(param_type) = param_type {
             param_type.bind(value);
         }
+    }
+}
+
+/// Notes the parameter of a `LIMIT`.
+pub(crate) fn describe_count(functions: &SessionFunctions, count: LimitParam) {
+    if let LimitParam::Placeholder(index, _) = count
+        && functions.collects_param_types()
+    {
+        let param_type = ParamType {
+            kind: COUNT,
+            text_as: TextAs::Count,
+        };
+        functions.set_param_type(index, param_type, false);
+    }
+}
+
+pub(super) fn check_limit(
+    limit: Option<LimitClause>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(), SqlError> {
+    let Some(limit) = limit else {
+        return Ok(());
+    };
+    describe_count(&ctx.config.functions, limit.count);
+    describe_count(&ctx.config.functions, limit.offset);
+    limit.check_bound(params.len())
+}
+
+/// A parameter that is the value of a column has the type of the column.
+pub(crate) fn describe_value(functions: &SessionFunctions, column: &ColumnDef, value: &Expr<'_>) {
+    if functions.collects_param_types() && is_open(value) {
+        let param_type = ParamType {
+            kind: column.col_type.into(),
+            text_as: TextAs::Text,
+        };
+        give(functions, value, param_type, true);
+    }
+}
+
+/// Like `describe_value` for the columns of the rows that `query` gives.
+pub(crate) fn describe_query_values(
+    functions: &SessionFunctions,
+    columns: &[&ColumnDef],
+    query: &QueryBody<'_>,
+) {
+    match query {
+        QueryBody::Select(select) => {
+            for (item, column) in select.projection.iter().zip(columns) {
+                match item {
+                    SelectProjectionItem::Expr { expr, .. } => {
+                        describe_value(functions, column, expr);
+                    }
+                    // It stands for any number of columns.
+                    _ => break,
+                }
+            }
+        }
+        QueryBody::Union(union) => {
+            describe_query_values(functions, columns, &union.first);
+            for branch in &union.branches {
+                describe_query_values(functions, columns, &branch.body);
+            }
+        }
+    }
+}
+
+fn give(functions: &SessionFunctions, expr: &Expr<'_>, param_type: ParamType, replace: bool) {
+    match &expr.kind {
+        ExprKind::Placeholder(index) => functions.set_param_type(*index, param_type, replace),
+        ExprKind::UnaryNeg(inner) | ExprKind::UnaryPos(inner) => {
+            give(functions, inner, param_type, replace);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            give(functions, left, param_type, replace);
+            give(functions, right, param_type, replace);
+        }
+        _ => {}
     }
 }
 
@@ -93,15 +256,20 @@ pub(super) struct Context<'c, 's> {
     pub(super) ctx: EvalCtx<'c>,
     pub(super) params: &'c [Value],
     pub(super) depth: usize,
+    /// The clause.
+    pub(super) clause: &'c str,
 }
 
 impl Context<'_, '_> {
-    fn type_of(&self, expr: &Expr<'_>) -> Option<ParamType> {
-        if let ExprKind::FuncCall { name, args } = &expr.kind
-            && rounds(name)
-            && args.first().is_some_and(is_open)
-        {
-            return Some(ParamType::Decimal);
+    fn kind_of(&self, expr: &Expr<'_>) -> Option<ParamKind> {
+        match &expr.kind {
+            ExprKind::NullLit => return Some(ParamKind::Binary),
+            ExprKind::FuncCall { name, args }
+                if rounds(name) && args.first().is_some_and(is_open) =>
+            {
+                return Some(ParamKind::Decimal);
+            }
+            _ => {}
         }
         let inferred = infer_expr_type(
             expr,
@@ -113,80 +281,337 @@ impl Context<'_, '_> {
             self.params,
             self.depth,
         );
-        ParamType::of(inferred.ok()?.0)
+        Some(inferred.ok()?.0.into())
     }
 
-    fn give(&self, expr: &Expr<'_>, param_type: ParamType) {
-        match &expr.kind {
-            ExprKind::Placeholder(index) => {
-                self.ctx.config.functions.set_param_type(*index, param_type);
-            }
-            ExprKind::UnaryNeg(inner) | ExprKind::UnaryPos(inner) => self.give(inner, param_type),
-            ExprKind::Binary { left, right, .. } => {
-                self.give(left, param_type);
-                self.give(right, param_type);
-            }
-            _ => {}
+    fn describe(&self, expr: &Expr<'_>, kind: ParamKind) {
+        self.give(expr, kind, TextAs::Text);
+    }
+
+    fn give(&self, expr: &Expr<'_>, kind: ParamKind, text_as: TextAs) {
+        if is_open(expr) {
+            let param_type = ParamType { kind, text_as };
+            give(&self.ctx.config.functions, expr, param_type, false);
         }
     }
 
     /// Parameters take the type of the first operand that has one.
-    fn share<'e>(&self, operands: impl Iterator<Item = &'e Expr<'e>> + Clone) {
+    fn share<'e>(
+        &self,
+        operands: impl Iterator<Item = &'e Expr<'e>> + Clone,
+        text_as: TextAs,
+        otherwise: ParamKind,
+    ) {
         if !operands.clone().any(is_open) {
             return;
         }
-        let Some(typed) = operands.clone().find(|e| !is_open(e)) else {
-            return;
+        let typed = operands.clone().find(|e| !is_open(e));
+        let kind = match typed {
+            Some(typed) => self.kind_of(typed).unwrap_or_default(),
+            None => otherwise,
         };
-        if let Some(param_type) = self.type_of(typed) {
-            for operand in operands.filter(|e| is_open(e)) {
-                self.give(operand, param_type);
-            }
+        let is_exact = matches!(kind, ParamKind::Integer { .. } | ParamKind::Decimal);
+        let text_as = if typed.is_some() && is_exact {
+            text_as
+        } else {
+            TextAs::Text
+        };
+        for operand in operands {
+            self.give(operand, kind, text_as);
         }
     }
 
-    /// Notes the types that `expr` gives to parameters directly below it.
+    /// Notes the types that `expr` gives to parameters directly below it. Expressions come before
+    /// what they consist of.
     pub(super) fn note(&self, expr: &Expr<'_>) {
+        use ParamKind::{Binary, Date, DateTime, Decimal, Double, Json, Text, Year};
         match &expr.kind {
-            ExprKind::Binary { op, left, right } if is_arithmetic(*op) => {
-                self.share([left.as_ref(), right.as_ref()].into_iter());
+            // Nothing around it has given it a type.
+            ExprKind::Placeholder(_)
+                if ["where clause", "having clause", "on clause"].contains(&self.clause) =>
+            {
+                self.describe(expr, INTEGER);
+            }
+            ExprKind::Placeholder(_) => self.describe(expr, Text),
+            ExprKind::UnaryNeg(_) => self.describe(expr, Double),
+            ExprKind::UnaryBinary(inner) => self.describe(inner, Binary),
+            ExprKind::Not(inner) => self.describe(inner, INTEGER),
+            ExprKind::Binary { op, left, right } => {
+                let operands = [left.as_ref(), right.as_ref()].into_iter();
+                match op {
+                    BinaryOp::And | BinaryOp::Or => {
+                        operands.for_each(|operand| self.describe(operand, INTEGER));
+                    }
+                    _ if is_arithmetic(*op) => self.share(operands, TextAs::Number, Double),
+                    _ => self.share(operands, TextAs::Text, Text),
+                }
+            }
+            ExprKind::Between {
+                expr, low, high, ..
+            } => {
+                let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
+                self.share(operands.into_iter(), TextAs::Text, Text);
+            }
+            ExprKind::InList { expr, list, .. } => {
+                let operands = std::iter::once(expr.as_ref()).chain(list);
+                self.share(operands, TextAs::Text, Text);
             }
             ExprKind::Case {
+                operand,
                 when_clauses,
                 else_expr,
+            } => {
+                let conditions = when_clauses.iter().map(|(condition, _)| condition);
+                match operand {
+                    Some(operand) => {
+                        let operands = std::iter::once(operand.as_ref()).chain(conditions);
+                        self.share(operands, TextAs::Text, Text);
+                    }
+                    None => conditions.for_each(|c| self.describe(c, INTEGER)),
+                }
+                let results = when_clauses.iter().map(|(_, result)| result);
+                self.share(results.chain(else_expr.as_deref()), TextAs::Number, Text);
+            }
+            ExprKind::Cast { expr, target } => {
+                let kind = match target {
+                    CastType::Signed | CastType::Unsigned => INTEGER,
+                    CastType::Decimal { .. } => Decimal,
+                    CastType::Char(_) => Text,
+                    CastType::Binary(_) => Binary,
+                    CastType::Double => Double,
+                    CastType::Date => Date,
+                    CastType::DateTime(_) | CastType::Time(_) => DateTime,
+                    CastType::Json => Json,
+                    CastType::Year => Year,
+                };
+                self.describe(expr, kind);
+            }
+            ExprKind::DateAddSub {
+                base, amount, unit, ..
+            } => {
+                self.describe(base, moved_kind(*unit));
+                self.describe(amount, amount_kind(*unit));
+            }
+            ExprKind::Aggregate { func, args, .. }
+            | ExprKind::Window {
+                func: WindowFunc::Agg(func),
+                args,
                 ..
             } => {
-                let results = when_clauses.iter().map(|(_, result)| result);
-                self.share(results.chain(else_expr.as_deref()));
+                let kind = match func {
+                    AggFunc::Sum | AggFunc::Avg => Double,
+                    AggFunc::Stat(StatFunc::BitAnd | StatFunc::BitOr | StatFunc::BitXor) => Binary,
+                    AggFunc::Stat(_) => Decimal,
+                    _ => Text,
+                };
+                args.iter().for_each(|arg| self.describe(arg, kind));
             }
-            ExprKind::FuncCall { name, args } if rounds(name) => {
-                for (arg, param_type) in args
-                    .iter()
-                    .zip([ParamType::Decimal, ParamType::Integer { unsigned: false }])
+            ExprKind::Window { func, args, .. } => {
+                match func {
+                    WindowFunc::Sum | WindowFunc::Avg => self.describe(&args[0], Double),
+                    WindowFunc::Ntile => self.describe(&args[0], INTEGER),
+                    WindowFunc::NthValue | WindowFunc::Lag | WindowFunc::Lead => {
+                        if let Some(offset) = args.get(1) {
+                            self.describe(offset, INTEGER);
+                        }
+                        let values = args.iter().step_by(2);
+                        self.share(values, TextAs::Text, Text);
+                    }
+                    _ => {}
+                }
+                args.iter().for_each(|arg| self.describe(arg, Text));
+            }
+            ExprKind::FuncCall { name, args } => {
+                if name.eq_ignore_ascii_case("TIMESTAMPADD")
+                    && let [unit, amount, base] = args.as_slice()
+                    && let ExprKind::StrLit(unit) = &unit.kind
+                    && let Some(unit) = IntervalUnit::from_name(unit)
                 {
+                    self.describe(amount, amount_kind(unit));
+                    self.describe(base, moved_kind(unit));
+                    return;
+                }
+                if let Some((first, text_as, otherwise)) = shared_type(name) {
+                    self.share(args.iter().skip(first), text_as, otherwise);
+                }
+                for (index, arg) in args.iter().enumerate() {
                     if is_open(arg) {
-                        self.give(arg, param_type);
+                        let text_as = if rounds(name) {
+                            TextAs::Number
+                        } else {
+                            TextAs::Text
+                        };
+                        self.give(arg, argument_kind(name, index), text_as);
                     }
                 }
             }
-            ExprKind::FuncCall { name, args } => match resolve_scalar_func(name) {
-                Some(ScalarFunc::If) => self.share(args.iter().skip(1)),
-                Some(ScalarFunc::Coalesce | ScalarFunc::IfNull) => {
-                    self.share(args.iter());
+            // All others read text.
+            ExprKind::IsNull { expr, .. }
+            | ExprKind::Collate { expr, .. }
+            | ExprKind::ConvertUsing { expr, .. }
+            | ExprKind::InSubquery { expr, .. }
+            | ExprKind::QuantifiedSubquery { expr, .. }
+            | ExprKind::AssignUserVar { value: expr, .. }
+            | ExprKind::MatchAgainst { query: expr, .. } => self.describe(expr, Text),
+            ExprKind::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                self.describe(expr, Text);
+                self.describe(pattern, Text);
+                if let Some(escape) = escape {
+                    self.describe(escape, Text);
                 }
-                _ if ["GREATEST", "LEAST", "DIV"]
-                    .iter()
-                    .any(|f| f.eq_ignore_ascii_case(name)) =>
-                {
-                    self.share(args.iter());
-                }
-                _ => {}
-            },
+            }
+            ExprKind::Regexp { expr, pattern, .. } => {
+                self.describe(expr, Text);
+                self.describe(pattern, Text);
+            }
             _ => {}
         }
     }
 }
 
+/// The type of a parameter that an interval is added to.
+fn moved_kind(unit: IntervalUnit) -> ParamKind {
+    match unit {
+        IntervalUnit::Day
+        | IntervalUnit::Week
+        | IntervalUnit::Month
+        | IntervalUnit::Quarter
+        | IntervalUnit::Year
+        | IntervalUnit::YearMonth => ParamKind::Date,
+        _ => ParamKind::DateTime,
+    }
+}
+
+/// The type of a parameter that is the amount of an interval.
+fn amount_kind(unit: IntervalUnit) -> ParamKind {
+    match unit {
+        IntervalUnit::Second => ParamKind::Decimal,
+        IntervalUnit::Microsecond
+        | IntervalUnit::Minute
+        | IntervalUnit::Hour
+        | IntervalUnit::Day
+        | IntervalUnit::Week
+        | IntervalUnit::Month
+        | IntervalUnit::Quarter
+        | IntervalUnit::Year => INTEGER,
+        _ => ParamKind::Text,
+    }
+}
+
 fn rounds(name: &str) -> bool {
     name.eq_ignore_ascii_case("ROUND") || name.eq_ignore_ascii_case("TRUNCATE")
+}
+
+/// For a function whose arguments have one type: the first of them, how it reads strings, and the
+/// type if all are parameters.
+fn shared_type(name: &str) -> Option<(usize, TextAs, ParamKind)> {
+    const SHARED: [(&str, usize, TextAs, ParamKind); 17] = [
+        ("IF", 1, TextAs::Number, ParamKind::Text),
+        ("COALESCE", 0, TextAs::Number, ParamKind::Text),
+        ("IFNULL", 0, TextAs::Number, ParamKind::Text),
+        ("GREATEST", 0, TextAs::Number, ParamKind::Text),
+        ("LEAST", 0, TextAs::Number, ParamKind::Text),
+        ("MOD", 0, TextAs::Number, ParamKind::Double),
+        ("DIV", 0, TextAs::Number, INTEGER),
+        ("NULLIF", 0, TextAs::Text, ParamKind::Text),
+        ("FIELD", 0, TextAs::Text, ParamKind::Text),
+        ("STRCMP", 0, TextAs::Text, ParamKind::Text),
+        ("TIMEDIFF", 0, TextAs::Text, ParamKind::Text),
+        ("ROW KEY", 0, TextAs::Text, ParamKind::Text),
+        ("&", 0, TextAs::Text, ParamKind::Binary),
+        ("|", 0, TextAs::Text, ParamKind::Binary),
+        ("^", 0, TextAs::Text, ParamKind::Binary),
+        ("<<", 0, TextAs::Text, ParamKind::Binary),
+        (">>", 0, TextAs::Text, ParamKind::Binary),
+    ];
+    SHARED
+        .iter()
+        .find(|(function, ..)| function.eq_ignore_ascii_case(name))
+        .map(|&(_, first, text_as, otherwise)| (first, text_as, otherwise))
+}
+
+/// The types of the arguments of the functions that read more than text. The letters after `*`
+/// are repeated: `S`tring, `B`inary, `I`nteger, `D`ouble, `N`umeric, date`T`ime, `d`ate, `t`ime,
+/// `J`SON.
+#[rustfmt::skip]
+const SIGNATURES: &[(&str, &[&str])] = &[
+    ("*D", &[
+        "ABS", "ACOS", "ASIN", "ATAN", "ATAN2", "CEIL", "CEILING", "COS", "COT", "DEGREES", "EXP",
+        "FLOOR", "FORMAT_BYTES", "FORMAT_PICO_TIME", "LN", "LOG", "LOG10", "LOG2", "POW", "POWER",
+        "RADIANS", "RAND", "SIGN", "SIN", "SLEEP", "SQRT", "TAN",
+    ]),
+    ("*I", &[
+        "BIN", "CHAR", "CONV", "FROM_DAYS", "INET_NTOA", "INTERVAL", "LAST_INSERT_ID", "MAKEDATE",
+        "OCT", "PERIOD_ADD", "PERIOD_DIFF", "RANDOM_BYTES", "SPACE", "XOR", "IS TRUE", "IS FALSE",
+    ]),
+    ("I*S", &["BENCHMARK", "ELT", "IF", "MAKE_SET"]),
+    ("ISSS*I", &["EXPORT_SET"]),
+    ("S*I", &[
+        "BIN_TO_UUID", "GET_LOCK", "LEFT", "MID", "REPEAT", "RIGHT", "SHA2", "SUBSTR", "SUBSTRING",
+        "UUID_TO_BIN",
+    ]),
+    ("SI*S", &["LPAD", "RPAD"]),
+    ("SII*S", &["INSERT"]),
+    ("SS*I", &["LOCATE", "SUBSTRING_INDEX"]),
+    ("SSII*S", &["REGEXP_INSTR", "REGEXP_SUBSTR"]),
+    ("SSSII*S", &["REGEXP_REPLACE"]),
+    ("*B", &["BIT_COUNT", "~"]),
+    ("*T", &[
+        "DATEDIFF", "DAY", "DAYNAME", "DAYOFMONTH", "DAYOFWEEK", "DAYOFYEAR", "HOUR", "LAST_DAY",
+        "MICROSECOND", "MINUTE", "MONTH", "MONTHNAME", "QUARTER", "SECOND", "TIME", "TO_DAYS",
+        "TO_SECONDS", "UNIX_TIMESTAMP", "WEEKDAY", "WEEKOFYEAR", "YEAR",
+    ]),
+    ("T*S", &["CONVERT_TZ", "DATE_FORMAT", "TIME_FORMAT"]),
+    ("T*I", &["WEEK", "YEARWEEK"]),
+    ("T*t", &["TIMESTAMP"]),
+    ("S*T", &["EXTRACT", "TIMESTAMPDIFF"]),
+    ("*d", &["DATE"]),
+    ("*t", &["ADDTIME", "SUBTIME", "TIME_TO_SEC"]),
+    ("*N", &["SEC_TO_TIME"]),
+    ("N*I", &["ROUND", "TRUNCATE"]),
+    ("N*S", &["FROM_UNIXTIME"]),
+    ("NI*S", &["FORMAT"]),
+    ("II*N", &["MAKETIME"]),
+    ("*J", &[
+        "JSON_DEPTH", "JSON_MERGE", "JSON_MERGE_PATCH", "JSON_MERGE_PRESERVE", "JSON_PRETTY",
+        "JSON_STORAGE_FREE", "JSON_STORAGE_SIZE", "JSON_TYPE", "JSON_VALID",
+    ]),
+    ("J*S", &[
+        "JSON_CONTAINS", "JSON_CONTAINS_PATH", "JSON_EXTRACT", "JSON_KEYS", "JSON_LENGTH",
+        "JSON_REMOVE", "JSON_SEARCH",
+    ]),
+    ("J*SJ", &[
+        "JSON_ARRAY_APPEND", "JSON_ARRAY_INSERT", "JSON_INSERT", "JSON_REPLACE", "JSON_SET",
+    ]),
+];
+
+fn argument_kind(function: &str, index: usize) -> ParamKind {
+    let has_name = |name: &&str| name.eq_ignore_ascii_case(function);
+    let Some((signature, _)) = SIGNATURES
+        .iter()
+        .find(|(_, names)| names.iter().any(has_name))
+    else {
+        return ParamKind::Text;
+    };
+    let (first, repeated) = signature.split_once('*').expect("a signature has a *");
+    let letter = match first.as_bytes().get(index) {
+        Some(letter) => *letter,
+        None => repeated.as_bytes()[(index - first.len()) % repeated.len()],
+    };
+    match letter {
+        b'B' => ParamKind::Binary,
+        b'I' => INTEGER,
+        b'D' => ParamKind::Double,
+        b'N' => ParamKind::Decimal,
+        b'T' => ParamKind::DateTime,
+        b'd' => ParamKind::Date,
+        b't' => ParamKind::Time,
+        b'J' => ParamKind::Json,
+        _ => ParamKind::Text,
+    }
 }

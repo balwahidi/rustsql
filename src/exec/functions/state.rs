@@ -431,9 +431,17 @@ impl SessionFunctions {
         self.0.preparing.load(Ordering::Relaxed)
     }
 
-    pub(in crate::exec) fn set_param_type(&self, index: usize, param_type: ParamType) {
-        if let Some(slot) = self.data().param_types.get_mut(index) {
-            slot.get_or_insert(param_type);
+    /// The type stays what it was, unless `replace` is set.
+    pub(in crate::exec) fn set_param_type(
+        &self,
+        index: usize,
+        param_type: ParamType,
+        replace: bool,
+    ) {
+        if let Some(slot) = self.data().param_types.get_mut(index)
+            && (replace || slot.is_none())
+        {
+            *slot = Some(param_type);
         }
     }
 
@@ -589,6 +597,19 @@ impl SessionFunctions {
     /// Drops the warnings after the first `count`.
     pub(crate) fn truncate_warnings(&self, count: usize) {
         self.data().warnings.truncate(count);
+    }
+
+    /// How many warnings are kept and how many were too many.
+    pub(crate) fn warnings_so_far(&self) -> (usize, usize) {
+        let data = self.data();
+        (data.warnings.len(), data.lost_warnings)
+    }
+
+    /// Drops the warnings since [`Self::warnings_so_far`] gave `before`.
+    pub(crate) fn keep_warnings(&self, before: (usize, usize)) {
+        let mut data = self.data();
+        data.warnings.truncate(before.0);
+        data.lost_warnings = before.1;
     }
 
     pub(super) fn row_count(&self) -> i64 {

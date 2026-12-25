@@ -26,6 +26,7 @@ mod regexp;
 mod state;
 mod string;
 
+pub(crate) use codec::{zlib_pack, zlib_unpack};
 pub(super) use latin1::{is_latin1, latin1_differs, latin1_in_case};
 pub use locks::UserLocks;
 pub(super) use misc::CONVERT_LOSSY;

@@ -161,6 +161,12 @@ pub(crate) const VARIABLES: &[Var] = &[
     v("optimizer_switch", Both, Text, OPTIMIZER_SWITCH),
     v("performance_schema", Const, Bool, "1"),
     v("port", Const, Field, "3306"),
+    v(
+        "protocol_compression_algorithms",
+        Const,
+        Pinned,
+        "zlib,uncompressed",
+    ),
     v("protocol_version", Const, Uint(0, U64), "10"),
     v("rand_seed1", Session, Pinned, "0"),
     v("rand_seed2", Session, Pinned, "0"),
