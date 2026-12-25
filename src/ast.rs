@@ -615,15 +615,12 @@ impl LimitParam {
                     .get(idx)
                     .ok_or_else(|| SqlError::unbound_placeholder(Some(span)))?;
                 match val {
-                    Value::TinyInt(n) => {
-                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
-                    }
-                    Value::Int(n) => {
-                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
-                    }
-                    Value::BigInt(n) => {
-                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
-                    }
+                    Value::Null => Ok(0),
+                    Value::TinyInt(n) => limit_from(i64::from(*n), span),
+                    Value::SmallInt(n) => limit_from(i64::from(*n), span),
+                    Value::Int(n) => limit_from(i64::from(*n), span),
+                    Value::BigInt(n) => limit_from(*n, span),
+                    Value::UInt(n) => Ok(usize::try_from(*n).unwrap_or(usize::MAX)),
                     Value::Decimal(d) if d.scale() == 0 && d.unscaled() >= 0 => {
                         usize::try_from(d.unscaled())
                             .map_err(|_| SqlError::invalid_limit_arg(Some(span)))
@@ -654,6 +651,10 @@ impl LimitParam {
             }
         }
     }
+}
+
+fn limit_from(number: i64, span: Span) -> Result<usize, SqlError> {
+    usize::try_from(number).map_err(|_| SqlError::negative_limit(span))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

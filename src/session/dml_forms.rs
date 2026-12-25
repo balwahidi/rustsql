@@ -4,7 +4,8 @@
 use std::io::Write as _;
 
 use super::*;
-use crate::ast::{IntoFile, LimitParam, PrepareSource};
+use crate::ast::{IntoFile, PrepareSource};
+use crate::exec::{ParamType, bind_param_types};
 
 /// One statement of `PREPARE`.
 #[derive(Debug)]
@@ -13,7 +14,7 @@ pub(super) struct SqlPrepared {
     /// Where its unqualified tables are looked up.
     prepare_db: Option<String>,
     num_params: usize,
-    param_types: Vec<Option<crate::exec::ParamType>>,
+    param_types: Vec<Option<ParamType>>,
     /// Its share of the server's `Prepared_stmt_count`.
     _slot: Option<crate::binary_proto::PreparedStmtSlot>,
 }
@@ -35,6 +36,18 @@ fn incorrect_execute_arguments() -> SqlError {
         "HY000",
         "Incorrect arguments to EXECUTE",
         None,
+    )
+}
+
+fn is_integer_or_null(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Null
+            | Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::UInt(_)
     )
 }
 
@@ -156,19 +169,23 @@ impl Session {
                 })
                 .collect()
         };
-        crate::exec::bind_param_types(&prepared.param_types, &mut params);
+        // Unlike a client, a user variable has to have an integer for `LIMIT ?`.
+        let is_count = |place: &Option<ParamType>| place.is_some_and(ParamType::is_count);
+        let mut counts = prepared.param_types.iter().zip(&params);
+        if counts.any(|(place, value)| is_count(place) && !is_integer_or_null(value)) {
+            return Err(incorrect_execute_arguments());
+        }
+        bind_param_types(&prepared.param_types, &mut params);
         let strings: Vec<bool> = params
             .iter()
             .map(|value| matches!(value, Value::Text(_)))
             .collect();
         self.execute_with_params_in_db_and_meta(&sql, &params, prepare_db.as_deref(), &strings)
-            // A value that `LIMIT ?` cannot use is an argument of `EXECUTE` here.
-            .map_err(|err| {
-                if err.errno == 1210 {
-                    incorrect_execute_arguments()
-                } else {
-                    err
+            .map_err(|mut err| {
+                if err.errno == 1690 && err.message.ends_with("'mysqld_stmt_execute'") {
+                    err.message = "unsigned integer value is out of range in 'EXECUTE'".to_owned();
                 }
+                err
             })
     }
 
@@ -311,16 +328,9 @@ impl Session {
             if let QueryOutput::Rows { rows, .. } = &mut output {
                 self.config.functions.set_found_rows(rows.len() as u64);
                 if let Some(limit) = &select.limit {
-                    let number = |param: LimitParam| match param {
-                        LimitParam::Lit(n) => Ok(n),
-                        LimitParam::Placeholder(index, _) => params
-                            .get(index)
-                            .and_then(|value| value.to_string().parse::<usize>().ok())
-                            .ok_or_else(incorrect_execute_arguments),
-                    };
-                    let (offset, count) = (number(limit.offset)?, number(limit.count)?);
-                    rows.drain(..offset.min(rows.len()));
-                    rows.truncate(count);
+                    let limit = limit.resolve(params)?;
+                    rows.drain(..limit.offset.min(rows.len()));
+                    rows.truncate(limit.count);
                 }
             }
         }
