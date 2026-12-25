@@ -758,7 +758,7 @@ fn extended_fks_composite_set_null_on_update_and_check_constraints_all_backends(
         s.execute_one(
             "CREATE TABLE lvl2 (
                 id INT PRIMARY KEY,
-                p1 INT,
+                p1 INT UNIQUE,
                 FOREIGN KEY (p1) REFERENCES lvl1(id) ON UPDATE CASCADE
             );",
         )
@@ -1942,7 +1942,7 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
         let err_b1 = s
             .execute_one("ALTER TABLE bp1 MODIFY COLUMN k BINARY(4);")
             .unwrap_err();
-        assert_eq!(err_b1.errno, 3780, "backend={backend}");
+        assert_eq!(err_b1.errno, 1833, "backend={backend}");
 
         s.execute_one("CREATE TABLE bp2 (k BINARY(2) PRIMARY KEY);")
             .unwrap();
@@ -1956,7 +1956,7 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
         let err_b2 = s
             .execute_one("ALTER TABLE bp2 MODIFY COLUMN k BINARY(4);")
             .unwrap_err();
-        assert_eq!(err_b2.errno, 1451, "backend={backend}");
+        assert_eq!(err_b2.errno, 1833, "backend={backend}");
         assert_eq!(
             select_rows(s, "SELECT HEX(k) FROM bp2;"),
             vec![vec![Value::Text("4142".into())]],
@@ -1976,9 +1976,9 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
         let err_b3 = s
             .execute_one("ALTER TABLE bc3 MODIFY COLUMN pk BINARY(4);")
             .unwrap_err();
-        assert_eq!(err_b3.errno, 1452, "backend={backend}");
+        assert_eq!(err_b3.errno, 1832, "backend={backend}");
 
-        // Finding #6: ALTER TABLE MODIFY/CHANGE with inline REFERENCES installs & validates FK
+        // Finding #6: ALTER TABLE MODIFY/CHANGE with ADD FOREIGN KEY installs & validates FK
         s.execute_one("CREATE TABLE m_parent (id INT PRIMARY KEY);")
             .unwrap();
         s.execute_one("INSERT INTO m_parent VALUES (1), (2);")
@@ -1989,14 +1989,14 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             .unwrap();
         // Existing orphan row rejected with 1452
         let err_mfk = s
-            .execute_one("ALTER TABLE m_child MODIFY COLUMN pid INT REFERENCES m_parent(id);")
+            .execute_one("ALTER TABLE m_child MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES m_parent(id);")
             .unwrap_err();
         assert_eq!(err_mfk.errno, 1452, "backend={backend}");
-        // Fix row, install inline FK with ON DELETE CASCADE via MODIFY
+        // Fix row, install the FK with ON DELETE CASCADE beside MODIFY
         s.execute_one("UPDATE m_child SET pid = 1 WHERE id = 10;")
             .unwrap();
         s.execute_one(
-            "ALTER TABLE m_child MODIFY COLUMN pid INT REFERENCES m_parent(id) ON DELETE CASCADE;",
+            "ALTER TABLE m_child MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES m_parent(id) ON DELETE CASCADE;",
         )
         .unwrap();
         assert_eq!(
@@ -2011,13 +2011,13 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             select_rows(s, "SELECT id FROM m_child;").is_empty(),
             "backend={backend}"
         );
-        // Inline FK via CHANGE COLUMN
+        // FK beside CHANGE COLUMN
         s.execute_one("CREATE TABLE m_child2 (id INT PRIMARY KEY, ref_col INT);")
             .unwrap();
         s.execute_one("INSERT INTO m_child2 VALUES (1, 2);")
             .unwrap();
         s.execute_one(
-            "ALTER TABLE m_child2 CHANGE COLUMN ref_col parent_id INT REFERENCES m_parent(id) ON DELETE SET NULL;",
+            "ALTER TABLE m_child2 CHANGE COLUMN ref_col parent_id INT, ADD FOREIGN KEY (parent_id) REFERENCES m_parent(id) ON DELETE SET NULL;",
         )
         .unwrap();
         s.execute_one("DELETE FROM m_parent WHERE id = 2;").unwrap();
@@ -2396,8 +2396,10 @@ fn round2_review_regressions_views_limits_fks_and_preview() {
         }
         s.execute_one("COMMIT;").unwrap();
         let t0 = std::time::Instant::now();
-        s.execute_one("ALTER TABLE big_c MODIFY COLUMN pid INT REFERENCES big_p(id);")
-            .unwrap();
+        s.execute_one(
+            "ALTER TABLE big_c MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES big_p(id);",
+        )
+        .unwrap();
         s.execute_one("ALTER TABLE big_c MODIFY COLUMN note VARCHAR(64);")
             .unwrap();
         assert!(
@@ -2407,7 +2409,7 @@ fn round2_review_regressions_views_limits_fks_and_preview() {
         );
     }
 
-    // Finding #6: preview_alter catches orphaned rows on MODIFY/CHANGE with inline REFERENCES
+    // Finding #6: preview_alter catches orphaned rows on MODIFY/CHANGE with ADD FOREIGN KEY
     //             and on parent BINARY(2) -> BINARY(4) widening!
     let dir_prev = temp_dir("preview_modify_fk");
     {
@@ -2426,19 +2428,19 @@ fn round2_review_regressions_views_limits_fks_and_preview() {
     }
     {
         let mut cat = Catalog::open(&dir_prev).unwrap();
-        // Orphaned pid=999 -> preview_alter MUST mark MODIFY ... REFERENCES unsafe!
+        // Orphaned pid=999 -> preview_alter MUST mark MODIFY + FK unsafe!
         let p_mod = preview_alter(
             &mut cat,
-            "ALTER TABLE pc MODIFY COLUMN pid INT REFERENCES pp(id);",
+            "ALTER TABLE pc MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES pp(id);",
         )
         .unwrap();
         assert!(!p_mod.safe_to_execute);
         assert!(!p_mod.precheck_errors.is_empty());
 
-        // Orphaned pid=999 -> preview_alter MUST mark CHANGE ... REFERENCES unsafe!
+        // Orphaned pid=999 -> preview_alter MUST mark CHANGE + FK unsafe!
         let p_chg = preview_alter(
             &mut cat,
-            "ALTER TABLE pc CHANGE COLUMN pid parent_id INT REFERENCES pp(id);",
+            "ALTER TABLE pc CHANGE COLUMN pid parent_id INT, ADD FOREIGN KEY (parent_id) REFERENCES pp(id);",
         )
         .unwrap();
         assert!(!p_chg.safe_to_execute);
@@ -2461,7 +2463,7 @@ fn round2_review_regressions_views_limits_fks_and_preview() {
         let mut cat = Catalog::open(&dir_prev).unwrap();
         let p_ok = preview_alter(
             &mut cat,
-            "ALTER TABLE pc MODIFY COLUMN pid INT REFERENCES pp(id);",
+            "ALTER TABLE pc MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES pp(id);",
         )
         .unwrap();
         assert!(
@@ -3813,10 +3815,10 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
             .errno,
             1142
         );
-        // 2. CREATE TABLE with inline REFERENCES referencing case-variant `secretparent` -> 1142!
+        // 2. CREATE TABLE with a second form of FK referencing case-variant `secretparent` -> 1142!
         assert_eq!(
             s.execute_one(
-                "CREATE TABLE app.probe_inline (id INT PRIMARY KEY, pid INT REFERENCES app.secretparent(id));"
+                "CREATE TABLE app.probe_inline (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.secretparent(id));"
             )
             .unwrap_err()
             .errno,
@@ -3836,7 +3838,7 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
         );
         assert_eq!(
             s.execute_one(
-                "ALTER TABLE app.probe ADD COLUMN pid2 INT REFERENCES app.secretparent(id);"
+                "ALTER TABLE app.probe ADD COLUMN pid2 INT, ADD FOREIGN KEY (pid2) REFERENCES app.secretparent(id);"
             )
             .unwrap_err()
             .errno,
@@ -3844,7 +3846,7 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
         );
         assert_eq!(
             s.execute_one(
-                "ALTER TABLE app.probe MODIFY COLUMN pid INT REFERENCES app.secretparent(id);"
+                "ALTER TABLE app.probe MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES app.secretparent(id);"
             )
             .unwrap_err()
             .errno,
@@ -3852,7 +3854,7 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
         );
         assert_eq!(
             s.execute_one(
-                "ALTER TABLE app.probe CHANGE COLUMN pid pid_new INT REFERENCES app.secretparent(id);"
+                "ALTER TABLE app.probe CHANGE COLUMN pid pid_new INT, ADD FOREIGN KEY (pid_new) REFERENCES app.secretparent(id);"
             )
             .unwrap_err()
             .errno,
@@ -4037,7 +4039,7 @@ fn bug_0001_fk_case_variant_single_grant_on_actual_parent_and_no_existence_oracl
         )
         .unwrap();
         s.execute_one(
-            "CREATE TABLE app.mig_inline (id INT PRIMARY KEY, pid INT REFERENCES app.secretparent(id));",
+            "CREATE TABLE app.mig_inline (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.secretparent(id));",
         )
         .unwrap();
         s.execute_one("CREATE TABLE app.mig_alter (id INT PRIMARY KEY, pid INT);")
@@ -4047,15 +4049,18 @@ fn bug_0001_fk_case_variant_single_grant_on_actual_parent_and_no_existence_oracl
         )
         .unwrap();
         s.execute_one(
-            "ALTER TABLE app.mig_alter ADD COLUMN pid2 INT REFERENCES app.secretparent(id);",
+            "ALTER TABLE app.mig_alter ADD COLUMN pid2 INT, ADD FOREIGN KEY (pid2) REFERENCES app.secretparent(id);",
         )
         .unwrap();
         s.execute_one(
-            "ALTER TABLE app.mig_alter MODIFY COLUMN pid INT REFERENCES app.secretparent(id);",
+            "ALTER TABLE app.mig_alter MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES app.secretparent(id);",
         )
         .unwrap();
+        // As in MySQL, a column of a foreign key gets its new name without a copy of the table.
+        s.execute_one("CREATE TABLE app.mig_change (id INT PRIMARY KEY, pid INT);")
+            .unwrap();
         s.execute_one(
-            "ALTER TABLE app.mig_alter CHANGE COLUMN pid pid_new INT REFERENCES app.secretparent(id);",
+            "ALTER TABLE app.mig_change CHANGE COLUMN pid pid_new INT, ADD FOREIGN KEY (pid_new) REFERENCES app.secretparent(id);",
         )
         .unwrap();
 
@@ -4733,11 +4738,11 @@ fn round4_denied_fk_preserves_open_tx_for_rollback_and_hides_canonical_parent_na
         s.execute_one("INSERT INTO app.own_t VALUES (1);").unwrap();
         for denied_sql in [
             "CREATE TABLE app.own_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id));",
-            "CREATE TABLE app.own_c2 (id INT PRIMARY KEY, pid INT REFERENCES secret_db.secretparent(id));",
+            "CREATE TABLE app.own_c2 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id));",
             "ALTER TABLE app.own_existing ADD FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id);",
-            "ALTER TABLE app.own_existing ADD COLUMN pid2 INT REFERENCES secret_db.secretparent(id);",
-            "ALTER TABLE app.own_existing MODIFY COLUMN pid INT REFERENCES secret_db.secretparent(id);",
-            "ALTER TABLE app.own_existing CHANGE COLUMN pid pid_n INT REFERENCES secret_db.secretparent(id);",
+            "ALTER TABLE app.own_existing ADD COLUMN pid2 INT, ADD FOREIGN KEY (pid2) REFERENCES secret_db.secretparent(id);",
+            "ALTER TABLE app.own_existing MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id);",
+            "ALTER TABLE app.own_existing CHANGE COLUMN pid pid_n INT, ADD FOREIGN KEY (pid_n) REFERENCES secret_db.secretparent(id);",
         ] {
             let err = s.execute_one(denied_sql).unwrap_err();
             assert_eq!(err.errno, 1142, "expected 1142 for `{denied_sql}`");
@@ -4871,7 +4876,7 @@ fn round5_create_table_if_not_exists_skips_unused_fk_parent_privilege_check() {
         )
         .unwrap();
         s.execute_one(
-            "CREATE TABLE IF NOT EXISTS app.existing_view (id INT PRIMARY KEY, pid INT REFERENCES app.SecretParent(id));",
+            "CREATE TABLE IF NOT EXISTS app.existing_view (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.SecretParent(id));",
         )
         .unwrap();
 

@@ -322,6 +322,15 @@ fn rounded(d: DecimalVal, digits: i32) -> Option<DecimalVal> {
 }
 
 /// Adds an argument of `CONCAT`. Returns `false` if it is `NULL`.
+fn is_call_of_latin1(call: &Expr<'_>, env: &Env<'_>) -> Result<bool, SqlError> {
+    let ExprKind::FuncCall { args, .. } = &call.kind else {
+        return Ok(false);
+    };
+    let outer = env.outer.map(OuterScope::Ctx);
+    let of = correlated_collation(&args[0], Some(env.scope), None, outer.as_ref(), env.ctx)?;
+    Ok(functions::is_latin1(of))
+}
+
 fn push_argument(
     node: &Node<'_>,
     expr: &Expr<'_>,
@@ -344,7 +353,12 @@ fn push_argument(
             }
             _ => {
                 let upper = matches!(call.func, ScalarFunc::Upper);
-                push_in_case(text, &eval_value_text(&value), upper);
+                let value = eval_value_text(&value);
+                if functions::latin1_differs(&value, upper) && is_call_of_latin1(expr, env)? {
+                    text.push_str(&functions::latin1_in_case(&value, upper));
+                } else {
+                    push_in_case(text, &value, upper);
+                }
             }
         }
         return Ok(true);

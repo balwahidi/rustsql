@@ -2,9 +2,11 @@ pub mod btree;
 mod build_format;
 mod check_table;
 mod column_extras;
+mod database_charsets;
 mod ddl_extras;
 pub(crate) mod decimal_codec;
 pub mod format;
+mod index_flags;
 mod index_rebuild;
 pub mod lock_mgr;
 pub mod mvcc;
@@ -27,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::ast::{FulltextMode, SortDirection, TriggerEvent, TriggerTiming};
+use crate::catalog::NamedCollation;
 use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
     GeneratedStorage, IndexDef, IndexKeyPart, IndexKind, OnDeleteAction, TABLE_KEY_SEP,
@@ -113,6 +116,10 @@ const CATALOG_EXT_DDL_ATTRS: u16 = 0x0080;
 /// Only with keys of texts that do not compare by bytes: the `TEXT_KEY_REVISION` that they were made
 /// with, and the tables with rows whose primary keys an older build told apart.
 const CATALOG_EXT_TEXT_KEYS: u16 = 0x0100;
+/// `INVISIBLE` indexes, those of foreign keys and primary keys with a prefix.
+const CATALOG_EXT_INDEX_FLAGS: u16 = 0x0200;
+/// Databases whose default character set is `latin1`, `ascii` or `utf8mb3`.
+const CATALOG_EXT_DATABASE_CHARSETS: u16 = 0x0400;
 /// Added to the tag of a `SQL SECURITY INVOKER` view. Older builds refuse it; they would read the
 /// tables of the view for everybody.
 const VIEW_TAG_INVOKER: u8 = 8;
@@ -800,7 +807,7 @@ struct StagedTx {
     views: Option<Arc<BTreeMap<String, ViewDef>>>,
     triggers: Option<Arc<BTreeMap<String, TriggerDef>>>,
     databases: Option<Arc<BTreeSet<String>>>,
-    database_collations: Option<Arc<BTreeMap<String, Collation>>>,
+    database_collations: Option<Arc<BTreeMap<String, NamedCollation>>>,
     table_stats: Option<Arc<BTreeMap<String, TableStats>>>,
     default_db: Option<Option<String>>,
     databases_explicit: Option<bool>,
@@ -877,7 +884,7 @@ pub struct PersistentStore {
     views: Arc<BTreeMap<String, ViewDef>>,
     triggers: Arc<BTreeMap<String, TriggerDef>>,
     databases: Arc<BTreeSet<String>>,
-    database_collations: Arc<BTreeMap<String, Collation>>,
+    database_collations: Arc<BTreeMap<String, NamedCollation>>,
     table_stats: Arc<BTreeMap<String, TableStats>>,
     default_db: Option<String>,
     databases_explicit: bool,
@@ -1877,7 +1884,7 @@ impl PersistentStore {
         &self.databases
     }
 
-    fn latest_database_collations_for_writer(&self) -> &Arc<BTreeMap<String, Collation>> {
+    fn latest_database_collations_for_writer(&self) -> &Arc<BTreeMap<String, NamedCollation>> {
         for tx in self.staged.iter().rev() {
             if let Some(ref map) = tx.database_collations {
                 return map;
@@ -1931,7 +1938,7 @@ impl PersistentStore {
     }
 
     /// Returns the default collation for `db` (`Collation::Utf8mb4Bin` if unspecified).
-    pub fn database_collation(&self, db: &str) -> Collation {
+    pub fn database_collation(&self, db: &str) -> NamedCollation {
         let key = resolve_database_in_set(&self.databases, db).unwrap_or(db);
         self.database_collations
             .get(key)
@@ -1942,11 +1949,11 @@ impl PersistentStore {
                     .find(|(k, _)| k.eq_ignore_ascii_case(db))
                     .map(|(_, &c)| c)
             })
-            .unwrap_or(Collation::Utf8mb4Bin)
+            .unwrap_or(NamedCollation::DEFAULT)
     }
 
     /// Returns a cloned snapshot of all non-default database collations.
-    pub fn database_collations_map(&self) -> &BTreeMap<String, Collation> {
+    pub fn database_collations_map(&self) -> &BTreeMap<String, NamedCollation> {
         &self.database_collations
     }
 
@@ -1955,7 +1962,7 @@ impl PersistentStore {
         &mut self,
         overlay: &mut TxOverlay,
         db: &str,
-        collation: Collation,
+        collation: NamedCollation,
     ) -> Result<(), StorageError> {
         let canonical = resolve_database_in_set(&overlay.staged_databases, db)
             .map(str::to_owned)
@@ -1964,7 +1971,7 @@ impl PersistentStore {
                 reason: format!("unknown database '{db}'"),
             })?;
         let map = Arc::make_mut(&mut overlay.staged_database_collations);
-        if collation == Collation::Utf8mb4Bin {
+        if collation == NamedCollation::DEFAULT {
             map.remove(&canonical);
         } else {
             map.insert(canonical, collation);
@@ -1978,7 +1985,7 @@ impl PersistentStore {
     pub fn set_database_collation(
         &mut self,
         db: &str,
-        collation: Collation,
+        collation: NamedCollation,
     ) -> Result<(), StorageError> {
         let mut overlay = self.begin_overlay()?;
         self.set_database_collation_in_tx(&mut overlay, db, collation)?;
@@ -3938,7 +3945,7 @@ impl PersistentStore {
         overlay: &mut TxOverlay,
         db: &str,
     ) -> Result<(), StorageError> {
-        self.create_database_with_collation_in_tx(overlay, db, Collation::Utf8mb4Bin)
+        self.create_database_with_collation_in_tx(overlay, db, NamedCollation::DEFAULT)
     }
 
     /// Creates database `db` with explicit default collation inside `overlay`.
@@ -3946,10 +3953,10 @@ impl PersistentStore {
         &mut self,
         overlay: &mut TxOverlay,
         db: &str,
-        collation: Collation,
+        collation: NamedCollation,
     ) -> Result<(), StorageError> {
         Arc::make_mut(&mut overlay.staged_databases).insert(db.to_owned());
-        if collation != Collation::Utf8mb4Bin {
+        if collation != NamedCollation::DEFAULT {
             Arc::make_mut(&mut overlay.staged_database_collations).insert(db.to_owned(), collation);
         }
         overlay.staged_databases_explicit = true;
@@ -4032,14 +4039,14 @@ impl PersistentStore {
 
     /// Creates database `db` durably as one atomic WAL-committed transaction.
     pub fn create_database(&mut self, db: &str) -> Result<(), StorageError> {
-        self.create_database_with_collation(db, Collation::Utf8mb4Bin)
+        self.create_database_with_collation(db, NamedCollation::DEFAULT)
     }
 
     /// Creates database `db` with explicit default collation durably.
     pub fn create_database_with_collation(
         &mut self,
         db: &str,
-        collation: Collation,
+        collation: NamedCollation,
     ) -> Result<(), StorageError> {
         let mut overlay = self.begin_overlay()?;
         self.create_database_with_collation_in_tx(&mut overlay, db, collation)?;
@@ -4466,7 +4473,6 @@ impl PersistentStore {
         default_val: Option<Value>,
         backfill: Value,
         unique_index: Option<IndexDef>,
-        foreign_key: Option<ForeignKeyDef>,
     ) -> Result<u64, StorageError> {
         let entry = overlay
             .staged_entries
@@ -4485,9 +4491,6 @@ impl PersistentStore {
         let mut new_schema = entry.schema.clone();
         new_schema.columns.push(col);
         new_schema.column_defaults.push(default_val);
-        if let Some(fk) = foreign_key {
-            new_schema.foreign_keys.push(fk);
-        }
 
         let mut rewritten_rows: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(raw_primary.len());
         for (primary_key, val_bytes) in raw_primary {
@@ -7383,7 +7386,7 @@ struct DecodedCatalog {
     triggers: BTreeMap<String, TriggerDef>,
     pending_drop_roots: Vec<u32>,
     databases: BTreeSet<String>,
-    database_collations: BTreeMap<String, Collation>,
+    database_collations: BTreeMap<String, NamedCollation>,
     table_stats: BTreeMap<String, TableStats>,
     default_db: Option<String>,
     databases_explicit: bool,
@@ -7574,6 +7577,7 @@ fn encode_catalog_ext_tlvs(
     out: &mut Vec<u8>,
     entries: &BTreeMap<String, CatalogEntry>,
     triggers: &BTreeMap<String, TriggerDef>,
+    database_collations: &BTreeMap<String, NamedCollation>,
     key_revisions: KeyRevisions,
 ) -> Result<(), StorageError> {
     let mut sections: Vec<(u16, Vec<u8>)> = Vec::new();
@@ -7794,6 +7798,20 @@ fn encode_catalog_ext_tlvs(
     if index_rebuild::any_text(entries) {
         let payload = index_rebuild::encode_text_keys(key_revisions.text, entries);
         sections.push((CATALOG_EXT_TEXT_KEYS, payload));
+    }
+
+    // 0x0200: index flags (sparse)
+    if index_flags::any(entries) {
+        let mut buf = Vec::new();
+        index_flags::encode(&mut buf, entries);
+        sections.push((CATALOG_EXT_INDEX_FLAGS, buf));
+    }
+
+    // 0x0400: character sets of databases (sparse)
+    if database_charsets::any(database_collations) {
+        let mut buf = Vec::new();
+        database_charsets::encode(&mut buf, database_collations);
+        sections.push((CATALOG_EXT_DATABASE_CHARSETS, buf));
     }
 
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
@@ -8201,6 +8219,13 @@ fn decode_catalog_ext_tlvs(
             CATALOG_EXT_DDL_ATTRS => {
                 ddl_extras::decode(payload, &mut tp, entries, catalog_root)?;
             }
+            CATALOG_EXT_INDEX_FLAGS => {
+                index_flags::decode(payload, &mut tp, entries, catalog_root)?;
+            }
+            CATALOG_EXT_DATABASE_CHARSETS => {
+                saved.database_charsets =
+                    database_charsets::decode(payload, &mut tp, catalog_root)?;
+            }
             CATALOG_EXT_INDEX_KEYS => {
                 saved.computed = Some(index_rebuild::decode_revision(
                     payload,
@@ -8410,7 +8435,7 @@ fn encode_catalog(
     triggers: &BTreeMap<String, TriggerDef>,
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
-    database_collations: &BTreeMap<String, Collation>,
+    database_collations: &BTreeMap<String, NamedCollation>,
     databases_explicit: bool,
     table_stats: &BTreeMap<String, TableStats>,
 ) -> Result<Vec<u8>, StorageError> {
@@ -8436,7 +8461,7 @@ fn encode_catalog_with_revision(
     triggers: &BTreeMap<String, TriggerDef>,
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
-    database_collations: &BTreeMap<String, Collation>,
+    database_collations: &BTreeMap<String, NamedCollation>,
     databases_explicit: bool,
     table_stats: &BTreeMap<String, TableStats>,
     key_revisions: KeyRevisions,
@@ -8714,9 +8739,10 @@ fn encode_catalog_with_revision(
     }
 
     // Catalog v8+: non-default per-database collations.
-    let non_default_db_colls: Vec<(&String, &Collation)> = database_collations
+    let non_default_db_colls: Vec<(&String, Collation)> = database_collations
         .iter()
-        .filter(|(_, c)| **c != Collation::Utf8mb4Bin)
+        .map(|(db, c)| (db, c.compares))
+        .filter(|&(_, c)| c != Collation::Utf8mb4Bin)
         .collect();
     out.extend_from_slice(&(non_default_db_colls.len() as u32).to_le_bytes());
     for (db_name, coll) in non_default_db_colls {
@@ -8769,7 +8795,13 @@ fn encode_catalog_with_revision(
     }
 
     // Catalog v11/v12+: extensible TLV section directory (generated cols, non-plain index meta, comments, triggers).
-    encode_catalog_ext_tlvs(&mut out, entries, triggers, key_revisions)?;
+    encode_catalog_ext_tlvs(
+        &mut out,
+        entries,
+        triggers,
+        database_collations,
+        key_revisions,
+    )?;
 
     Ok(out)
 }
@@ -9654,7 +9686,7 @@ fn decode_catalog(
                 ))
             })?;
             if coll != Collation::Utf8mb4Bin {
-                database_collations.insert(db_name, coll);
+                database_collations.insert(db_name, coll.into());
             }
         }
     }
@@ -9725,6 +9757,12 @@ fn decode_catalog(
             &mut triggers,
             ver,
             default_db.as_deref(),
+            catalog_root,
+        )?;
+        database_charsets::merge(
+            &mut database_collations,
+            std::mem::take(&mut saved.database_charsets),
+            &databases,
             catalog_root,
         )?;
     }
@@ -10696,7 +10734,7 @@ mod tests {
         assert_eq!(orders_dec.columns[4].temporal_fsp, 6);
         assert_eq!(orders_dec.columns[5].temporal_fsp, 3);
         assert_eq!(orders_dec.columns[5].default_current_timestamp_fsp, 3);
-        let orders_ddl = orders_dec.render_create_table_ddl_with_auto_inc(true, None);
+        let orders_ddl = orders_dec.render_create_table_ddl_with_auto_inc(None);
         assert!(
             orders_ddl.contains("`updated_at` datetime(6)"),
             "unexpected ddl:\n{orders_ddl}"
@@ -11723,7 +11761,7 @@ mod tests {
         assert_eq!(col.default_current_timestamp_fsp, 3);
         let ddl = decoded.entries["legacy_ts"]
             .schema
-            .render_create_table_ddl_with_auto_inc(true, None);
+            .render_create_table_ddl_with_auto_inc(None);
         assert!(
             ddl.contains("`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"),
             "expected valid re-importable DDL, got:\n{ddl}"

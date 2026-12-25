@@ -10,7 +10,7 @@ use crate::error::{ErrorCategory, SqlError};
 use crate::exec::convert::time_for_number_column;
 use crate::exec::ignore::{ignored_default, numeric_prefix};
 use crate::exec::{EvalValue, coerce_for_column, stores_times_as_text, temporal_text};
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
 use crate::stmt_env;
 use crate::types::{ColumnType, DecimalVal, Value, bit_to_be_bytes, format_f64, normalize_f64};
 
@@ -114,7 +114,8 @@ fn field_value<'v>(
             let number = match value {
                 Value::Float32(f) => JsonValue::Double(normalize_f64(f64::from(*f))),
                 Value::Float(f) => JsonValue::Double(*f),
-                Value::Decimal(d) => JsonValue::Double(d.to_f64()),
+                // The digits are read as JSON: `3.00` is a double, and `3` an integer.
+                Value::Decimal(number) => parse_json(&number.to_string(), None)?,
                 _ => return Ok(EvalValue::Json(Cow::Owned(value.to_string()))),
             };
             EvalValue::Json(Cow::Owned(number.to_canonical_string()))

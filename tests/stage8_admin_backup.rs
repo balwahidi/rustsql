@@ -223,16 +223,24 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
             1091
         );
 
-        // 4. Reject dropping PRIMARY KEY column and last column of a 1-col table.
-        let pk_drop_preview = s
-            .with_catalog_mut(|cat| preview_alter(cat, "ALTER TABLE products DROP COLUMN id;"))
+        // 4. The only column of the PRIMARY KEY takes the key with it, as in MySQL 8.4; the last
+        // column of a 1-col table stays.
+        s.execute_one("CREATE TABLE keyed (id INT PRIMARY KEY, v INT);")
             .unwrap();
-        assert!(!pk_drop_preview.safe_to_execute);
-        let pk_err = s
-            .execute_one("ALTER TABLE products DROP COLUMN id;")
-            .unwrap_err();
-        assert_eq!(pk_err.errno, 1075);
-
+        s.execute_one("INSERT INTO keyed VALUES (1, 10), (2, 10);")
+            .unwrap();
+        let pk_drop = "ALTER TABLE keyed DROP COLUMN id;";
+        let pk_drop_preview = s
+            .with_catalog_mut(|cat| preview_alter(cat, pk_drop))
+            .unwrap();
+        assert!(pk_drop_preview.safe_to_execute);
+        assert_eq!(select_rows(&mut s, "SELECT id FROM keyed;").len(), 2);
+        s.execute_one(pk_drop).unwrap();
+        assert_eq!(
+            select_rows(&mut s, "SELECT * FROM keyed;"),
+            vec![vec![Value::Int(10)], vec![Value::Int(10)]]
+        );
+        s.execute_one("DROP TABLE keyed;").unwrap();
         s.execute_one("CREATE TABLE solo (only_col INT);").unwrap();
         let last_err = s
             .execute_one("ALTER TABLE solo DROP COLUMN only_col;")
@@ -350,7 +358,7 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
         s.execute_one("CREATE TABLE parents (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL);")
             .unwrap();
         s.execute_one(
-            "CREATE TABLE kids (id INT PRIMARY KEY, pid INT REFERENCES parents(id) ON DELETE RESTRICT);",
+            "CREATE TABLE kids (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parents(id) ON DELETE RESTRICT);",
         )
         .unwrap();
         s.execute_one("INSERT INTO parents (id, name) VALUES (1, 'P1');")
@@ -396,7 +404,7 @@ fn foreign_key_restrict_cascade_rollback_and_reopen() {
             "CREATE TABLE orders (\
                 id INT PRIMARY KEY, \
                 customer_id INT NOT NULL, \
-                referrer_id INT NULL REFERENCES customers(id) ON DELETE RESTRICT, \
+                referrer_id INT NULL, FOREIGN KEY (referrer_id) REFERENCES customers(id) ON DELETE RESTRICT, \
                 amount INT NOT NULL, \
                 INDEX idx_cust (customer_id), \
                 CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE RESTRICT\
@@ -429,7 +437,7 @@ fn foreign_key_restrict_cascade_rollback_and_reopen() {
         let drop_child_fk_col = s
             .execute_one("ALTER TABLE orders DROP COLUMN customer_id;")
             .unwrap_err();
-        assert_eq!(drop_child_fk_col.errno, 1829);
+        assert_eq!(drop_child_fk_col.errno, 1828);
 
         // Seed parent rows.
         s.execute_one(
@@ -609,7 +617,7 @@ fn foreign_key_restrict_cascade_rollback_and_reopen() {
 
     // Multi-level cascade-into-restrict must fail with 1451 and leave grandparent + parent untouched!
     cs.execute_one(
-        "CREATE TABLE gc (id INT PRIMARY KEY, cid INT REFERENCES c(id) ON DELETE RESTRICT);",
+        "CREATE TABLE gc (id INT PRIMARY KEY, cid INT, FOREIGN KEY (cid) REFERENCES c(id) ON DELETE RESTRICT);",
     )
     .unwrap();
     cs.execute_one("INSERT INTO gc (id, cid) VALUES (100, 10);")
@@ -641,7 +649,7 @@ fn backup_restore_verify_and_tampered_backup_rejection() {
         s.execute_one(
             "CREATE TABLE emps (\
                 id INT PRIMARY KEY, \
-                dept_id INT NOT NULL REFERENCES depts(id) ON DELETE RESTRICT, \
+                dept_id INT NOT NULL, FOREIGN KEY (dept_id) REFERENCES depts(id) ON DELETE RESTRICT, \
                 email VARCHAR(64) NOT NULL, \
                 UNIQUE INDEX uq_email (email)\
             );",
@@ -794,7 +802,8 @@ fn logical_dump_import_roundtrip_and_unsupported_clause_rejection() {
         (digests, sql)
     };
 
-    // Verify FK topological order (parent before child) + explicit CREATE INDEX + INSERT statements.
+    // Verify FK topological order (parent before child) + keys of the table, as `mysqldump` writes
+    // them + INSERT statements.
     let parent_pos = dump_sql
         .find("CREATE TABLE `z_customers`")
         .expect("parent DDL in dump");
@@ -805,8 +814,8 @@ fn logical_dump_import_roundtrip_and_unsupported_clause_rejection() {
         parent_pos < child_pos,
         "parent table must be exported before child table:\n{dump_sql}"
     );
-    assert!(dump_sql.contains("CREATE INDEX `idx_cust` ON `a_orders`"));
-    assert!(dump_sql.contains("CREATE UNIQUE INDEX `uq_note` ON `a_orders`"));
+    assert!(dump_sql.contains("\n  KEY `idx_cust` ("));
+    assert!(dump_sql.contains("\n  UNIQUE KEY `uq_note` ("));
     assert!(dump_sql.contains("INSERT INTO `z_customers`"));
 
     // Pre-check succeeds cleanly.

@@ -969,22 +969,6 @@ impl Session {
         if !exists && !stmt.foreign_keys.is_empty() {
             return Err(no_foreign_keys());
         }
-        // MySQL ignores the `REFERENCES` of a column.
-        let without_references;
-        let stmt = if stmt
-            .columns
-            .iter()
-            .any(|column| column.references.is_some())
-        {
-            let mut copy = stmt.clone();
-            for column in &mut copy.columns {
-                column.references = None;
-            }
-            without_references = copy;
-            &without_references
-        } else {
-            stmt
-        };
         let is_fulltext = |index: &TableIndexAst<'_>| index.kind == IndexKind::Fulltext;
         if !exists && stmt.table_indexes.iter().any(is_fulltext) {
             return Err(no_fulltext());
@@ -998,7 +982,7 @@ impl Session {
             input.like = Some(schema);
         }
         if let Some(source) = stmt.source.as_ref().filter(|_| !exists) {
-            let table_collation = stmt.default_collation.unwrap_or(collation);
+            let table_collation = stmt.default_collation.unwrap_or(collation.compares);
             let (columns, rows) = self.rows_for_write(&source.query, params)?;
             input.query = Some(self.derive_columns(source, table_collation, columns, rows));
         }

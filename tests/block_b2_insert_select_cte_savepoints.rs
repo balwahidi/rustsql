@@ -116,7 +116,7 @@ fn run_insert_select_suite(s: &mut Session) {
         s,
         "CREATE TABLE dst (\
             id INT PRIMARY KEY AUTO_INCREMENT, \
-            pid INT NOT NULL REFERENCES parents (pid), \
+            pid INT NOT NULL, FOREIGN KEY (pid) REFERENCES parents (pid), \
             tag VARCHAR(48) NOT NULL UNIQUE, \
             val INT NOT NULL DEFAULT 7\
         )",
