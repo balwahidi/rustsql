@@ -48,6 +48,25 @@ const DAYS: [&str; 7] = [
     "Saturday",
     "Sunday",
 ];
+const SHORT_MONTHS: [[u8; 3]; 12] = first_letters(&MONTHS);
+const SHORT_DAYS: [[u8; 3]; 7] = first_letters(&DAYS);
+
+/// The first three letters of names, in lower case.
+const fn first_letters<const N: usize>(names: &[&str; N]) -> [[u8; 3]; N] {
+    let mut out = [[0; 3]; N];
+    let mut i = 0;
+    while i < N {
+        let name = names[i].as_bytes();
+        out[i] = [
+            name[0].to_ascii_lowercase(),
+            name[1].to_ascii_lowercase(),
+            name[2].to_ascii_lowercase(),
+        ];
+        i += 1;
+    }
+    out
+}
+
 /// `TO_DAYS('1970-01-01')`.
 const EPOCH_DAY: i64 = 719_528;
 
@@ -642,6 +661,12 @@ struct Read {
     truncated: bool,
 }
 
+/// Whether a byte belongs to the name of a month or a day. MySQL takes the bytes of the word for
+/// Latin 1, where those above ASCII are letters.
+fn is_letter(&b: &u8) -> bool {
+    b.is_ascii_alphabetic() || (b >= 0xC0 && b != 0xD7 && b != 0xF7)
+}
+
 /// The text that `STR_TO_DATE` has not read yet.
 struct Rest<'t>(&'t str);
 
@@ -668,13 +693,26 @@ impl Rest<'_> {
         (len > 0).then_some((n, len))
     }
 
+    /// Reads one of the abbreviations `short`, or the start of only one of them, which are those of
+    /// `names`.
+    fn short_name(&mut self, short: &[[u8; 3]], names: &[&str]) -> Option<u32> {
+        if let Some((word, rest)) = self.0.as_bytes().split_first_chunk::<3>()
+            && !rest.first().is_some_and(is_letter)
+        {
+            let word = word.map(|b| b.to_ascii_lowercase());
+            if let Some(found) = short.iter().position(|name| *name == word) {
+                self.0 = &self.0[3..];
+                return Some(found as u32);
+            }
+        }
+        self.name(names, 3)
+    }
+
     /// Reads a word that is one of `names`, or the start of only one of them. Of the names, only the
     /// first `len` letters count.
     fn name(&mut self, names: &[&str], len: usize) -> Option<u32> {
         let text = self.0.as_bytes();
-        // MySQL takes the bytes of the word for Latin 1, where these are letters.
-        let is_letter = |&b: &u8| b.is_ascii_alphabetic() || (b >= 0xC0 && b != 0xD7 && b != 0xF7);
-        let word = &text[..text.iter().take_while(|b| is_letter(b)).count()];
+        let word = &text[..text.iter().take_while(|&b| is_letter(b)).count()];
         let first = word.first()?.to_ascii_uppercase();
         let mut found = None;
         for (i, name) in names.iter().enumerate() {
@@ -723,7 +761,6 @@ impl Rest<'_> {
 /// A part of a `STR_TO_DATE` format.
 #[derive(Clone, Copy)]
 enum FormatPart {
-    Space,
     Literal(char),
     /// The character after a `%`.
     Specifier(char),
@@ -751,7 +788,8 @@ impl DateFormat {
                 '%' => chars
                     .next()
                     .map_or(FormatPart::Incomplete, FormatPart::Specifier),
-                c if c.is_whitespace() => FormatPart::Space,
+                // Spaces are left out before each part and at the end of the text anyway.
+                c if c.is_whitespace() => continue,
                 c => FormatPart::Literal(c),
             });
         }
@@ -799,9 +837,14 @@ impl DateFormat {
             let seconds = i64::from(p.hour) * 3600 + i64::from(p.minute) * 60 + i64::from(p.second);
             return EvalValue::Time(seconds * MICROS_PER_SEC + i64::from(p.micro));
         }
-        match p.micros() {
-            Some(us) if self.time => EvalValue::DateTime(us),
-            Some(us) => EvalValue::Date(us.div_euclid(MICROS_PER_DAY) as i32),
+        let moment = if self.time {
+            p.micros().map(EvalValue::DateTime)
+        } else {
+            // What was read has at most 12 months and 31 days.
+            ymd_to_days(p.year as i32, p.month as u8, p.day as u8).map(EvalValue::Date)
+        };
+        match moment {
+            Some(moment) => moment,
             // A zero month or day has no number of days; the text is what MySQL shows.
             None => {
                 let mut s = format!("{:04}-{:02}-{:02}", p.year, p.month, p.day);
@@ -829,7 +872,6 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
             break;
         }
         let specifier = match *part {
-            FormatPart::Space => continue,
             FormatPart::Literal(c) if rest.starts_with(c) => continue,
             FormatPart::Literal(_) | FormatPart::Incomplete => return None,
             FormatPart::Specifier(c) => c,
@@ -849,7 +891,7 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
             }
             'm' | 'c' => r.p.month = rest.number(2)?.0,
             'M' => r.p.month = rest.name(&MONTHS, usize::MAX)? + 1,
-            'b' => r.p.month = rest.name(&MONTHS, 3)? + 1,
+            'b' => r.p.month = rest.short_name(&SHORT_MONTHS, &MONTHS)? + 1,
             'd' | 'e' => r.p.day = rest.number(2)?.0,
             'D' => {
                 r.p.day = rest.number(2)?.0;
@@ -882,7 +924,7 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
                     pm = rest.half_of_day();
                 }
             }
-            'a' => weekday = Some(rest.name(&DAYS, 3)?),
+            'a' => weekday = Some(rest.short_name(&SHORT_DAYS, &DAYS)?),
             'W' => weekday = Some(rest.name(&DAYS, usize::MAX)?),
             'w' => {
                 let n = rest.number(1)?.0;

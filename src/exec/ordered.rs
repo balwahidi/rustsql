@@ -1141,7 +1141,7 @@ enum Summary {
     /// `COUNT(DISTINCT ...)` items: the counted columns of each and the index that holds them.
     Counts(Vec<(Vec<usize>, OrderedPlan)>),
     /// `DISTINCT` over plain columns: how many leading key columns tell the values apart.
-    Values(usize, OrderedPlan),
+    Values(usize, OrderedPlan, Vec<usize>),
 }
 
 /// The index that holds the values of `cols` next to each other, after the columns that `WHERE`
@@ -1213,7 +1213,7 @@ fn plan_summary(q: &Select<'_>) -> Result<Option<Summary>, SqlError> {
         };
         let conditions = Conditions::of(&q.target())?;
         return Ok(distinct_key(q, &conditions, &cols, &order)
-            .map(|(prefix, plan)| Summary::Values(prefix, plan)));
+            .map(|(prefix, plan)| Summary::Values(prefix, plan, cols)));
     }
     if !q.plan.has_group_or_agg || !stmt.order_by.is_empty() {
         return Ok(None);
@@ -1430,6 +1430,18 @@ fn read_matching(
     Ok(Some((examined, matched)))
 }
 
+/// The columns `cols` of `row`, in the memory of the row where their order allows it.
+fn only_columns(mut row: Vec<Value>, cols: &[usize]) -> Vec<Value> {
+    if !cols.is_sorted_by(|a, b| a < b) {
+        return cols.iter().map(|&col| row[col].clone()).collect();
+    }
+    for (to, &from) in cols.iter().enumerate() {
+        row.swap(to, from);
+    }
+    row.truncate(cols.len());
+    row
+}
+
 /// Result rows and how many index entries were read for them.
 type RowsRead = (Vec<Vec<Value>>, u64);
 
@@ -1496,7 +1508,7 @@ fn summarize(
             }
             vec![row]
         }
-        Summary::Values(prefix, mut plan) => {
+        Summary::Values(prefix, mut plan, cols) => {
             let limit = q.stmt.limit.map(|l| l.resolve(q.params)).transpose()?;
             let wanted = limit.map(|l| (l.offset as u64).saturating_add(l.count as u64));
             // Each value looked up is a random read: with very many, a scan is cheaper.
@@ -1529,9 +1541,9 @@ fn summarize(
             if most.is_some_and(|m| read > m) {
                 return Ok(None);
             }
-            rows.iter()
-                .map(|r| project(EvalSource::Row(r)))
-                .collect::<Result<_, _>>()?
+            rows.into_iter()
+                .map(|row| only_columns(row, &cols))
+                .collect()
         }
     };
     Ok(Some((rows, read)))
@@ -1647,7 +1659,7 @@ fn shown_read(store: &mut QueryStore<'_>, q: &Select<'_>) -> Result<Option<Read>
             }
         }
         Some(Summary::Counts(mut plans)) => plans.pop().map(|(_, p)| Read::SkipScan(p)),
-        Some(Summary::Values(_, plan)) => Some(Read::SkipScan(plan)),
+        Some(Summary::Values(_, plan, _)) => Some(Read::SkipScan(plan)),
     };
     // With uncommitted or newer versions of its rows the table is not skip-scanned.
     if matches!(read, Some(Read::SkipScan(_))) && store.has_changes(&q.table().table_name)? {

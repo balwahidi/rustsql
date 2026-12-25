@@ -286,12 +286,19 @@ fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
         if x != y {
             return x.cmp(&y);
         }
-    } else if let (Some(x), Some(y)) = (a.first_chunk::<4>(), b.first_chunk::<4>()) {
-        // Such as an `INT`.
-        let (x, y) = (u32::from_be_bytes(*x), u32::from_be_bytes(*y));
-        if x != y || (a.len() == 4 && b.len() == 4) {
-            return x.cmp(&y);
-        }
+        return a[8..].cmp(&b[8..]);
+    }
+    let len = a.len().min(b.len());
+    if let (Some(x), Some(y)) = (a[..len].first_chunk(), b[..len].first_chunk())
+        && let (Some(x_end), Some(y_end)) = (a[..len].last_chunk(), b[..len].last_chunk())
+    {
+        // Such as an `INT`: the first and the last four of the bytes that both have. Where these
+        // overlap, the first four were equal.
+        let number = |start: &[u8; 4], end: &[u8; 4]| {
+            u64::from(u32::from_be_bytes(*start)) << 32 | u64::from(u32::from_be_bytes(*end))
+        };
+        let order = number(x, x_end).cmp(&number(y, y_end));
+        return order.then(a.len().cmp(&b.len()));
     }
     a.cmp(b)
 }
@@ -781,6 +788,37 @@ fn search_leaf(
         }
     }
     Ok(Err(lo))
+}
+
+/// Where a scan goes on in a leaf after a jump to `target`, as a slot boundary (see
+/// [`BTree::scan_ordered`]): `None` when no entry of the leaf is on that side of it. A forward scan
+/// has visited the slots before `from`, a reverse scan those from it on.
+fn jump_in_leaf(
+    page: &[u8; PAGE_SIZE],
+    page_id: u32,
+    (count, free_end): (usize, usize),
+    from: usize,
+    target: ShortKey<'_>,
+    reverse: bool,
+) -> Result<Option<usize>, StorageError> {
+    let compare = |slot| {
+        let (off, len) = read_slot(page, page_id, count, free_end, slot)?;
+        compare_leaf_cell(&page[off..off + len], page_id, target)
+    };
+    let (mut lo, mut hi) = if reverse { (0, from) } else { (from, count) };
+    // The last slot of the leaf on the way decides whether the walk goes on in it.
+    if lo >= hi || compare(if reverse { lo } else { hi - 1 })?.is_lt() != reverse {
+        return Ok(None);
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if compare(mid)?.is_lt() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some(lo))
 }
 
 /// [`search_leaf`] on a leaf that may not be the one `target_key` belongs to: `None` when the key can
@@ -3083,8 +3121,8 @@ impl BTree {
                 }
 
                 let mut end = LeafEnd::Window { bound_reached };
-                for step in 0..hi - lo {
-                    let slot = if reverse { hi - 1 - step } else { lo + step };
+                while lo < hi {
+                    let slot = if reverse { hi - 1 } else { lo };
                     let cell = leaf_cell_at(page, cur, count, free_end, slot)?;
                     if cell.is_spilled() {
                         end = LeafEnd::Overflow { slot };
@@ -3098,6 +3136,7 @@ impl BTree {
                             break;
                         }
                     }
+                    let mut at = if reverse { slot } else { slot + 1 };
                     match next {
                         ScanStep::Next => {}
                         ScanStep::Stop => {
@@ -3105,9 +3144,24 @@ impl BTree {
                             break;
                         }
                         ScanStep::Seek(target) => {
-                            end = LeafEnd::Seek { slot, target };
-                            break;
+                            // The next one wanted is mostly near, and this page is at hand.
+                            let near = match ShortKey::new(&target) {
+                                Some(key) => {
+                                    jump_in_leaf(page, cur, (count, free_end), at, key, reverse)?
+                                }
+                                None => None,
+                            };
+                            let Some(near) = near else {
+                                end = LeafEnd::Seek { slot, target };
+                                break;
+                            };
+                            at = near;
                         }
+                    }
+                    if reverse {
+                        hi = at;
+                    } else {
+                        lo = at;
                     }
                 }
                 (end, header.aux1, header.aux2)
@@ -3140,6 +3194,23 @@ impl BTree {
             match end {
                 LeafEnd::Stop => break,
                 LeafEnd::Seek { slot, target } => {
+                    let neighbour = if reverse { prev_leaf } else { next_leaf };
+                    if let Some(key) = ShortKey::new(&target)
+                        && neighbour != INVALID_PAGE_ID
+                    {
+                        // Cheaper than the way down from the root, when it is not far.
+                        let page = pager.read_page(neighbour)?;
+                        let (count, free_end, header) = leaf_layout(page, neighbour)?;
+                        let all = if reverse { count } else { 0 };
+                        let layout = (count, free_end);
+                        if (!reverse || header.aux2 == cur)
+                            && let Some(at) =
+                                jump_in_leaf(page, neighbour, layout, all, key, reverse)?
+                        {
+                            (cur, cursor) = (neighbour, Some(at));
+                            continue;
+                        }
+                    }
                     let (count, _, _) = leaf_layout(pager.read_page(cur)?, cur)?;
                     // Is the target inside this leaf?
                     let here = if reverse {
@@ -4171,6 +4242,30 @@ mod scan_ordered_tests {
         }
         BTree::verify_integrity(&mut pager, root).unwrap();
         random_checks(&mut pager, root, &model, 13);
+    }
+
+    #[test]
+    fn keys_compare_as_their_bytes() {
+        let mut rng = Rng(23);
+        let mut key = |len: u64| -> Vec<u8> {
+            let bytes = [0u8, 1, 0x7F, 0x80, 0xFF];
+            (0..len).map(|_| bytes[rng.below(5) as usize]).collect()
+        };
+        for len in 0..14 {
+            for other in 0..14 {
+                for _ in 0..200 {
+                    let a = key(len);
+                    let mut b = key(other);
+                    assert_eq!(compare_keys(&a, &b), a.cmp(&b), "{a:?} {b:?}");
+                    // With the same start.
+                    let same = a.len().min(b.len());
+                    for equal in [same, same.saturating_sub(1), same / 2] {
+                        b[..equal].copy_from_slice(&a[..equal]);
+                        assert_eq!(compare_keys(&a, &b), a.cmp(&b), "{a:?} {b:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
