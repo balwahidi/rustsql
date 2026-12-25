@@ -15,6 +15,8 @@ use crate::fast_hash::FastMap;
 mod codec;
 mod compare;
 pub(in crate::exec) mod datetime;
+mod digest;
+mod gtid;
 mod hash;
 mod info;
 pub(crate) mod json;
@@ -24,6 +26,7 @@ mod numeric;
 mod regexp;
 mod state;
 mod string;
+mod xml;
 
 pub(crate) use codec::{zlib_pack, zlib_unpack};
 pub use locks::UserLocks;
@@ -228,6 +231,9 @@ const FAMILIES: &[&[Function]] = &[
     datetime::FUNCTIONS,
     json::FUNCTIONS,
     codec::FUNCTIONS,
+    xml::FUNCTIONS,
+    digest::FUNCTIONS,
+    gtid::FUNCTIONS,
 ];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {

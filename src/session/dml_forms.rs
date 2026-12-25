@@ -5,7 +5,7 @@ use std::io::Write as _;
 
 use super::*;
 use crate::ast::{IntoFile, PrepareSource};
-use crate::exec::{ParamType, bind_param_types};
+use crate::exec::{ParamType, bind_param_types, found_rows};
 
 /// One statement of `PREPARE`.
 #[derive(Debug)]
@@ -300,6 +300,23 @@ impl Session {
         }
     }
 
+    /// A query that is a statement, and may have `SQL_CALC_FOUND_ROWS`.
+    pub(super) fn exec_query_body(
+        &mut self,
+        body: &QueryBody<'_>,
+        params: &[Value],
+    ) -> Result<QueryOutput, SqlError> {
+        let functions = self.config.functions.clone();
+        let mut run = |body: &QueryBody<'_>| match body {
+            QueryBody::Select(select) => self.exec_query_stmt(QueryRef::Select(select), params),
+            QueryBody::Union(union) => self.exec_query_stmt(QueryRef::Union(union), params),
+        };
+        if !found_rows::is_counted(body) {
+            return run(body);
+        }
+        found_rows::count_rows(body, &functions, params, run)
+    }
+
     /// `SQL_CALC_FOUND_ROWS`, `INTO OUTFILE` and `DUMPFILE`.
     pub(super) fn exec_select_extended(
         &mut self,
@@ -308,12 +325,10 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         let mut plain = select.clone();
         plain.outfile = None;
-        let output = if plain.into.is_empty() {
+        if plain.into.is_empty() {
             self.warn_of_into(select);
-            self.exec_counting_select(&plain, params)?
-        } else {
-            self.exec_select_into(&plain, params)?
-        };
+        }
+        let output = self.exec_query_body(&QueryBody::Select(Box::new(plain)), params)?;
         let Some(file) = &select.outfile else {
             return Ok(output);
         };

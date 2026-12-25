@@ -1291,15 +1291,36 @@ impl PersistentStore {
                 && pager.superblock().checkpoint_lsn > 0
                 && let Some(last) = archived.last()
             {
-                wal_generation = last.wal_generation.checked_add(1).ok_or_else(|| {
+                let sb = pager.superblock();
+                if last.last_commit_lsn > sb.checkpoint_lsn {
+                    return Err(StorageError::CorruptWal(format!(
+                        "rustsql.db is older than its WAL archive: it was checkpointed at LSN {}, but the archive has commits up to LSN {}. Restore a backup and replay the archive",
+                        sb.checkpoint_lsn, last.last_commit_lsn
+                    )));
+                }
+                let next = last.wal_generation.checked_add(1).ok_or_else(|| {
                     StorageError::CorruptWal("WAL generation overflow".to_owned())
                 })?;
+                wal_generation = next.max(sb.log_generation);
                 if let Some(arch_ts) = archived.iter().rev().find_map(|m| m.last_commit_ts_us) {
                     seed_commit_ts_us =
                         Some(seed_commit_ts_us.map_or(arch_ts, |cur| cur.max(arch_ts)));
                 }
             }
             wal_store.reset(&WalHeader::new(wal_generation).encode())?;
+        } else if let Some(ref archived) = existing_archived
+            && let Some(last) = archived.last()
+            && (last.wal_generation > wal_generation
+                || last.wal_generation == wal_generation
+                    && last.last_commit_lsn
+                        > report.last_lsn.max(pager.superblock().checkpoint_lsn))
+        {
+            return Err(StorageError::CorruptWal(format!(
+                "rustsql.wal is older than its WAL archive: it is of generation {wal_generation} and ends at LSN {}, but the archive has generation {} with commits up to LSN {}. Put the files back that belong together, or restore a backup and replay the archive",
+                report.last_lsn.max(pager.superblock().checkpoint_lsn),
+                last.wal_generation,
+                last.last_commit_lsn
+            )));
         } else if !config.standby_mode
             && report.trailing_checkpoint_lsn.is_some_and(|lsn| {
                 lsn == pager.superblock().checkpoint_lsn
@@ -6114,8 +6135,10 @@ impl PersistentStore {
     pub(crate) fn start_page0_flush(
         &mut self,
         checkpoint_lsn: u64,
+        log_generation: u64,
     ) -> Result<CheckpointFlush, StorageError> {
         self.check_halted()?;
+        self.pager.superblock_mut().log_generation = log_generation;
         if let Some(flush) = self.pager.start_flush(Some(checkpoint_lsn))? {
             return Ok(CheckpointFlush::Write(flush));
         }
@@ -6222,9 +6245,15 @@ impl PersistentStore {
     }
 
     /// Block R3: flushes all dirty pages and updates Page 0 (`checkpoint_lsn`) + `sync_all()`
-    /// while applying a primary `Checkpoint` frame.
-    pub fn checkpoint_flush_replicated(&mut self, checkpoint_lsn: u64) -> Result<(), StorageError> {
+    /// while applying a primary `Checkpoint` frame. The commits after `checkpoint_lsn` go to the
+    /// log generation `log_generation`.
+    pub fn checkpoint_flush_replicated(
+        &mut self,
+        checkpoint_lsn: u64,
+        log_generation: u64,
+    ) -> Result<(), StorageError> {
         self.check_halted()?;
+        self.pager.superblock_mut().log_generation = log_generation;
         self.pager.checkpoint_flush(checkpoint_lsn)
     }
 
@@ -6244,12 +6273,28 @@ impl PersistentStore {
         &mut self,
         new_timeline_id: [u8; 16],
         checkpoint_lsn: u64,
+        log_generation: u64,
     ) -> Result<(), StorageError> {
         self.check_halted()?;
+        let superblock = self.pager.superblock_mut();
+        superblock.log_generation = log_generation;
+        // Those of the standby, which it has had since its first start.
+        superblock.has_accounts = true;
         self.pager
             .commit_timeline_fork(new_timeline_id, checkpoint_lsn)?;
         self.standby_mode = false;
         Ok(())
+    }
+
+    /// Whether the accounts of this database are in a file next to it.
+    pub(crate) fn has_accounts(&self) -> bool {
+        self.pager.superblock().has_accounts
+    }
+
+    /// Notes in the database that there is a file with its accounts.
+    pub(crate) fn note_accounts(&mut self) -> Result<(), StorageError> {
+        self.check_halted()?;
+        self.pager.note_accounts()
     }
 
     /// Block R3: returns current `Superblock.total_pages`.
@@ -6284,7 +6329,7 @@ impl PersistentStore {
                 return Err(err);
             }
         };
-        if let Err(err) = self.checkpoint_flush_replicated(prep.cp_frame_lsn) {
+        if let Err(err) = self.checkpoint_flush_replicated(prep.cp_frame_lsn, prep.new_gen) {
             let reason = err.to_string();
             self.mark_halted(reason.clone());
             self.wal.complete_halt(Vec::new(), reason);

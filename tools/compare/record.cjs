@@ -29,6 +29,8 @@ async function run(target, statements) {
   const c = await mysql.createConnection({
     ...target,
     charset: 'utf8mb4_0900_ai_ci',
+    // The client of the test does not set this mode either.
+    flags: ['-IGNORE_SPACE'],
     rowsAsArray: true,
     typeCast: cell,
   });

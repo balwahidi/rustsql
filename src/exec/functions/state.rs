@@ -93,6 +93,8 @@ struct Data {
     param_types: Vec<Option<ParamType>>,
     /// `RAND(constant)` generators of this statement, one per call in it.
     seeded: HashMap<usize, Rand>,
+    /// The rows that each `GROUP_CONCAT` has put together so far.
+    concat_rows: HashMap<usize, u64>,
     /// The host the client connected from, for `USER()`.
     client_host: Option<String>,
     /// State of `RAND()`.
@@ -157,7 +159,7 @@ fn strict_state(code: u16) -> Option<&'static str> {
     match code {
         1264 | 3155 => Some("22003"),
         1292 => Some("22007"),
-        1301 | 1411 => Some("HY000"),
+        1260 | 1301 | 1411 => Some("HY000"),
         1441 => Some("22008"),
         3020 => Some("2201E"),
         3156 => Some("22018"),
@@ -245,6 +247,13 @@ impl SessionFunctions {
             .is_some_and(|(registry, id)| registry.client_gone(*id))
     }
 
+    /// Whether the server has a connection with this number.
+    pub(super) fn has_connection(&self, id: u32) -> bool {
+        let links = self.links();
+        let registry = links.connection.as_ref().map(|(registry, _)| registry);
+        registry.is_some_and(|registry| registry.has_connection(id))
+    }
+
     fn data(&self) -> MutexGuard<'_, Data> {
         self.0.data.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -268,6 +277,7 @@ impl SessionFunctions {
             self.0.failed.store(false, Ordering::Relaxed);
             data.null_rule = NullRule::default();
             data.seeded.clear();
+            data.concat_rows.clear();
             data.keep_found_rows = false;
             data.is_stopped = false;
             data.next_row_error = None;
@@ -596,14 +606,29 @@ impl SessionFunctions {
 
     /// Drops the warnings after the first `count`.
     pub(crate) fn truncate_warnings(&self, count: usize) {
-        self.data().warnings.truncate(count);
+        let mut data = self.data();
+        data.warnings.truncate(count);
+        data.concat_rows.clear();
+    }
+
+    /// How many warnings are kept and how many were too many.
+    pub(crate) fn warnings_so_far(&self) -> (usize, usize) {
+        let data = self.data();
+        (data.warnings.len(), data.lost_warnings)
+    }
+
+    /// Drops the warnings since [`Self::warnings_so_far`] gave `before`.
+    pub(crate) fn keep_warnings(&self, before: (usize, usize)) {
+        let mut data = self.data();
+        data.warnings.truncate(before.0);
+        data.lost_warnings = before.1;
     }
 
     pub(super) fn row_count(&self) -> i64 {
         self.data().row_count
     }
 
-    pub(super) fn found_rows(&self) -> u64 {
+    pub(crate) fn found_rows(&self) -> u64 {
         self.data().found_rows
     }
 
@@ -613,6 +638,15 @@ impl SessionFunctions {
 
     pub(super) fn new_last_insert_id(&self) -> Option<u64> {
         self.data().last_insert_id
+    }
+
+    /// Adds to the rows that the `GROUP_CONCAT` at `call` has put together, and returns their
+    /// number.
+    pub(crate) fn count_concat_rows(&self, call: usize, rows: u64) -> u64 {
+        let mut data = self.data();
+        let total = data.concat_rows.entry(call).or_default();
+        *total += rows;
+        *total
     }
 
     /// The next number of the `RAND(constant)` call at `call`, seeded on its first use.

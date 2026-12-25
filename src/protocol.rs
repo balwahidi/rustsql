@@ -141,6 +141,7 @@ pub const SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_CONNECT_WITH_DB
     | CLIENT_COMPRESS
     | CLIENT_LOCAL_FILES
+    | CLIENT_IGNORE_SPACE
     | CLIENT_PROTOCOL_41
     | CLIENT_TRANSACTIONS
     | CLIENT_SECURE_CONNECTION
@@ -2946,6 +2947,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         .with_replication_handles(ctx.replica_controller, ctx.replication_server);
     if let Some(backup_dir) = ctx.backup_base_dir {
         session = session.with_backup_dir(backup_dir);
+    }
+    if negotiated & CLIENT_IGNORE_SPACE != 0 {
+        let config = session.config_mut();
+        config.set_sql_modes(config.sql_modes | crate::session::sysvars::MODE_IGNORE_SPACE);
     }
     session.set_client_address(&ctx.peer_addr);
     session.set_handshake_collation(resp.charset);

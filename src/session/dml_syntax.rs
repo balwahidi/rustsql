@@ -234,8 +234,14 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         self.warn_of_into(select);
-        let QueryOutput::Rows { columns, mut rows } = self.exec_counting_select(select, params)?
-        else {
+        let output = if select.calc_found_rows {
+            let mut query = select.clone();
+            query.into.clear();
+            self.exec_query_body(&QueryBody::Select(Box::new(query)), params)?
+        } else {
+            self.exec_query_stmt(QueryRef::Select(select), params)?
+        };
+        let QueryOutput::Rows { columns, mut rows } = output else {
             unreachable!("a SELECT returns rows");
         };
         if columns.len() != select.into.len() {
@@ -244,6 +250,9 @@ impl Session {
         let more = rows.len() > 1;
         rows.truncate(1);
         let stored = rows.len() as u64;
+        if !select.calc_found_rows {
+            self.config.functions.set_found_rows(stored);
+        }
         match rows.pop() {
             Some(row) => {
                 let ctx = self.make_eval_ctx();

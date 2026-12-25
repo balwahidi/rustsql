@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use super::string::text_result;
 use super::*;
 use crate::json::{ArrayIndex, JsonKey, JsonPath, PathLeg};
-use crate::regex::{CompiledRegex, RegexFlags};
+use crate::regex::{RegexFlags, regex_is_match};
 
 type Result_<T> = Result<T, SqlError>;
 
@@ -811,7 +811,7 @@ impl Schema<'_> {
                     return fail("maxLength");
                 }
                 if let Some(JsonValue::String(pattern)) = member(schema, "pattern")
-                    && !self.regex(pattern)?.is_match(s)
+                    && !self.matches(pattern, s)?
                 {
                     return fail("pattern");
                 }
@@ -909,7 +909,7 @@ impl Schema<'_> {
                     }
                     if let Some(JsonValue::Object(patterns)) = member(schema, "patternProperties") {
                         for (pattern, sub) in patterns {
-                            if self.regex(pattern.as_str())?.is_match(key) {
+                            if self.matches(pattern.as_str(), key)? {
                                 known = true;
                                 let sub_at = format!("{at}/patternProperties/{}", pattern.0);
                                 let failed = self.check(sub, v, &sub_at, &doc_at)?;
@@ -968,9 +968,9 @@ impl Schema<'_> {
         Ok(None)
     }
 
-    fn regex(&self, pattern: &str) -> Result_<CompiledRegex> {
+    fn matches(&self, pattern: &str, text: &str) -> Result_<bool> {
         let flags = RegexFlags::from_collation_and_match_type(false, None, Some(self.span))?;
-        CompiledRegex::compile(pattern, flags, Some(self.span))
+        regex_is_match(text, pattern, flags, Some(self.span))
     }
 }
 

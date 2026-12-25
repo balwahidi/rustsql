@@ -2261,7 +2261,7 @@ impl ReplicaController {
                 })?;
                 let applied_lsn = wal.synced_lsn();
                 let old_t = store.timeline_id();
-                if let Err(err) = store.checkpoint_flush_replicated(applied_lsn) {
+                if let Err(err) = store.checkpoint_flush_replicated(applied_lsn, cur_gen) {
                     let reason = format!("promotion checkpoint failed: {err}");
                     store.mark_halted(reason.clone());
                     drop(cat);
@@ -2296,7 +2296,7 @@ impl ReplicaController {
                     }
                 };
                 store.mark_wal_recycled();
-                if let Err(err) = store.commit_timeline_fork(new_tid, promoted_lsn) {
+                if let Err(err) = store.commit_timeline_fork(new_tid, promoted_lsn, new_gen) {
                     let reason = format!("promotion Page 0 timeline fork failed: {err}");
                     store.mark_halted(reason.clone());
                     drop(cat);
@@ -2824,7 +2824,9 @@ impl ReplicaController {
                         let flush_res: Result<(), StorageError> = {
                             let mut cat = self.catalog.lock();
                             match cat.persistent_store_mut() {
-                                Some(store) => store.checkpoint_flush_replicated(applied_lsn),
+                                Some(store) => {
+                                    store.checkpoint_flush_replicated(applied_lsn, target_gen)
+                                }
                                 None => Err(StorageError::CorruptWal(
                                     "standby requires persistent store".to_owned(),
                                 )),
@@ -3484,7 +3486,7 @@ impl ReplicaController {
                     return Err(StorageError::WalHalted(reason));
                 }
             };
-            if let Err(err) = store.checkpoint_flush_replicated(cp_frame_lsn) {
+            if let Err(err) = store.checkpoint_flush_replicated(cp_frame_lsn, new_gen) {
                 let reason = format!("standby checkpoint_flush_replicated failed: {err}");
                 store.mark_halted(reason.clone());
                 drop(cat);
@@ -3688,6 +3690,9 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
         .map_err(SqlError::from)?;
 
     sb.timeline_id = new_tid;
+    sb.log_generation = new_wal_gen;
+    // The accounts of a standby are its own, and it has none before its first start.
+    sb.has_accounts = dir.join("rustsql.auth").exists();
     sb.generation = sb.generation.saturating_add(1);
     let new_page0 = sb.encode_page();
     page_store

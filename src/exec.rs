@@ -12,7 +12,9 @@ mod default_exprs;
 mod derived;
 mod exact_time;
 mod first_rows;
+pub(crate) mod found_rows;
 mod functions;
+mod group_concat;
 mod hints;
 pub(crate) mod ignore;
 mod json_table;
@@ -4003,8 +4005,8 @@ struct WindowResults {
     last_order: Option<Vec<usize>>,
     /// These are the aggregates of groups of which only the first row was kept.
     are_aggregates: bool,
-    /// Groups with a `GROUP_CONCAT` that was cut, and the warnings about them.
-    cut_texts: Vec<(usize, String)>,
+    /// Groups with a `GROUP_CONCAT` that was cut, with the number of the row and the call.
+    cut_texts: Vec<(usize, u64, Span)>,
 }
 
 #[derive(Clone, Copy)]
@@ -6831,8 +6833,8 @@ pub fn materialize_ctes_for_select(
 /// Evaluates `from` + `joins` + optional `where_clause` carrying each base table's canonical row
 /// key alongside the combined column values.
 ///
-/// `table_rows_by_slot[i]` MUST be `Some(keyed_rows)` for user base tables and `None` for derived
-/// or virtual tables (which are materialized automatically from `store`).
+/// `table_rows_by_slot[i]` MUST be `Some(keyed_rows)` for user base tables, can be so for views, and
+/// is `None` for derived or virtual tables (which are materialized automatically from `store`).
 #[allow(clippy::too_many_arguments)]
 pub fn eval_keyed_join_with_store(
     store: &mut QueryStore<'_>,
@@ -6847,18 +6849,29 @@ pub fn eval_keyed_join_with_store(
     let mut tables = Vec::with_capacity(1 + joins.len());
     let mut offset = 0usize;
 
-    let base_bt = bind_table_ref_exec(
-        store,
-        active_ctes,
-        from,
-        offset,
-        table_nullable_from_joins(joins, 0),
-        None,
-        ctx,
-        params,
-        0,
-        None,
-    )?;
+    // The rows of a view can be given too, then it is not evaluated.
+    let mut bind = |slot: usize, table: &TableRef<'_>, offset: usize| {
+        let nullable = table_nullable_from_joins(joins, slot);
+        if matches!(table_rows_by_slot.get(slot), Some(Some(_))) {
+            let ctes = active_ctes;
+            return bind_table_ref_readonly(
+                store, ctes, table, offset, nullable, None, ctx, params, 0,
+            );
+        }
+        bind_table_ref_exec(
+            store,
+            active_ctes,
+            table,
+            offset,
+            nullable,
+            None,
+            ctx,
+            params,
+            0,
+            None,
+        )
+    };
+    let base_bt = bind(0, from, offset)?;
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
@@ -6870,18 +6883,7 @@ pub fn eval_keyed_join_with_store(
             ));
         }
         let t_idx = j_idx + 1;
-        let bt = bind_table_ref_exec(
-            store,
-            active_ctes,
-            &join.table,
-            offset,
-            table_nullable_from_joins(joins, t_idx),
-            None,
-            ctx,
-            params,
-            0,
-            None,
-        )?;
+        let bt = bind(t_idx, &join.table, offset)?;
         if has_duplicate_table_alias(&tables, &bt) {
             let span = join
                 .table
@@ -7247,7 +7249,7 @@ pub fn project_locked_rows(
     rows: Vec<Vec<Value>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
-) -> Result<QueryOutput, SqlError> {
+) -> Result<(Vec<ColumnMeta>, Vec<Vec<Value>>), SqlError> {
     let expanded = expand_select_projection(
         stmt,
         Some(scope),
@@ -7294,7 +7296,7 @@ pub fn project_locked_rows(
         memory.add(estimate_row_bytes(&proj))?;
         out_rows.push(proj);
     }
-    Ok(client_rows(columns, out_rows))
+    Ok((columns, out_rows))
 }
 
 /// Sorts `jrows` according to `stmt.order_by`, resolving table columns, expressions, projection
@@ -7412,7 +7414,7 @@ pub fn execute_select_from_locked_rows(
     combined_rows: Vec<Vec<Value>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
-) -> Result<QueryOutput, SqlError> {
+) -> Result<(Vec<ColumnMeta>, Vec<Vec<Value>>), SqlError> {
     let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let expanded = expand_select_projection(
         stmt,
@@ -7789,7 +7791,7 @@ pub fn execute_select_from_locked_rows(
     if let Some(lim) = resolved_limit {
         rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
     }
-    Ok(client_rows(columns, rows))
+    Ok((columns, rows))
 }
 
 /// Attempts to recognize a simple constant equality predicate `pk = <const>` for fast O(log N)
@@ -11144,6 +11146,13 @@ fn apply_registry_meta(
     params: &[Value],
     depth: usize,
 ) -> Result<(), SqlError> {
+    if let ExprKind::GroupConcat { .. } = &expr.kind {
+        let is_binary = matches!(meta.col_type, ColumnType::Blob | ColumnType::VarBinary(_));
+        let t = group_concat::result_type(is_binary);
+        meta.length = t.length;
+        meta.mysql_type = t.mysql_type.unwrap_or(meta.mysql_type);
+        return Ok(());
+    }
     let ExprKind::FuncCall { name, args } = &expr.kind else {
         return Ok(());
     };
@@ -11876,7 +11885,11 @@ fn infer_expr_type(
                 Ok((window_value_type(ct), false))
             }
         },
-        ExprKind::GroupConcat { .. } => Ok((ColumnType::Text, false)),
+        ExprKind::GroupConcat { exprs, .. } => {
+            let parts = (exprs.iter()).map(|e| correlated_collation(e, scope, None, outer, ctx));
+            let is_binary = is_binary_together(parts);
+            Ok((group_concat::result_type(is_binary).col, false))
+        }
         ExprKind::DateAddSub {
             base, amount, unit, ..
         } => {
@@ -14629,28 +14642,54 @@ fn is_between<'a>(
         conform((target, &mut v), (high, &mut hi));
     } else {
         times_of_parameters([(target, &mut v), (low, &mut lo), (high, &mut hi)]);
-        let mut kinds = convert::Kinds::default();
-        for (operand, value) in [(target, &v), (low, &lo), (high, &hi)] {
-            if !matches!(value, EvalValue::Null) {
-                // A hexadecimal literal is a string here.
-                kinds.add(value);
-            } else if !is_null_of_no_type(operand, params)
-                && let Ok((col, _)) = type_of(operand)
-            {
-                kinds.add_type(col);
+        let kinds_of = |operands: [(&Expr<'_>, &EvalValue<'_>); 3]| {
+            let mut kinds = convert::Kinds::default();
+            for (operand, value) in operands {
+                if !matches!(value, EvalValue::Null) {
+                    // A hexadecimal literal is a string here.
+                    kinds.add(value);
+                } else if !is_null_of_no_type(operand, params)
+                    && let Ok((col, _)) = type_of(operand)
+                {
+                    kinds.add_type(col);
+                }
+            }
+            kinds
+        };
+        let mut kinds = kinds_of([(target, &v), (low, &lo), (high, &hi)]);
+        // A column reads a constant bound as a value of its own type also if the other bound is no
+        // constant.
+        if matches!(target.kind, ExprKind::Column { .. }) {
+            let of_column = |bound: &Expr<'_>, value: &EvalValue<'a>| {
+                if expr_has_any_column(bound) {
+                    None
+                } else {
+                    convert::read_as_column(value, &v)
+                }
+            };
+            let (as_low, as_high) = (of_column(low, &lo), of_column(high, &hi));
+            let is_text = |value: &EvalValue<'_>| matches!(value, EvalValue::Text(_));
+            let operands = [
+                (target, &v),
+                (low, as_low.as_ref().unwrap_or(&lo)),
+                (high, as_high.as_ref().unwrap_or(&hi)),
+            ];
+            let read = kinds_of(operands);
+            // Dates and times then compare as such. Next to other values a date in a string is the
+            // number of its digits.
+            if read.are_moments() && kinds.read_constants() || matches!(v, EvalValue::Year(_)) {
+                kinds = read;
+                lo = as_low.unwrap_or(lo);
+                hi = as_high.unwrap_or(hi);
+            } else if kinds.has_number() && !matches!(v, EvalValue::Time(_)) {
+                lo = as_low.filter(|_| is_text(&lo)).unwrap_or(lo);
+                hi = as_high.filter(|_| is_text(&hi)).unwrap_or(hi);
             }
         }
         if kinds.has_number() {
             v = convert::operand_number(target, v);
             lo = convert::operand_number(low, lo);
             hi = convert::operand_number(high, hi);
-            if matches!(target.kind, ExprKind::Column { .. }) {
-                for (bound, value) in [(low, &mut lo), (high, &mut hi)] {
-                    if !expr_has_any_column(bound) {
-                        convert::read_as_date(value, &v);
-                    }
-                }
-            }
         }
         convert::between_operands([&mut v, &mut lo, &mut hi], kinds, ctx, span)?;
     }
@@ -17688,33 +17727,27 @@ fn eval_group_concat(
 
     let sep = separator.unwrap_or(",").as_bytes();
     let mut out = Vec::new();
-    let mut first = true;
-    if distinct {
-        let mut seen = HashSet::with_capacity(entries.len());
-        for (item, parts, _) in entries {
-            if seen.insert(parts) {
-                if !first {
-                    out.extend_from_slice(sep);
-                }
-                out.extend_from_slice(&item);
-                first = false;
-            }
+    let mut seen = HashSet::new();
+    let mut rows = 0;
+    let mut is_cut = false;
+    for (item, parts, _) in entries {
+        if distinct && !seen.insert(parts) {
+            continue;
         }
-    } else {
-        for (item, _, _) in entries {
-            if !first {
-                out.extend_from_slice(sep);
-            }
-            out.extend_from_slice(&item);
-            first = false;
+        if rows > 0 {
+            out.extend_from_slice(sep);
+        }
+        out.extend_from_slice(&item);
+        rows += 1;
+        if cut_group_concat(&mut out, max_length, is_binary) {
+            is_cut = true;
+            break;
         }
     }
-    if cut_group_concat(
-        &mut out,
-        crate::stmt_env::get().group_concat_max_len,
-        is_binary,
-    ) {
-        crate::stmt_env::warn(1260, "Row was cut by GROUP_CONCAT()");
+    let call = exprs.as_ptr() as usize;
+    let row = ctx.config.functions.count_concat_rows(call, rows);
+    if is_cut {
+        group_concat::warn_of_cut(ctx, row, exprs[0].span)?;
     }
     Ok(group_concat_value(out, is_binary))
 }
@@ -22817,7 +22850,7 @@ fn resolve_named_table(
     })
 }
 
-fn view_cycle_key(view_db: &str, view_name: &str) -> String {
+pub(crate) fn view_cycle_key(view_db: &str, view_name: &str) -> String {
     format!("{}\0{view_name}", view_db.to_ascii_lowercase())
 }
 
@@ -22879,7 +22912,7 @@ fn apply_view_column_names(
     }
 }
 
-fn map_view_expand_err(view_name: &str, err: SqlError, span: Option<Span>) -> SqlError {
+pub(crate) fn map_view_expand_err(view_name: &str, err: SqlError, span: Option<Span>) -> SqlError {
     if matches!(err.errno, 1146 | 1054 | 1353) {
         SqlError::view_invalid(view_name, span)
     } else {
@@ -26082,27 +26115,6 @@ fn validate_union_order_by(
     Ok(())
 }
 
-fn reject_locking_read_on_views(
-    store: &QueryStore<'_>,
-    stmt: &SelectStmt<'_>,
-    active_ctes: Option<&CteScope>,
-    ctx: EvalCtx<'_>,
-) -> Result<(), SqlError> {
-    let clauses = lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
-    let tables = (stmt.from.iter()).chain(stmt.joins.iter().map(|join| &join.table));
-    for (tr, clause) in tables.zip(clauses) {
-        if let (TableSource::Named { schema, name }, Some(clause)) = (&tr.source, clause)
-            && lookup_named_view(store, active_ctes, schema.as_ref(), name, ctx).is_some()
-        {
-            return Err(SqlError::unsupported(
-                "Locking reads on views are not supported",
-                Some(clause.span),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn validate_select_inner(
     store: &QueryStore<'_>,
     stmt: &SelectStmt<'_>,
@@ -26145,7 +26157,7 @@ fn validate_select_inner(
         )?)
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
-    reject_locking_read_on_views(store, stmt, active_ctes, ctx)?;
+    lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
     if stmt.from.is_none() {
         let expanded = expand_select_projection(
             stmt,
@@ -27097,11 +27109,17 @@ pub fn execute_query_body(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
-    let qr = execute_query_body_inner(store, body, ctx, params, None, None, 0, false)?;
-    Ok(QueryOutput::Rows {
-        columns: qr.columns,
-        rows: qr.rows,
-    })
+    let mut run = |body: &QueryBody<'_>| {
+        let qr = execute_query_body_inner(store, body, ctx, params, None, None, 0, false)?;
+        Ok(QueryOutput::Rows {
+            columns: qr.columns,
+            rows: qr.rows,
+        })
+    };
+    if found_rows::is_counted(body) {
+        return found_rows::count_rows(body, &ctx.config.functions, params, run);
+    }
+    run(body)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -28147,7 +28165,7 @@ fn execute_select_once(
         )?)
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
-    reject_locking_read_on_views(store, stmt, active_ctes, ctx)?;
+    lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
     let uncorrelated =
         collect_uncorrelated_subqueries_for_select(stmt, store, active_ctes, ctx, params, depth);
     let mut subq_cache: HashMap<(usize, usize), CachedSubquery> = HashMap::new();
@@ -29531,9 +29549,9 @@ fn execute_select_once(
         if let Some(aggregates) = aggregates.filter(|a| !a.cut_texts.is_empty()) {
             let kept = (0..surviving_groups.len()).map(|group| surviving_groups.number(group));
             let kept: HashSet<usize> = kept.collect();
-            for (group, warning) in &aggregates.cut_texts {
-                if kept.contains(group) {
-                    crate::stmt_env::warn(1260, warning.as_str());
+            for &(group, row, span) in &aggregates.cut_texts {
+                if kept.contains(&group) {
+                    group_concat::warn_of_cut(ctx, row, span)?;
                 }
             }
         }
@@ -36623,7 +36641,6 @@ pub(crate) fn is_nondeterministic_func_name(name: &str, arg_count: usize) -> boo
             | "SLEEP"
             | "BENCHMARK"
             | "LOAD_FILE"
-            | "ICU_VERSION"
     ) || (upper == "UNIX_TIMESTAMP" && arg_count == 0)
         || functions::lookup(name).is_some_and(|f| !f.check_ok || (f.volatile)(arg_count))
 }
