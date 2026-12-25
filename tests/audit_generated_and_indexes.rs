@@ -84,3 +84,43 @@ answers! {
     clipped_generated_values
     tables_from_generated_columns
 }
+
+#[test]
+fn a_search_in_an_old_snapshot_gives_times_in_the_zone_of_the_session() {
+    let dir = TempDir::new("search_in_an_old_snapshot");
+    let server = start(Some(&dir));
+    let (mut reader, mut writer) = (connect(&server), connect(&server));
+    for sql in [
+        "CREATE TABLE f(id INT PRIMARY KEY, t TEXT, ts TIMESTAMP NULL,
+           h INT AS (HOUR(ts)) VIRTUAL, FULLTEXT KEY(t))",
+        "SET time_zone = '+05:00'",
+        "INSERT INTO f(id, t, ts) VALUES (1, 'quick brown fox', '2024-01-01 02:00:00'),
+           (2, 'lazy dog', '2024-01-01 02:00:00')",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+    ] {
+        reader.ok(sql);
+    }
+    writer.ok("UPDATE f SET ts = ts + INTERVAL 1 DAY WHERE id = 1");
+    let found = |client: &mut Client, condition: &str| {
+        answer(
+            client,
+            &format!("SELECT id, ts, h FROM f WHERE {condition}"),
+        )
+    };
+    for condition in [
+        "id = 1",
+        "MATCH(t) AGAINST('quick')",
+        "MATCH(t) AGAINST('+quick -dog' IN BOOLEAN MODE)",
+    ] {
+        assert_eq!(
+            found(&mut reader, condition),
+            ["= 1 | 2024-01-01 02:00:00 | 2"],
+            "{condition}"
+        );
+    }
+    reader.ok("COMMIT");
+    assert_eq!(
+        found(&mut reader, "MATCH(t) AGAINST('quick')"),
+        ["= 1 | 2024-01-02 02:00:00 | 2"]
+    );
+}

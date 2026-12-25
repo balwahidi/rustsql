@@ -1833,6 +1833,7 @@ impl<'a> QueryStore<'a> {
             && (has_local || has_hist)
             && let Some((_, schema, layout_mode, _)) = self.snapshot_table_meta(name)?
         {
+            let zoned = self.zoned_schema(name)?;
             let needs_pk_rekey = schema.has_pk() && layout_mode == TableLayoutMode::RowId;
             let mut raw_delta: BTreeMap<Vec<u8>, Option<Vec<Value>>> = BTreeMap::new();
             let mut push_entry = |k: Vec<u8>, val: Option<Vec<Value>>| -> Result<(), SqlError> {
@@ -1860,8 +1861,9 @@ impl<'a> QueryStore<'a> {
                 Ok(())
             };
             if has_hist {
-                for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
-                    push_entry(k, opt_row)?;
+                for (k, old_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
+                    let old_row = old_row.map(|row| session_row(zoned.as_ref(), row));
+                    push_entry(k, old_row.transpose()?)?;
                 }
             }
             if has_local
