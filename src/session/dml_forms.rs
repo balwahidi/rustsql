@@ -5,7 +5,7 @@ use std::io::Write as _;
 
 use super::*;
 use crate::ast::{IntoFile, PrepareSource};
-use crate::exec::found_rows;
+use crate::exec::{ParamType, bind_param_types, found_rows};
 
 /// One statement of `PREPARE`.
 #[derive(Debug)]
@@ -14,7 +14,7 @@ pub(super) struct SqlPrepared {
     /// Where its unqualified tables are looked up.
     prepare_db: Option<String>,
     num_params: usize,
-    param_types: Vec<Option<crate::exec::ParamType>>,
+    param_types: Vec<Option<ParamType>>,
     /// Its share of the server's `Prepared_stmt_count`.
     _slot: Option<crate::binary_proto::PreparedStmtSlot>,
 }
@@ -36,6 +36,18 @@ pub(super) fn incorrect_execute_arguments() -> SqlError {
         "HY000",
         "Incorrect arguments to EXECUTE",
         None,
+    )
+}
+
+fn is_integer_or_null(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Null
+            | Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::UInt(_)
     )
 }
 
@@ -158,19 +170,23 @@ impl Session {
                 })
                 .collect()
         };
-        crate::exec::bind_param_types(&prepared.param_types, &mut params);
+        // Unlike a client, a user variable has to have an integer for `LIMIT ?`.
+        let is_count = |place: &Option<ParamType>| place.is_some_and(ParamType::is_count);
+        let mut counts = prepared.param_types.iter().zip(&params);
+        if counts.any(|(place, value)| is_count(place) && !is_integer_or_null(value)) {
+            return Err(incorrect_execute_arguments());
+        }
+        bind_param_types(&prepared.param_types, &mut params);
         let strings: Vec<bool> = params
             .iter()
             .map(|value| matches!(value, Value::Text(_)))
             .collect();
         self.execute_with_params_in_db_and_meta(&sql, &params, prepare_db.as_deref(), &strings)
-            // A value that `LIMIT ?` cannot use is an argument of `EXECUTE` here.
-            .map_err(|err| {
-                if err.errno == 1210 {
-                    incorrect_execute_arguments()
-                } else {
-                    err
+            .map_err(|mut err| {
+                if err.errno == 1690 && err.message.ends_with("'mysqld_stmt_execute'") {
+                    err.message = "unsigned integer value is out of range in 'EXECUTE'".to_owned();
                 }
+                err
             })
     }
 

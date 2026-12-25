@@ -8,7 +8,7 @@ use rustsql::{LoopbackServer, ServerConfig};
 
 #[path = "support/wire.rs"]
 mod wire;
-use wire::{Client, Login, Reply, ServerError};
+use wire::{Login, Reply};
 
 fn server() -> LoopbackServer {
     LoopbackServer::bind(ServerConfig::new(0, "root", "root", "app")).unwrap()
@@ -16,14 +16,6 @@ fn server() -> LoopbackServer {
 
 fn login() -> Login<'static> {
     Login::new("root", "root").db("app")
-}
-
-#[track_caller]
-fn refused(client: &mut Client, sql: &str) -> u16 {
-    match client.query(sql) {
-        Reply::Err(ServerError(errno, _, _)) => errno,
-        reply => panic!("{reply:?}"),
-    }
 }
 
 /// `EXPLAIN` runs nothing, so the count of the statement before it stays; `EXPLAIN ANALYZE` counts.

@@ -1851,7 +1851,7 @@ fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
     };
     assert!(rows.is_empty());
 
-    // Negative LIMIT param -> 1210 / HY000.
+    // Negative LIMIT param -> 1690 / 22003, as in MySQL 8.4.
     assert!(matches!(
         c.execute(
             stmt_id,
@@ -1863,24 +1863,20 @@ fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
             true,
         ),
         BinReply::Err {
-            errno: 1210,
+            errno: 1690,
             ref sqlstate,
             ..
-        } if sqlstate == "HY000"
+        } if sqlstate == "22003"
     ));
 
-    // NULL LIMIT param -> 1210 / HY000.
+    // NULL LIMIT param -> no rows, as in MySQL 8.4.
     assert!(matches!(
         c.execute(
             stmt_id,
             &[BindParam::LongLong(1), BindParam::Null, BindParam::LongLong(0)],
             true,
         ),
-        BinReply::Err {
-            errno: 1210,
-            ref sqlstate,
-            ..
-        } if sqlstate == "HY000"
+        BinReply::Rows { ref rows, .. } if rows.is_empty()
     ));
     c.stmt_close(stmt_id);
 

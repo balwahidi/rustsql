@@ -441,9 +441,17 @@ impl SessionFunctions {
         self.0.preparing.load(Ordering::Relaxed)
     }
 
-    pub(in crate::exec) fn set_param_type(&self, index: usize, param_type: ParamType) {
-        if let Some(slot) = self.data().param_types.get_mut(index) {
-            slot.get_or_insert(param_type);
+    /// The type stays what it was, unless `replace` is set.
+    pub(in crate::exec) fn set_param_type(
+        &self,
+        index: usize,
+        param_type: ParamType,
+        replace: bool,
+    ) {
+        if let Some(slot) = self.data().param_types.get_mut(index)
+            && (replace || slot.is_none())
+        {
+            *slot = Some(param_type);
         }
     }
 

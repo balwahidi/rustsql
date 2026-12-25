@@ -1,8 +1,8 @@
 //! The end of the handshake: who is it, may they connect, and to which database.
 
 use super::{
-    CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS, ConnStream, ConnectionContext, MAX_HANDSHAKE_PACKET_BYTES,
-    PacketReadError, flush_wire_buf, read_packet, write_packet,
+    CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS, ConnStream, ConnectionContext, PacketReadError,
+    flush_wire_buf, read_login_packet, refused_packet, write_packet,
 };
 use crate::auth::{AuthenticatedUser, LoginRequest, LoginStep};
 use crate::catalog::{is_performance_schema_name, is_reserved_database_name};
@@ -60,13 +60,16 @@ impl Login<'_> {
             LoginStep::SendPassword(pending) => {
                 write_packet(out_buf, self.seq.wrapping_add(1), &[1, 4]).ok()?;
                 self.bytes_out += flush_wire_buf(conn, out_buf, &self.ctx.observability).ok()?;
-                let limit = self.ctx.max_packet_bytes.min(MAX_HANDSHAKE_PACKET_BYTES);
-                let (seq, reply) = match read_packet(conn, limit) {
+                let limit = self.ctx.max_packet_bytes;
+                let expected = self.seq.wrapping_add(2);
+                let (seq, reply) = match read_login_packet(conn, limit, expected) {
                     Ok(Some(reply)) => reply,
                     Ok(None) | Err(PacketReadError::Io(_)) => return None,
-                    Err(PacketReadError::TooLarge { seq, .. }) => {
-                        self.seq = seq;
-                        return Some(Err(refused));
+                    Err(error) => {
+                        let (seq, err) = refused_packet(&error, limit);
+                        self.seq = seq.wrapping_sub(1);
+                        let reason = "the packet with the password cannot be read";
+                        return Some(Err(Refused { err, reason }));
                     }
                 };
                 let received = (reply.len() + 4) as u64;
