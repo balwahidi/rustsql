@@ -307,6 +307,42 @@ fn a_client_is_told_the_types_of_the_parameters() {
     );
 }
 
+/// As a plain number it would be before each date, and all rows would go.
+#[test]
+fn an_integer_parameter_next_to_a_computed_date_is_that_date() {
+    let server = server();
+    let mut client = connect(&server);
+    for sql in [
+        "DELETE FROM t WHERE h + INTERVAL 1 DAY > ?",
+        "DELETE FROM t WHERE CAST(h AS DATE) > ?",
+        "DELETE FROM t WHERE COALESCE(d, h) > ?",
+        "DELETE FROM t WHERE +h > ?",
+    ] {
+        client.ok("DROP TABLE IF EXISTS t");
+        client.ok("CREATE TABLE t (id INT PRIMARY KEY, d DATE, h DATETIME)");
+        client.ok("INSERT INTO t VALUES (1, NULL, '2024-01-01 10:00:00'), \
+             (2, '2024-01-02', '2024-01-02 00:00:00'), (3, NULL, '2024-01-15 11:12:13')");
+        let (id, _) = prepare(&mut client, sql);
+        for (kind, value) in [
+            (8, 20_240_105_i64.to_le_bytes()),
+            (5, 20_240_105f64.to_le_bytes()),
+        ] {
+            let start = [
+                &id.to_le_bytes()[..],
+                &[0, 1, 0, 0, 0, 0, 1, kind, 0],
+                &value,
+            ]
+            .concat();
+            client.command(COM_STMT_EXECUTE, &start);
+            let ok = client.recv();
+            let deleted = u8::from(kind == 8);
+            assert_eq!(ok[..2], [0, deleted], "{sql}");
+        }
+        let left = client.cell("SELECT GROUP_CONCAT(id ORDER BY id) FROM t");
+        assert_eq!(left, "1,2", "{sql}");
+    }
+}
+
 /// As in MySQL, except that a `DOUBLE` without a fraction is taken: `mysql2` sends all numbers so.
 #[test]
 fn the_values_of_a_limit() {

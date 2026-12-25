@@ -158,7 +158,8 @@ report and notes on how the code works are in `docs/audit/`.
   answer depends on whether it uses an index:
   - `NULLIF(t, 23.5)`, `(t, id) IN ((23.5, 2), ...)` and `BETWEEN` a number and a string next to times with fractions;
     `ts BETWEEN x AND '9999-01-01'`; `ts IN (20240101, 'x')`; dates in `IN` lists with numbers that are none.
-  - `TIME` next to strings that are dates; `YEAR` parameters over 2155 or strings with `:` or `-`; `DOUBLE`
+  - `TIME` next to strings that are dates or a time only in part (MySQL compares the texts); `NULLIF(..)` of a date
+    next to a parameter that is a string; `YEAR` parameters over 2155 or strings with `:` or `-`; `DOUBLE`
     parameters in `BETWEEN` or `IN` next to a `BIGINT` beyond 2^53.
   - `IN` over rows or subqueries of another type, `>= ALL` and `<= ANY` between numbers and strings,
     `n IN (SELECT 0x35 FROM t)`, `COALESCE` or `IF` of a date and a time, `GREATEST` and `LEAST` of dates, times and

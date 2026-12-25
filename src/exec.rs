@@ -14374,6 +14374,7 @@ fn eval_bool_with_upsert(
             }
             let sq = subq.as_deref();
             let (mut lo, mut hi) = (lo, hi);
+            let [target, low, high] = [target, low, high].map(|e| choices::named(e, aliases));
             if !expr_has_any_column(low) && !expr_has_any_column(high) {
                 let digits = |column: &Expr<'_>| {
                     exact_time::fraction_digits(column, scope, aliases, ctx, params, sq)
@@ -14381,7 +14382,7 @@ fn eval_bool_with_upsert(
                 round_beside((target, &v), (low, &mut lo), digits);
                 round_beside((target, &v), (high, &mut hi), digits);
             }
-            let operands = [(&**target, v), (&**low, lo), (&**high, hi)];
+            let operands = [(target, v), (low, lo), (high, hi)];
             let outer = sq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
             let res = is_between(operands, coll, ctx, params, expr.span, |operand| {
                 infer_expr_type(
@@ -14411,9 +14412,11 @@ fn eval_bool_with_upsert(
                         | ExprKind::ConnectionId
                 )
             };
-            let v = row.value(target, subq.as_deref_mut())?;
-            // What a choice is next to a number.
+            let operand = row.operand(target, subq.as_deref_mut())?;
+            // What the target is next to a number.
             let mut number = None;
+            let v = &operand.value;
+            let compared = choices::named(target, aliases);
             // The whole list compares under one collation, aggregated over every operand.
             let coll = if is_numeric_lit(target) && list.iter().all(is_numeric_lit) {
                 Collation::Utf8mb4Bin
@@ -14425,23 +14428,23 @@ fn eval_bool_with_upsert(
             let mut acc = TriBool::False;
             let listed = constants::InItems::new(list);
             for item in list {
-                let iv = match convert::is_plain_number(&v) {
-                    true => row.beside(item, &v, subq.as_deref_mut())?,
+                let iv = match convert::is_plain_number(v) {
+                    true => row.beside(item, v, subq.as_deref_mut())?,
                     false => row.value(item, subq.as_deref_mut())?,
                 };
-                let is_read_by_use = choices::is_read_by_use(target)
-                    || matches!(v, EvalValue::DateTime(_)) && choices::passes_a_date_on(target);
-                let v = if is_read_by_use && convert::is_plain_number(&iv) {
+                let v = if !convert::is_plain_number(&iv) {
+                    v.clone()
+                } else if row.is_read_by_use(target) {
                     if number.is_none() {
                         number = Some(row.next_to(target, item, &iv, subq.as_deref_mut())?);
                     }
                     number.clone().unwrap_or(EvalValue::Null)
                 } else {
-                    v.clone()
+                    choices::together((compared, operand.clone()), (item, iv.clone().into())).0
                 };
                 let mut iv = iv;
                 if listed.is_converted() {
-                    round_beside((target, &v), (item, &mut iv), |column| {
+                    round_beside((compared, &v), (item, &mut iv), |column| {
                         exact_time::fraction_digits(
                             column,
                             scope,
@@ -14452,7 +14455,7 @@ fn eval_bool_with_upsert(
                         )
                     });
                 }
-                let eq = equals_item((target, v), (item, iv), &listed, coll, ctx, expr.span)?;
+                let eq = equals_item((compared, v), (item, iv), &listed, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
                 if acc == TriBool::True {
                     // As in MySQL, the items after it are not evaluated.
@@ -14772,12 +14775,7 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
-            let (l, r) = if choices::is_read_by_use(left) || choices::is_read_by_use(right) {
-                row.both(left, right, subq.as_deref_mut())?
-            } else {
-                let l = row.value(left, subq.as_deref_mut())?;
-                (l, row.value(right, subq.as_deref_mut())?)
-            };
+            let (l, r) = row.both(left, right, subq.as_deref_mut())?;
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(
                     e.kind,
@@ -14794,7 +14792,8 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            let (mut l, mut r) = row.first_dates((left, l), (right, r), &mut subq)?;
+            let [left, right] = [left, right].map(|e| choices::named(e, aliases));
+            let (mut l, mut r) = choices::together((left, l), (right, r));
             let digits = |column: &Expr<'_>| {
                 exact_time::fraction_digits(column, scope, aliases, ctx, params, subq.as_deref())
             };
@@ -14881,7 +14880,7 @@ fn is_between<'a>(
         conform((target, &mut v), (low, &mut lo));
         conform((target, &mut v), (high, &mut hi));
     } else {
-        times_of_parameters([(target, &mut v), (low, &mut lo), (high, &mut hi)]);
+        moments_of_parameters([(target, &mut v), (low, &mut lo), (high, &mut hi)]);
         let kinds_of = |operands: [(&Expr<'_>, &EvalValue<'_>); 3]| {
             let mut kinds = convert::Kinds::default();
             for (operand, value) in operands {
@@ -14956,7 +14955,15 @@ fn equals_item<'a>(
     {
         convert::beside_date(&mut iv);
     }
-    constants::result_as_number(target, &mut v, &iv);
+    if matches!(v, EvalValue::Date(_) | EvalValue::DateTime(_))
+        && matches!(target.kind, ExprKind::Column { .. })
+        && choices::is_number_beside(item, &iv, target)
+        && listed.has_parameter()
+    {
+        // A column only reads the numbers of a list without parameters as dates.
+        v = convert::temporal_number(&v);
+    }
+    constants::result_as_number((target, &mut v), (item, &iv));
     convert::beside(target, false, &mut v, &iv);
     // In a list a `YEAR` reads decimals, and strings if all are strings, as years; integers stay
     // as they are.
@@ -15037,8 +15044,8 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
         if is_of_row(left.0) || is_time_beside_text(right.0, right.1, left.0) {
             convert::beside_column(right.1, left.1);
         }
-        constants::result_as_number(left.0, left.1, right.1);
-        constants::result_as_number(right.0, right.1, left.1);
+        constants::result_as_number((left.0, left.1), (right.0, right.1));
+        constants::result_as_number((right.0, right.1), (left.0, left.1));
     }
     if !is_exact(left.0, right.0) {
         convert::read_quietly(left.0, left.1, right.1);
@@ -15081,22 +15088,34 @@ fn is_time_beside_text(expr: &Expr<'_>, value: &EvalValue<'_>, other: &Expr<'_>)
         && !matches!(other.kind, ExprKind::Placeholder(_))
 }
 
-/// Strings that are parameters of a `BETWEEN` are read as times if the other operands are times.
-fn times_of_parameters(operands: [(&Expr<'_>, &mut EvalValue<'_>); 3]) {
+/// Parameters of a `BETWEEN` are read as times if the other operands are times, and numbers as dates
+/// if they are dates.
+fn moments_of_parameters(operands: [(&Expr<'_>, &mut EvalValue<'_>); 3]) {
     let is_parameter = |expr: &Expr<'_>| matches!(expr.kind, ExprKind::Placeholder(_));
-    let is_time = |value: &EvalValue<'_>| matches!(value, EvalValue::Time(_));
-    let mut others = operands.iter().filter(|(expr, _)| !is_parameter(expr));
-    let Some((_, first)) = others.next() else {
+    let others = || (operands.iter()).filter(|(expr, _)| !is_parameter(expr));
+    let is_date =
+        |value: &EvalValue<'_>| matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_));
+    let type_of_all = if others().next().is_none() {
+        return;
+    } else if others().all(|(_, value)| matches!(value, EvalValue::Time(_))) {
+        ColumnType::Time
+    } else if others().all(|(expr, value)| is_date(value) && !choices::is_nullif(expr)) {
+        ColumnType::DateTime
+    } else {
         return;
     };
-    if !is_time(first) || !others.all(|(_, value)| is_time(value)) {
-        return;
-    }
     for (expr, value) in operands {
-        if is_parameter(expr)
-            && let convert::ForColumn::As(time) = convert::for_column(ColumnType::Time, value, true)
+        if !is_parameter(expr)
+            || type_of_all != ColumnType::Time && !convert::is_plain_number(value)
         {
-            *value = time;
+            continue;
+        }
+        match convert::for_column(type_of_all, value, true) {
+            convert::ForColumn::As(moment) => *value = moment,
+            _ if type_of_all != ColumnType::Time && convert::is_nowhere_among_dates(value) => {
+                *value = EvalValue::Null;
+            }
+            _ => {}
         }
     }
 }
@@ -15480,41 +15499,8 @@ fn eval_scalar_func_loosely<'a>(
             }
             op.apply(&op.operands(args, values), &collations, ctx, span)
         }
-        ScalarFunc::Coalesce => {
-            for i in 0..args.len() {
-                let v = call.value(i)?;
-                if !matches!(v, EvalValue::Null) {
-                    return call.result(v, i, 0, Digits::OfType);
-                }
-            }
-            Ok(EvalValue::Null)
-        }
-        ScalarFunc::IfNull => {
-            let a = call.value(0)?;
-            let (val, chosen) = if matches!(a, EvalValue::Null) {
-                (call.value(1)?, 1)
-            } else {
-                (a, 0)
-            };
-            call.result(val, chosen, 0, Digits::OfType)
-        }
-        ScalarFunc::NullIf => {
-            let c0 = call.collation(0)?;
-            let c1 = call.collation(1)?;
-            let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
-            let a = call.value(0)?;
-            if matches!(a, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            let (mut x, mut y) = (a.clone(), call.value(1)?);
-            conform((&args[0], &mut x), (&args[1], &mut y));
-            reject_invalid_temporal((&args[0], &x), (&args[1], &y), ctx)?;
-            if compare_eval_values_collated(&x, &y, BinaryOp::Eq, coll, ctx, span)?.is_true() {
-                Ok(EvalValue::Null)
-            } else {
-                Ok(a)
-            }
-        }
+        ScalarFunc::Coalesce | ScalarFunc::IfNull => Ok(choices::first_of(call)?.value),
+        ScalarFunc::NullIf => Ok(choices::nullif(call)?.value),
         ScalarFunc::If => {
             let cond = call.number(0)?;
             let is_true = branch_truth(&cond, ctx, args[0].span)?.is_true();
@@ -37436,10 +37422,12 @@ pub(crate) fn infer_functional_index_expr_type(
             ColumnType::Blob
         } else if concrete.iter().all(|&(t, _)| t == ColumnType::Date) {
             ColumnType::Date
-        } else if concrete
-            .iter()
-            .all(|&(t, _)| matches!(t, ColumnType::DateTime | ColumnType::Timestamp))
-        {
+        } else if (concrete.iter()).all(|&(t, _)| {
+            matches!(
+                t,
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        }) {
             ColumnType::DateTime
         } else if concrete.iter().all(|&(t, _)| t == ColumnType::Time) {
             ColumnType::Time

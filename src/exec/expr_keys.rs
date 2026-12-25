@@ -17,6 +17,9 @@ struct Part {
     key: String,
     col_type: ColumnType,
     collation: Collation,
+    /// The keys are times, but next to a number the expression can be a `DATE`, which is another
+    /// number (see [`choices`]).
+    depends_on_use: bool,
 }
 
 impl Part {
@@ -38,6 +41,10 @@ impl Part {
             key: canonical_expr_key(&expr, &schema.name)?,
             col_type: *inferred_type,
             collation: *collation,
+            depends_on_use: *inferred_type == ColumnType::DateTime && {
+                let scope = stored_exprs::row_scope(None, schema, None);
+                choices::depends_on_use(&expr, Some(&scope), None, ctx, &[])
+            },
         })
     }
 
@@ -83,6 +90,9 @@ impl Part {
                 _ => BoundConst::NonIndexable,
             });
         }
+        if self.depends_on_use && convert::is_plain_number(&value) {
+            return Ok(BoundConst::NonIndexable);
+        }
         let bound = classify_bound_const(self.col_type, &value, ctx, constant.span)?;
         // Next to a number it is the number that its digits spell, so that 240101 is no date.
         let time = match bound {
@@ -98,6 +108,31 @@ impl Part {
         } else {
             bound
         })
+    }
+
+    /// The keys that stand for the bounds of a `BETWEEN`. If one of them is a number, the other one
+    /// and the expression are numbers as well, and no date.
+    fn bounds(
+        &self,
+        [low, high]: [&Expr<'_>; 2],
+        ctx: EvalCtx<'_>,
+        params: &[Value],
+    ) -> Result<[BoundConst; 2], SqlError> {
+        let value = |constant| {
+            let context = "where clause";
+            eval_expr_inner(constant, None, EvalSource::None, None, ctx, params, context)
+        };
+        let values = [value(low)?, value(high)?];
+        let is_other = |v| !matches!(v, &EvalValue::Null) && !convert::is_plain_number(v);
+        let is_number = !self.col_type.is_text_like() && !scan::is_temporal_type(self.col_type);
+        if !is_number && values.iter().any(convert::is_plain_number) && values.iter().any(is_other)
+        {
+            return Ok([BoundConst::NonIndexable, BoundConst::NonIndexable]);
+        }
+        Ok([
+            self.bound(low, false, ctx, params)?,
+            self.bound(high, false, ctx, params)?,
+        ])
     }
 }
 
@@ -193,13 +228,9 @@ pub(super) fn conditions(
                 }
                 Test::Between(low, high) => {
                     if part.orders_like(expr, &[low, high], scope, ctx) {
-                        for (op, constant) in [(BinaryOp::GtEq, low), (BinaryOp::LtEq, high)] {
-                            push_cmp_pred(
-                                &mut found,
-                                op,
-                                part.bound(constant, false, ctx, params)?,
-                            );
-                        }
+                        let [low, high] = part.bounds([low, high], ctx, params)?;
+                        push_cmp_pred(&mut found, BinaryOp::GtEq, low);
+                        push_cmp_pred(&mut found, BinaryOp::LtEq, high);
                     }
                 }
                 Test::In(list) => {
@@ -286,18 +317,24 @@ pub(super) fn gives_order(
         if !orders {
             return Ok(false);
         }
-        for constant in constants {
-            let is_bound = expr_is_deterministic_const(constant)
-                && match part.bound(constant, is_equality, ctx, params)? {
-                    BoundConst::NonIndexable => false,
-                    BoundConst::Exact(value) => {
-                        text_key::can_bound(part.col_type, part.collation, &value, None)
-                    }
-                    _ => true,
-                };
-            if !is_bound {
-                return Ok(false);
+        if !(constants.iter()).all(|constant| expr_is_deterministic_const(constant)) {
+            return Ok(false);
+        }
+        let bounds = match test {
+            Test::Between(low, high) => part.bounds([low, high], ctx, params)?.into(),
+            _ => (constants.iter())
+                .map(|constant| part.bound(constant, is_equality, ctx, params))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let is_bound = |bound: &BoundConst| match bound {
+            BoundConst::NonIndexable => false,
+            BoundConst::Exact(value) => {
+                text_key::can_bound(part.col_type, part.collation, value, None)
             }
+            _ => true,
+        };
+        if !bounds.iter().all(is_bound) {
+            return Ok(false);
         }
     }
     Ok(true)

@@ -275,7 +275,7 @@ impl Origin<'_> {
                 };
                 // `UPDATE` computes the virtual columns of the indexes for the keys of the old row.
                 !(is_set.is_some() && is_virtual && is_indexed())
-                    && !reads_changed(schema, at, &is_changed)
+                    && !reads_changed(schema, at, is_changed)
             }
             Self::Altered { copies } => !copies,
             Self::Added => is_virtual,
@@ -285,19 +285,27 @@ impl Origin<'_> {
 }
 
 /// Whether the generated column `at` depends on a column that is not generated and `is_changed`.
-fn reads_changed(schema: &TableSchema, at: usize, is_changed: &dyn Fn(usize) -> bool) -> bool {
-    let Some(generated) = &schema.columns[at].generated else {
-        return is_changed(at);
-    };
-    let Ok(expr) = parsed(&generated.expr_sql) else {
-        return true;
-    };
+fn reads_changed(schema: &TableSchema, at: usize, is_changed: impl Fn(usize) -> bool) -> bool {
+    // The columns that `at` depends on through others, each looked at once.
+    let mut is_read = vec![false; schema.columns.len()];
+    is_read[at] = true;
     // An expression only uses generated columns before its own.
-    schema.columns.iter().enumerate().any(|(c, column)| {
-        (c < at || !column.is_generated())
-            && expr_references_column(&expr, &column.name)
-            && reads_changed(schema, c, is_changed)
-    })
+    for reader in (0..=at).rev() {
+        let Some(generated) =
+            (schema.columns[reader].generated.as_ref()).filter(|_| is_read[reader])
+        else {
+            continue;
+        };
+        let Ok(expr) = parsed(&generated.expr_sql) else {
+            return true;
+        };
+        for (c, column) in schema.columns.iter().enumerate() {
+            is_read[c] |= (c < reader || !column.is_generated())
+                && expr_references_column(&expr, &column.name);
+        }
+    }
+    (schema.columns.iter().enumerate())
+        .any(|(c, column)| is_read[c] && !column.is_generated() && is_changed(c))
 }
 
 /// Computes all generated columns (`VIRTUAL` and `STORED`) of a row that was `old`, in ascending

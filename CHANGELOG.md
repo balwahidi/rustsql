@@ -101,7 +101,8 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - `CREATE TABLE ... SELECT` of a table with generated columns makes plain columns of them, and generated columns of numbers and times take `JSON` values.
 - Indexes on the text of an expression compare in the collation of the connection that made them. Queries with another collation missed rows.
 - Full-text search: `( )`, `<`, `>`, `~` and `"words"@n` in boolean mode, phrases in natural language mode, the errors of MySQL for queries that it cannot read, `MATCH` on columns of views and derived tables, and `TIMESTAMP` values in the session's time zone.
-- `COALESCE`, `IFNULL` and `CASE` over dates next to numbers compare as in MySQL: a `DATE` stays `20240101` also where the others are `DATETIME`.
+- `COALESCE`, `IFNULL` and `CASE` over dates next to numbers compare as in MySQL: a `DATE` stays `20240101` also where the others are `DATETIME`. An alias, or a plus sign before a column, counts as what it stands for, and a number that is a parameter is read as a date next to every date expression.
+- An index on an expression that gives a `DATE` for some rows and a `DATETIME` for others, such as `COALESCE(d, dt)`, lost rows next to strings, and `BETWEEN` a string and a number lost rows through an index on an expression.
 - `IN` lists of many thousand items took a time that grew with the square of their length.
 - The warnings of a trigger's statements no longer show after the statement that fired it, and bad values in a trigger fail exactly when they do in MySQL.
 - Times can be stored in number columns (`20240102030405`), which gave error 1366.

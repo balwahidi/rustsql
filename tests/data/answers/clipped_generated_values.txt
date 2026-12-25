@@ -140,3 +140,15 @@ INSERT INTO z(id,k,i) VALUES (1,1,3) ON DUPLICATE KEY UPDATE k = 2
 INSERT INTO z(id,k,i) VALUES (1,1,3) ON DUPLICATE KEY UPDATE i = 8
 SELECT * FROM z
 = 1 | NULL | 8 | 16
+CREATE TABLE chain(id INT PRIMARY KEY, a INT, b INT, g1 INT AS ((a + a) % 1000) STORED, g2 INT AS ((g1 + a) % 1000) STORED, g3 INT AS ((g2 + g1) % 1000) STORED, g4 INT AS ((g3 + g2) % 1000) STORED, g5 INT AS ((g4 + g3) % 1000) STORED, g6 INT AS ((g5 + g4) % 1000) STORED, g7 INT AS ((g6 + g5) % 1000) STORED, g8 INT AS ((g7 + g6) % 1000) STORED, g9 INT AS ((g8 + g7) % 1000) STORED, g10 INT AS ((g9 + g8) % 1000) STORED, g11 INT AS ((g10 + g9) % 1000) STORED, g12 INT AS ((g11 + g10) % 1000) STORED, g13 INT AS ((g12 + g11) % 1000) STORED, g14 INT AS ((g13 + g12) % 1000) STORED, g15 INT AS ((g14 + g13) % 1000) STORED, g16 INT AS ((g15 + g14) % 1000) STORED, g17 INT AS ((g16 + g15) % 1000) STORED, g18 INT AS ((g17 + g16) % 1000) STORED, g19 INT AS ((g18 + g17) % 1000) STORED, g20 INT AS ((g19 + g18) % 1000) STORED, g21 INT AS ((g20 + g19) % 1000) STORED, g22 INT AS ((g21 + g20) % 1000) STORED, g23 INT AS ((g22 + g21) % 1000) STORED, g24 INT AS ((g23 + g22) % 1000) STORED, g25 INT AS ((g24 + g23) % 1000) STORED, g26 INT AS ((g25 + g24) % 1000) STORED, g27 INT AS ((g26 + g25) % 1000) STORED, g28 INT AS ((g27 + g26) % 1000) STORED, g29 INT AS ((g28 + g27) % 1000) STORED, g30 INT AS ((g29 + g28) % 1000) STORED, g31 INT AS ((g30 + g29) % 1000) STORED, g32 INT AS ((g31 + g30) % 1000) STORED, g33 INT AS ((g32 + g31) % 1000) STORED, g34 INT AS ((g33 + g32) % 1000) STORED, g35 INT AS ((g34 + g33) % 1000) STORED, g36 INT AS ((g35 + g34) % 1000) STORED, g37 INT AS ((g36 + g35) % 1000) STORED, g38 INT AS ((g37 + g36) % 1000) STORED, g39 INT AS ((g38 + g37) % 1000) STORED, g40 INT AS ((g39 + g38) % 1000) STORED, g41 INT AS ((g40 + g39) % 1000) STORED, g42 INT AS ((g41 + g40) % 1000) STORED, g43 INT AS ((g42 + g41) % 1000) STORED, g44 INT AS ((g43 + g42) % 1000) STORED, g45 INT AS ((g44 + g43) % 1000) STORED, last TINYINT AS (g45 + 1000) STORED)
+INSERT INTO chain(id, a, b) VALUES (1, 1, 1)
+! 1264 22003 Out of range value for column 'last' at row 1
+INSERT IGNORE INTO chain(id, a, b) VALUES (1, 1, 1)
+UPDATE chain SET b = 2
+SELECT a, b, g45, last FROM chain
+= 1 | 2 | 73 | 127
+UPDATE chain SET a = 2
+! 1264 22003 Out of range value for column 'last' at row 1
+UPDATE IGNORE chain SET a = 2
+SELECT a, b, g45, last FROM chain
+= 2 | 2 | 146 | 127

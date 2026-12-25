@@ -2260,9 +2260,10 @@ impl<'c> Compiler<'c> {
         exprs: [&'e Expr<'e>; 2],
         span: Span,
     ) -> Pred<'e> {
-        let operands = self
-            .compares_by_row([&left, &right])
-            .then(|| Box::new(Operands::new(exprs, [&left, &right])));
+        let operands = self.compares_by_row([&left, &right]).then(|| {
+            let exprs = exprs.map(|e| choices::named(e, None));
+            Box::new(Operands::new(exprs, [&left, &right]))
+        });
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
             node => (self.int_node(&node), node),
@@ -2558,6 +2559,10 @@ impl<'c> Compiler<'c> {
     fn func_call<'e>(&self, span: Span, name: &'e str, exprs: &'e [Expr<'e>]) -> Option<Node<'e>> {
         let func = resolve_scalar_func(name)?;
         func.validate_arity(name, exprs.len(), span).ok()?;
+        let is_nullif = matches!(func, ScalarFunc::NullIf);
+        if is_nullif && exprs.iter().any(|e| self.depends_on_use(e)) {
+            return None;
+        }
         let computes = functions::reads_numbers(name);
         let args = exprs
             .iter()
@@ -2762,7 +2767,8 @@ impl<'c> Compiler<'c> {
                     ) => Pred::IntRange { column, low, high },
                     _ => Pred::Between {
                         operands: is_computed.then(|| {
-                            let exprs = [&**value_expr, low_expr, high_expr];
+                            let exprs = [&**value_expr, low_expr, high_expr]
+                                .map(|e| choices::named(e, None));
                             Box::new(Operands::new(exprs, [&value, &low, &high]))
                         }),
                         value,
@@ -2826,7 +2832,7 @@ impl<'c> Compiler<'c> {
                 let pred = self.int_in(&node, &items).unwrap_or_else(|| {
                     let mut in_list = InList::new(items, collation, expr.span);
                     if self.compares_by_row([&node]) {
-                        in_list.compare_by_expression(value, listed);
+                        in_list.compare_by_expression(choices::named(value, None), listed);
                     }
                     Pred::In(node, in_list)
                 });

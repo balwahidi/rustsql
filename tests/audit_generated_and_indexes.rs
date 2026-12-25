@@ -83,11 +83,14 @@ macro_rules! answers {
 
 answers! {
     clipped_generated_values
+    dates_behind_aliases
+    dates_beside_parameters
     dates_of_choices
     full_text_arguments
     full_text_columns
     full_text_words
     functional_index_collations
+    indexes_over_dates
     json_in_columns
     searches_in_views
     tables_from_generated_columns

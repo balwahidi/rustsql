@@ -434,6 +434,7 @@ pub(super) struct InItems<'e> {
     are_numbers: OnceCell<bool>,
     are_alike: OnceCell<bool>,
     has_column: OnceCell<bool>,
+    has_parameter: OnceCell<bool>,
 }
 
 impl<'e> InItems<'e> {
@@ -444,6 +445,7 @@ impl<'e> InItems<'e> {
             are_numbers: OnceCell::new(),
             are_alike: OnceCell::new(),
             has_column: OnceCell::new(),
+            has_parameter: OnceCell::new(),
         }
     }
 
@@ -478,15 +480,24 @@ impl<'e> InItems<'e> {
             .has_column
             .get_or_init(|| self.items.iter().any(expr_has_any_column))
     }
+
+    pub(super) fn has_parameter(&self) -> bool {
+        *self.has_parameter.get_or_init(|| {
+            (self.items.iter()).any(|item| matches!(item.kind, ExprKind::Placeholder(_)))
+        })
+    }
 }
 
 /// Next to a number, a date or time is the number that its digits spell, unless it is that of a
 /// column, which reads the number as a date.
-pub(super) fn result_as_number(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
+pub(super) fn result_as_number(
+    (expr, value): (&Expr<'_>, &mut EvalValue<'_>),
+    (other, number): (&Expr<'_>, &EvalValue<'_>),
+) {
     if matches!(
         value,
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
-    ) && convert::is_plain_number(other)
+    ) && choices::is_number_beside(other, number, expr)
         && !matches!(
             selected_constant(expr).unwrap_or(expr).kind,
             ExprKind::Column { .. } | ExprKind::Placeholder(_)

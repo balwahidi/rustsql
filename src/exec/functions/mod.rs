@@ -322,26 +322,28 @@ impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
             None if choices::is_choice(&self.args[i]) && reads_numbers(self.name) => {
                 self.row().number(&self.args[i], self.subq.as_deref_mut())?
             }
-            None => {
-                let value = eval_expr_with_upsert(
-                    &self.args[i],
-                    self.scope,
-                    self.src,
-                    self.aliases,
-                    self.ctx,
-                    self.params,
-                    self.context,
-                    self.upsert,
-                    self.subq.as_deref_mut(),
-                )?;
-                if matches!(value, EvalValue::DateTime(_)) && reads_doubles(self.name) {
-                    let row = self.row();
-                    row.first_date(&self.args[i], value, &mut self.subq.as_deref_mut())?
-                } else {
-                    value
-                }
+            None if choices::passes_a_date_on(&self.args[i]) && reads_doubles(self.name) => {
+                let operand = (self.row()).operand(&self.args[i], self.subq.as_deref_mut())?;
+                operand.beside_number()
             }
+            None => self.row().value(&self.args[i], self.subq.as_deref_mut())?,
         };
+        self.count(value)
+    }
+
+    /// The value of an argument that can be the result of the function.
+    pub(super) fn operand(&mut self, i: usize) -> Result<choices::Operand<'a>, SqlError> {
+        if self.compiled.is_some() {
+            return self.value(i).map(choices::Operand::from);
+        }
+        let row = self.row();
+        let mut operand = row.argument_to_give(&self.args[i], self.subq.as_deref_mut())?;
+        operand.value = self.count(operand.value)?;
+        Ok(operand)
+    }
+
+    /// Counts the memory of an argument's value.
+    fn count(&mut self, value: EvalValue<'a>) -> Result<EvalValue<'a>, SqlError> {
         let bytes = value.owned_bytes();
         if bytes >= COUNTED_ARGUMENT_BYTES {
             let ctx = self.ctx;
