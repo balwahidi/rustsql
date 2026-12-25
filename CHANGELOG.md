@@ -66,7 +66,7 @@ Transactions:
 - `LOCK TABLES` and single statements lock what the triggers and views of their tables use before anything runs, a deadlock between table locks is found at once (1213), and a locked table that is renamed keeps its lock.
 - `ALTER TABLE` while a trigger of another session writes to the table could damage it, and sessions went on with the old definition of a table, a view or a trigger.
 - A dump of a table whose indexes on expressions came from connections with different collations gave them all the first one: a unique index then refused rows on import, or let equal ones in.
-- `import` of a file with a `DELIMITER` line removed the blanks at the ends of all its lines, also inside strings, and a script with `--continue-on-error` ran the end of a trigger with a `DECLARE ... HANDLER ... BEGIN` as statements of their own.
+- `import` of a file with a `DELIMITER` line removed the blanks at the ends of all its lines, also inside strings, and a line of a text that starts with the word `delimiter`; a script with `--continue-on-error` ran the end of a trigger with a `DECLARE ... HANDLER ... BEGIN` as statements of their own.
 
 Results. Several thousand expressions and random queries were compared with MySQL 8.4.10; among the errors found and fixed:
 - `UPDATE` and `DELETE` with `key = 'A' COLLATE utf8mb4_bin` changed rows with other letter cases.

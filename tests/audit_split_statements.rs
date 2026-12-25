@@ -371,3 +371,26 @@ fn an_import_with_delimiter_keeps_the_ends_of_lines() {
         assert_eq!(count(&mut s, &sql), 1, "{text}");
     }
 }
+
+/// A line of a text can start with the word, too.
+#[test]
+fn an_import_keeps_lines_of_a_text_that_look_like_a_delimiter() {
+    let dir = TempDir::new("split_word_in_text");
+    let mut s = Session::open(dir.path()).unwrap();
+    let sql = "CREATE TABLE t (s TEXT); -- it's\nINSERT INTO t VALUES ('The\ndelimiter is a sign;\nis\n');\n\
+               DELIMITER //\nCREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW BEGIN\n\
+               SET NEW.s = CONCAT(NEW.s, '\nDELIMITER ;\n'); END //\nDELIMITER ;\n\
+               SET sql_mode = 'NO_BACKSLASH_ESCAPES';\nINSERT INTO t VALUES ('\\');\n\
+               DELIMITER $$\nINSERT INTO t VALUES ('d') $$\nDELIMITER ;\nINSERT INTO t VALUES ('e');";
+    import_logical_sql(&mut s, sql).unwrap();
+    s.execute_one("SET sql_mode = ''").unwrap();
+    for text in [
+        r"The\ndelimiter is a sign;\nis\n",
+        r"\\\nDELIMITER ;\n",
+        r"d\nDELIMITER ;\n",
+        r"e\nDELIMITER ;\n",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE BINARY s = '{text}'");
+        assert_eq!(count(&mut s, &sql), 1, "{text}");
+    }
+}

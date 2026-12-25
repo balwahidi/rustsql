@@ -1,5 +1,7 @@
 //! Cuts a text of several statements at the `;` between them, without parsing it.
 
+use std::ops::Range;
+
 use super::{MYSQL_EXEC_COMMENT_VERSION, parse_exec_comment_version};
 use crate::session::SessionConfig;
 
@@ -73,6 +75,18 @@ pub fn split_statements(script: &str, quotes: impl Into<QuoteRules>) -> Vec<&str
         remaining = rest;
     }
     out
+}
+
+/// Where the strings and quoted names of `text` are, in order.
+pub(crate) fn quoted_parts(text: &str, quotes: QuoteRules) -> Vec<Range<usize>> {
+    let mut scan = Scanner::new(text, quotes);
+    let mut parts = Vec::new();
+    while let Some(piece) = scan.next_piece() {
+        if piece == Piece::Quoted {
+            parts.push(scan.piece_start..scan.pos);
+        }
+    }
+    parts
 }
 
 fn take_next_statement_inner(
@@ -224,6 +238,8 @@ struct Scanner<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    /// Of the last piece.
+    piece_start: usize,
     quotes: QuoteRules,
     in_exec_comment: bool,
     has_content: bool,
@@ -240,6 +256,7 @@ impl<'a> Scanner<'a> {
             text,
             bytes: text.as_bytes(),
             pos: 0,
+            piece_start: 0,
             quotes,
             in_exec_comment: false,
             has_content: false,
@@ -255,6 +272,7 @@ impl<'a> Scanner<'a> {
             return Some(Piece::Symbol(b));
         }
         self.has_content = true;
+        self.piece_start = self.pos;
         if matches!(b, b'\'' | b'"' | b'`') {
             self.skip_quoted(b);
             return Some(Piece::Quoted);
