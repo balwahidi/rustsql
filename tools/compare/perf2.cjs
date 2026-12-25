@@ -96,7 +96,34 @@ const Q = [
   ['z upsert', () => [`INSERT INTO cnt (k,c) VALUES (${rnd(1000)},1) ON DUPLICATE KEY UPDATE c=c+1`], 100],
   ['z delete 100', () => { const a = 1 + rnd(20000); return [`DELETE FROM w WHERE v BETWEEN ${a * 40} AND ${a * 40 + 4000} LIMIT 100`]; }, 20],
   ['z insert select', () => ['INSERT INTO w (v,s) SELECT qty,name FROM items WHERE cat<50'], 5],
+  // writes of 1000 rows by what has to be kept up to date with them
+  ['b update no index', () => { const a = 1 + rnd(N - 1000); return [`UPDATE items SET qty=(qty+1)%20 WHERE id BETWEEN ${a} AND ${a + 999}`]; }, 20],
+  ['b update index', () => { const a = 1 + rnd(N - 1000); return [`UPDATE items SET cat=(cat+1)%${N / 100} WHERE id BETWEEN ${a} AND ${a + 999}`]; }, 20],
+  ['b update unique', (i) => [`UPDATE b_uq SET u=u${i % 2 ? '-' : '+'}10000000 WHERE id<=1000`], 20],
+  ['b update pk', (i) => [`UPDATE b_pk SET id=id${i % 2 ? '-' : '+'}10000000`], 20],
+  ['b insert', () => [`INSERT INTO b_plain (v,s) VALUES ${rows(i => `(${rnd(1e6)},'bulk ${i}')`)}`], 20],
+  ['b insert unique', (r) => [`INSERT INTO b_uq (u,s) VALUES ${rows(i => `(${1e6 + r * 1000 + (i * 7919) % 1000},'bulk ${i}')`)}`], 20],
+  ['b insert fk', () => [`INSERT INTO b_child (item_id,n) VALUES ${rows(i => `(${1 + rnd(N)},${i})`)}`], 20],
+  ['b insert select', () => { const a = 1 + rnd(N - 1000); return [`INSERT INTO b_plain (v,s) SELECT qty,name FROM items WHERE id BETWEEN ${a} AND ${a + 999}`]; }, 20],
+  ['b upsert', () => [`INSERT INTO b_cnt (k,c) VALUES ${rows(i => `(${i * 2 + rnd(2)},1)`)} ON DUPLICATE KEY UPDATE c=c+VALUES(c)`], 20],
+  ['b delete', (r) => [`DELETE FROM b_del WHERE id BETWEEN ${r * 1000 + 1} AND ${r * 1000 + 1000}`], 20],
 ];
+const rows = (row) => Array.from({ length: 1000 }, (_, i) => row(i)).join(',');
+// The tables of the writes of 1000 rows, new for each run.
+const bulkTables = async (c) => {
+  await c.query('DROP TABLE IF EXISTS b_plain, b_uq, b_pk, b_child, b_parent, b_cnt, b_del');
+  await c.query('CREATE TABLE b_plain (id INT AUTO_INCREMENT PRIMARY KEY, v INT, s VARCHAR(40))');
+  await c.query('CREATE TABLE b_uq (id INT AUTO_INCREMENT PRIMARY KEY, u INT NOT NULL, s VARCHAR(40), UNIQUE KEY (u))');
+  await c.query('CREATE TABLE b_pk (id INT PRIMARY KEY, s VARCHAR(40))');
+  await c.query('CREATE TABLE b_parent (id INT PRIMARY KEY)');
+  await c.query('INSERT INTO b_parent SELECT id FROM items');
+  await c.query('CREATE TABLE b_child (id INT AUTO_INCREMENT PRIMARY KEY, item_id INT NOT NULL, n INT, FOREIGN KEY (item_id) REFERENCES b_parent (id))');
+  await c.query('CREATE TABLE b_cnt (k INT PRIMARY KEY, c INT NOT NULL)');
+  await c.query('CREATE TABLE b_del (id INT PRIMARY KEY, v INT, s VARCHAR(40), KEY (v))');
+  await c.query(`INSERT INTO b_uq (u,s) VALUES ${rows(i => `(${i},'row ${i}')`)}`);
+  await c.query(`INSERT INTO b_pk VALUES ${rows(i => `(${i},'row ${i}')`)}`);
+  for (let b = 0; b < 21; b++) await c.query(`INSERT INTO b_del VALUES ${rows(i => `(${b * 1000 + i + 1},${(i * 7919 + b) % 100000},'row ${i}')`)}`);
+};
 // Dates and documents as text, made by the server when they are missing.
 const texts = async (c) => {
   const have = await c.query('SELECT COUNT(*) n FROM texts').then(r => +r[0][0].n, () => 0);
@@ -135,6 +162,7 @@ const canon = (r) => { if (!Array.isArray(r)) return 'w' + r.affectedRows; let h
     await c.query('ANALYZE TABLE users, items, orders');
     await texts(c);
   }
+  if (!only || Q.some(([name]) => name.startsWith('b ') && only.test(name))) for (const s of servers) await bulkTables(s.c);
   const out = [];
   for (const [name, gen, reps] of Q) {
     if (only && !only.test(name)) continue;
