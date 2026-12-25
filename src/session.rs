@@ -24201,9 +24201,8 @@ fn exec_alter_table_action_persistent(
     let entry = overlay
         .staged_entries
         .get(&storage_key)
-        .ok_or_else(|| SqlError::unknown_table(initial_table_name, Some(table_span)))?
-        .clone();
-    let schema = entry.schema;
+        .ok_or_else(|| SqlError::unknown_table(initial_table_name, Some(table_span)))?;
+    let schema = entry.schema.clone();
     let existing_next_auto_inc = entry.next_auto_inc;
 
     let mut renamed: Option<(String, String)> = None;

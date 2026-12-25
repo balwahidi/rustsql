@@ -4,6 +4,7 @@
 //! refuse rows that the table can hold.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::table_extras::{Reader, put_text};
 use super::{CatalogEntry, StorageError};
@@ -103,13 +104,13 @@ fn unenforced(schema: &TableSchema) -> impl Iterator<Item = &str> {
         .map(|check| check.name.as_str())
 }
 
-pub(super) fn any(entries: &BTreeMap<String, CatalogEntry>) -> bool {
+pub(super) fn any(entries: &BTreeMap<String, Arc<CatalogEntry>>) -> bool {
     entries.values().any(|entry| {
         columns(&entry.schema).next().is_some() || unenforced(&entry.schema).next().is_some()
     })
 }
 
-pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, CatalogEntry>) {
+pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, Arc<CatalogEntry>>) {
     let flagged: Vec<(&String, usize, u8)> = entries
         .iter()
         .flat_map(|(key, entry)| columns(&entry.schema).map(move |(i, flags)| (key, i, flags)))
@@ -135,7 +136,7 @@ pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, CatalogEntry>
 pub(super) fn decode(
     bytes: &[u8],
     pos: &mut usize,
-    entries: &mut BTreeMap<String, CatalogEntry>,
+    entries: &mut BTreeMap<String, Arc<CatalogEntry>>,
     page_id: u32,
 ) -> Result<(), StorageError> {
     let mut reader = Reader {
@@ -150,6 +151,7 @@ pub(super) fn decode(
         let flags = reader.number(1)? as u8;
         let column = entries
             .get_mut(&key)
+            .map(Arc::make_mut)
             .and_then(|entry| entry.schema.columns.get_mut(index))
             .filter(|_| flags & !KNOWN == 0)
             .ok_or_else(|| reader.corrupt())?;
@@ -162,6 +164,7 @@ pub(super) fn decode(
         let name = reader.text()?;
         let check = entries
             .get_mut(&key)
+            .map(Arc::make_mut)
             .and_then(|entry| {
                 let mut checks = entry.schema.check_constraints.iter_mut();
                 checks.find(|check| check.name == name)

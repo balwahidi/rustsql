@@ -2,6 +2,7 @@
 //! comments are in their own section.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{CatalogEntry, StorageError};
 use crate::catalog::ColumnExtra;
@@ -13,7 +14,7 @@ fn has_attrs(extra: &ColumnExtra) -> bool {
     extra.on_update_now || extra.default_expr.is_some()
 }
 
-pub(super) fn any(entries: &BTreeMap<String, CatalogEntry>) -> bool {
+pub(super) fn any(entries: &BTreeMap<String, Arc<CatalogEntry>>) -> bool {
     entries.values().any(|e| {
         e.schema
             .columns
@@ -34,7 +35,7 @@ fn put_text(out: &mut Vec<u8>, text: &str) -> Result<(), StorageError> {
 
 pub(super) fn encode(
     out: &mut Vec<u8>,
-    entries: &BTreeMap<String, CatalogEntry>,
+    entries: &BTreeMap<String, Arc<CatalogEntry>>,
 ) -> Result<(), StorageError> {
     let columns: Vec<(&String, usize, &ColumnExtra)> = entries
         .iter()
@@ -71,7 +72,7 @@ pub(super) fn encode(
 pub(super) fn decode(
     bytes: &[u8],
     pos: &mut usize,
-    entries: &mut BTreeMap<String, CatalogEntry>,
+    entries: &mut BTreeMap<String, Arc<CatalogEntry>>,
     page_id: u32,
 ) -> Result<(), StorageError> {
     let corrupt = || StorageError::CorruptPage {
@@ -113,6 +114,7 @@ pub(super) fn decode(
         };
         let column = entries
             .get_mut(&key)
+            .map(Arc::make_mut)
             .and_then(|e| e.schema.columns.get_mut(index))
             .ok_or_else(corrupt)?;
         let extra = column.extra.get_or_insert_with(Default::default);
