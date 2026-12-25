@@ -241,13 +241,13 @@ impl<'a> Row<'_, 'a, '_> {
         subq: &mut Subqueries<'_, '_, '_>,
     ) -> Result<[EvalValue<'a>; N], SqlError> {
         let mut values = [const { EvalValue::Null }; N];
-        if !operands.iter().any(|e| is_choice(e)) {
+        if !operands.iter().any(|e| is_read_by_use(e)) {
             for (value, expr) in values.iter_mut().zip(operands) {
                 *value = self.value(expr, subq.as_deref_mut())?;
             }
             return Ok(values);
         }
-        let is_deferred = |e: &Expr<'_>| is_choice(e) && !expr_has_user_var_assign(e);
+        let is_deferred = |e: &Expr<'_>| is_read_by_use(e) && !expr_has_user_var_assign(e);
         for (value, expr) in values.iter_mut().zip(operands) {
             if !is_deferred(expr) {
                 *value = self.value(expr, subq.as_deref_mut())?;
@@ -267,12 +267,27 @@ impl<'a> Row<'_, 'a, '_> {
         for (value, expr) in values.iter_mut().zip(operands) {
             if is_deferred(expr) {
                 *value = match numbers {
-                    true => self.number_for(Use::Read, expr, subq.as_deref_mut())?,
+                    true => self.read_number(expr, subq)?,
                     false => self.value(expr, subq.as_deref_mut())?,
                 };
             }
         }
         Ok(values)
+    }
+
+    /// The value of an operand that can depend on its use, next to a number.
+    fn read_number(
+        &self,
+        expr: &'a Expr<'a>,
+        subq: &mut Subqueries<'_, '_, '_>,
+    ) -> Result<EvalValue<'a>, SqlError> {
+        if is_choice(expr) {
+            return self.number_for(Use::Read, expr, subq.as_deref_mut());
+        }
+        match self.number_of_dates(expr, subq)? {
+            Some(number) => Ok(number),
+            None => self.value(expr, subq.as_deref_mut()),
+        }
     }
 
     /// The value of an operand next to `other`: a number next to a number, and a date next to a
@@ -351,7 +366,7 @@ impl<'a> Row<'_, 'a, '_> {
 
     /// The value of a choice next to the value of `other`. If it is a string by its type, it has no
     /// time next to a `DATE` (see [`dates`]).
-    fn next_to(
+    pub(super) fn next_to(
         &self,
         expr: &'a Expr<'a>,
         other: &Expr<'_>,
@@ -359,12 +374,10 @@ impl<'a> Row<'_, 'a, '_> {
         mut subq: Subqueries<'_, '_, '_>,
     ) -> Result<EvalValue<'a>, SqlError> {
         if !is_choice(expr) {
-            if convert::is_plain_number(other_value)
-                && let Some(number) = self.number_of_dates(expr, &mut subq)?
-            {
-                return Ok(number);
-            }
-            return self.value(expr, subq);
+            return match convert::is_plain_number(other_value) {
+                true => self.read_number(expr, &mut subq),
+                false => self.value(expr, subq),
+            };
         }
         let mut value = self.beside(expr, other_value, subq.as_deref_mut())?;
         if matches!(other_value, EvalValue::Date(_))
@@ -505,7 +518,7 @@ fn is_extremum(name: &str) -> bool {
 }
 
 /// Whether what an expression gives can depend on what it is compared with.
-fn is_read_by_use(expr: &Expr<'_>) -> bool {
+pub(super) fn is_read_by_use(expr: &Expr<'_>) -> bool {
     is_choice(expr) || matches!(&expr.kind, ExprKind::FuncCall { name, .. } if is_extremum(name))
 }
 

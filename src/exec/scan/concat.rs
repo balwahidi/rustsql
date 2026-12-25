@@ -41,12 +41,13 @@ impl<'e> Concat<'e> {
         let parts = exprs
             .iter()
             .map(|e| {
-                let node = compiler.node(e)?;
-                let node = match compiler.column_type(&node) {
-                    // They are numbers here.
-                    Some(ColumnType::Bit(_)) if is_sorted => return None,
-                    _ => compiler.string_operand(e, node, false),
-                };
+                let mut node = compiler.string_operand(e, compiler.node(e)?, false);
+                if let Node::TimeText { node, .. } = &mut node
+                    && (is_sorted || !matches!(e.kind, ExprKind::Column { .. }))
+                {
+                    let bits = std::mem::replace(&mut **node, Node::Const(EvalValue::Null));
+                    **node = Node::BitNumber(Box::new(bits));
+                }
                 Some((node, collation(e)?))
             })
             .collect::<Option<Vec<_>>>()?;

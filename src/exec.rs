@@ -14412,9 +14412,9 @@ fn eval_bool_with_upsert(
                     true => row.beside(item, &v, subq.as_deref_mut())?,
                     false => row.value(item, subq.as_deref_mut())?,
                 };
-                let v = if choices::is_choice(target) && convert::is_plain_number(&iv) {
+                let v = if choices::is_read_by_use(target) && convert::is_plain_number(&iv) {
                     if number.is_none() {
-                        number = Some(row.beside(target, &iv, subq.as_deref_mut())?);
+                        number = Some(row.next_to(target, item, &iv, subq.as_deref_mut())?);
                     }
                     number.clone().unwrap_or(EvalValue::Null)
                 } else {
@@ -14753,7 +14753,7 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
-            let (l, r) = if choices::is_choice(left) || choices::is_choice(right) {
+            let (l, r) = if choices::is_read_by_use(left) || choices::is_read_by_use(right) {
                 row.both(left, right, subq.as_deref_mut())?
             } else {
                 let l = row.value(left, subq.as_deref_mut())?;
@@ -17948,8 +17948,12 @@ fn eval_group_concat(
                 break;
             }
             let v = match v {
-                // A `BIT` is put in order as a number, and MySQL shows that.
-                EvalValue::Bit { value, .. } if is_sorted => EvalValue::UInt(value),
+                // Only a column that is not put in order gives its bytes.
+                EvalValue::Bit { value, .. }
+                    if is_sorted || !matches!(e.kind, ExprKind::Column { .. }) =>
+                {
+                    EvalValue::UInt(value)
+                }
                 v => subq_string_operand(e, v, scope, None, ctx, params, &subq),
             };
             let part = eval_value_to_bytes(&v);

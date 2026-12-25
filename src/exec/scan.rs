@@ -1053,6 +1053,8 @@ enum Node<'e> {
     },
     /// A date and time with this many fraction digits as a number.
     TimeNumber(Box<Node<'e>>, u8),
+    /// A `BIT` as a number. Other values stay as they are.
+    BitNumber(Box<Node<'e>>),
     /// The integers of a `ZEROFILL` column as strings with this many digits.
     ZeroFilled(Box<Node<'e>>, u8),
     /// An operand whose string is read as a number.
@@ -1489,6 +1491,10 @@ impl<'e> Node<'e> {
                 is_binary,
             } => Ok(time_as_text(node.eval(row, env)?, *fsp, *is_binary)),
             Self::TimeNumber(node, fsp) => Ok(exact_time::number(node.eval(row, env)?, *fsp)),
+            Self::BitNumber(node) => Ok(match node.eval(row, env)? {
+                EvalValue::Bit { value, .. } => EvalValue::UInt(value),
+                value => value,
+            }),
             Self::ZeroFilled(node, width) => Ok(zerofill::fill(node.eval(row, env)?, *width)),
             Self::Number(expr, node) => Ok(convert::operand_number(expr, node.eval(row, env)?)),
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {

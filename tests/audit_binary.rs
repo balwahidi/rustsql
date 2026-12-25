@@ -1594,3 +1594,206 @@ fn constants_are_rounded_to_the_digits_of_time_columns() {
         ("EXECUTE s USING @g, @g", "1"),
     ]);
 }
+
+#[test]
+fn bits_in_sorted_group_concats() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, i INT, b BIT(5), u INT UNSIGNED)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,1,31,3),(2,7,31,4),(3,8,1,5),(4,NULL,2,6),(5,9,49 & 31,7)",
+            "OK 5",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IF(i > 5, b, i) ORDER BY id)) FROM t",
+            "312C33312C312C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IF(i > 5, b, i) ORDER BY id)) FROM t GROUP BY id > 2",
+            "312C3331;312C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(COALESCE(i, b) ORDER BY id)) FROM t",
+            "312C372C382C322C39",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(COALESCE(b, i) ORDER BY id)) FROM t",
+            "33312C33312C312C322C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(b ORDER BY id)) FROM t",
+            "33312C33312C312C322C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IF(i > 5, b, NULL) ORDER BY id)) FROM t",
+            "33312C312C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(CASE WHEN i > 5 THEN b ELSE i END ORDER BY id)) FROM t",
+            "312C33312C312C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(DISTINCT IF(i > 5, b, i) ORDER BY id)) FROM t",
+            "312C33312C3137",
+        ),
+        (
+            "SELECT HEX(CONCAT(IF(i > 5, b, i))) FROM t ORDER BY id",
+            "31;1F;01;NULL;11",
+        ),
+        (
+            "SELECT IF(i > 5, b, i) + 0 FROM t ORDER BY id",
+            "1;31;1;NULL;17",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(i, IF(i > 5, b, i) ORDER BY id)) FROM t",
+            "31312C3733312C38312C393137",
+        ),
+        (
+            "SELECT HEX(MAX(IF(i > 5, b, i))), HEX(MIN(IF(i > 5, b, i))) FROM t",
+            "1F|1",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(DISTINCT b)) FROM t",
+            "312C322C31372C3331",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(DISTINCT b ORDER BY id DESC)) FROM t",
+            "31372C322C312C3331",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(DISTINCT COALESCE(b, 1) ORDER BY 1)) FROM t",
+            "312C322C31372C3331",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IF(i > 5, b, i))) FROM t",
+            "312C33312C312C3137",
+        ),
+        (
+            "SELECT id > 2, HEX(GROUP_CONCAT(b)), HEX(GROUP_CONCAT(DISTINCT b)) FROM t GROUP BY id > 2 ORDER BY 1",
+            "0|1F2C1F|3331;1|012C022C11|312C322C3137",
+        ),
+    ]);
+}
+
+#[test]
+fn choices_of_bits_and_dates_next_to_numbers() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, i INT, b BIT(5), d DATE, s VARCHAR(5))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,1,31,'2024-01-01','a'),(2,7,31,'2024-01-01','b'),(3,8,1,'2024-01-01','c'),(4,NULL,2,'2024-01-01','d'),(5,9,49 & 31,'2024-01-01','e')",
+            "OK 5",
+        ),
+        ("SELECT HEX(GROUP_CONCAT(b)) FROM t", "1F2C1F2C012C022C11"),
+        (
+            "SELECT HEX(GROUP_CONCAT(COALESCE(b, 1))) FROM t",
+            "33312C33312C312C322C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(COALESCE(b, b))) FROM t",
+            "33312C33312C312C322C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IF(i > 5, b, NULL))) FROM t",
+            "33312C312C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IF(i > 5, b, b))) FROM t",
+            "33312C33312C312C322C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IF(i > 5, b, i))) FROM t",
+            "312C33312C312C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(CASE WHEN i > 5 THEN b END)) FROM t",
+            "33312C312C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(CASE WHEN i > 5 THEN b ELSE i END)) FROM t",
+            "312C33312C312C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IFNULL(b, i))) FROM t",
+            "33312C33312C312C322C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IF(i > 5, b, s))) FROM t",
+            "612C1F2C012C642C11",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(IF(i > 5, b, s) ORDER BY id)) FROM t",
+            "612C1F2C012C642C11",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(NULLIF(b, 1))) FROM t",
+            "33312C33312C322C3137",
+        ),
+        (
+            "SELECT HEX(GROUP_CONCAT(GREATEST(b, 1))) FROM t",
+            "33312C33312C312C322C3137",
+        ),
+        (
+            "SELECT HEX(CONCAT(IF(i > 5, b, NULL))) FROM t",
+            "NULL;1F;01;NULL;11",
+        ),
+        (
+            "SELECT HEX(CONCAT(IFNULL(b, i))) FROM t",
+            "3331;3331;31;32;3137",
+        ),
+        (
+            "SELECT id FROM t WHERE GREATEST(d, 5) IN (20240101)",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM t WHERE GREATEST(d, 5) IN (20240101, 7)",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM t WHERE GREATEST(d, 5) BETWEEN 20240101 AND 20240102",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM t WHERE GREATEST(d, '2023-01-01') IN (20240101)",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM t WHERE LEAST(d, '2025-01-01') BETWEEN 20240101 AND 20240102",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM t WHERE LEAST(d, d) IN (20240101)",
+            "1;2;3;4;5",
+        ),
+    ]);
+}
+
+#[test]
+fn extrema_of_dates_next_to_numbers() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, y YEAR)",
+            "OK 0",
+        ),
+        ("INSERT INTO t VALUES (1, '2024-01-01', 2024)", "OK 1"),
+        ("SELECT GREATEST(d, 5) = 20240101 FROM t", "1"),
+        ("SELECT 20240101 = GREATEST(d, 5) FROM t", "1"),
+        ("SELECT GREATEST(d, 5) >= 20240101 FROM t", "1"),
+        ("SELECT GREATEST(d, 5) <=> 20240101 FROM t", "1"),
+        ("SELECT GREATEST(d, 5) IN (20240101) FROM t", "1"),
+        (
+            "SELECT GREATEST(d, 5) BETWEEN 20240101 AND 20240101 FROM t",
+            "1",
+        ),
+        ("SELECT GREATEST(d, 5) = '20240101' FROM t", "0"),
+        ("SELECT GREATEST(d, 5) = '2024-01-01' FROM t", "1"),
+        ("SELECT GREATEST(d, 5) = d FROM t", "1"),
+        ("SELECT id FROM t WHERE GREATEST(d, 5) = 20240101", "1"),
+        ("SELECT GREATEST(d, 5) + 0 = 20240101 FROM t", "1"),
+        ("SELECT GREATEST(d, 5) = 20240101.0 FROM t", "1"),
+    ]);
+}
