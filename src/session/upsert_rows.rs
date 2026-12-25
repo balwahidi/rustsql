@@ -145,6 +145,46 @@ impl Session {
         })
     }
 
+    /// Gives the new `row` its `AUTO_INCREMENT` value if that is the last one of the column again: the
+    /// row that has it already is in the way. Any other value that is made is new.
+    pub(super) fn repeat_last_id(
+        &self,
+        table_id: u32,
+        storage_key: &str,
+        schema: &TableSchema,
+        row: &mut [Value],
+        row_num: usize,
+    ) -> Result<(), SqlError> {
+        let Some(column) = schema.auto_increment_index() else {
+            return Ok(());
+        };
+        let is_zero = row[column].as_u64() == Some(0) && !self.config.no_auto_value_on_zero;
+        let col = &schema.columns[column];
+        if !is_zero && !matches!(row[column], Value::Null)
+            || col.col_type == ColumnType::BigIntUnsigned
+        {
+            return Ok(());
+        }
+        let next = match (&self.catalog, self.active_tx.as_ref().map(|tx| &tx.state)) {
+            (CatalogBackend::Shared(sc), _) => {
+                let stored = sc.lock().get_table_next_auto_inc(storage_key);
+                stored.unwrap_or(1).max(sc.current_auto_inc(table_id))
+            }
+            (_, Some(ActiveTxState::InMemory { tables, .. })) => {
+                (tables.get(storage_key)).map_or(1, |table| table.next_auto_inc)
+            }
+            (_, Some(ActiveTxState::Persistent { overlay })) => {
+                (overlay.staged_entries.get(storage_key)).map_or(1, |entry| entry.next_auto_inc)
+            }
+            _ => return Ok(()),
+        };
+        let last = max_auto_inc_for_col(col);
+        if crate::stmt_env::align_auto_inc(u128::from(next.max(1))) > u128::from(last) {
+            row[column] = auto_inc_id_to_value(last, col, row_num)?;
+        }
+        Ok(())
+    }
+
     /// Gives the new `row`, which another one is in the way of, the `AUTO_INCREMENT` value that it
     /// would have got: the assignments can read it.
     pub(super) fn make_upsert_id(

@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,476 tests in 108 binaries, none ignored, debug build, 2026-12-25.
+The full suite passes on Linux: 1,477 tests in 108 binaries, none ignored, debug build, 2026-12-25.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -180,7 +180,7 @@ Found by the random comparisons (`tools/compare`) and left as they are:
   the subquery finds for the next one.
 - Gaps in `AUTO_INCREMENT` values differ after a rollback, so generated ids can differ.
 - `1 IN (1 COLLATE utf8mb4_bin, column with another explicit collation)` is refused with 1267.
-- Not analysed: error 1442 for the table that a trigger reads in an upsert (`dmlfuzz.cjs`, seed 54).
+- A `BIGINT UNSIGNED` id can be 18446744073709551615; MySQL stops one before it with error 1467.
 - The number of decimals of `IF`, `CASE`, `UNION` and parameters; the last digit of `VAR_SAMP` and
   `STDDEV_POP` over a frame.
 

@@ -43689,6 +43689,13 @@ impl Session {
                             )?;
                         }
                     } else if !eff_stmt.on_duplicate.is_empty() {
+                        sess.repeat_last_id(
+                            table_id,
+                            &storage_key,
+                            &schema,
+                            &mut probe_row,
+                            rows_before + idx + 1,
+                        )?;
                         let conflicts = sess.probe_insert_conflicts_in_active_tx(
                             &storage_key,
                             table_id,
