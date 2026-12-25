@@ -6449,6 +6449,45 @@ pub fn expr_reads_columns(expr: &Expr<'_>) -> bool {
     scan::expr_any(expr, &|kind| matches!(kind, ExprKind::Column { .. }))
 }
 
+/// Finds unknown names in a `SET` value that holds a subquery, also if no row is updated. Gives
+/// the scope of the updated row.
+pub fn validate_dml_set_subquery(
+    store: &QueryStore<'_>,
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<QueryScope, SqlError> {
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let scope = QueryScope::single_table_in_db_with_alias(
+        db_name,
+        schema.clone(),
+        alias,
+        TableLayoutMode::Clustered,
+        false,
+    );
+    validate_expr_full(
+        expr,
+        Some(&scope),
+        None,
+        Some(store),
+        None,
+        None,
+        ctx,
+        params,
+        "field list",
+        false,
+        false,
+        None,
+        0,
+    )?;
+    Ok(scope)
+}
+
 /// Evaluates a `SET` value that holds a subquery, which may read the row being updated.
 #[allow(clippy::too_many_arguments)] // Mirrors `eval_single_table_where_with_cache_and_alias`.
 pub fn eval_dml_set_subquery(
@@ -6464,32 +6503,7 @@ pub fn eval_dml_set_subquery(
 ) -> Result<Value, SqlError> {
     ctx.check_cancelled()?;
     if !cache.initialized {
-        let db_name = ctx
-            .dml_target_db
-            .or(ctx.config.database.as_deref())
-            .map(str::to_owned);
-        let scope = QueryScope::single_table_in_db_with_alias(
-            db_name,
-            schema.clone(),
-            alias,
-            TableLayoutMode::Clustered,
-            false,
-        );
-        validate_expr_full(
-            expr,
-            Some(&scope),
-            None,
-            Some(&*store),
-            None,
-            None,
-            ctx,
-            params,
-            "field list",
-            false,
-            false,
-            None,
-            0,
-        )?;
+        let scope = validate_dml_set_subquery(store, expr, schema, alias, ctx, params)?;
         collect_uncorrelated_in_expr(expr, store, None, ctx, params, 0, &mut cache.uncorrelated);
         cache.scope = Some(scope);
         cache.initialized = true;

@@ -121,7 +121,11 @@ impl Session {
                         return Ok(());
                     };
                     if targets.iter().any(|t| t.eq_ignore_ascii_case(&column.name)) {
-                        return Ok(());
+                        // The table and the new row both have it.
+                        return match table {
+                            None if !reads_tables => Err(ambiguous(&column.name)),
+                            _ => Ok(()),
+                        };
                     }
                     match table {
                         Some(table) if table.name.eq_ignore_ascii_case(&alias.name) => {
@@ -235,7 +239,11 @@ impl Session {
                 }
             }
         }
-        let (_, _, target) = self.lookup_table_schema(&stmt.table, false)?;
+        let target = match self.lookup_table_schema(&stmt.table, false) {
+            Ok((_, _, schema)) => schema.columns.into_iter().map(|c| c.name).collect(),
+            // A view.
+            Err(err) => self.columns_of_table(&stmt.table).ok_or(err)?,
+        };
         let mut source = SourceColumns {
             tables,
             read: Vec::new(),
@@ -265,7 +273,7 @@ impl Session {
                 };
                 let in_target = match table {
                     Some(t) => t.name.eq_ignore_ascii_case(stmt.table.table_name()),
-                    None => has_column(&target, &column.name),
+                    None => (target.iter()).any(|c| c.eq_ignore_ascii_case(&column.name)),
                 };
                 if in_target {
                     return Err(ambiguous(&match table {
@@ -338,8 +346,9 @@ impl Session {
             // The assignments are still checked.
             read.push(vec![Value::Null; extra]);
         }
-        let (_, _, target) = self.lookup_table_schema(&stmt.table, false)?;
-        if let Ok(targets) = resolve_insert_column_indices(&target, stmt) {
+        if let Ok((_, _, target)) = self.lookup_table_schema(&stmt.table, false)
+            && let Ok(targets) = resolve_insert_column_indices(&target, stmt)
+        {
             assign_query_rows(&mut rows, &columns[..width], body, &target, &targets);
         }
         self.config.functions.set_row_params(read);

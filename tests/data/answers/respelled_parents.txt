@@ -1,0 +1,55 @@
+# A parent key that only changes from 'a' to 'A' has changed for its children.
+CREATE TABLE fp (id INT PRIMARY KEY, c VARCHAR(5), UNIQUE(c)) COLLATE utf8mb4_0900_ai_ci
+CREATE TABLE fc (id INT PRIMARY KEY, c VARCHAR(5), FOREIGN KEY (c) REFERENCES fp(c)) COLLATE utf8mb4_0900_ai_ci
+CREATE TABLE fd (id INT PRIMARY KEY, c VARCHAR(5), FOREIGN KEY (c) REFERENCES fp(c) ON UPDATE CASCADE) COLLATE utf8mb4_0900_ai_ci
+CREATE TABLE fe (id INT PRIMARY KEY, c VARCHAR(5), FOREIGN KEY (c) REFERENCES fp(c) ON UPDATE SET NULL) COLLATE utf8mb4_0900_ai_ci
+INSERT INTO fp VALUES (1,'ab'),(2,'cd'),(3,'ef'),(4,'gh')
+INSERT INTO fc VALUES (1,'ab')
+INSERT INTO fd VALUES (1,'cd')
+INSERT INTO fe VALUES (1,'ef')
+UPDATE fp SET c = 'AB' WHERE id = 1
+! 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`answers`.`fc`, CONSTRAINT `fc_ibfk_1` FOREIGN KEY (`c`) REFERENCES `fp` (`c`))
+UPDATE fp SET c = 'CD' WHERE id = 2
+UPDATE fp SET c = 'EF' WHERE id = 3
+UPDATE fp SET c = 'GH' WHERE id = 4
+SELECT * FROM fp
+= 1 | ab
+= 2 | CD
+= 3 | EF
+= 4 | GH
+SELECT * FROM fc
+= 1 | ab
+SELECT * FROM fd
+= 1 | CD
+SELECT * FROM fe
+= 1 | NULL
+CREATE TABLE fs (id INT PRIMARY KEY, c VARCHAR(5), up VARCHAR(5), UNIQUE(c), FOREIGN KEY (up) REFERENCES fs(c)) COLLATE utf8mb4_0900_ai_ci
+INSERT INTO fs VALUES (1,'ab','ab'),(2,'cd','ab'),(3,'ef','ef')
+UPDATE fs SET c='AB' WHERE id=1
+! 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`answers`.`fs`, CONSTRAINT `fs_ibfk_1` FOREIGN KEY (`up`) REFERENCES `fs` (`c`))
+UPDATE fs SET c='EF' WHERE id=3
+! 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`answers`.`fs`, CONSTRAINT `fs_ibfk_1` FOREIGN KEY (`up`) REFERENCES `fs` (`c`))
+UPDATE fs SET c='EF', up='EF' WHERE id=3
+! 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`answers`.`fs`, CONSTRAINT `fs_ibfk_1` FOREIGN KEY (`up`) REFERENCES `fs` (`c`))
+UPDATE fs SET c='EF', up=NULL WHERE id=3
+! 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`answers`.`fs`, CONSTRAINT `fs_ibfk_1` FOREIGN KEY (`up`) REFERENCES `fs` (`c`))
+UPDATE fs SET up='CD' WHERE id=3
+SELECT * FROM fs
+= 1 | ab | ab
+= 2 | cd | ab
+= 3 | ef | CD
+UPDATE fp, fc SET fp.c='Ab' WHERE fp.id=1
+! 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`answers`.`fc`, CONSTRAINT `fc_ibfk_1` FOREIGN KEY (`c`) REFERENCES `fp` (`c`))
+UPDATE fp, fd SET fp.c='cD' WHERE fp.id=2
+SELECT * FROM fp
+= 1 | ab
+= 2 | cD
+= 3 | EF
+= 4 | GH
+SELECT * FROM fd
+= 1 | cD
+CREATE TABLE em (id INT PRIMARY KEY, n INT)
+UPDATE em SET n = (SELECT MAX(z.n) FROM nope z)
+! 1146 42S02 Table 'answers.nope' doesn't exist
+UPDATE em SET n = (SELECT MAX(z.nn) FROM fp z)
+! 1054 42S22 Unknown column 'z.nn' in 'field list'

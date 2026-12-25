@@ -5,6 +5,7 @@ use super::*;
 use crate::exec::temporal_text;
 use crate::exec::{
     NullRule, default_reads_columns, eval_dml_set_subquery, expr_reads_columns, table_scope,
+    validate_dml_set_subquery,
 };
 
 /// Whether a `SET` list contains a subquery.
@@ -42,6 +43,23 @@ pub(super) fn with_set_subqueries<R>(
             stores_times_as_text(column),
         )
     })
+}
+
+/// Finds unknown names in the subqueries in `SET`, also if the statement updates no row.
+pub(super) fn check_set_subqueries(
+    store: &QueryStore<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    stmt: &UpdateStmt<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(), SqlError> {
+    for assign in &stmt.assignments {
+        if expr_has_subquery(&assign.value) {
+            validate_dml_set_subquery(store, &assign.value, schema, alias, ctx, params)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether an insert reads tables before the statement that adds the rows starts.
@@ -309,8 +327,10 @@ pub(super) fn eval_row_reading_columns(
         .map(|(idx, col)| {
             if col.auto_increment {
                 make_zero_int_for_col(col.col_type)
-            } else if is_required_column(schema, idx) {
-                omitted_default(col).unwrap_or(Value::Null)
+            } else if is_required_column(schema, idx) || has_implicit_default(col) {
+                (schema.column_default(idx).map(Cow::into_owned))
+                    .or_else(|| omitted_default(col))
+                    .unwrap_or(Value::Null)
             } else {
                 schema
                     .column_default(idx)

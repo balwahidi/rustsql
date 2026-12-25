@@ -453,6 +453,17 @@ impl SqlError {
         )
     }
 
+    /// `REPLACE` through a view whose `WHERE` does not let a row through that is in the way.
+    pub fn replaces_hidden_row() -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3059,
+            "HY000",
+            "REPLACE cannot be executed as it requires deleting rows that are not in the view",
+            None,
+        )
+    }
+
     pub fn view_field_no_default(db: &str, name: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,

@@ -20,6 +20,11 @@ impl OwnKey<'_> {
     fn parent(&self, schema: &TableSchema, row: &[Value]) -> Option<Key> {
         extract_fk_tuple_key(row, &self.parent_cols, &schema.columns)
     }
+
+    /// Whether the row changes as a parent. Another spelling of the same key counts.
+    fn changes_parent(&self, old: &[Value], new: &[Value]) -> bool {
+        extract_fk_tuple(old, &self.parent_cols) != extract_fk_tuple(new, &self.parent_cols)
+    }
 }
 
 /// The foreign keys of `schema` for which `is_own` says that they refer to the table itself.
@@ -111,9 +116,7 @@ pub(super) fn check_own_updates<'r>(
 
     let mut states = Vec::new();
     for key in own_keys(schema, is_own) {
-        let changes_parent =
-            |(old, new): (&[Value], &[Value])| key.parent(schema, old) != key.parent(schema, new);
-        if !changes.clone().any(changes_parent) {
+        if !(changes.clone()).any(|(old, new)| key.changes_parent(old, new)) {
             continue;
         }
         let mut state = State {
@@ -136,7 +139,7 @@ pub(super) fn check_own_updates<'r>(
         for state in &mut states {
             let key = &state.key;
             let (old_parent, new_parent) = (key.parent(schema, old), key.parent(schema, new));
-            if old_parent != new_parent {
+            if key.changes_parent(old, new) {
                 let is_referenced = (old_parent.as_ref())
                     .is_some_and(|key| state.references.get(key).is_some_and(|count| *count > 0));
                 if is_referenced {

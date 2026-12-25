@@ -196,10 +196,14 @@ answers! {
     json_table
     json_values
     negated_numbers
+    nulls_for_required
+    replaced_rows
+    respelled_parents
     stored_times
     times_as_numbers
     times_in_choices
     unsigned_numbers
+    upserted_rows
     user_variables
     years_of_dates
     zerofill

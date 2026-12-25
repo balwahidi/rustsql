@@ -13832,7 +13832,8 @@ impl Session {
                 Some(stmt.table.span()),
             )?;
             let needs_trigs = resolved.triggers.has_insert()
-                || (stmt.mode == InsertMode::Replace && resolved.triggers.has_delete())
+                || (stmt.mode == InsertMode::Replace
+                    && (resolved.triggers.has_delete() || resolved.hidden_rows().is_some()))
                 || (!stmt.on_duplicate.is_empty() && resolved.triggers.has_update())
                 || dml_syntax::assignments_have_subquery(&stmt.on_duplicate);
             if needs_trigs {
@@ -23037,6 +23038,8 @@ fn fk_tuple_eq_collated(a: &[Value], b: &[Value], cols: &[usize], col_defs: &[Co
             })
 }
 
+/// Whether one of `list` is `tuple`. A parent row that only changes its spelling ('a' to 'A') has
+/// changed for its children all the same: that is compared with `!=`.
 fn fk_tuple_in_collated(
     list: &[Vec<Value>],
     tuple: &[Value],
@@ -26197,12 +26200,7 @@ fn plan_update_with_fks_in_memory(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if !fk_tuple_eq_collated(
-                        &old_tuple,
-                        &new_vals,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) {
+                    if old_tuple != new_vals {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -26526,12 +26524,7 @@ fn plan_update_with_fks_persistent(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if !fk_tuple_eq_collated(
-                        &old_tuple,
-                        &new_vals,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) {
+                    if old_tuple != new_vals {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -27100,12 +27093,7 @@ fn plan_multi_delete_with_fks_in_memory(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if !fk_tuple_eq_collated(
-                        &old_tuple,
-                        &new_vals,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) {
+                    if old_tuple != new_vals {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -27593,12 +27581,7 @@ fn plan_multi_delete_with_fks_persistent(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if !fk_tuple_eq_collated(
-                        &old_tuple,
-                        &new_vals,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) {
+                    if old_tuple != new_vals {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -28331,7 +28314,7 @@ fn stage_one_insert_row<'a>(
             } else if let Some(def) = schema.column_default(idx) {
                 def.into_owned()
             } else if !col_present[idx] && has_implicit_default(col) {
-                ignored_default(col).unwrap_or(Value::Null)
+                omitted_default(col).unwrap_or(Value::Null)
             } else {
                 Value::Null
             }
@@ -29388,6 +29371,22 @@ fn exec_insert_ignore_in_memory(
     })
 }
 
+/// Whether `REPLACE` finds the row it writes already there. MySQL then counts it once, if the table
+/// has one unique key and nothing has to see the old row go: no foreign key and no trigger.
+fn replaces_with_itself(schema: &TableSchema, old: &[KeyedRow], new: &[Value]) -> bool {
+    let unique = schema.indexes.iter().filter(|index| index.unique).count();
+    unique + usize::from(schema.has_pk()) == 1 && matches!(old, [(_, row)] if row == new)
+}
+
+fn is_named_by_foreign_key<'t>(
+    mut tables: impl Iterator<Item = &'t TableSchema>,
+    schema: &TableSchema,
+) -> bool {
+    tables.any(|table| {
+        (table.foreign_keys.iter()).any(|fk| fk.ref_table.eq_ignore_ascii_case(&schema.name))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_insert_replace_in_memory(
     tables: &mut BTreeMap<String, Table>,
@@ -29463,7 +29462,9 @@ fn exec_insert_replace_in_memory(
             }
         }
 
-        let deleted_count = conflicts.len() as u64;
+        let is_same = replaces_with_itself(schema, &conflicts, &proposed_row)
+            && !is_named_by_foreign_key(tables.values().map(|t| &t.schema), schema);
+        let deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
         if !conflicts.is_empty() {
             let fk_plan =
                 plan_delete_with_fks_in_memory(tables, storage_key, conflicts, eff_default, ctx)?;
@@ -30254,7 +30255,11 @@ fn exec_insert_replace_persistent(
             }
         }
 
-        let deleted_count = conflicts.len() as u64;
+        let is_same = replaces_with_itself(schema, &conflicts, &proposed_row) && {
+            let entries = store.table_names().filter_map(|t| store.get_entry(t));
+            !is_named_by_foreign_key(entries.map(|e| &e.schema), schema)
+        };
+        let deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
         if !conflicts.is_empty() {
             let fk_plan =
                 plan_delete_with_fks_persistent(store, &*overlay, storage_key, conflicts, ctx)?;
@@ -31764,6 +31769,7 @@ fn exec_update_in_memory(
             virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
             table_stats: None,
         };
+        dml_syntax::check_set_subqueries(&qs, &schema, alias, stmt, ctx, params)?;
         dml_syntax::with_set_subqueries(&mut qs, &schema, alias, ctx, params, |sub| {
             prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, Some(sub))
         })?
@@ -32041,6 +32047,7 @@ fn exec_update_persistent(
             snapshot: None,
             virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
         };
+        dml_syntax::check_set_subqueries(&qs, &schema, alias, stmt, ctx, params)?;
         dml_syntax::with_set_subqueries(&mut qs, &schema, alias, ctx, params, |sub| {
             prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, Some(sub))
         })?
@@ -33311,7 +33318,9 @@ fn exec_insert_replace_concurrent(
                             };
                             conflicts.push((ck, existing_row));
                         }
-                        let deleted_count = conflicts.len() as u64;
+                        let is_same = !has_referencing_fks
+                            && replaces_with_itself(schema, &conflicts, &proposed_row);
+                        let deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
 
                         if !conflicts.is_empty() && has_referencing_fks {
                             let mut fk_plan = plan_delete_with_fks_concurrent(
@@ -35430,6 +35439,7 @@ fn exec_update_concurrent(
             user_filter,
             Some(ctx),
             |qs| {
+                dml_syntax::check_set_subqueries(qs, &schema, alias, stmt, ctx, params)?;
                 dml_syntax::with_set_subqueries(qs, &schema, alias, ctx, params, |sub| {
                     let mut rows = Vec::with_capacity(matched.len());
                     for (i, (_, old_row)) in matched.iter().enumerate() {
@@ -36511,12 +36521,7 @@ fn plan_and_lock_update_fks_concurrent(
                             };
                             let new_vals: Vec<Value> =
                                 pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                            if !fk_tuple_eq_collated(
-                                &old_tuple,
-                                &new_vals,
-                                &pcol_indices,
-                                &parent_schema.columns,
-                            ) {
+                            if old_tuple != new_vals {
                                 transitions.push((old_tuple, new_vals));
                             }
                         }
@@ -37287,12 +37292,7 @@ fn plan_multi_delete_with_fks_concurrent(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if !fk_tuple_eq_collated(
-                        &old_tuple,
-                        &new_vals,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) {
+                    if old_tuple != new_vals {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -38409,20 +38409,16 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if !fk_tuple_eq_collated(
-                        &old_tuple,
-                        &new_vals,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) && !(modified.contains_key(&child_key)
-                        && parent_has_tuple_in_memory(
-                            tables,
-                            &parent_db,
-                            &parent_schema.name,
-                            &fk.ref_columns,
-                            &old_tuple,
-                            eff_default,
-                        )?)
+                    if old_tuple != new_vals
+                        && !(modified.contains_key(&child_key)
+                            && parent_has_tuple_in_memory(
+                                tables,
+                                &parent_db,
+                                &parent_schema.name,
+                                &fk.ref_columns,
+                                &old_tuple,
+                                eff_default,
+                            )?)
                     {
                         transitions.push((old_tuple, new_vals));
                     }
@@ -38607,25 +38603,22 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                 };
                 let new_vals: Vec<Value> =
                     pcol_indices.iter().map(|&i| u.new_row[i].clone()).collect();
-                if !fk_tuple_eq_collated(
-                    &old_tuple,
-                    &new_vals,
-                    &pcol_indices,
-                    &parent_tbl.schema.columns,
-                ) && !fk_tuple_in_collated(
-                    &removed_tuples,
-                    &old_tuple,
-                    &pcol_indices,
-                    &parent_tbl.schema.columns,
-                ) && !(may_follow
-                    && parent_has_tuple_in_memory(
-                        tables,
-                        parent_db,
-                        &parent_tbl.schema.name,
-                        &fk.ref_columns,
+                if old_tuple != new_vals
+                    && !fk_tuple_in_collated(
+                        &removed_tuples,
                         &old_tuple,
-                        eff_default,
-                    )?)
+                        &pcol_indices,
+                        &parent_tbl.schema.columns,
+                    )
+                    && !(may_follow
+                        && parent_has_tuple_in_memory(
+                            tables,
+                            parent_db,
+                            &parent_tbl.schema.name,
+                            &fk.ref_columns,
+                            &old_tuple,
+                            eff_default,
+                        )?)
                 {
                     removed_tuples.push(old_tuple);
                 }
@@ -38747,20 +38740,16 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if !fk_tuple_eq_collated(
-                        &old_tuple,
-                        &new_vals,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) && !(modified.contains_key(child_key)
-                        && parent_has_tuple_persistent(
-                            store,
-                            Some(&*overlay),
-                            parent_db,
-                            &parent_schema.name,
-                            &fk.ref_columns,
-                            &old_tuple,
-                        )?)
+                    if old_tuple != new_vals
+                        && !(modified.contains_key(child_key)
+                            && parent_has_tuple_persistent(
+                                store,
+                                Some(&*overlay),
+                                parent_db,
+                                &parent_schema.name,
+                                &fk.ref_columns,
+                                &old_tuple,
+                            )?)
                     {
                         transitions.push((old_tuple, new_vals));
                     }
@@ -38953,25 +38942,22 @@ fn verify_and_cascade_multi_update_fks_persistent(
                 };
                 let new_vals: Vec<Value> =
                     pcol_indices.iter().map(|&i| u.new_row[i].clone()).collect();
-                if !fk_tuple_eq_collated(
-                    &old_tuple,
-                    &new_vals,
-                    &pcol_indices,
-                    &parent_schema.columns,
-                ) && !fk_tuple_in_collated(
-                    &removed_tuples,
-                    &old_tuple,
-                    &pcol_indices,
-                    &parent_schema.columns,
-                ) && !(may_follow
-                    && parent_has_tuple_persistent(
-                        store,
-                        Some(&*overlay),
-                        parent_db,
-                        &parent_schema.name,
-                        &fk.ref_columns,
+                if old_tuple != new_vals
+                    && !fk_tuple_in_collated(
+                        &removed_tuples,
                         &old_tuple,
-                    )?)
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    )
+                    && !(may_follow
+                        && parent_has_tuple_persistent(
+                            store,
+                            Some(&*overlay),
+                            parent_db,
+                            &parent_schema.name,
+                            &fk.ref_columns,
+                            &old_tuple,
+                        )?)
                 {
                     removed_tuples.push(old_tuple);
                 }
@@ -39142,20 +39128,16 @@ fn apply_and_verify_multi_update_fks_concurrent(
                             };
                             let new_vals: Vec<Value> =
                                 pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                            if !fk_tuple_eq_collated(
-                                &old_tuple,
-                                &new_vals,
-                                &pcol_indices,
-                                &parent_schema.columns,
-                            ) && !(modified.contains_key(child_key)
-                                && parent_has_tuple_concurrent(
-                                    &mut cat,
-                                    tx,
-                                    &parent_db,
-                                    &parent_schema.name,
-                                    &fk.ref_columns,
-                                    &old_tuple,
-                                )?)
+                            if old_tuple != new_vals
+                                && !(modified.contains_key(child_key)
+                                    && parent_has_tuple_concurrent(
+                                        &mut cat,
+                                        tx,
+                                        &parent_db,
+                                        &parent_schema.name,
+                                        &fk.ref_columns,
+                                        &old_tuple,
+                                    )?)
                             {
                                 transitions.push((old_tuple, new_vals));
                             }
@@ -39514,25 +39496,22 @@ fn verify_multi_update_fks_locked(
                 };
                 let new_vals: Vec<Value> =
                     pcol_indices.iter().map(|&i| u.new_row[i].clone()).collect();
-                if !fk_tuple_eq_collated(
-                    &old_tuple,
-                    &new_vals,
-                    &pcol_indices,
-                    &parent_schema.columns,
-                ) && !fk_tuple_in_collated(
-                    &removed_tuples,
-                    &old_tuple,
-                    &pcol_indices,
-                    &parent_schema.columns,
-                ) && !(may_follow
-                    && parent_has_tuple_concurrent(
-                        &mut cat,
-                        tx,
-                        parent_db,
-                        &parent_schema.name,
-                        &fk.ref_columns,
+                if old_tuple != new_vals
+                    && !fk_tuple_in_collated(
+                        &removed_tuples,
                         &old_tuple,
-                    )?)
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    )
+                    && !(may_follow
+                        && parent_has_tuple_concurrent(
+                            &mut cat,
+                            tx,
+                            parent_db,
+                            &parent_schema.name,
+                            &fk.ref_columns,
+                            &old_tuple,
+                        )?)
                 {
                     removed_tuples.push(old_tuple);
                 }
@@ -40926,6 +40905,19 @@ struct ResolvedDmlTriggerTarget {
     layout_mode: TableLayoutMode,
     triggers: Arc<TableTriggers>,
     view_chain: Option<ResolvedViewChain>,
+}
+
+impl ResolvedDmlTriggerTarget {
+    /// The view and its `WHERE`, if it is a view that does not show all rows of its table.
+    fn hidden_rows(&self) -> Option<(String, String, Expr<'static>)> {
+        let chain = self.view_chain.as_ref()?;
+        let shown = chain.visibility_where.clone()?;
+        Some((
+            chain.outer_view_db.clone(),
+            chain.outer_view_name.clone(),
+            shown,
+        ))
+    }
 }
 
 fn show_triggers_columns() -> Vec<ColumnMeta> {
@@ -44029,6 +44021,7 @@ impl Session {
             };
         let eff_stmt: &InsertStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
         let target_indices = resolve_insert_column_indices(&resolved.schema, eff_stmt)?;
+        let shown = Vec::from_iter(resolved.hidden_rows());
 
         let db_ci = resolved.db.to_ascii_lowercase();
         let tname = resolved.schema.name.clone();
@@ -44205,8 +44198,16 @@ impl Session {
                             rows_before + idx + 1,
                         )?;
                     if !trigs.before_insert.is_empty() {
-                        let given = new_row.clone();
-                        let was_omitted = omitted_no_default.clone();
+                        // A given `NULL` counts as omitted here, to see whether a trigger sets it.
+                        let given_null: Vec<bool> = (schema.columns.iter().enumerate())
+                            .map(|(idx, col)| {
+                                let is_null = matches!(new_row[idx], Value::Null);
+                                col.not_null && is_null && !omitted_no_default[idx]
+                            })
+                            .collect();
+                        for (omitted, given) in omitted_no_default.iter_mut().zip(&given_null) {
+                            *omitted |= given;
+                        }
                         let (nr_opt, om_opt) = sess.fire_triggers_with_omitted(
                             &target_db,
                             &trigs.before_insert,
@@ -44219,11 +44220,11 @@ impl Session {
                         )?;
                         new_row = nr_opt.expect("INSERT trigger keeps new_row");
                         omitted_no_default = om_opt.expect("BEFORE INSERT keeps omitted mask");
-                        let had_value = |idx: usize| {
-                            (was_omitted[idx] || !matches!(given[idx], Value::Null))
-                                && !omitted_no_default[idx]
-                                && Some(idx) != ai_col
-                        };
+                        let untouched = omitted_no_default.clone();
+                        let had_value = |idx: usize| !untouched[idx] && Some(idx) != ai_col;
+                        for (omitted, given) in omitted_no_default.iter_mut().zip(&given_null) {
+                            *omitted &= !given;
+                        }
                         if eff_stmt.mode == InsertMode::Ignore
                             && matches!(eff_stmt.source, InsertSource::Query(_))
                         {
@@ -44244,6 +44245,18 @@ impl Session {
                         Some(c) == ai_col || omitted_no_default[c]
                     })?;
                     let mut probe_row = new_row.clone();
+                    if eff_stmt.mode == InsertMode::Replace || !eff_stmt.on_duplicate.is_empty() {
+                        // The rows in its way are looked for with the whole key.
+                        let is_refused =
+                            sess.config.strict_mode && eff_stmt.mode != InsertMode::Ignore;
+                        for (idx, col) in schema.columns.iter().enumerate() {
+                            if omitted_no_default[idx] && matches!(probe_row[idx], Value::Null) {
+                                probe_row[idx] = omitted_default(col)
+                                    .filter(|_| !(is_refused && is_required_column(&schema, idx)))
+                                    .ok_or_else(|| SqlError::missing_required_field(&col.name))?;
+                            }
+                        }
+                    }
                     if schema.has_generated_column()
                         && let Err(e) =
                             preview_generated_columns(&schema, &mut probe_row, &sess.config)
@@ -44275,7 +44288,20 @@ impl Session {
                             &schema,
                             &probe_row,
                         )?;
+                        let is_same = replaces_with_itself(&schema, &conflicts, &probe_row)
+                            && trigs.before_delete.is_empty()
+                            && trigs.after_delete.is_empty()
+                            && !sess.with_catalog(|cat| {
+                                catalog_has_referencing_fks(cat, &target_db, &schema.name)
+                            });
                         for (old_ck, old_row) in conflicts {
+                            sess.eval_view_checks_in_active_tx(
+                                &target_db, &shown, &schema, &old_row,
+                            )
+                            .map_err(|err| match err.errno {
+                                1369 => SqlError::replaces_hidden_row(),
+                                _ => err,
+                            })?;
                             if !trigs.before_delete.is_empty() {
                                 let _ = sess.fire_triggers(
                                     &target_db,
@@ -44294,7 +44320,7 @@ impl Session {
                                 old_ck,
                                 old_row.clone(),
                             )?;
-                            affected_rows = affected_rows.saturating_add(1);
+                            affected_rows = affected_rows.saturating_add(u64::from(!is_same));
                             if !trigs.after_delete.is_empty() {
                                 let _ = sess.fire_triggers(
                                     &target_db,
