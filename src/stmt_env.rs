@@ -32,6 +32,9 @@ pub struct StmtEnv {
     pub now_us: i64,
     /// `TIME_TRUNCATE_FRACTIONAL`: fraction digits that do not fit are cut, not rounded.
     pub time_truncate: bool,
+    /// `NO_ZERO_DATE` and `NO_ZERO_IN_DATE`.
+    pub no_zero_date: bool,
+    pub no_zero_in_date: bool,
     /// `@@group_concat_max_len`.
     pub group_concat_max_len: usize,
     /// `use_invisible_indexes` of `@@optimizer_switch`.
@@ -56,6 +59,8 @@ impl StmtEnv {
         auto_inc_offset: 1,
         now_us: 0,
         time_truncate: false,
+        no_zero_date: false,
+        no_zero_in_date: false,
         group_concat_max_len: 1024,
         invisible_indexes: false,
         stored_expression: false,

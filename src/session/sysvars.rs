@@ -381,6 +381,8 @@ impl SessionConfig {
             zero_div_error: zero && writes && self.strict_mode,
             now_us: self.now_us(),
             time_truncate: self.sql_modes & MODE_TIME_TRUNCATE_FRACTIONAL != 0,
+            no_zero_date: self.sql_modes & MODE_NO_ZERO_DATE != 0,
+            no_zero_in_date: self.sql_modes & MODE_NO_ZERO_IN_DATE != 0,
             ..StmtEnv::DEFAULT
         };
         if !self.vars.is_empty() {

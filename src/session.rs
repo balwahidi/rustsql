@@ -41816,6 +41816,8 @@ impl Session {
                         zero_div_warn: env.zero_div_warn,
                         zero_div_error: env.zero_div_error,
                         time_truncate: env.time_truncate,
+                        no_zero_date: env.no_zero_date,
+                        no_zero_in_date: env.no_zero_in_date,
                         ..crate::stmt_env::get()
                     });
                     let body = parse_trigger_body_standalone(&trig.body_sql, &self.config)?;

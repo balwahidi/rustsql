@@ -645,7 +645,8 @@ fn format_kinds(format: &str) -> (bool, bool, bool) {
                     time = true
                 }
                 Some('f') => (time, micro) = (true, true),
-                Some('.' | '@' | '#' | '%') | None => {}
+                // A day alone does not make a date of a time: it adds its hours.
+                Some('d' | 'D' | 'e' | '.' | '@' | '#' | '%') | None => {}
                 Some(_) => date = true,
             }
         }
@@ -667,6 +668,12 @@ fn is_letter(&b: &u8) -> bool {
     b.is_ascii_alphabetic() || (b >= 0xC0 && b != 0xD7 && b != 0xF7)
 }
 
+/// Whether `STR_TO_DATE` leaves out `c` between the parts: other than in Unicode, only the white space
+/// of ASCII.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t'..='\r')
+}
+
 /// The text that `STR_TO_DATE` has not read yet.
 struct Rest<'t>(&'t str);
 
@@ -679,7 +686,7 @@ impl Rest<'_> {
     fn skip_spaces(&mut self) {
         match self.0.as_bytes() {
             [] | [0x21..=0x7f, ..] => {}
-            _ => self.0 = self.0.trim_start(),
+            _ => self.skip(is_space),
         }
     }
 
@@ -764,8 +771,6 @@ enum FormatPart {
     Literal(char),
     /// The character after a `%`.
     Specifier(char),
-    /// A `%` at the end.
-    Incomplete,
 }
 
 /// A format of `STR_TO_DATE`.
@@ -785,11 +790,12 @@ impl DateFormat {
         let mut chars = format.chars();
         while let Some(c) = chars.next() {
             parts.push(match c {
+                // At the end it stands for itself.
                 '%' => chars
                     .next()
-                    .map_or(FormatPart::Incomplete, FormatPart::Specifier),
+                    .map_or(FormatPart::Literal('%'), FormatPart::Specifier),
                 // Spaces are left out before each part and at the end of the text anyway.
-                c if c.is_whitespace() => continue,
+                c if is_space(c) => continue,
                 c => FormatPart::Literal(c),
             });
         }
@@ -806,6 +812,24 @@ impl DateFormat {
         }
     }
 
+    /// Whether `sql_mode` refuses the parts of a date that are zero: at once, and after the warning
+    /// that text is left over. It does not decide what is stored for an expression.
+    fn refuses_zeros(&self, p: &Parsed) -> (bool, bool) {
+        if p.year != 0 && p.month != 0 && p.day != 0 {
+            return (false, false);
+        }
+        let env = crate::stmt_env::get();
+        let has_date = p.year != 0 || p.month != 0 || p.day != 0;
+        let zero_date = env.no_zero_date && (self.date || !self.time);
+        let at_once = if has_date {
+            env.no_zero_in_date && (p.month == 0 || p.day == 0)
+        } else {
+            zero_date
+        };
+        let stays = !env.stored_expression;
+        (stays && at_once, stays && zero_date)
+    }
+
     /// `STR_TO_DATE(value, format)`
     pub(in crate::exec) fn read(
         &self,
@@ -817,13 +841,18 @@ impl DateFormat {
         }
         let text = eval_value_text(value);
         let warn = |code, message| ctx.config.functions.warn(code, message);
-        let Some(read) = str_to_date(&text, &self.parts) else {
-            warn(
-                1411,
-                format!("Incorrect datetime value: '{text}' for function str_to_date"),
-            );
-            return EvalValue::Null;
+        let refused = || {
+            let message = format!("Incorrect datetime value: '{text}' for function str_to_date");
+            warn(1411, message);
+            EvalValue::Null
         };
+        let Some(read) = str_to_date(&text, &self.parts) else {
+            return refused();
+        };
+        let (at_once, later) = self.refuses_zeros(&read.p);
+        if at_once {
+            return refused();
+        }
         if read.truncated {
             let kind = match (self.date, self.time) {
                 (true, true) => "datetime",
@@ -832,9 +861,13 @@ impl DateFormat {
             };
             warn(1292, format!("Truncated incorrect {kind} value: '{text}'"));
         }
+        if later {
+            return refused();
+        }
         let p = read.p;
         if !self.date && self.time {
-            let seconds = i64::from(p.hour) * 3600 + i64::from(p.minute) * 60 + i64::from(p.second);
+            let hours = i64::from(p.day) * 24 + i64::from(p.hour);
+            let seconds = hours * 3600 + i64::from(p.minute) * 60 + i64::from(p.second);
             return EvalValue::Time(seconds * MICROS_PER_SEC + i64::from(p.micro));
         }
         let moment = if self.time {
@@ -873,7 +906,7 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
         }
         let specifier = match *part {
             FormatPart::Literal(c) if rest.starts_with(c) => continue,
-            FormatPart::Literal(_) | FormatPart::Incomplete => return None,
+            FormatPart::Literal(_) => return None,
             FormatPart::Specifier(c) => c,
         };
         match specifier {
@@ -947,7 +980,7 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
                 week_year = Some((rest.number(4)?.0, spec == 'X'));
             }
             '.' => rest.skip(|c| c.is_ascii_punctuation()),
-            '@' => rest.skip(char::is_alphabetic),
+            '@' => rest.skip(|c| c.is_ascii_alphabetic()),
             '#' => rest.skip(|c| c.is_ascii_digit()),
             _ => return None,
         }
