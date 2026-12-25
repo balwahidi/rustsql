@@ -62,7 +62,8 @@ report and notes on how the code works are in `docs/audit/`.
   lock for writing, so every change of the schema must hold it; debug builds check this.
 - **Group commit** (`src/storage/tx.rs`): the next batch is written and synced while the last one still
   publishes, up to two at a time. They publish in the order of the log, and a commit is acknowledged
-  only after its batch is synced and published.
+  only after its batch is synced and published. Whoever publishes a batch also finishes it
+  (`finish_batch`), so that nobody waits for the thread that wrote it to wake up.
 - **Broken foreign keys in backups:** reported, and the backup or restore goes on (decided by the owner).
   An account that can write to one table could stop all backups of the server before. `rustsql check`
   still fails for them.

@@ -793,10 +793,45 @@ pub struct CommitResult {
     pub needs_checkpoint: bool,
 }
 
+/// What is left to note about a synced batch when it is published.
+#[derive(Debug)]
+pub struct SyncedBatch {
+    /// The turn it publishes in.
+    turn: u64,
+    ticket_ids: Vec<u64>,
+    commit_lsns: Vec<u64>,
+    wal_len: u64,
+    written_bytes: u64,
+    io_us: u64,
+    fpi_frames: u64,
+    delta_frames: u64,
+}
+
+/// The threads to wake after the end of a batch.
+#[must_use]
+pub struct BatchWaiters {
+    sleepers: Vec<Arc<Condvar>>,
+    wal: Arc<WalCoordinator>,
+}
+
+impl BatchWaiters {
+    pub fn wake(self) {
+        for sleeper in self.sleepers {
+            sleeper.notify_one();
+        }
+        self.wal.cvar.notify_all();
+        self.wal.notify_repl_waiters();
+    }
+}
+
 /// State transition emitted by `WalCoordinator` to `PersistentStore` after WAL I/O finishes.
 pub enum WalPublishAction {
     /// WAL `sync_data()` succeeded for `commit_lsns`: publish their staged pages into `Pager`.
-    Publish { commit_lsns: Vec<u64> },
+    /// Whoever does may call [`WalCoordinator::finish_batch`] for `batch` at once.
+    Publish {
+        commit_lsns: Vec<u64>,
+        batch: Arc<SyncedBatch>,
+    },
     /// WAL `append()` failed cleanly before `sync_data()` (e.g. `ENOSPC`): clear staged overlay
     /// and atomically abort batch + dependent pending commits inside `WalCoordinator`.
     AbortDiskFull {
@@ -926,15 +961,15 @@ impl GroupState {
             && self.turns_given - self.turns_over < MAX_UNPUBLISHED_BATCHES
     }
 
-    /// Wakes the thread of each of the commits, and the one that leads the next batch.
-    fn wake(&self, done: &[u64]) {
+    /// The threads of the commits, and the one that leads the next batch.
+    fn to_wake(&self, done: &[u64]) -> Vec<Arc<Condvar>> {
         let next = (self.pending.iter())
             .map(|commit| commit.ticket_id)
             .find(|ticket| self.sleepers.contains_key(ticket));
         // A thread that does not sleep yet looks at the state before it does.
-        for sleeper in (done.iter().chain(&next)).filter_map(|t| self.sleepers.get(t)) {
-            sleeper.notify_one();
-        }
+        (done.iter().chain(&next))
+            .filter_map(|ticket| self.sleepers.get(ticket).cloned())
+            .collect()
     }
 
     /// Leaves the outcome of a commit for the thread that waits for it.
@@ -2600,7 +2635,7 @@ impl WalCoordinator {
     ///
     /// MUST be called with ZERO locks (`WriteGate`, `StoreState`, `GroupState`, `WalIo`) held!
     pub fn wait_or_lead<F>(
-        &self,
+        self: &Arc<Self>,
         mut ticket: StagedCommitTicket,
         mut apply_action: F,
     ) -> Result<CommitResult, StorageError>
@@ -2644,7 +2679,9 @@ impl WalCoordinator {
             .fetch_add(committers, Ordering::AcqRel);
         if synced {
             st.flushing = false;
-            st.wake(&[]);
+            for sleeper in st.to_wake(&[]) {
+                sleeper.notify_one();
+            }
         }
         PublishTurn {
             wal: self,
@@ -2652,6 +2689,62 @@ impl WalCoordinator {
             committers,
             over: false,
         }
+    }
+
+    /// Ends the turn of a batch that was just published, and leaves the outcome of its commits.
+    /// Returns the threads to wake, or `None` if the batch was finished before. The catalog may
+    /// be locked, but to wake others is slow and can wait until it is not.
+    pub fn finish_batch(
+        self: &Arc<Self>,
+        batch: &SyncedBatch,
+        dirty_pressure: bool,
+    ) -> Option<BatchWaiters> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.turns_over != batch.turn {
+            return None;
+        }
+        st.last_sync_us = (st.last_sync_us * 3 + batch.io_us.clamp(20, 5_000)) / 4;
+        st.synced_lsn = *batch.commit_lsns.last().expect("a batch has a commit");
+        st.wal_len = batch.wal_len;
+        if st.wal_len > WAL_HEADER_SIZE as u64 {
+            st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
+        }
+        let commits = batch.ticket_ids.len();
+        st.metrics.commits += commits as u64;
+        st.metrics.sync_calls += 1;
+        st.metrics.last_sync_us = batch.io_us;
+        st.metrics.total_sync_us = st.metrics.total_sync_us.saturating_add(batch.io_us);
+        st.metrics.group_batches += 1;
+        st.metrics.wal_bytes_written += batch.written_bytes;
+        st.metrics.wal_fpi_frames += batch.fpi_frames;
+        st.metrics.wal_delta_frames += batch.delta_frames;
+        st.uncheckpointed_page_frames = st
+            .uncheckpointed_page_frames
+            .saturating_add(batch.fpi_frames + batch.delta_frames);
+        let cp_threshold = self.checkpoint_wal_bytes.load(Ordering::Acquire);
+        let logical_recovery_bytes = st
+            .uncheckpointed_page_frames
+            .saturating_mul(PAGE_SIZE as u64);
+        let needs_cp = batch.wal_len >= cp_threshold
+            || logical_recovery_bytes >= cp_threshold
+            || dirty_pressure;
+        for (idx, (&tid, &commit_lsn)) in
+            batch.ticket_ids.iter().zip(&batch.commit_lsns).enumerate()
+        {
+            st.settle(
+                tid,
+                Ok(CommitResult {
+                    commit_lsn,
+                    needs_checkpoint: needs_cp && idx == 0,
+                }),
+            );
+        }
+        st.turns_over += 1;
+        self.synced_committers.fetch_sub(commits, Ordering::AcqRel);
+        Some(BatchWaiters {
+            sleepers: st.to_wake(&batch.ticket_ids),
+            wal: Arc::clone(self),
+        })
     }
 
     /// Waits until all batches before this one are published, or tells why one of them was not.
@@ -2684,8 +2777,11 @@ impl WalCoordinator {
 
     /// Writes, syncs and publishes the pending commits as their Group Leader. Every one of them has
     /// its outcome when this returns, also after a panic: the others wait for nothing else.
-    fn lead_batch<'a, F>(&'a self, mut st: MutexGuard<'a, GroupState>, apply_action: &mut F)
-    where
+    fn lead_batch<'a, F>(
+        self: &'a Arc<Self>,
+        mut st: MutexGuard<'a, GroupState>,
+        apply_action: &mut F,
+    ) where
         F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
     {
         st.flushing = true;
@@ -2712,7 +2808,7 @@ impl WalCoordinator {
     }
 
     fn flush_batch<'a, F>(
-        &'a self,
+        self: &'a Arc<Self>,
         mut st: MutexGuard<'a, GroupState>,
         batch_tickets: &mut Vec<u64>,
         apply_action: &mut F,
@@ -2805,7 +2901,6 @@ impl WalCoordinator {
         self.pending_len.store(0, Ordering::Release);
         self.pending_bytes_atomic.store(0, Ordering::Release);
         let batch_len = batch.len();
-        let batch_max_lsn = batch[batch_len - 1].commit_lsn;
         let ticket_ids: Vec<u64> = batch.iter().map(|c| c.ticket_id).collect();
         batch_tickets.clone_from(&ticket_ids);
         let commit_lsns: Vec<u64> = batch.iter().map(|c| c.commit_lsn).collect();
@@ -2847,7 +2942,6 @@ impl WalCoordinator {
         }; // Release L4 BEFORE acquiring L2 or L3!
         drop(batch);
         let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        let ewma_io_us = raw_io_us.clamp(20, 5_000);
 
         let synced = matches!(io_outcome, WalIoOutcome::Synced { .. });
         let mut turn = self.take_turn(if synced { batch_len } else { 0 }, synced);
@@ -2859,58 +2953,36 @@ impl WalCoordinator {
             WalIoOutcome::Synced {
                 new_wal_len,
                 written_bytes,
-            } => match apply_action(WalPublishAction::Publish {
-                commit_lsns: commit_lsns.clone(),
-            }) {
-                Ok(dirty_pressure) => {
-                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.last_sync_us = (st.last_sync_us * 3 + ewma_io_us) / 4;
-                    st.synced_lsn = batch_max_lsn;
-                    st.wal_len = new_wal_len;
-                    if st.wal_len > WAL_HEADER_SIZE as u64 {
-                        st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
+            } => {
+                let batch = Arc::new(SyncedBatch {
+                    turn: turn.number,
+                    ticket_ids: ticket_ids.clone(),
+                    commit_lsns: commit_lsns.clone(),
+                    wal_len: new_wal_len,
+                    written_bytes,
+                    io_us: raw_io_us,
+                    fpi_frames: batch_fpi_frames,
+                    delta_frames: batch_delta_frames,
+                });
+                let publish = WalPublishAction::Publish {
+                    commit_lsns,
+                    batch: Arc::clone(&batch),
+                };
+                match apply_action(publish) {
+                    Ok(dirty_pressure) => {
+                        turn.over = true;
+                        if let Some(waiters) = self.finish_batch(&batch, dirty_pressure) {
+                            waiters.wake();
+                        }
                     }
-                    st.metrics.commits += batch_len as u64;
-                    st.metrics.sync_calls += 1;
-                    st.metrics.last_sync_us = raw_io_us;
-                    st.metrics.total_sync_us = st.metrics.total_sync_us.saturating_add(raw_io_us);
-                    st.metrics.group_batches += 1;
-                    st.metrics.wal_bytes_written += written_bytes;
-                    st.metrics.wal_fpi_frames += batch_fpi_frames;
-                    st.metrics.wal_delta_frames += batch_delta_frames;
-                    st.uncheckpointed_page_frames = st
-                        .uncheckpointed_page_frames
-                        .saturating_add(batch_fpi_frames + batch_delta_frames);
-                    let cp_threshold = self.checkpoint_wal_bytes.load(Ordering::Acquire);
-                    let logical_recovery_bytes = st
-                        .uncheckpointed_page_frames
-                        .saturating_mul(PAGE_SIZE as u64);
-                    let needs_cp = new_wal_len >= cp_threshold
-                        || logical_recovery_bytes >= cp_threshold
-                        || dirty_pressure;
-                    for (idx, (&tid, commit_lsn)) in ticket_ids.iter().zip(commit_lsns).enumerate()
-                    {
-                        st.settle(
-                            tid,
-                            Ok(CommitResult {
-                                commit_lsn,
-                                needs_checkpoint: needs_cp && idx == 0,
-                            }),
-                        );
+                    Err(pub_err) => {
+                        let _ = apply_action(WalPublishAction::Halt {
+                            ticket_ids,
+                            reason: format!("post-sync publish failure: {pub_err}"),
+                        });
                     }
-                    turn.end(&mut st);
-                    st.wake(&ticket_ids);
-                    self.cvar.notify_all();
-                    drop(st);
-                    self.notify_repl_waiters();
                 }
-                Err(pub_err) => {
-                    let _ = apply_action(WalPublishAction::Halt {
-                        ticket_ids,
-                        reason: format!("post-sync publish failure: {pub_err}"),
-                    });
-                }
-            },
+            }
             WalIoOutcome::CleanAppendFailure(reason) => {
                 // Atomically clears StoreState::staged AND resets GroupState (L2 -> L3).
                 let _ = apply_action(WalPublishAction::AbortDiskFull { ticket_ids, reason });
@@ -2925,7 +2997,10 @@ impl WalCoordinator {
     /// Waits until all previously staged commits have been synced and published (caller MUST hold
     /// `WriteGate` L1 so no new commits can stage concurrently). Writes them itself when no other
     /// thread does, so that a commit whose thread is gone cannot stop it.
-    pub fn wait_until_quiescent<F>(&self, mut apply_action: F) -> Result<(), StorageError>
+    pub fn wait_until_quiescent<F>(
+        self: &Arc<Self>,
+        mut apply_action: F,
+    ) -> Result<(), StorageError>
     where
         F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
     {
@@ -3440,6 +3515,51 @@ mod tests {
         }
     }
 
+    /// Whoever publishes a batch may finish it before the thread that wrote it goes on.
+    #[test]
+    fn a_batch_is_finished_once() {
+        let mut store = MemWalStore::new();
+        store.reset(&WalHeader::new(1).encode()).unwrap();
+        let wal = Arc::new(WalCoordinator::new(
+            Box::new(store),
+            Arc::new(WriteGate::new()),
+            1,
+            1,
+            1,
+            0,
+            WAL_HEADER_SIZE as u64,
+            DEFAULT_CHECKPOINT_WAL_BYTES,
+        ));
+        for (commits, early) in [(1, true), (2, false), (3, true)] {
+            let mut page = Box::new([0u8; PAGE_SIZE]);
+            PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
+            let commit = wal
+                .enqueue_commit(vec![(1, page.into())], None, None, |_| None)
+                .unwrap();
+            let result = wal.wait_or_lead(commit.ticket, |action| {
+                let WalPublishAction::Publish { batch, .. } = action else {
+                    panic!("the batch is synced");
+                };
+                if early {
+                    let waiters = wal.finish_batch(&batch, true).expect("not finished yet");
+                    assert!(wal.finish_batch(&batch, true).is_none());
+                    waiters.wake();
+                }
+                Ok(true)
+            });
+            let result = result.unwrap();
+            assert_eq!(result.commit_lsn, commit.commit_lsn);
+            assert!(result.needs_checkpoint);
+            assert_eq!(wal.synced_lsn(), commit.commit_lsn);
+            assert_eq!(wal.synced_committers.load(Ordering::Acquire), 0);
+            let state = wal.state.lock().unwrap();
+            assert_eq!(state.metrics.commits, commits);
+            assert_eq!(state.turns_given, state.turns_over);
+            assert!(!state.is_publishing() && !state.flushing);
+            assert!(state.completed_tickets.is_empty() && state.sleepers.is_empty());
+        }
+    }
+
     /// The second batch is synced while the first one publishes. It is published after that one,
     /// and if its sync fails, the first one is committed all the same.
     #[test]
@@ -3476,7 +3596,7 @@ mod tests {
             let apply = |action| {
                 let mut actions = actions.lock().unwrap();
                 match action {
-                    WalPublishAction::Publish { commit_lsns } => actions.extend(commit_lsns),
+                    WalPublishAction::Publish { commit_lsns, .. } => actions.extend(commit_lsns),
                     WalPublishAction::Halt { ticket_ids, reason } => {
                         actions.push(0);
                         wal.complete_halt(ticket_ids, reason);

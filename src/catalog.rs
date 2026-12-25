@@ -5093,11 +5093,18 @@ impl SharedCatalog {
                 .persistent_store_mut()
                 .expect("staged ticket implies persistent catalog");
             match action {
-                WalPublishAction::Publish { commit_lsns } => {
+                WalPublishAction::Publish { commit_lsns, batch } => {
                     let dirty = store.apply_wal_action(WalPublishAction::Publish {
                         commit_lsns: commit_lsns.clone(),
+                        batch: Arc::clone(&batch),
                     })?;
                     shared.mvcc.publish_synced_lsns(&commit_lsns);
+                    // The thread that wrote the batch may take long to wake up.
+                    let waiters =
+                        (shared.wal.as_ref()).and_then(|wal| wal.finish_batch(&batch, dirty));
+                    if let Some(waiters) = waiters {
+                        shared.after_unlock(move || waiters.wake());
+                    }
                     Ok(dirty)
                 }
                 WalPublishAction::AbortDiskFull { .. } | WalPublishAction::Halt { .. } => {

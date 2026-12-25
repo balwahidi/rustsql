@@ -33,6 +33,10 @@ pub(super) struct Jobs {
     waiting: AtomicUsize,
     /// A leaf lock.
     queue: Mutex<VecDeque<Job>>,
+    /// The length of `later`.
+    waiting_later: AtomicUsize,
+    /// What the work left for the time when the catalog is not locked. A leaf lock.
+    later: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl fmt::Debug for Jobs {
@@ -55,6 +59,20 @@ impl Jobs {
             false => queue.push_back(job),
         }
         self.waiting.store(queue.len(), Ordering::Release);
+    }
+
+    fn run_later(&self) {
+        if self.waiting_later.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let works = {
+            let mut later = self.later.lock().unwrap_or_else(PoisonError::into_inner);
+            self.waiting_later.store(0, Ordering::Release);
+            std::mem::take(&mut *later)
+        };
+        for work in works {
+            work();
+        }
     }
 
     fn take(&self) -> VecDeque<Job> {
@@ -105,6 +123,7 @@ impl Drop for CatalogLock<'_> {
                 }
             }
             drop(catalog);
+            jobs.run_later();
             for owner in owners {
                 owner.unpark();
             }
@@ -141,6 +160,15 @@ impl SharedCatalog {
             Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => None,
         }
+    }
+
+    /// Runs `work` soon after the lock of the catalog, which the caller has, is let go.
+    pub(super) fn after_unlock(&self, work: impl FnOnce() + Send + 'static) {
+        let mut later = (self.jobs.later.lock()).unwrap_or_else(PoisonError::into_inner);
+        later.push(Box::new(work));
+        self.jobs
+            .waiting_later
+            .store(later.len(), Ordering::Release);
     }
 
     /// Runs `work` with the catalog locked, maybe on another thread that has the lock already.

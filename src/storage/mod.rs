@@ -6009,7 +6009,7 @@ impl PersistentStore {
     /// Returns `Ok(true)` if `Pager::cache` dirty pressure exceeds 75% (checkpoint hint).
     pub fn apply_wal_action(&mut self, action: WalPublishAction) -> Result<bool, StorageError> {
         match action {
-            WalPublishAction::Publish { commit_lsns } => {
+            WalPublishAction::Publish { commit_lsns, .. } => {
                 for expected_lsn in commit_lsns {
                     let Some(tx) = self.staged.pop_front() else {
                         return Err(StorageError::CorruptWal(format!(
