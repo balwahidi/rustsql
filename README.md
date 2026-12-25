@@ -134,34 +134,35 @@ rustsql import  --data-dir ./mydb-imported --input ./mydb.sql
 
 ## Speed against MySQL 8.4
 
-`tools/compare/perf2.cjs` runs 84 kinds of statements and 10 kinds of larger writes, one at a time on one connection, on both servers in turn. Measured on 2026-12-25 with MySQL 8.4.10 (`8.4.10-0ubuntu0.25.10.1`) on the same Linux machine (4 virtual CPUs, Intel Xeon at 2.3 GHz, 15 GB of memory), 100,000 rows in the main table; the average of two runs, in which each time is a median. The table is for the 84:
+`tools/compare/perf2.cjs` runs 84 kinds of statements and 10 kinds of larger writes, one at a time on one connection, on both servers in turn. Measured on 2026-12-25 with MySQL 8.4.10 (`8.4.10-0ubuntu0.25.10.1`) on the same Linux machine (4 virtual CPUs, Intel Xeon at 2.1 GHz, 15 GB of memory), 100,000 rows in the main table; the median of seven runs, in which each time is a median. The table is for the 84:
 
 | RustSQL against MySQL | Statements |
 |---|---:|
 | faster by more than 5% | 71 |
-| between that and 10% slower | 11 |
-| slower by more than 10% | 2 |
+| between that and 10% slower | 12 |
+| slower by more than 10% | 1 |
 
-The geometric mean of the times is 0.66 of MySQL's. The two are `SELECT DISTINCT` of an indexed integer column (1.22 times MySQL's time) and `STR_TO_DATE` with names of months (1.10). Of the 10 writes of 1,000 rows each, two are slower by more than 10%: an `UPDATE` of a column without an index (1.22) and `INSERT ... SELECT` (1.14); their geometric mean is 0.90. Runs differ by about 20%, for some statements by more. Everything that was slower at all is listed in [docs/HANDOFF.md](docs/HANDOFF.md).
+The geometric mean of the times is 0.65 of MySQL's. The one is an `UPDATE` of 1,000 rows (1.19 times MySQL's time). Of the 10 writes of 1,000 rows each, three are slower by more than 10%: an `UPDATE` of a column without an index (1.34), `INSERT ... SELECT` (1.25) and an `UPDATE` of an indexed column (1.17); their geometric mean is 0.98. Runs differ by about 20%, for some statements by more. Everything that was slower at all is listed in [docs/HANDOFF.md](docs/HANDOFF.md).
 
-RustSQL was a release build of commit `75e209f` with its default page cache of 32 MB. MySQL had a buffer pool of 64 MB. Some of the others:
+RustSQL was a release build of commit `1c7dec1` with its default page cache of 32 MB. MySQL had a buffer pool of 64 MB. Some of the others:
 
 | Statement | Time relative to MySQL |
 |---|---:|
-| `COUNT(*)` of a table | 0.05 |
-| grouping by a column with many values | 0.18 |
-| join of three tables with `GROUP BY` | 0.27 |
-| `UNION` that removes duplicates | 0.24 |
+| `COUNT(*)` of a table | 0.06 |
+| grouping by a column with many values | 0.16 |
+| join of three tables with `GROUP BY` | 0.26 |
+| `UNION` that removes duplicates | 0.16 |
 | `IN (SELECT ...)` | 0.51 |
-| `INSERT` of one row | 0.60 |
-| all rows of a table | 0.98 |
-| `INSERT` of 1,000 rows | 0.93 |
-| `STR_TO_DATE` with names of months | 1.10 |
-| `DELETE` of 100 rows | 0.91 |
-| one row by primary key | 0.93 |
-| join of a few rows by key | 1.07 |
+| `INSERT` of one row | 0.66 |
+| all rows of a table | 1.07 |
+| `INSERT` of 1,000 rows | 0.94 |
+| `STR_TO_DATE` with names of months | 0.82 |
+| `SELECT DISTINCT` of an indexed integer column | 0.81 |
+| `DELETE` of 100 rows | 0.88 |
+| one row by primary key | 0.85 |
+| join of a few rows by key | 1.02 |
 
-Many connections at once, on the same day and machine, with the client on it too. Both servers sync the log before they answer a write (`innodb_flush_log_at_trx_commit=1`, no binary log). Statements per second, the median of nine runs of 1.5 seconds. Only the ratio of the two servers says something: the same machine was about half as fast on another occasion.
+Many connections at once, measured on an earlier build (`75e209f`) on the same day, with the client on the same machine (2.3 GHz). Both servers sync the log before they answer a write (`innodb_flush_log_at_trx_commit=1`, no binary log). Statements per second, the median of nine runs of 1.5 seconds. Only the ratio of the two servers says something: the same machine was about half as fast on another occasion.
 
 | Statement | Connections | RustSQL | MySQL |
 |---|---:|---:|---:|
