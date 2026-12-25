@@ -1333,6 +1333,27 @@ fn push_referencing_tables(
     }
 }
 
+/// Statements that `KILL QUERY` does not keep from running, as in MySQL. A transaction in particular
+/// has to end when it is told to.
+fn ignores_kill_query(stmt: &Statement<'_>) -> bool {
+    matches!(
+        stmt,
+        Statement::Begin
+            | Statement::BeginConsistentSnapshot
+            | Statement::StartTransaction { .. }
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::RollbackToSavepoint(_)
+            | Statement::ReleaseSavepoint(_)
+            | Statement::UnlockTables
+            | Statement::Set(_)
+            | Statement::Use(_)
+            | Statement::Prepare { .. }
+            | Statement::Deallocate { .. }
+    )
+}
+
 /// Metadata locks needed to access `db.table`, following views and foreign keys.
 fn collect_metadata_lock_names(
     cat: &Catalog,
@@ -6301,8 +6322,11 @@ impl Session {
         // Stage 7: check cancellation, unsupported nested locks, & privileges BEFORE executing.
         // MUST NOT acquire the shared catalog lock (`L2`) here, or `KILL QUERY` / `SHOW PROCESSLIST`
         // would block behind a long-running query holding `L2`!
-        if let Err(err) = self
-            .check_cancelled_no_lock()
+        let start = match ignores_kill_query(stmt) {
+            true => Ok(()),
+            false => self.check_cancelled_no_lock(),
+        };
+        if let Err(err) = start
             .and_then(|()| reject_unsupported_nested_locks(stmt))
             .and_then(|()| self.check_stmt_privileges(stmt))
             .and_then(|()| self.check_temporary_reads(stmt))

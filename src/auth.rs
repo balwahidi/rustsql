@@ -2,6 +2,7 @@
 //! per-global / per-database / per-table privilege bitmasks, atomic `rustsql.auth` persistence,
 //! and connection-level query cancellation (`CancelRegistry`).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
@@ -9,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 pub use crate::ast::RequireTls;
@@ -1722,6 +1723,8 @@ pub fn sanitize_sql_for_processlist_with_mode(
 
 struct CancelEntry {
     flag: Arc<AtomicBool>,
+    /// Waiting for the next command: there is nothing that `KILL QUERY` could interrupt.
+    is_waiting: bool,
     kill_conn_flag: Arc<AtomicBool>,
     peer_tcp: Option<TcpStream>,
     username: String,
@@ -1747,6 +1750,25 @@ impl fmt::Debug for CancelEntry {
     }
 }
 
+impl CancelEntry {
+    /// Sets what `SHOW PROCESSLIST` shows.
+    fn show_command(&mut self, command: &str, state: &str, info: Option<String>) {
+        self.command.clear();
+        self.command.push_str(command);
+        self.state.clear();
+        self.state.push_str(state);
+        self.info = info;
+        self.state_since = Instant::now();
+    }
+
+    /// `KILL QUERY`. As in MySQL, nothing happens to a connection that runs no command.
+    fn interrupt_command(&self) {
+        if !self.is_waiting {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Thread-safe registry mapping active `connection_id`s to their cancellation flags, disconnect
 /// handles, and live `SHOW PROCESSLIST` metadata.
 #[derive(Debug, Default, Clone)]
@@ -1763,6 +1785,8 @@ pub struct CancelGuard {
     connection_id: u32,
     flag: Arc<AtomicBool>,
     kill_conn_flag: Arc<AtomicBool>,
+    /// Whether a command runs, which only the thread of the connection changes.
+    in_command: Cell<bool>,
 }
 
 impl CancelGuard {
@@ -1774,10 +1798,32 @@ impl CancelGuard {
         self.kill_conn_flag.load(Ordering::Acquire)
     }
 
-    pub fn clear(&self) {
-        if !self.is_killed() {
-            self.flag.store(false, Ordering::Release);
+    /// The next command has arrived. From now on `KILL QUERY` interrupts it.
+    pub fn begin_command(&self) {
+        self.in_command.set(true);
+        let mut entries = (self.registry.inner.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&self.connection_id) {
+            entry.is_waiting = false;
         }
+    }
+
+    /// The command is over, and the current database is `db`. A `KILL QUERY` that comes from now
+    /// on, or that came too late to interrupt it, does not hit the next command.
+    pub fn end_command(&self, db: Option<String>) {
+        self.in_command.set(false);
+        let mut entries = (self.registry.inner.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&self.connection_id) {
+            entry.show_command("Sleep", "", None);
+            entry.db = db;
+            entry.is_waiting = true;
+            if !self.is_killed() {
+                entry.flag.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn is_in_command(&self) -> bool {
+        self.in_command.get()
     }
 
     pub fn set_command(&self, command: &str, state: &str, info: Option<&str>) {
@@ -1801,17 +1847,8 @@ impl CancelGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get_mut(&self.connection_id) {
-            entry.command.clear();
-            entry.command.push_str(command);
-            entry.state.clear();
-            entry.state.push_str(state);
-            entry.info = sanitized;
-            entry.state_since = Instant::now();
+            entry.show_command(command, state, sanitized);
         }
-    }
-
-    pub fn set_idle(&self) {
-        self.set_command("Sleep", "", None);
     }
 
     pub fn set_db(&self, db: Option<String>) {
@@ -1882,6 +1919,7 @@ impl CancelRegistry {
             connection_id,
             CancelEntry {
                 flag: Arc::clone(&flag),
+                is_waiting: false,
                 kill_conn_flag: Arc::clone(&kill_conn_flag),
                 peer_tcp,
                 username: username.into(),
@@ -1899,6 +1937,7 @@ impl CancelRegistry {
             connection_id,
             flag,
             kill_conn_flag,
+            in_command: Cell::new(true),
         }
     }
 
@@ -1956,9 +1995,6 @@ impl CancelRegistry {
         }
     }
 
-    /// Signals query cancellation (`KILL QUERY <id>`) enforcing exact `(user, account_host)`
-    /// ownership or SUPER/admin privilege. Returns `1094 / HY000` if missing, or `1095 / HY000`
-    /// if not owner of thread.
     /// Whether the client of a connection has closed it. Only the thread that serves the
     /// connection may ask, while it isn't reading: the socket is briefly made non-blocking.
     pub(crate) fn client_gone(&self, connection_id: u32) -> bool {
@@ -1988,6 +2024,9 @@ impl CancelRegistry {
         Some((entry.username.clone(), entry.account_host.clone()))
     }
 
+    /// Signals query cancellation (`KILL QUERY <id>`) enforcing exact `(user, account_host)`
+    /// ownership or SUPER/admin privilege. Returns `1094 / HY000` if missing, or `1095 / HY000`
+    /// if not owner of thread.
     pub fn cancel_query(
         &self,
         target_conn_id: u32,
@@ -2008,7 +2047,7 @@ impl CancelRegistry {
         {
             return Err(SqlError::not_thread_owner(target_conn_id));
         }
-        entry.flag.store(true, Ordering::Release);
+        entry.interrupt_command();
         Ok(())
     }
 
@@ -2103,7 +2142,7 @@ impl CancelRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get(&target_conn_id) {
-            entry.flag.store(true, Ordering::Release);
+            entry.interrupt_command();
             true
         } else {
             false
@@ -2957,6 +2996,40 @@ mod tests {
             assert!(!lets_in(&cert, openssl), "{openssl}");
             assert!(lets_in(&cert, ours), "{ours}");
         }
+    }
+
+    #[test]
+    fn kill_query_interrupts_one_command_and_nothing_between_two() {
+        let registry = CancelRegistry::new();
+        let guard = registry.register(7, "app");
+        let kill = || {
+            (registry.cancel_query(7, Some("app"), DEFAULT_ACCOUNT_HOST, false)).unwrap();
+            assert!(registry.cancel_direct(7));
+            guard.flag().load(Ordering::Acquire)
+        };
+        // Whoever does not say when a command begins and ends can always be interrupted.
+        assert!(kill());
+        guard.end_command(None);
+        assert!(
+            !guard.flag().load(Ordering::Acquire),
+            "it was for the last command"
+        );
+        assert!(!kill());
+        guard.begin_command();
+        assert!(!guard.flag().load(Ordering::Acquire));
+        assert!(kill());
+        guard.set_command("Query", "executing", Some("SELECT 1"));
+        assert!(
+            guard.flag().load(Ordering::Acquire),
+            "it came while the command began"
+        );
+        guard.end_command(Some("app".to_owned()));
+        assert!(!kill());
+
+        // The end of the connection is not forgotten.
+        (registry.kill_connection(7, 8, None, "", true)).unwrap();
+        guard.end_command(None);
+        assert!(guard.is_killed() && guard.flag().load(Ordering::Acquire));
     }
 
     /// The time of a login must not tell which names exist or how their passwords are stored.
