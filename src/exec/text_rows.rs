@@ -226,6 +226,15 @@ fn append_moment(out: &mut Vec<u8>, micros: i64, len: usize, other: impl FnOnce(
     out.extend_from_slice(&text[..=len]);
 }
 
+/// Appends the value of a `DATETIME` or `TIMESTAMP` column with `fsp` digits after the seconds.
+pub(crate) fn append_datetime(out: &mut Vec<u8>, us: i64, fsp: u8) {
+    let len = match usize::from(fsp.min(6)) {
+        0 => 19,
+        fsp => 20 + fsp,
+    };
+    append_moment(out, us, len, || format_datetime(us));
+}
+
 /// Appends a string with its length.
 #[inline]
 pub(super) fn append_str(out: &mut Vec<u8>, s: &[u8]) {

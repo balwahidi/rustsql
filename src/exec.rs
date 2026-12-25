@@ -55,7 +55,7 @@ pub(crate) use self::param_types::{
 use self::read_log::RowLimits;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
-pub(crate) use self::text_rows::append_row as append_text_row;
+pub(crate) use self::text_rows::{append_datetime, append_row as append_text_row};
 use self::unique_rows::{TotalRows, UniqueRows, column_collations, distinct_rows, matched_rows};
 pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
 pub(crate) use functions::{NullRule, StatementOutcome, zlib_pack, zlib_unpack};

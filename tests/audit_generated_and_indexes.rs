@@ -81,5 +81,26 @@ macro_rules! answers {
 }
 
 answers! {
+    fractions_in_indexes
     tables_from_generated_columns
+}
+
+#[test]
+fn fractions_in_indexes_beside_a_time_zone() {
+    let dir = TempDir::new("fractions_in_indexes_beside_a_time_zone");
+    let mut client = connect(&start(Some(&dir)));
+    for sql in [
+        "CREATE TABLE t(id INT PRIMARY KEY, t2 TIMESTAMP(2) NULL, KEY(t2))",
+        "INSERT INTO t VALUES (1,'2024-01-02 03:04:05.5'),(2,'2038-01-19 03:14:07.99')",
+        "SET time_zone = '+05:30'",
+    ] {
+        client.ok(sql);
+    }
+    assert_eq!(
+        answer(
+            &mut client,
+            "SELECT t2 FROM t WHERE t2 > '2000-01-01' ORDER BY t2"
+        ),
+        ["= 2024-01-02 08:34:05.50", "= 2038-01-19 08:44:07.99"]
+    );
 }
