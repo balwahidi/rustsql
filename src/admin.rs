@@ -2100,7 +2100,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         let step: Result<MigrationPreview, SqlError> = match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
-            | AlterTableAction::CheckDefaults
+            | AlterTableAction::CheckTable
             | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddCheck(_)
             | AlterTableAction::DropCheck { .. }

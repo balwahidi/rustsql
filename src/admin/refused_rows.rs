@@ -1,12 +1,13 @@
 //! What a dump has that an import refuses. Older versions told some texts apart that are equal, and
-//! allowed longer keys; the rows are still there, and only a copy of them has to be put right by hand.
+//! allowed longer keys and full-text indexes of several collations; the rows are still there, and only
+//! a copy of them has to be put right by hand.
 
 use std::collections::HashMap;
 
 use super::quote_ident;
 use crate::catalog::{ColumnDef, IndexDef, IndexKeyPart, TableSchema, format_sql_literal};
 use crate::error::SqlError;
-use crate::session::is_key_too_long;
+use crate::session::{check_fulltext_index, is_key_too_long};
 use crate::storage::format::StorageError;
 use crate::storage::{TableLayoutMode, build_secondary_index_key_for_def, encode_raw_pk};
 use crate::types::Value;
@@ -38,6 +39,15 @@ pub(super) fn warnings(
             let key = |row: &[Value]| encode_raw_pk(&plain, row);
             let shown = |row: &[Value]| values(schema, schema.pk_cols(), row);
             refused(name, "the primary key", rows, key, shown, &mut found)?;
+        }
+    }
+    for index in &schema.indexes {
+        if check_fulltext_index(schema, index).is_err() {
+            found.push(format!(
+                "table {name}: the columns of index {} have several collations, so an import refuses \
+                 it with error 1283",
+                quote_ident(&index.name)
+            ));
         }
     }
     for index in schema.indexes.iter().filter(|index| !index.is_fulltext()) {
@@ -199,6 +209,23 @@ mod tests {
         assert_eq!(
             warnings("`t`", &schema, &rows).unwrap(),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_full_text_index_of_several_collations_is_named() {
+        let mut schema = table(
+            "CREATE TABLE t (id INT, w VARCHAR(9) COLLATE utf8mb4_bin, \
+             v VARCHAR(9) COLLATE utf8mb4_bin, FULLTEXT KEY f (w, v), KEY k (w, v))",
+        );
+        assert!(warnings("`t`", &schema, &[]).unwrap().is_empty());
+        schema.columns[2].collation = crate::collation::Collation::Utf8mb4GeneralCi;
+        assert_eq!(
+            warnings("`t`", &schema, &[]).unwrap(),
+            [
+                "table `t`: the columns of index `f` have several collations, so an import refuses it \
+              with error 1283"
+            ]
         );
     }
 

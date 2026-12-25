@@ -1313,7 +1313,9 @@ impl SqlError {
             ErrorCategory::Constraint,
             3152,
             "42000",
-            format!("JSON column '{column}' cannot be used in key specification."),
+            format!(
+                "JSON column '{column}' supports indexing only via generated columns on a specified JSON path."
+            ),
             span,
         )
     }

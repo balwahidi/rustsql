@@ -1096,8 +1096,9 @@ pub enum AlterTableAction<'a> {
         default: Option<Expr<'a>>,
         default_expr: Option<Box<DefaultExprAst<'a>>>,
     },
-    /// Checks what the `DEFAULT (expr)` of the columns read, after the other actions.
-    CheckDefaults,
+    /// Checks what depends on several columns, after the other actions: what each `DEFAULT (expr)`
+    /// reads, and whether the columns of a full-text index have one collation.
+    CheckTable,
     SetColumnVisibility {
         name: Ident<'a>,
         visible: bool,
@@ -2469,7 +2470,7 @@ impl AlterTableAction<'_> {
                 default: default.map(Expr::into_owned),
                 default_expr: default_expr.map(|default| Box::new(default.into_owned())),
             },
-            Self::CheckDefaults => AlterTableAction::CheckDefaults,
+            Self::CheckTable => AlterTableAction::CheckTable,
             Self::AddPrimaryKey {
                 columns,
                 span,

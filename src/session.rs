@@ -2,6 +2,8 @@ use std::borrow::Cow;
 mod client_rules;
 mod client_show;
 mod full_group_by;
+mod fulltext_keys;
+pub(crate) use fulltext_keys::check_index as check_fulltext_index;
 pub(crate) mod sysvars;
 
 use std::cell::RefCell;
@@ -21432,26 +21434,8 @@ pub(crate) fn validate_index_key_parts(
                     ));
                 }
                 if kind == IndexKind::Fulltext {
-                    if !matches!(
-                        col_def.col_type,
-                        ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
-                    ) {
-                        return Err(SqlError::fulltext_bad_column(
-                            &col_def.name,
-                            Some(ident.span),
-                        ));
-                    }
-                    if col_def
-                        .generated
-                        .as_ref()
-                        .is_some_and(|g| g.storage == GeneratedStorage::Virtual)
-                    {
-                        return Err(SqlError::generated_col_unsupported(
-                            "FULLTEXT index on virtual generated column",
-                            Some(ident.span),
-                        ));
-                    }
-                    if prefix_len.is_some() {
+                    fulltext_keys::check_column(col_def, ident.span)?;
+                    if *prefix_len == Some(0) {
                         return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
                     }
                 } else {
@@ -21477,9 +21461,11 @@ pub(crate) fn validate_index_key_parts(
                     }
                 }
                 col_indices.push(pos);
+                // Such an index has whole words, whatever the length says.
+                let prefix_len = prefix_len.filter(|_| kind != IndexKind::Fulltext);
                 parts.push(IndexKeyPart::Column {
                     col_idx: pos,
-                    prefix_len: shorter_prefix(col_def, *prefix_len),
+                    prefix_len: shorter_prefix(col_def, prefix_len),
                 });
             }
             IndexKeyPartAst::Expr {
@@ -21487,13 +21473,6 @@ pub(crate) fn validate_index_key_parts(
                 expr_sql,
                 span,
             } => {
-                if kind == IndexKind::Fulltext {
-                    return Err(SqlError::incorrect_usage(
-                        "FULLTEXT",
-                        "functional key part",
-                        Some(*span),
-                    ));
-                }
                 let _refs = validate_deterministic_expr(
                     expr,
                     Some(schema),
@@ -21501,6 +21480,9 @@ pub(crate) fn validate_index_key_parts(
                 )?;
                 let (inferred_type, collation) =
                     infer_functional_index_expr_type(schema, expr, &config.collation_connection)?;
+                if kind == IndexKind::Fulltext {
+                    return Err(fulltext_keys::no_expression(inferred_type, *span));
+                }
                 let canonical_sql = canonicalize_check_constraint_sql(
                     expr_sql.as_ref(),
                     config.no_backslash_escapes,
@@ -21512,6 +21494,9 @@ pub(crate) fn validate_index_key_parts(
                 });
             }
         }
+    }
+    if kind == IndexKind::Fulltext {
+        fulltext_keys::check_collations(col_indices.iter().map(|&c| &schema.columns[c]))?;
     }
 
     Ok((parts, col_indices))
@@ -22924,21 +22909,7 @@ pub(crate) fn plan_modify_or_change_column(
     // Validate FULLTEXT indexes referencing `col_idx`.
     for ix in &new_schema.indexes {
         if ix.is_fulltext() && ix.columns.contains(&col_idx) {
-            if new_col_def.is_virtual() {
-                return Err(SqlError::generated_col_unsupported(
-                    "FULLTEXT index on virtual generated column",
-                    Some(new_col_ast.name.span),
-                ));
-            }
-            if !matches!(
-                new_col_def.col_type,
-                ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
-            ) {
-                return Err(SqlError::fulltext_bad_column(
-                    &new_col_def.name,
-                    Some(new_col_ast.name.span),
-                ));
-            }
+            fulltext_keys::check_column(&new_col_def, new_col_ast.name.span)?;
         }
     }
 
@@ -23509,7 +23480,7 @@ fn exec_alter_table_action_persistent(
         match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
-            | AlterTableAction::CheckDefaults
+            | AlterTableAction::CheckTable
             | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddCheck(_)
             | AlterTableAction::DropCheck { .. }
@@ -24413,7 +24384,7 @@ fn exec_alter_table_action_in_memory(
         match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
-            | AlterTableAction::CheckDefaults
+            | AlterTableAction::CheckTable
             | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddCheck(_)
             | AlterTableAction::DropCheck { .. }

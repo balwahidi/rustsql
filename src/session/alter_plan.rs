@@ -57,7 +57,7 @@ fn phase(schema: &TableSchema, action: &AlterTableAction<'_>) -> u8 {
         AlterTableAction::AddPrimaryKey { .. } | AlterTableAction::AddIndex { .. } => 11,
         AlterTableAction::AddForeignKey(_) | AlterTableAction::AddCheck(_) => 12,
         AlterTableAction::RenameTable(_) => 14,
-        AlterTableAction::CheckDefaults => 15,
+        AlterTableAction::CheckTable => 15,
         _ => 13,
     }
 }
@@ -203,6 +203,17 @@ fn has_default_exprs(schema: &TableSchema, actions: &[AlterTableAction<'_>]) -> 
         _ => false,
     };
     schema.columns.iter().any(|c| c.default_expr().is_some()) || actions.iter().any(is_new)
+}
+
+/// Whether the actions can change the collation of a column in a full-text index.
+fn changes_searched_table(schema: &TableSchema, actions: &[AlterTableAction<'_>]) -> bool {
+    let changes = |action: &AlterTableAction<'_>| {
+        matches!(
+            action,
+            AlterTableAction::ModifyColumn(_) | AlterTableAction::ChangeColumn { .. }
+        )
+    };
+    schema.indexes.iter().any(IndexDef::is_fulltext) && actions.iter().any(changes)
 }
 
 /// The column that `action` drops or gives another name, as `schema` has it.
@@ -533,8 +544,8 @@ pub(crate) fn plan_alter<'a>(
     plan_constraints(schema, &mut actions);
     drop_readers_first(schema, &mut actions);
     let moves = order_added_columns(schema, &mut actions);
-    if has_default_exprs(schema, &actions) {
-        actions.push(AlterTableAction::CheckDefaults);
+    if has_default_exprs(schema, &actions) || changes_searched_table(schema, &actions) {
+        actions.push(AlterTableAction::CheckTable);
     }
 
     // Two columns that trade names go through a temporary one.

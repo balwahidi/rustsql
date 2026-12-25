@@ -1553,7 +1553,7 @@ fn fulltext_errors_and_restrictions() {
         vec![vec![Value::Int(1)]]
     );
 
-    // 1221: UNIQUE FULLTEXT, FULLTEXT UNIQUE, functional key part on FULLTEXT.
+    // 1221: UNIQUE FULLTEXT, FULLTEXT UNIQUE.
     assert_err_code(
         &mut s,
         "CREATE UNIQUE FULLTEXT INDEX bad1 ON t (body)",
@@ -1569,14 +1569,21 @@ fn fulltext_errors_and_restrictions() {
         "CREATE TABLE bad3 (id INT PRIMARY KEY, body TEXT, UNIQUE FULLTEXT (body))",
         1221,
     );
+
+    // 3759: functional key part on FULLTEXT, after 3757 for one that gives a TEXT.
+    assert_err_code(
+        &mut s,
+        "CREATE FULLTEXT INDEX bad4 ON t ((LOWER(title)))",
+        3759,
+    );
     assert_err_code(
         &mut s,
         "CREATE FULLTEXT INDEX bad4 ON t ((LOWER(body)))",
-        1221,
+        3757,
     );
 
-    // 1089: prefix length rejected on FULLTEXT.
-    assert_err_code(&mut s, "CREATE FULLTEXT INDEX bad5 ON t (body(10))", 1089);
+    // A prefix length is read and changes nothing.
+    exec_ok(&mut s, "CREATE FULLTEXT INDEX good5 ON t (body(10))");
 
     // MATCH disallowed in generated columns (3763), functional indexes (3758), CHECK (3814).
     assert_err_code(
