@@ -2589,3 +2589,67 @@ fn a_slow_tls_handshake_ends_at_the_deadline() {
         assert!(started.elapsed() < Duration::from_secs(20), "still open");
     }
 }
+
+/// Connections that never log in take no place of a replica, and when there are too many of them
+/// the oldest ones have to go.
+#[test]
+fn silent_connections_do_not_keep_replicas_out() {
+    let root = TempDir::new("silent_connections");
+    let config = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(root.path().join("data"))
+        .with_replication_port(0)
+        .with_max_replicas(1);
+    let mut primary = LoopbackServer::bind(config).unwrap();
+    let port = primary.replication_port().unwrap();
+    let mut client = WireClient::connect(primary.port(), "root", "pw", "app", false);
+    client.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    let wal = primary.catalog().wal_coordinator().unwrap().clone();
+    let timeline = wal.wal_generation_and_synced_lsn().2;
+    let log_in = |id: &str| raw_repl_open_stream(port, "root", "pw", id, timeline, 1, 0, &[]);
+    let silent = |count: usize| -> Vec<TcpStream> {
+        (0..count)
+            .map(|_| {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let timeout = Some(Duration::from_secs(5));
+                stream.set_read_timeout(timeout).unwrap();
+                // The server has a thread for it once it says hello.
+                let mut hello = [0; 5];
+                stream.read_exact(&mut hello).unwrap();
+                assert_eq!(hello[0], 1);
+                stream
+            })
+            .collect()
+    };
+    let one = silent(1);
+    let (replica, answer, _) = log_in("first");
+    assert_eq!(answer, 3, "expected AuthOk");
+    // Now the only place is taken by a replica.
+    let mut refused = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut header = [0; 5];
+    refused.read_exact(&mut header).unwrap();
+    assert_eq!(header[0], 4);
+    drop(replica);
+    wait_until(Duration::from_secs(5), "the replica is gone", || {
+        client.query_rows("SHOW REPLICAS").1.is_empty()
+    });
+
+    let many = silent(80);
+    let (_replica, answer, _) = log_in("second");
+    assert_eq!(answer, 3, "expected AuthOk");
+    let is_open = |stream: &TcpStream| {
+        let mut rest = Vec::new();
+        let timeout = Some(Duration::from_millis(20));
+        stream.set_read_timeout(timeout).unwrap();
+        // The end, or no more after the hello.
+        (&*stream).read_to_end(&mut rest).is_err()
+    };
+    let open: Vec<bool> = one.iter().chain(&many).map(is_open).collect();
+    assert!(open.is_sorted(), "the oldest go first: {open:?}");
+    let count = open.iter().filter(|open| **open).count();
+    assert!((1..=33).contains(&count), "{count} without a login");
+    client.quit();
+    // Does not wait for them either.
+    let stopping = Instant::now();
+    primary.shutdown();
+    assert!(stopping.elapsed() < Duration::from_secs(5));
+}

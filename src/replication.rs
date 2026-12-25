@@ -10,7 +10,7 @@
 //!   pages under `L2` only when `PageDelta`s are present, writes/fsyncs re-encoded FPI-first
 //!   local WAL frames under `L4` ONLY, and publishes in-memory via `L0 try_write_timeout -> L2 -> L3`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
@@ -84,8 +84,12 @@ const MAX_CLAMPED_LAG_US: i64 = 365 * 86_400 * 1_000_000;
 const MAX_REPLICA_ID_BYTES: usize = 128;
 /// Default maximum concurrent replicas connected to a primary.
 pub const DEFAULT_MAX_REPLICAS: usize = 16;
+/// How many connections may be busy with their login, on top of one for each allowed replica.
+const SPARE_PENDING_LOGINS: usize = 32;
 /// Replication socket read/write timeout ceiling.
 const REPL_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a login may take, from the connection to the last frame of the replica.
+const REPL_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Primary idle heartbeat interval.
 const REPL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
 /// Standby reconnect backoff bounds.
@@ -740,16 +744,17 @@ struct ReplicaPeerEntry {
     info: ConnectedReplicaInfo,
 }
 
+/// The replicas that have logged in, by the number of their connection.
+type Replicas = Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>>;
+
 struct ActiveReplicaGuard {
     id: u64,
-    active_count: Arc<AtomicUsize>,
-    peers: Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>>,
+    peers: Replicas,
     metrics: Arc<ReplicationMetrics>,
 }
 
 impl Drop for ActiveReplicaGuard {
     fn drop(&mut self) {
-        self.active_count.fetch_sub(1, Ordering::AcqRel);
         let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if peers.remove(&self.id).is_some() {
             self.metrics.dec_replicas();
@@ -757,16 +762,66 @@ impl Drop for ActiveReplicaGuard {
     }
 }
 
-fn try_acquire_replica_slot(counter: &AtomicUsize, limit: usize) -> bool {
-    let mut cur = counter.load(Ordering::Acquire);
-    loop {
-        if cur >= limit {
-            return false;
+/// The connections that have not logged in yet. Each has a thread, so there is a limit; but as
+/// anybody can open them, a full house must not keep a replica out.
+struct PendingLogins {
+    limit: usize,
+    open: Mutex<BTreeMap<u64, (IpAddr, TcpStream)>>,
+    left: Condvar,
+}
+
+impl PendingLogins {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            open: Mutex::default(),
+            left: Condvar::new(),
+        })
+    }
+
+    /// Lets a connection in. If all places are taken, the oldest one of the address that has the
+    /// most of them is closed, so that one host alone cannot drive out the replicas of others.
+    fn enter(self: &Arc<Self>, id: u64, peer: IpAddr, tcp: &TcpStream) -> io::Result<PendingLogin> {
+        let handle = tcp.try_clone()?;
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        while open.len() >= self.limit {
+            let mut per_peer: HashMap<IpAddr, usize> = HashMap::new();
+            for (peer, _) in open.values() {
+                *per_peer.entry(*peer).or_default() += 1;
+            }
+            // `max_by_key` takes the last of several, here the oldest.
+            if let Some((_, tcp)) = open.values().rev().max_by_key(|(peer, _)| per_peer[peer]) {
+                let _ = tcp.shutdown(std::net::Shutdown::Both);
+            }
+            // Its thread wakes up from its read and ends, or first ends the check of a password.
+            open = (self.left.wait(open)).unwrap_or_else(PoisonError::into_inner);
         }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
+        open.insert(id, (peer, handle));
+        Ok(PendingLogin {
+            id,
+            all: Arc::clone(self),
+        })
+    }
+
+    fn close_all(&self) {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, tcp) in open.values() {
+            let _ = tcp.shutdown(std::net::Shutdown::Both);
         }
+    }
+}
+
+/// The place of one connection in [`PendingLogins`], until it has logged in or is gone.
+struct PendingLogin {
+    id: u64,
+    all: Arc<PendingLogins>,
+}
+
+impl Drop for PendingLogin {
+    fn drop(&mut self) {
+        let mut open = self.all.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.remove(&self.id);
+        self.all.left.notify_all();
     }
 }
 
@@ -775,7 +830,8 @@ pub struct ReplicationServer {
     local_addr: SocketAddr,
     tls_enabled: bool,
     shutdown: Arc<AtomicBool>,
-    peers: Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>>,
+    peers: Replicas,
+    pending: Arc<PendingLogins>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
     sender_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -827,15 +883,15 @@ impl ReplicationServer {
         let listener = TcpListener::bind(SocketAddr::new(bind_ip, port))?;
         let local_addr = listener.local_addr()?;
         let tls_enabled = tls_config.is_some();
-        let peers: Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let active_slots = Arc::new(AtomicUsize::new(0));
+        let peers: Replicas = Arc::default();
+        // Room for all replicas at once, as after a restart of the primary.
+        let pending = PendingLogins::new(max_replicas.saturating_add(SPARE_PENDING_LOGINS));
         let next_peer_id = Arc::new(AtomicU64::new(1));
         let sender_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
         let th_shutdown = Arc::clone(&shutdown);
         let th_peers = Arc::clone(&peers);
-        let th_active = Arc::clone(&active_slots);
+        let th_pending = Arc::clone(&pending);
         let th_senders = Arc::clone(&sender_threads);
         let accept_thread = thread::Builder::new()
             .name("rustsql-repl-accept".to_owned())
@@ -865,49 +921,41 @@ impl ReplicationServer {
                     let _ = tcp.set_read_timeout(Some(REPL_IO_TIMEOUT));
                     let _ = tcp.set_write_timeout(Some(REPL_IO_TIMEOUT));
 
-                    if !try_acquire_replica_slot(&th_active, max_replicas) {
-                        // Never write plaintext FRAME_ERROR onto a TLS socket or stall accept_thread.
-                        if tls_config.is_none() {
-                            let _ = tcp.set_write_timeout(Some(Duration::from_millis(250)));
-                            let mut s = ReplStream::Plain(tcp);
-                            send_error(
-                                &mut s,
-                                ReplErrorCode::TooManyReplicas,
-                                "maximum connected replicas limit reached",
-                                &catalog.replication_metrics(),
-                            );
-                            s.shutdown();
-                        } else {
-                            let _ = tcp.shutdown(std::net::Shutdown::Both);
-                            drop(tcp);
-                        }
+                    // Without TLS a replica can be told before its login. It is checked again after.
+                    let replicas = (th_peers.lock().unwrap_or_else(PoisonError::into_inner)).len();
+                    if tls_config.is_none() && replicas >= max_replicas {
+                        // Must not stall this thread.
+                        let _ = tcp.set_write_timeout(Some(Duration::from_millis(250)));
+                        let mut s = ReplStream::Plain(tcp);
+                        send_too_many_replicas(&mut s, &catalog.replication_metrics());
+                        s.shutdown();
                         continue;
                     }
 
                     let peer_id = next_peer_id.fetch_add(1, Ordering::Relaxed);
-                    let c_catalog = catalog.clone();
-                    let c_accounts = accounts.clone();
-                    let c_tls = tls_config.clone();
-                    let c_shutdown = Arc::clone(&th_shutdown);
-                    let c_peers = Arc::clone(&th_peers);
-                    // Build guard BEFORE spawn so spawn failure automatically releases the slot.
-                    let slot_guard = ActiveReplicaGuard {
-                        id: peer_id,
-                        active_count: Arc::clone(&th_active),
-                        peers: Arc::clone(&c_peers),
-                        metrics: c_catalog.replication_metrics(),
+                    let deadline = Instant::now() + REPL_LOGIN_TIMEOUT;
+                    let peer_ip = normalize_ip(peer_addr.ip());
+                    // Taken before the thread starts: if it does not, the place is free again.
+                    let Ok(pending) = th_pending.enter(peer_id, peer_ip, &tcp) else {
+                        continue;
                     };
+                    let connection = PrimaryConnection {
+                        id: peer_id,
+                        addr: peer_addr,
+                        deadline,
+                        pending,
+                        catalog: catalog.clone(),
+                        accounts: accounts.clone(),
+                        shutdown: Arc::clone(&th_shutdown),
+                        peers: Arc::clone(&th_peers),
+                        max_replicas,
+                    };
+                    let c_tls = tls_config.clone();
 
                     if let Ok(handle) = thread::Builder::new()
                         .name(format!("rustsql-repl-tx-{peer_id}"))
                         .stack_size(REPL_THREAD_STACK_BYTES)
-                        .spawn(move || {
-                            let _slot_guard = slot_guard;
-                            serve_primary_replica(
-                                tcp, peer_id, peer_addr, c_catalog, c_accounts, c_tls, c_shutdown,
-                                c_peers,
-                            );
-                        })
+                        .spawn(move || serve_primary_replica(tcp, c_tls, connection))
                     {
                         th_senders
                             .lock()
@@ -922,6 +970,7 @@ impl ReplicationServer {
             tls_enabled,
             shutdown,
             peers,
+            pending,
             accept_thread: Mutex::new(Some(accept_thread)),
             sender_threads,
         })
@@ -960,6 +1009,7 @@ impl ReplicationServer {
         {
             let _ = h.join();
         }
+        self.pending.close_all();
         let senders: Vec<JoinHandle<()>> = {
             let mut guard = self
                 .sender_threads
@@ -1011,9 +1061,14 @@ fn check_primary_build(hello: &[u8], pos: &mut usize) -> Result<(), StandbySessi
 }
 
 /// Asks a replica for its password, of which only a salted hash is known.
-fn ask_password(stream: &mut ReplStream, metrics: &ReplicationMetrics) -> io::Result<String> {
+fn ask_password(
+    stream: &mut ReplStream,
+    deadline: Instant,
+    metrics: &ReplicationMetrics,
+) -> io::Result<String> {
     metrics.add_bytes_sent(write_frame(stream, FRAME_SEND_PASSWORD, &[])?);
-    let (kind, payload) = read_frame_capped(stream, MAX_CLIENT_AUTH_FRAME_BYTES, REPL_IO_TIMEOUT)?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (kind, payload) = read_frame_capped(stream, MAX_CLIENT_AUTH_FRAME_BYTES, left)?;
     metrics.add_bytes_received((5 + payload.len()) as u64);
     if kind != FRAME_PASSWORD {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
@@ -1021,21 +1076,49 @@ fn ask_password(stream: &mut ReplStream, metrics: &ReplicationMetrics) -> io::Re
     String::from_utf8(payload).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn serve_primary_replica(
-    tcp: TcpStream,
-    peer_id: u64,
-    peer_addr: SocketAddr,
+fn send_too_many_replicas(stream: &mut ReplStream, metrics: &ReplicationMetrics) {
+    send_error(
+        stream,
+        ReplErrorCode::TooManyReplicas,
+        "maximum connected replicas limit reached",
+        metrics,
+    );
+}
+
+/// A connection that the primary has accepted.
+struct PrimaryConnection {
+    id: u64,
+    addr: SocketAddr,
+    /// When the login must be done.
+    deadline: Instant,
+    pending: PendingLogin,
     catalog: SharedCatalog,
     accounts: AccountStore,
-    tls_config: Option<Arc<RustlsServerConfig>>,
     shutdown: Arc<AtomicBool>,
-    peers: Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>>,
+    peers: Replicas,
+    max_replicas: usize,
+}
+
+fn serve_primary_replica(
+    tcp: TcpStream,
+    tls_config: Option<Arc<RustlsServerConfig>>,
+    connection: PrimaryConnection,
 ) {
+    let PrimaryConnection {
+        id: peer_id,
+        addr: peer_addr,
+        deadline,
+        pending,
+        catalog,
+        accounts,
+        shutdown,
+        peers,
+        max_replicas,
+    } = connection;
     let mut stream = match tls_config {
         Some(cfg) => match ServerConnection::new(cfg) {
             Ok(conn) => {
-                let socket = ClientSocket::new(tcp, Instant::now() + REPL_IO_TIMEOUT);
+                let socket = ClientSocket::new(tcp, deadline);
                 ReplStream::ServerTls(Box::new(StreamOwned::new(conn, socket)))
             }
             Err(_) => return,
@@ -1098,20 +1181,17 @@ fn serve_primary_replica(
     }
 
     // Read ClientAuth with tight pre-auth size cap and wall-clock deadline.
-    let (kind, payload) =
-        match read_frame_capped(&mut stream, MAX_CLIENT_AUTH_FRAME_BYTES, REPL_IO_TIMEOUT) {
-            Ok(pair) => {
-                metrics.add_bytes_received((5 + pair.1.len()) as u64);
-                pair
-            }
-            Err(_) => {
-                stream.shutdown();
-                return;
-            }
-        };
-    if let ReplStream::ServerTls(tls) = &mut stream {
-        tls.sock.logged_in();
-    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (kind, payload) = match read_frame_capped(&mut stream, MAX_CLIENT_AUTH_FRAME_BYTES, left) {
+        Ok(pair) => {
+            metrics.add_bytes_received((5 + pair.1.len()) as u64);
+            pair
+        }
+        Err(_) => {
+            stream.shutdown();
+            return;
+        }
+    };
     if kind != FRAME_CLIENT_AUTH {
         send_error(
             &mut stream,
@@ -1199,8 +1279,8 @@ fn serve_primary_replica(
     };
     let user = match accounts.check_login(&request) {
         LoginStep::Accepted(user) => Some(user),
-        LoginStep::SendPassword(pending) => match ask_password(&mut stream, &metrics) {
-            Ok(password) => accounts.check_password(&pending, &request, &password),
+        LoginStep::SendPassword(login) => match ask_password(&mut stream, deadline, &metrics) {
+            Ok(password) => accounts.check_password(&login, &request, &password),
             Err(_) => {
                 stream.shutdown();
                 return;
@@ -1247,6 +1327,9 @@ fn serve_primary_replica(
             return;
         }
     };
+    if let ReplStream::ServerTls(tls) = &mut stream {
+        tls.sock.logged_in();
+    }
     if expected_tid != primary_tid {
         send_error(
             &mut stream,
@@ -1275,8 +1358,14 @@ fn serve_primary_replica(
     // Reserve `replica_id` in `peers` (pure leaf lock) BEFORE seeking archived WAL segments so
     // duplicate active `replica_id` connections fail fast without triggering disk reads/CRC scans.
     // `ActiveReplicaGuard` removes the entry and decrements `metrics` on any early return.
-    {
+    let _replica = {
         let mut guard = peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= max_replicas {
+            drop(guard);
+            send_too_many_replicas(&mut stream, &metrics);
+            stream.shutdown();
+            return;
+        }
         if guard.values().any(|p| p.info.replica_id == replica_id) {
             drop(guard);
             send_error(
@@ -1304,7 +1393,13 @@ fn serve_primary_replica(
             },
         );
         metrics.inc_replicas();
-    }
+        ActiveReplicaGuard {
+            id: peer_id,
+            peers: Arc::clone(&peers),
+            metrics: Arc::clone(&metrics),
+        }
+    };
+    drop(pending);
 
     // Locate starting `(cur_gen, cur_offset)` with strict LSN seek (`lsn > start_lsn`).
     let mut cached_archived: Option<Arc<RetainedWalSegment>> = None;
@@ -3743,6 +3838,30 @@ mod tests {
         s.push('🦀');
         assert_eq!(s.len(), 514);
         assert_eq!(truncate_utf8(&s, 512).len(), 510);
+    }
+
+    /// The host with the most connections loses its oldest one, not a replica somewhere else.
+    #[test]
+    fn a_full_house_of_pending_logins_keeps_other_hosts() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let logins = PendingLogins::new(3);
+        let connect = |id: u64, host: u8| {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, host));
+            let place = logins.enter(id, peer, &server).unwrap();
+            thread::spawn(move || {
+                let _place = place;
+                server.read(&mut [0])
+            });
+            client
+        };
+        let inside = || -> Vec<u64> { logins.open.lock().unwrap().keys().copied().collect() };
+        let _replica = connect(1, 1);
+        let _strangers: Vec<_> = (2..8).map(|id| connect(id, 2)).collect();
+        assert_eq!(inside(), [1, 6, 7]);
+        let _others = [connect(8, 3), connect(9, 4)];
+        assert_eq!(inside(), [7, 8, 9], "one of each host: the oldest goes");
     }
 
     #[test]
