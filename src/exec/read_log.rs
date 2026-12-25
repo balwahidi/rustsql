@@ -15,9 +15,59 @@ pub(crate) struct TableReads {
     /// Every row, or more of them than are worth a lock each.
     pub(crate) whole: bool,
     /// Canonical keys, also of rows that were looked for and are not there.
-    pub(crate) keys: BTreeSet<Vec<u8>>,
+    pub(crate) keys: NotedKeys,
     /// Where a scan from the start of the table has got to.
     read_to: Option<Vec<u8>>,
+}
+
+/// A set of keys. Most reads go through a table in the order of its keys, so those that come in
+/// order are just appended.
+#[derive(Debug, Default)]
+pub(crate) struct NotedKeys {
+    in_order: Vec<Vec<u8>>,
+    others: BTreeSet<Vec<u8>>,
+}
+
+impl NotedKeys {
+    fn len(&self) -> usize {
+        self.in_order.len() + self.others.len()
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether `key` comes after every key of `in_order`.
+    fn is_next(&self, key: &[u8]) -> bool {
+        (self.in_order.last()).is_none_or(|last| last.as_slice() < key)
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        let is_in_order = !self.is_next(key)
+            && (self.in_order)
+                .binary_search_by(|noted| noted.as_slice().cmp(key))
+                .is_ok();
+        is_in_order || (!self.others.is_empty() && self.others.contains(key))
+    }
+
+    /// Adds a key that is not there yet.
+    fn insert(&mut self, key: &[u8]) {
+        if self.is_next(key) {
+            self.in_order.push(key.to_vec());
+        } else {
+            self.others.insert(key.to_vec());
+        }
+    }
+
+    /// The keys in their order.
+    pub(crate) fn into_sorted(self) -> Vec<Vec<u8>> {
+        let mut keys = self.in_order;
+        if !self.others.is_empty() {
+            keys.extend(self.others);
+            keys.sort_unstable();
+        }
+        keys
+    }
 }
 
 /// The reads of a statement by storage key of the table.
@@ -66,7 +116,7 @@ impl ReadLog {
         if table.keys.len() >= MAX_ROWS {
             table.set_whole();
         } else {
-            table.keys.insert(key.to_vec());
+            table.keys.insert(key);
         }
     }
 }
@@ -218,5 +268,22 @@ impl QueryStore<'_> {
                 .map(|e| e.schema.as_ref()),
             Self::InMemory { tables, .. } => tables.get(name).map(|t| &t.schema),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noted_keys_are_a_sorted_set() {
+        let mut log = ReadLog::default();
+        for key in [5u8, 7, 7, 3, 9, 5, 8, 3, 10, 8] {
+            log.note_key("t", &[key]);
+        }
+        let reads = log.tables.remove("t").unwrap();
+        assert_eq!(reads.keys.len(), 6);
+        let sorted = [3u8, 5, 7, 8, 9, 10].map(|key| vec![key]);
+        assert_eq!(reads.keys.into_sorted(), sorted);
     }
 }

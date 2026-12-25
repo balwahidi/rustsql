@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::exec::read_log::{ReadLog, record};
+use crate::fast_hash::FastSet;
 
 /// After this many attempts the tables are locked instead of their rows.
 const MAX_ROW_ROUNDS: u32 = 3;
@@ -24,7 +25,9 @@ pub(super) struct ReadLocks {
     /// Every commit up to this one is in what the current attempt reads.
     seen: u64,
     /// Locked before the current attempt: this cannot have changed.
-    held: HashSet<LockKey>,
+    held: FastSet<LockKey>,
+    /// Locked by the current attempt. Mostly there is no other one.
+    locked: Vec<LockKey>,
 }
 
 impl ReadLocks {
@@ -33,6 +36,7 @@ impl ReadLocks {
         tx.await_seen_commits(sc);
         self.seen = sc.mvcc().visible_seq();
         self.rounds += 1;
+        self.held.extend(self.locked.drain(..));
     }
 
     /// Locks what the attempt read. Returns whether that is still what it was then: otherwise it
@@ -63,7 +67,7 @@ impl ReadLocks {
                 if reads.whole || by_table {
                     keys.push(table);
                 } else {
-                    let rows = reads.keys.into_iter();
+                    let rows = reads.keys.into_sorted().into_iter();
                     keys.extend(rows.map(|key| LockKey::PrimaryRow {
                         table_id,
                         key: key.into(),
@@ -71,14 +75,16 @@ impl ReadLocks {
                 }
             }
         }
-        keys.retain(|key| !self.held.contains(key));
+        if !self.held.is_empty() {
+            keys.retain(|key| !self.held.contains(key));
+        }
         let timeout = Duration::from_millis(config.lock_wait_timeout_ms);
         let mut unchanged = true;
         for key in &keys {
             acquire_tx_lock_mode(tx, sc, key.clone(), LockMode::Shared, timeout, cancel_flag)?;
             unchanged &= sc.lock_mgr().released_by_commit(key) <= self.seen;
         }
-        self.held.extend(keys);
+        self.locked = keys;
         Ok(unchanged)
     }
 }

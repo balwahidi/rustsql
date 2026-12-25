@@ -794,7 +794,18 @@ fn search_leaf_if_owner(
     if header.page_type != PageType::BTreeLeaf {
         return Ok(None);
     }
-    let (count, _) = unpack_aux0(header.aux0);
+    let (count, free_end) = unpack_aux0(header.aux0);
+    // New rows mostly come behind all others.
+    if header.aux2 == INVALID_PAGE_ID {
+        let (count, free_end) = validate_slotted_layout(page_id, count, free_end)?;
+        if let Some(last) = count.checked_sub(1) {
+            let (off, len) = read_slot(page, page_id, count, free_end, last)?;
+            let last_cell = &page[off..off + len];
+            if compare_leaf_cell(last_cell, page_id, target_key)? == Ordering::Less {
+                return Ok(Some(Err(count)));
+            }
+        }
+    }
     let slot = search_leaf(page, page_id, target_key)?;
     let is_owner = match slot {
         Ok(_) => true,
