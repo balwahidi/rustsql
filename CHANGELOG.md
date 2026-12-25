@@ -8,7 +8,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 
 ### Upgrading
 - Expressions with `LOCATE`, `INSTR`, `POSITION`, `LIKE`, `IF`/`CASE` and times now give MySQL's results. Indexes on expressions and `VIRTUAL` columns made by an older version are therefore built again once, at the first start (or when a replica is promoted). That start takes longer on large tables, and older versions cannot open the database afterwards. Databases without such indexes are not changed.
-- Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose primary keys have become equal are all kept, and the log names them. **A unique index in which two keys have become equal, or an index whose keys are now too long, is dropped; the log has an error for each. Look at the log after the first start.**
+- Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose keys in a primary key or a unique index have become equal are all kept, and the log has a warning for each such table; so are rows whose primary key is now too long. Another index whose keys are now too long is dropped, a unique one too, and the log has an error for it. **Look at the log after the first start.** A dump of a table with equal keys cannot be imported until they are changed.
 - `STORED` generated columns keep the values that the older version computed until the row is updated.
 - Backups are now written in format 4, which older versions cannot restore. Older backups can still be restored.
 - Upgrade a primary and its replicas together.
@@ -36,6 +36,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 
 ### Fixed
 Durability:
+- A database of an older version starts although a primary key of a `TEXT` or of several long columns gets longer than a page allows. Before, the first start failed, and every one after it.
 - The server starts after a power failure that left the last commit half written in the log. That commit was never confirmed; it is dropped with a warning. Before, the server refused to start. Damage followed by a later commit is still refused.
 - The log is replaced in one step, so that a crash at that moment cannot lose it. An interrupted restore is refused instead of opened.
 - A broken foreign key in the data no longer stops every backup of the server; it is reported.

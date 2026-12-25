@@ -95,6 +95,15 @@ report and notes on how the code works are in `docs/audit/`.
   promoted, and a replica that is older stops when its primary has such an index. Upgrade both together.
 - `rustsql check` does not compare index keys with the rows; `CHECK TABLE` does.
 
+- `ORDER BY` through an index is wrong among texts whose keys are shortened (`src/storage/text_key.rs`), and
+  so are the rows of a `LIMIT` after it. That takes characters like `㌀`, which weigh as much as several.
+- The first start of an older database drops an index whose keys got too long, a unique one too, with an
+  error in the log. Primary keys are kept (`src/storage/repeated_keys.rs`).
+- `rustsql dump` does not warn of rows with equal keys, or of keys longer than 3,072 bytes, which
+  older versions allowed; `rustsql import` then refuses the file with 1062 or 1071.
+- If the disk is full at a checkpoint, writes stop until the restart. No commit is lost.
+- `ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id), MODIFY id INT AUTO_INCREMENT` gives 1075; MySQL accepts it.
+
 - `FOR UPDATE` and `FOR SHARE` over a view give 1235; MySQL locks the rows below it.
 
 ## Not a problem
