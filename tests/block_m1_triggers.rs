@@ -343,7 +343,7 @@ fn m1_follows_precedes_and_drop_renumber_all_backends() {
         assert_err_code(
             s,
             "CREATE TRIGGER t_bad BEFORE INSERT ON t FOR EACH ROW FOLLOWS no_such SET NEW.log = 'x'",
-            3045,
+            3011,
         );
 
         exec_ok(s, "INSERT INTO t VALUES (1, '')");

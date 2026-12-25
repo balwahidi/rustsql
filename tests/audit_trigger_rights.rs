@@ -205,6 +205,8 @@ fn every_clause_of_a_body_is_checked() {
         "DELETE FROM lg ORDER BY OLD.sec LIMIT 1",
         "DELETE a FROM lg a JOIN lg b ON a.x = OLD.sec",
         "DELETE a FROM lg a JOIN (SELECT OLD.sec s) b ON a.x = b.s",
+        "WITH c AS (SELECT OLD.sec q) UPDATE lg JOIN c ON lg.x = c.q SET lg.y = 1",
+        "WITH c AS (SELECT OLD.sec q) DELETE FROM lg WHERE x IN (SELECT q FROM c)",
         "SET @x = EXISTS (SELECT 1 FROM lg WHERE x = OLD.sec)",
         "SET @x = 1 IN (SELECT OLD.sec)",
         "SET @x = 1 > ALL (SELECT OLD.sec)",

@@ -136,6 +136,7 @@ pub fn parse_trigger_body_standalone(
     config: &SessionConfig,
 ) -> Result<Vec<TriggerStmt<'static>>, SqlError> {
     let mut parser = Parser::new(body_sql, config)?;
+    parser.is_stored_body = true;
     let (stmts, _) = parser.parse_trigger_body()?;
     if matches!(parser.current.kind, TokenKind::Semicolon) {
         parser.advance()?;
@@ -270,6 +271,8 @@ struct Parser<'a> {
     window_names_used: bool,
     /// Warnings of the table definition being parsed.
     ddl_warnings: Vec<(u16, &'static str)>,
+    /// This is the body of a trigger that exists.
+    is_stored_body: bool,
 }
 
 /// `NAMES charset [COLLATE collation]` among other assignments of one `SET`.
@@ -329,6 +332,7 @@ impl<'a> Parser<'a> {
             windows: Vec::new(),
             window_names_used: false,
             ddl_warnings: Vec::new(),
+            is_stored_body: false,
             current_exec_comment: lexer.exec_comment_offset(),
             last_token_exec_comment: None,
             lexer,
@@ -1042,6 +1046,15 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `NEW` or `OLD`, which may be quoted.
+    fn is_row_name(&self, row: &str) -> bool {
+        match &self.current.kind {
+            TokenKind::Word(name) => name.eq_ignore_ascii_case(row),
+            TokenKind::QuotedIdent(name) => name.eq_ignore_ascii_case(row),
+            _ => false,
+        }
+    }
+
     fn parse_simple_trigger_stmt(&mut self) -> Result<TriggerStmt<'a>, SqlError> {
         let sp = self.current.span;
         if self.is_kw("CREATE")
@@ -1083,7 +1096,8 @@ impl<'a> Parser<'a> {
                         value,
                         span: item_sp,
                     });
-                } else if self.consume_kw("NEW")? {
+                } else if self.is_row_name("NEW") {
+                    self.advance()?;
                     self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
                     let column = self.parse_ident()?;
                     self.expect_kind("'=' or ':='", |k| {
@@ -1095,17 +1109,15 @@ impl<'a> Parser<'a> {
                         value,
                         span: item_sp,
                     });
-                } else if self.consume_kw("OLD")? {
+                } else if self.is_row_name("OLD") {
+                    self.advance()?;
                     self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
-                    let column = self.parse_ident()?;
-                    self.expect_kind("'=' or ':='", |k| {
-                        matches!(k, TokenKind::Eq | TokenKind::ColonEq)
-                    })?;
-                    let _ = self.parse_expr()?;
-                    items.push(TriggerSetTarget::Old {
-                        column,
-                        span: item_sp,
-                    });
+                    self.parse_ident()?;
+                    return Err(SqlError::trigger_update_row_disallowed(
+                        "OLD",
+                        false,
+                        Some(item_sp),
+                    ));
                 } else {
                     return Err(SqlError::commit_not_allowed_in_trigger(Some(item_sp)));
                 }
@@ -1131,9 +1143,11 @@ impl<'a> Parser<'a> {
                 }
             };
             let upper = raw_state.to_ascii_uppercase();
+            // A trigger from before lower-case letters were refused goes on working.
             if upper.len() != 5
                 || !upper.bytes().all(|b| b.is_ascii_alphanumeric())
                 || upper.starts_with("00")
+                || (upper != raw_state && !self.is_stored_body)
             {
                 return Err(SqlError::bad_sqlstate(&raw_state, Some(state_tok.span)));
             }
@@ -1143,8 +1157,8 @@ impl<'a> Parser<'a> {
                 loop {
                     if self.consume_kw("MESSAGE_TEXT")? {
                         if message_text.is_some() {
-                            return Err(SqlError::syntax(
-                                "Duplicate condition information item 'MESSAGE_TEXT'",
+                            return Err(SqlError::duplicate_condition_item(
+                                "MESSAGE_TEXT",
                                 Some(self.current.span),
                             ));
                         }
@@ -1152,8 +1166,8 @@ impl<'a> Parser<'a> {
                         message_text = Some(self.parse_expr()?);
                     } else if self.consume_kw("MYSQL_ERRNO")? {
                         if mysql_errno.is_some() {
-                            return Err(SqlError::syntax(
-                                "Duplicate condition information item 'MYSQL_ERRNO'",
+                            return Err(SqlError::duplicate_condition_item(
+                                "MYSQL_ERRNO",
                                 Some(self.current.span),
                             ));
                         }
@@ -1191,6 +1205,17 @@ impl<'a> Parser<'a> {
         }
         if self.is_kw("DELETE") {
             return Ok(TriggerStmt::Dml(Box::new(self.parse_delete()?)));
+        }
+        if self.is_kw("WITH") || self.is_kw("SELECT") {
+            return match self.parse_stmt()? {
+                Statement::Select(s) if !s.into.is_empty() || s.outfile.is_some() => {
+                    Err(self.unsupported_statement("SELECT ... INTO in a trigger", sp))
+                }
+                Statement::Select(_) | Statement::Union(_) => {
+                    Err(SqlError::result_set_in_trigger(Some(sp)))
+                }
+                change => Ok(TriggerStmt::Dml(Box::new(change))),
+            };
         }
         Err(self.unexpected_token(
             "trigger body statement (SET, IF, SIGNAL, INSERT, REPLACE, UPDATE, or DELETE)",
