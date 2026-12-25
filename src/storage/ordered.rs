@@ -8,7 +8,8 @@ use super::*;
 use crate::catalog::Table;
 use crate::storage::btree::{ScanBounds, ScanStep};
 use crate::storage::format::{
-    decode_index_col, decode_row_projected, decode_secondary_index_key, next_prefix_key,
+    decode_index_col, decode_index_row, decode_row_projected, decode_secondary_index_key,
+    next_prefix_key,
 };
 use crate::storage::text_key::LongTexts;
 
@@ -74,11 +75,16 @@ impl KeyShape<'_> {
     /// `map_value` is the RowID that the PK map stores; unused for a secondary index.
     fn resolve(&self, key: &[u8], map_value: &[u8]) -> Result<Entry, StorageError> {
         let columns = &self.schema.columns;
+        let null_row = || {
+            let mut row = Vec::with_capacity(columns.len());
+            row.resize_with(columns.len(), || Value::Null);
+            row
+        };
         let Some(index) = self.index else {
             if !self.covering {
                 return Ok(Entry::Fetch(map_value.to_vec()));
             }
-            let mut row = vec![Value::Null; columns.len()];
+            let mut row = null_row();
             let pk_cols = self.schema.pk_cols();
             if let [col] = pk_cols {
                 row[*col] = decode_raw_pk(&columns[*col], key)?;
@@ -103,26 +109,17 @@ impl KeyShape<'_> {
             };
             return Ok(Entry::Fetch(rid.to_vec()));
         }
-        let (values, locator) = decode_secondary_index_key(
-            key,
-            columns,
-            &index.columns,
-            clustered_pk.map(|c| &columns[c]),
-        )?;
-        if !self.covering {
-            return Ok(Entry::Fetch(match locator {
-                DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
-                DecodedLocator::RowId { raw_key, .. } => raw_key.to_vec(),
-            }));
+        if self.covering {
+            let mut row = null_row();
+            decode_index_row(key, columns, &index.columns, clustered_pk, &mut row)?;
+            return Ok(Entry::Row(row));
         }
-        let mut row = vec![Value::Null; columns.len()];
-        for (&col, value) in index.columns.iter().zip(values) {
-            row[col] = value;
-        }
-        if let (Some(col), DecodedLocator::Clustered { pk_val, .. }) = (clustered_pk, locator) {
-            row[col] = pk_val;
-        }
-        Ok(Entry::Row(row))
+        let pk_col = clustered_pk.map(|c| &columns[c]);
+        let (_, locator) = decode_secondary_index_key(key, columns, &index.columns, pk_col)?;
+        Ok(Entry::Fetch(match locator {
+            DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
+            DecodedLocator::RowId { raw_key, .. } => raw_key.to_vec(),
+        }))
     }
 
     /// Length in bytes of the first `cols` columns of `key`.

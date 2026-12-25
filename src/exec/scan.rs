@@ -157,6 +157,21 @@ impl<'a> RowRef<'a> {
         }
     }
 
+    /// `SUBSTRING` of a stored text up to whose end the text is ASCII, which only reads that much of
+    /// it. `None`: it has to be found another way.
+    #[inline]
+    fn ascii_part(&self, idx: usize, position: i128, length: Option<i128>) -> Option<&str> {
+        let Cells::Encoded { row, .. } = &self.cells else {
+            return None;
+        };
+        let text = row.text_bytes(idx)?;
+        let start = usize::try_from(position).ok()?.checked_sub(1)?;
+        let end = start.checked_add(usize::try_from(length?).ok()?)?;
+        let head = &text[..end.min(text.len())];
+        head.is_ascii()
+            .then(|| std::str::from_utf8(head.get(start..).unwrap_or_default()).ok())?
+    }
+
     /// Appends a column as the text protocol sends it.
     #[inline]
     fn append_text(

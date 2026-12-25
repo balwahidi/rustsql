@@ -7,8 +7,7 @@ use super::*;
 use crate::protocol::{write_lenenc_int, write_lenenc_str};
 use crate::row_stream::RowStream;
 use crate::types::{
-    DecimalVal, MICROS_PER_DAY, datetime_to_ymdhms_us, format_date, format_datetime,
-    format_time_fsp,
+    DecimalVal, datetime_to_ymdhms_us, days_to_ymd, format_date, format_datetime, format_time_fsp,
 };
 
 /// Where a query may leave its rows as text.
@@ -87,11 +86,7 @@ pub(super) fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: 
             write_lenenc_str(out, text.as_bytes());
         }
         EvalValue::Float32(v) => write_lenenc_str(out, Value::Float32(*v).to_string().as_bytes()),
-        EvalValue::Date(days) => {
-            append_moment(out, i64::from(*days) * MICROS_PER_DAY, 10, || {
-                format_date(*days)
-            });
-        }
+        EvalValue::Date(days) => append_date(out, *days),
         EvalValue::DateTime(us) => {
             let has_fraction = us.rem_euclid(1_000_000) != 0;
             // A column or result of a known precision shows that many digits.
@@ -198,6 +193,19 @@ const PAIRS: [[u8; 2]; 100] = {
     pairs
 };
 
+fn append_date(out: &mut Vec<u8>, days: i32) {
+    let (year, month, day) = days_to_ymd(days);
+    let Some(year) = usize::try_from(year).ok().filter(|year| *year <= 9999) else {
+        return write_lenenc_str(out, format_date(days).as_bytes());
+    };
+    let [a, b] = PAIRS[year / 100];
+    let [c, d] = PAIRS[year % 100];
+    let [e, f] = PAIRS[usize::from(month)];
+    let [g, h] = PAIRS[usize::from(day)];
+    // The first byte is the length.
+    out.extend_from_slice(&[10, a, b, c, d, b'-', e, f, b'-', g, h]);
+}
+
 /// Appends the first `len` characters of a date and time with 6 fraction digits. `other` gives the
 /// text of a year that does not have 4 digits.
 fn append_moment(out: &mut Vec<u8>, micros: i64, len: usize, other: impl FnOnce() -> String) {
@@ -289,6 +297,15 @@ mod tests {
         };
         assert!(sent == expected, "{sql}");
         sent.len()
+    }
+
+    #[test]
+    fn dates_are_written_as_their_text() {
+        // Every day of some centuries, and days in the first and the last year and outside of them.
+        let days = (-200_000..200_000).chain((-1_000_000..3_100_000).step_by(1_009));
+        for days in days {
+            assert_eq!(text(&Value::Date(days)), format_date(days));
+        }
     }
 
     const TABLES: [(&str, &str); 3] = [

@@ -2626,6 +2626,18 @@ impl<'a> EncodedRow<'a> {
         Ok(Self { bytes, starts })
     }
 
+    /// The bytes of column `idx`, one of the located ones, if it has a text. Unlike
+    /// [`column`](Self::column) this does not check that they are UTF-8.
+    #[inline]
+    pub fn text_bytes(&self, idx: usize) -> Option<&'a [u8]> {
+        let start = self.starts[idx] as usize;
+        if self.bytes[start] != VALUE_TAG_TEXT {
+            return None;
+        }
+        let (len, text) = self.bytes[start + 1..].split_first_chunk()?;
+        text.get(..u32::from_le_bytes(*len) as usize)
+    }
+
     /// Reads column `idx`, which must be one of the located ones.
     #[inline]
     pub fn column(&self, idx: usize) -> Result<ValueRef<'a>, StorageError> {

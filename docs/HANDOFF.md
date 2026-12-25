@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,575 tests in 116 binaries, none ignored, debug build, 2026-12-25.
+The full suite passes on Linux: 1,587 tests in 116 binaries, none ignored, debug build, 2026-12-25.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -268,25 +268,37 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 ## Still slower than MySQL 8.4
 
 Ratios to MySQL 8.4.10 (`8.4.10-0ubuntu0.25.10.1`) on the same machine with `tools/compare/perf2.cjs`,
-100,000 rows, two runs, 2026-12-25; 1.0x is equal, higher is slower. Runs vary by about 20%, some
-queries by more. RustSQL was a release build of `75e209f` with its default page cache of 32 MB, MySQL had a
-buffer pool of 64 MB; 4 virtual CPUs (Intel Xeon, 2.3 GHz), 15 GB of memory. Of the 84 queries 71 are faster by more than 5% and 2 slower by more than 10%, and the
-geometric mean is 0.66. Of the 10 bulk writes (`b ...`) 4 are faster and 2 slower, mean 0.90.
+100,000 rows, 2026-12-25; 1.0x is equal, higher is slower. Median of seven runs, each with freshly loaded
+tables; single runs vary by about 20%, some queries by more. RustSQL was a release build of `1c7dec1` with
+its default page cache of 32 MB, MySQL had a buffer pool of 64 MB; 4 virtual CPUs (Intel Xeon, 2.1 GHz),
+15 GB of memory. Of the 84 queries 71 are faster by more than 5% and 1 is slower by more than 10%, and the
+geometric mean is 0.65. Of the 10 bulk writes (`b ...`) 4 are faster and 3 slower, mean 0.98. An earlier
+session on this day had a mean of 0.90 for the bulk writes (`75e209f`). That build, `9f22a73` and this one,
+run in turn, now give the same ratios for them, so the difference is the machine. `z update 1000` was at
+0.97-1.00x for all three in that run.
 
-Everything that was slower, as the mean of both runs. Up to about 1.05 that is within the noise.
+Everything that was slower. Up to about 1.05 that is within the noise.
 
 | Query | Time |
 |---|---|
-| `d distinct int`: `SELECT DISTINCT` of an indexed integer column | 1.22x |
-| `b update no index`: 1,000 rows, column without an index | 1.22x |
-| `b insert select`: 1,000 rows | 1.14x |
-| `s str_to_date names` | 1.10x |
-| `j point`, `b update index` | 1.07x |
-| `r order pk desc 20` | 1.06x |
-| `r filter idx order` | 1.05x |
-| `s coalesce`, `z update 1000`, `b insert fk` | 1.04x |
-| `z update pk`, `s str_to_date`, `b insert` | 1.03x |
-| `z insert select`, `b insert unique` | 1.02x |
+| `b update no index`: 1,000 rows, column without an index | 1.34x |
+| `b insert select`: 1,000 rows | 1.25x |
+| `z update 1000` | 1.19x |
+| `b update index` | 1.17x |
+| `b insert` | 1.10x |
+| `r filter idx order` | 1.08x |
+| `s select all`, `b insert unique` | 1.07x |
+| `s coalesce` | 1.06x |
+| `z update pk` | 1.05x |
+| `b insert fk` | 1.04x |
+| `z insert select` | 1.03x |
+| `j point` | 1.02x |
+
+`d distinct int` was 1.03x before `6e12918` and is 0.81x now, `s str_to_date names` 0.98x and 0.82x. The
+distinct values of an index are read by jumps (`jump_in_leaf` in `src/storage/btree.rs`): within the leaf,
+then in its neighbour, then from the root. A jump has to look in its own leaf first, because after an entry
+with overflow pages the scan has not done that yet. `perf2.cjs` repeats the query only 8 times, and its
+first repeats are slower than the later ones on both servers.
 
 Not in `perf2.cjs`: `UPDATE ... SET a=a` of 1,000 rows, which changes nothing, took 1.6x. 3.9 million rows in
 statements of 5,000, into a table with a second index, took 106 s against 71 s (once, both servers at

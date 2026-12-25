@@ -212,9 +212,14 @@ impl Node<'_> {
                     value: Node::Column(idx),
                     position,
                     length,
-                } if *position != 0 => Ok(row
-                    .text(*idx)?
-                    .map(|text| &text[range_of_substring(text, *position, *length)])),
+                } if *position != 0 => {
+                    if let Some(part) = row.ascii_part(*idx, *position, *length) {
+                        return Ok(Some(part));
+                    }
+                    Ok(row
+                        .text(*idx)?
+                        .map(|text| &text[range_of_substring(text, *position, *length)]))
+                }
                 _ => Err(NotInt),
             },
             _ => Err(NotInt),
