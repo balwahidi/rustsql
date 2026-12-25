@@ -150,6 +150,34 @@ impl QueryStore<'_> {
         Some(FoundTable { db, key, info })
     }
 
+    /// The columns and keys of a table of this store, unless tables elsewhere come into question.
+    pub(super) fn own_schema(&self, db: &str, table: &str) -> Option<&TableSchema> {
+        if other_tables().is_some() {
+            return None;
+        }
+        let key = self.resolve_table_key(&self.resolve_database_name(db)?, table)?;
+        match self {
+            Self::Persistent { store, overlay, .. } => {
+                Some(&store.get_entry_in_tx(*overlay, &key)?.schema)
+            }
+            Self::InMemory { tables, .. } => Some(&tables.get(&key)?.schema),
+        }
+    }
+
+    fn has_own_table(&self, db: &str, table: &str) -> bool {
+        self.resolve_database_name(db)
+            .is_some_and(|db| self.resolve_table_key(&db, table).is_some())
+    }
+
+    /// Whether [`find_table`](Self::find_table) finds something, without copying its columns.
+    pub(super) fn has_table(&self, db: &str, table: &str, in_view: bool) -> bool {
+        if other_tables().is_none() {
+            self.has_own_table(db, table)
+        } else {
+            self.find_table(db, table, in_view).is_some()
+        }
+    }
+
     /// Finds the table `db.table`. The body of a view does not see temporary tables.
     pub(super) fn find_table(&self, db: &str, table: &str, in_view: bool) -> Option<FoundTable> {
         let Some(other) = other_tables() else {

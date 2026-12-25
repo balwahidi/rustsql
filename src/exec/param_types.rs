@@ -193,9 +193,12 @@ fn compared_value(column: ColumnType, place: Place, value: &Value) -> Option<Val
                 return place.is_alone().then_some(Value::BigInt(0));
             }
             // A number of eight digits or less has no time.
-            convert::stored_moment(&value_to_eval(value))
-                .filter(|_| n >= 1e8)
-                .map(Value::DateTime)
+            let value = match column {
+                ColumnType::Date if n < 1e8 => return None,
+                _ if n < 1e8 => EvalValue::Int(n as i128),
+                _ => value_to_eval(value),
+            };
+            convert::stored_moment(&value).map(Value::DateTime)
         }
         ColumnType::Time => {
             let n = number(value)?;

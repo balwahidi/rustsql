@@ -2457,11 +2457,12 @@ impl<'c> Compiler<'c> {
                 ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time | ColumnType::Bit(_)
             )
         );
-        let is_text = matches!(
-            &node,
-            Node::Call(call) if matches!(call.func, ScalarFunc::Upper | ScalarFunc::Lower)
-        );
-        if is_other_column || is_text {
+        let is_text = match &node {
+            Node::Call(call) => matches!(call.func, ScalarFunc::Upper | ScalarFunc::Lower),
+            Node::Native(native, _) => native.is_text(),
+            _ => false,
+        };
+        if is_other_column || is_text || stmt_env::get().stored_expression {
             return node;
         }
         let outer = self.env.outer.map(OuterScope::Ctx);
@@ -2658,6 +2659,8 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
+                self.round_constant(left, &mut l, &r);
+                self.round_constant(right, &mut r, &l);
                 self.convert_constant(left, &mut l, &r);
                 self.convert_constant(right, &mut r, &l);
                 self.whole_beside_integer(left, &mut l, &r);
@@ -2695,6 +2698,10 @@ impl<'c> Compiler<'c> {
                     return self
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
+                }
+                if !expr_has_any_column(low_expr) && !expr_has_any_column(high_expr) {
+                    self.round_constant(low_expr, &mut low, &value);
+                    self.round_constant(high_expr, &mut high, &value);
                 }
                 let mixed = if self
                     .column_type(&value)
@@ -2764,6 +2771,9 @@ impl<'c> Compiler<'c> {
                             .then(|| self.interpreted_pred(expr));
                     };
                     let mut constant = Node::Const(constant);
+                    if constants::is_converted_list(list) {
+                        self.round_constant(item, &mut constant, &node);
+                    }
                     let year_list =
                         list.len() > 1 && self.column_type(&node) == Some(ColumnType::Year);
                     if year_list
@@ -2921,6 +2931,17 @@ impl<'c> Compiler<'c> {
         let whole = col_type != ColumnType::Year;
         if let convert::ForColumn::As(converted) = convert::for_column(col_type, value, whole) {
             *value = converted;
+        }
+    }
+
+    /// See [`constants::rounded`].
+    fn round_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+        if let (Node::Const(value), Node::Column(idx)) = (constant, other)
+            && let Some((_, column)) = find_col_def_by_global(self.env.scope, *idx)
+            && let Some(rounded) =
+                constants::rounded(column.col_type, || column.temporal_fsp, expr, value)
+        {
+            *value = rounded;
         }
     }
 

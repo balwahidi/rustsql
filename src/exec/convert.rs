@@ -702,12 +702,67 @@ fn moment_from(number: &EvalValue<'_>, reading: Reading) -> Option<i64> {
         EvalValue::Float(_) | EvalValue::Float32(_) => n.trunc() as i128,
         v => exact_integer(v).unwrap_or(0),
     };
-    let fraction = if n > 0.0 {
-        (n.fract() * 1e6).round() as u32
-    } else {
-        0
+    let fraction = match number {
+        // Next to fourteen digits a `DOUBLE` has room for two or three more.
+        EvalValue::Decimal(d) if n > 0.0 => d
+            .to_string()
+            .split_once('.')
+            .map_or(0, |(_, digits)| fraction_micros(digits.as_bytes())),
+        _ if n > 0.0 => (n.fract() * 1e6).round() as u32,
+        _ => 0,
     };
     read_moment_number(whole, fraction.min(999_999), reading)
+}
+
+/// Whether a value next to a date or time column can have more digits after the point than the
+/// column.
+pub(super) fn has_digits_to_round(column: ColumnType, value: &EvalValue<'_>) -> bool {
+    let is_time = column == ColumnType::Time;
+    let is_date = matches!(
+        column,
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+    );
+    match value {
+        EvalValue::Text(text) => is_time && text.contains('.'),
+        EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
+            (is_time || is_date) && double(value).is_some_and(|n| n.fract() != 0.0)
+        }
+        _ => false,
+    }
+}
+
+/// The value of a date or time column with `fsp` digits after the point that a number or string
+/// stands for. `None` if that is none.
+pub(super) fn rounded(
+    column: ColumnType,
+    fsp: u8,
+    value: &EvalValue<'_>,
+) -> Option<EvalValue<'static>> {
+    use super::functions::datetime::round_to;
+    if column == ColumnType::Time {
+        let micros = match string_of(value) {
+            Some(text) => parse_time_str(&text).ok()?,
+            None => time_of_number(double(value)?)?,
+        };
+        return Some(EvalValue::Time(round_to(micros, fsp)));
+    }
+    let number = double(value)?;
+    // Eight digits or less are a date without a time. Next to a `TIMESTAMP` they stay a number, which
+    // is before all dates.
+    if number < 1e8 {
+        if column == ColumnType::Timestamp {
+            return Some(EvalValue::Int(0));
+        }
+        return exact_moment(&EvalValue::Int(number as i128)).map(EvalValue::DateTime);
+    }
+    let micros = exact_moment(value)?;
+    Some(EvalValue::DateTime(match column {
+        ColumnType::Date => {
+            let micros = round_to(micros, 0);
+            micros - micros.rem_euclid(MICROS_PER_DAY)
+        }
+        _ => round_to(micros, fsp),
+    }))
 }
 
 /// Whether a value is a number that is no date. `0` is the zero date, which is before every date.

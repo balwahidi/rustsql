@@ -999,3 +999,556 @@ fn parameters_follow_a_changed_column() {
         ("EXECUTE s USING @f", "1"),
     ]);
 }
+
+#[test]
+fn constants_are_rounded_to_the_digits_of_time_columns() {
+    check(&[
+        (
+            "CREATE TABLE a (id INT PRIMARY KEY, t0 TIME, t2 TIME(2), dt0 DATETIME, dt2 DATETIME(2), ts0 TIMESTAMP NULL, d DATE)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO a VALUES (1, '00:00:23', '00:00:23', '2024-02-29 10:00:23', '2024-02-29 10:00:23', '2024-02-29 10:00:23', '2024-02-29'), (2, '00:00:24', '00:00:23.50', '2024-02-29 10:00:24', '2024-02-29 10:00:23.50', '2024-02-29 10:00:24', '2024-03-01'), (3, '00:00:25', '00:00:23.51', '2024-02-29 10:00:25', '2024-02-29 10:00:23.51', '2024-02-29 10:00:25', '2024-02-28'), (4, '-00:00:24', '00:00:24', '2024-02-29 00:00:00', '2024-02-29 00:00:00', '2024-02-29 00:00:00', '2024-12-31'), (5, '-00:00:23', '-00:00:23.50', '2024-03-01 00:00:00', '2024-03-01 00:00:00', '2024-03-01 00:00:00', '2025-01-01'), (6, NULL, NULL, NULL, NULL, NULL, NULL)",
+            "OK 6",
+        ),
+        (
+            "CREATE TABLE b (id INT PRIMARY KEY, t0 TIME, t2 TIME(2), dt0 DATETIME, dt2 DATETIME(2), ts0 TIMESTAMP NULL, d DATE, KEY (t0), KEY (t2), KEY (dt0), KEY (dt2), KEY (ts0), KEY (d))",
+            "OK 0",
+        ),
+        ("INSERT INTO b SELECT * FROM a", "OK 6"),
+        ("CREATE TABLE p (t0 TIME PRIMARY KEY, id INT)", "OK 0"),
+        (
+            "INSERT INTO p SELECT t0, id FROM a WHERE t0 IS NOT NULL",
+            "OK 5",
+        ),
+        ("SELECT id FROM a WHERE t0 = 23.5 ORDER BY id", "2"),
+        ("SELECT id FROM a WHERE t0 < 23.5 ORDER BY id", "1;4;5"),
+        ("SELECT id FROM a WHERE t0 > 23.5 ORDER BY id", "3"),
+        ("SELECT id FROM a WHERE t0 <= 23.4 ORDER BY id", "1;4;5"),
+        ("SELECT id FROM a WHERE 23.4 <= t0 ORDER BY id", "1;2;3"),
+        (
+            "SELECT id FROM a WHERE t0 IN (23.5, 23.4) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM a WHERE t0 BETWEEN 23.4 AND 23.5 ORDER BY id",
+            "1;2",
+        ),
+        ("SELECT id FROM a WHERE t0 <> 23.5 ORDER BY id", "1;3;4;5"),
+        ("SELECT id FROM a WHERE t0 = '00:00:23.5' ORDER BY id", "2"),
+        (
+            "SELECT id FROM a WHERE t0 < '00:00:23.5' ORDER BY id",
+            "1;4;5",
+        ),
+        ("SELECT id FROM a WHERE t0 > '00:00:23.5' ORDER BY id", "3"),
+        (
+            "SELECT id FROM a WHERE t0 <= '00:00:23.4' ORDER BY id",
+            "1;4;5",
+        ),
+        (
+            "SELECT id FROM a WHERE '00:00:23.4' <= t0 ORDER BY id",
+            "1;2;3",
+        ),
+        (
+            "SELECT id FROM a WHERE t0 IN ('00:00:23.5', '00:00:23.4') ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM a WHERE t0 BETWEEN '00:00:23.4' AND '00:00:23.5' ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM a WHERE t0 <> '00:00:23.5' ORDER BY id",
+            "1;3;4;5",
+        ),
+        ("SELECT id FROM a WHERE t0 = -23.5 ORDER BY id", "4"),
+        ("SELECT id FROM a WHERE t0 < -23.5 ORDER BY id", ""),
+        ("SELECT id FROM a WHERE t0 > -23.5 ORDER BY id", "1;2;3;5"),
+        ("SELECT id FROM a WHERE t0 <= -23.4 ORDER BY id", "4;5"),
+        ("SELECT id FROM a WHERE -23.4 <= t0 ORDER BY id", "1;2;3;5"),
+        (
+            "SELECT id FROM a WHERE t0 IN (-23.5, -23.4) ORDER BY id",
+            "4;5",
+        ),
+        (
+            "SELECT id FROM a WHERE t0 BETWEEN -23.4 AND -23.5 ORDER BY id",
+            "",
+        ),
+        ("SELECT id FROM a WHERE t0 <> -23.5 ORDER BY id", "1;2;3;5"),
+        ("SELECT id FROM a WHERE t2 = 23.505 ORDER BY id", "3"),
+        ("SELECT id FROM a WHERE t2 < 23.505 ORDER BY id", "1;2;5"),
+        ("SELECT id FROM a WHERE t2 > 23.505 ORDER BY id", "4"),
+        (
+            "SELECT id FROM a WHERE t2 <= '00:00:23.504' ORDER BY id",
+            "1;2;5",
+        ),
+        (
+            "SELECT id FROM a WHERE '00:00:23.504' <= t2 ORDER BY id",
+            "2;3;4",
+        ),
+        (
+            "SELECT id FROM a WHERE t2 IN (23.505, '00:00:23.504') ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM a WHERE t2 BETWEEN '00:00:23.504' AND 23.505 ORDER BY id",
+            "2;3",
+        ),
+        ("SELECT id FROM a WHERE t2 <> 23.505 ORDER BY id", "1;2;4;5"),
+        (
+            "SELECT id FROM a WHERE dt0 = 20240229100023.5 ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 < 20240229100023.5 ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 > 20240229100023.5 ORDER BY id",
+            "3;5",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 <= 20240229100023.4 ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM a WHERE 20240229100023.4 <= dt0 ORDER BY id",
+            "1;2;3;5",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 IN (20240229100023.5, 20240229100023.4) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 BETWEEN 20240229100023.4 AND 20240229100023.5 ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 <> 20240229100023.5 ORDER BY id",
+            "1;3;4;5",
+        ),
+        ("SELECT id FROM a WHERE dt0 = 20240229.5 ORDER BY id", "4"),
+        ("SELECT id FROM a WHERE dt0 < 20240229.5 ORDER BY id", ""),
+        (
+            "SELECT id FROM a WHERE dt0 > 20240229.5 ORDER BY id",
+            "1;2;3;5",
+        ),
+        ("SELECT id FROM a WHERE dt0 <= 20240229.4 ORDER BY id", "4"),
+        (
+            "SELECT id FROM a WHERE 20240229.4 <= dt0 ORDER BY id",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 IN (20240229.5, 20240229.4) ORDER BY id",
+            "4",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 BETWEEN 20240229.4 AND 20240229.5 ORDER BY id",
+            "4",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 <> 20240229.5 ORDER BY id",
+            "1;2;3;5",
+        ),
+        (
+            "SELECT id FROM a WHERE dt2 = 20240229100023.505 ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM a WHERE dt2 < 20240229100023.505 ORDER BY id",
+            "1;2;4",
+        ),
+        (
+            "SELECT id FROM a WHERE dt2 > 20240229100023.505 ORDER BY id",
+            "5",
+        ),
+        (
+            "SELECT id FROM a WHERE dt2 <= 20240229100023.504 ORDER BY id",
+            "1;2;4",
+        ),
+        (
+            "SELECT id FROM a WHERE 20240229100023.504 <= dt2 ORDER BY id",
+            "2;3;5",
+        ),
+        (
+            "SELECT id FROM a WHERE dt2 IN (20240229100023.505, 20240229100023.504) ORDER BY id",
+            "2;3",
+        ),
+        (
+            "SELECT id FROM a WHERE dt2 BETWEEN 20240229100023.504 AND 20240229100023.505 ORDER BY id",
+            "2;3",
+        ),
+        (
+            "SELECT id FROM a WHERE dt2 <> 20240229100023.505 ORDER BY id",
+            "1;2;4;5",
+        ),
+        (
+            "SELECT id FROM a WHERE ts0 = 20240229100023.5 ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM a WHERE ts0 < 20240229100023.5 ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM a WHERE ts0 > 20240229100023.5 ORDER BY id",
+            "3;5",
+        ),
+        (
+            "SELECT id FROM a WHERE ts0 <= 20240229100023.4 ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM a WHERE 20240229100023.4 <= ts0 ORDER BY id",
+            "1;2;3;5",
+        ),
+        (
+            "SELECT id FROM a WHERE ts0 IN (20240229100023.5, 20240229100023.4) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM a WHERE ts0 BETWEEN 20240229100023.4 AND 20240229100023.5 ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM a WHERE ts0 <> 20240229100023.5 ORDER BY id",
+            "1;3;4;5",
+        ),
+        (
+            "SELECT id FROM a WHERE d = 20240228235959.5 ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM a WHERE d < 20240228235959.5 ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM a WHERE d > 20240228235959.5 ORDER BY id",
+            "2;4;5",
+        ),
+        (
+            "SELECT id FROM a WHERE d <= 20240228235959.4 ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM a WHERE 20240228235959.4 <= d ORDER BY id",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM a WHERE d IN (20240228235959.5, 20240228235959.4) ORDER BY id",
+            "1;3",
+        ),
+        (
+            "SELECT id FROM a WHERE d BETWEEN 20240228235959.4 AND 20240228235959.5 ORDER BY id",
+            "1;3",
+        ),
+        (
+            "SELECT id FROM a WHERE d <> 20240228235959.5 ORDER BY id",
+            "2;3;4;5",
+        ),
+        (
+            "SELECT id FROM a WHERE t0 > TIME'00:00:23.5' ORDER BY id",
+            "2;3",
+        ),
+        (
+            "SELECT id FROM a WHERE dt0 > '2024-02-29 10:00:23.5' ORDER BY id",
+            "2;3;5",
+        ),
+        ("SELECT id FROM a WHERE t0 > 23 + 0.5 ORDER BY id", "3"),
+        (
+            "SELECT id FROM a WHERE t0 IN ('00:00:23.5', 10) ORDER BY id",
+            "",
+        ),
+        ("SELECT id FROM b WHERE t0 = 23.5 ORDER BY id", "2"),
+        ("SELECT id FROM b WHERE t0 < 23.5 ORDER BY id", "1;4;5"),
+        ("SELECT id FROM b WHERE t0 > 23.5 ORDER BY id", "3"),
+        ("SELECT id FROM b WHERE t0 <= 23.4 ORDER BY id", "1;4;5"),
+        ("SELECT id FROM b WHERE 23.4 <= t0 ORDER BY id", "1;2;3"),
+        (
+            "SELECT id FROM b WHERE t0 IN (23.5, 23.4) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM b WHERE t0 BETWEEN 23.4 AND 23.5 ORDER BY id",
+            "1;2",
+        ),
+        ("SELECT id FROM b WHERE t0 <> 23.5 ORDER BY id", "1;3;4;5"),
+        ("SELECT id FROM b WHERE t0 = '00:00:23.5' ORDER BY id", "2"),
+        (
+            "SELECT id FROM b WHERE t0 < '00:00:23.5' ORDER BY id",
+            "1;4;5",
+        ),
+        ("SELECT id FROM b WHERE t0 > '00:00:23.5' ORDER BY id", "3"),
+        (
+            "SELECT id FROM b WHERE t0 <= '00:00:23.4' ORDER BY id",
+            "1;4;5",
+        ),
+        (
+            "SELECT id FROM b WHERE '00:00:23.4' <= t0 ORDER BY id",
+            "1;2;3",
+        ),
+        (
+            "SELECT id FROM b WHERE t0 IN ('00:00:23.5', '00:00:23.4') ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM b WHERE t0 BETWEEN '00:00:23.4' AND '00:00:23.5' ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM b WHERE t0 <> '00:00:23.5' ORDER BY id",
+            "1;3;4;5",
+        ),
+        ("SELECT id FROM b WHERE t0 = -23.5 ORDER BY id", "4"),
+        ("SELECT id FROM b WHERE t0 < -23.5 ORDER BY id", ""),
+        ("SELECT id FROM b WHERE t0 > -23.5 ORDER BY id", "1;2;3;5"),
+        ("SELECT id FROM b WHERE t0 <= -23.4 ORDER BY id", "4;5"),
+        ("SELECT id FROM b WHERE -23.4 <= t0 ORDER BY id", "1;2;3;5"),
+        (
+            "SELECT id FROM b WHERE t0 IN (-23.5, -23.4) ORDER BY id",
+            "4;5",
+        ),
+        (
+            "SELECT id FROM b WHERE t0 BETWEEN -23.4 AND -23.5 ORDER BY id",
+            "",
+        ),
+        ("SELECT id FROM b WHERE t0 <> -23.5 ORDER BY id", "1;2;3;5"),
+        ("SELECT id FROM b WHERE t2 = 23.505 ORDER BY id", "3"),
+        ("SELECT id FROM b WHERE t2 < 23.505 ORDER BY id", "1;2;5"),
+        ("SELECT id FROM b WHERE t2 > 23.505 ORDER BY id", "4"),
+        (
+            "SELECT id FROM b WHERE t2 <= '00:00:23.504' ORDER BY id",
+            "1;2;5",
+        ),
+        (
+            "SELECT id FROM b WHERE '00:00:23.504' <= t2 ORDER BY id",
+            "2;3;4",
+        ),
+        (
+            "SELECT id FROM b WHERE t2 IN (23.505, '00:00:23.504') ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM b WHERE t2 BETWEEN '00:00:23.504' AND 23.505 ORDER BY id",
+            "2;3",
+        ),
+        ("SELECT id FROM b WHERE t2 <> 23.505 ORDER BY id", "1;2;4;5"),
+        (
+            "SELECT id FROM b WHERE dt0 = 20240229100023.5 ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 < 20240229100023.5 ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 > 20240229100023.5 ORDER BY id",
+            "3;5",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 <= 20240229100023.4 ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM b WHERE 20240229100023.4 <= dt0 ORDER BY id",
+            "1;2;3;5",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 IN (20240229100023.5, 20240229100023.4) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 BETWEEN 20240229100023.4 AND 20240229100023.5 ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 <> 20240229100023.5 ORDER BY id",
+            "1;3;4;5",
+        ),
+        ("SELECT id FROM b WHERE dt0 = 20240229.5 ORDER BY id", "4"),
+        ("SELECT id FROM b WHERE dt0 < 20240229.5 ORDER BY id", ""),
+        (
+            "SELECT id FROM b WHERE dt0 > 20240229.5 ORDER BY id",
+            "1;2;3;5",
+        ),
+        ("SELECT id FROM b WHERE dt0 <= 20240229.4 ORDER BY id", "4"),
+        (
+            "SELECT id FROM b WHERE 20240229.4 <= dt0 ORDER BY id",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 IN (20240229.5, 20240229.4) ORDER BY id",
+            "4",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 BETWEEN 20240229.4 AND 20240229.5 ORDER BY id",
+            "4",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 <> 20240229.5 ORDER BY id",
+            "1;2;3;5",
+        ),
+        (
+            "SELECT id FROM b WHERE dt2 = 20240229100023.505 ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM b WHERE dt2 < 20240229100023.505 ORDER BY id",
+            "1;2;4",
+        ),
+        (
+            "SELECT id FROM b WHERE dt2 > 20240229100023.505 ORDER BY id",
+            "5",
+        ),
+        (
+            "SELECT id FROM b WHERE dt2 <= 20240229100023.504 ORDER BY id",
+            "1;2;4",
+        ),
+        (
+            "SELECT id FROM b WHERE 20240229100023.504 <= dt2 ORDER BY id",
+            "2;3;5",
+        ),
+        (
+            "SELECT id FROM b WHERE dt2 IN (20240229100023.505, 20240229100023.504) ORDER BY id",
+            "2;3",
+        ),
+        (
+            "SELECT id FROM b WHERE dt2 BETWEEN 20240229100023.504 AND 20240229100023.505 ORDER BY id",
+            "2;3",
+        ),
+        (
+            "SELECT id FROM b WHERE dt2 <> 20240229100023.505 ORDER BY id",
+            "1;2;4;5",
+        ),
+        (
+            "SELECT id FROM b WHERE ts0 = 20240229100023.5 ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM b WHERE ts0 < 20240229100023.5 ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM b WHERE ts0 > 20240229100023.5 ORDER BY id",
+            "3;5",
+        ),
+        (
+            "SELECT id FROM b WHERE ts0 <= 20240229100023.4 ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM b WHERE 20240229100023.4 <= ts0 ORDER BY id",
+            "1;2;3;5",
+        ),
+        (
+            "SELECT id FROM b WHERE ts0 IN (20240229100023.5, 20240229100023.4) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM b WHERE ts0 BETWEEN 20240229100023.4 AND 20240229100023.5 ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM b WHERE ts0 <> 20240229100023.5 ORDER BY id",
+            "1;3;4;5",
+        ),
+        (
+            "SELECT id FROM b WHERE d = 20240228235959.5 ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM b WHERE d < 20240228235959.5 ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM b WHERE d > 20240228235959.5 ORDER BY id",
+            "2;4;5",
+        ),
+        (
+            "SELECT id FROM b WHERE d <= 20240228235959.4 ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM b WHERE 20240228235959.4 <= d ORDER BY id",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM b WHERE d BETWEEN 20240228235959.4 AND 20240228235959.5 ORDER BY id",
+            "1;3",
+        ),
+        (
+            "SELECT id FROM b WHERE d <> 20240228235959.5 ORDER BY id",
+            "2;3;4;5",
+        ),
+        (
+            "SELECT id FROM b WHERE t0 > TIME'00:00:23.5' ORDER BY id",
+            "2;3",
+        ),
+        (
+            "SELECT id FROM b WHERE dt0 > '2024-02-29 10:00:23.5' ORDER BY id",
+            "2;3;5",
+        ),
+        ("SELECT id FROM b WHERE t0 > 23 + 0.5 ORDER BY id", "3"),
+        (
+            "SELECT id FROM b WHERE t0 IN ('00:00:23.5', 10) ORDER BY id",
+            "",
+        ),
+        ("SELECT id FROM p WHERE t0 = 23.5", "2"),
+        ("SELECT id FROM p WHERE t0 > 23.5", "3"),
+        (
+            "SELECT id, t0 = 23.5, t0 < 23.5, dt0 = 20240229100023.5 FROM a ORDER BY t0 = 23.5, id",
+            "6|NULL|NULL|NULL;1|0|1|0;3|0|0|0;4|0|1|0;5|0|1|0;2|1|0|1",
+        ),
+        (
+            "SELECT x.id, y.id FROM a x JOIN b y ON x.t0 = 23.5 AND y.t0 = 23.4",
+            "2|1",
+        ),
+        (
+            "SELECT id FROM (SELECT id, MAX(t0) m FROM a GROUP BY id) q WHERE m = 23.5",
+            "2",
+        ),
+        (
+            "SELECT id FROM a x WHERE EXISTS (SELECT 1 FROM b y WHERE y.t0 = 23.5 AND y.id = x.id)",
+            "2",
+        ),
+        (
+            "SET @n = 23.5, @s = '00:00:23.5', @dt = 20240229100023.5, @d = 20240229.5",
+            "OK 0",
+        ),
+        (
+            "PREPARE s FROM 'SELECT id FROM a WHERE t0 > ? ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE s USING @n", "2;3"),
+        ("EXECUTE s USING @s", "2;3"),
+        (
+            "PREPARE s FROM 'SELECT id FROM a WHERE dt0 > ? ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE s USING @dt", "2;3;5"),
+        ("EXECUTE s USING @d", "1;2;3;5"),
+        (
+            "PREPARE s FROM 'SELECT id FROM b WHERE dt0 = ? ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE s USING @d", "4"),
+        ("SELECT id FROM a WHERE t0 = @n", ""),
+        ("SET sql_mode = 'TIME_TRUNCATE_FRACTIONAL'", "OK 0"),
+        ("SELECT id FROM a WHERE t0 = 23.5", "1"),
+        ("SELECT id FROM b WHERE dt0 = 20240229100023.5", "1"),
+        ("SET sql_mode = DEFAULT", "OK 0"),
+        (
+            "CREATE TABLE g (t TIME, x INT AS (t = 23.5), y INT AS (t = 23.5) STORED, CHECK (t <> 30.5))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO g (t) VALUES ('00:00:24'), ('00:00:23')",
+            "OK 2",
+        ),
+        ("SELECT * FROM g ORDER BY t", "00:00:23|0|0;00:00:24|1|1"),
+        ("INSERT INTO g (t) VALUES ('00:00:31')", "E3819"),
+        ("UPDATE b SET id = id + 10 WHERE t0 = 23.5", "OK 1"),
+        ("DELETE FROM b WHERE dt0 <= 20240229100022.5", "OK 2"),
+        ("SELECT id FROM b ORDER BY id", "3;5;6;12"),
+    ]);
+}

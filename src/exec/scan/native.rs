@@ -223,6 +223,11 @@ impl Node<'_> {
 }
 
 impl Native<'_> {
+    /// Whether every value is a string or `NULL`.
+    pub(super) const fn is_text(&self) -> bool {
+        matches!(self, Self::Concat { .. } | Self::Substring { .. })
+    }
+
     pub(super) fn eval<'r>(
         &'r self,
         row: &'r RowRef<'_>,

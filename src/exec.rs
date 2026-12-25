@@ -545,7 +545,10 @@ fn encode_sec_prefix_val(out: &mut Vec<u8>, col: &ColumnDef, val: &Value) -> boo
     }
 }
 
-fn needed_cols_to_mask(cols: &HashSet<usize>, total_cols: usize) -> Option<u64> {
+fn needed_cols_to_mask<'c>(
+    cols: impl IntoIterator<Item = &'c usize>,
+    total_cols: usize,
+) -> Option<u64> {
     if total_cols > 64 {
         return None;
     }
@@ -7912,7 +7915,7 @@ pub fn try_extract_dml_point_pk(
         params,
         "where clause",
     )?;
-    match classify_bound_const(pk_col_def.col_type, &rhs, ctx, val_expr.span)? {
+    match bound_for_column(pk_col_def, val_expr, &rhs, ctx)? {
         BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => Ok(Some(None)),
         BoundConst::Exact(val) => match encode_raw_pk_val(pk_col_def, &val) {
             Ok(raw_pk) => Ok(Some(Some(raw_pk))),
@@ -14299,8 +14302,16 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            let operands = [(&**target, v), (&**low, lo), (&**high, hi)];
             let sq = subq.as_deref();
+            let (mut lo, mut hi) = (lo, hi);
+            if !expr_has_any_column(low) && !expr_has_any_column(high) {
+                let digits = |column: &Expr<'_>| {
+                    exact_time::fraction_digits(column, scope, aliases, ctx, params, sq)
+                };
+                round_beside((target, &v), (low, &mut lo), digits);
+                round_beside((target, &v), (high, &mut hi), digits);
+            }
+            let operands = [(&**target, v), (&**low, lo), (&**high, hi)];
             let outer = sq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
             let res = is_between(operands, coll, ctx, params, expr.span, |operand| {
                 infer_expr_type(
@@ -14355,6 +14366,19 @@ fn eval_bool_with_upsert(
                 } else {
                     v.clone()
                 };
+                let mut iv = iv;
+                if constants::is_converted_list(list) {
+                    round_beside((target, &v), (item, &mut iv), |column| {
+                        exact_time::fraction_digits(
+                            column,
+                            scope,
+                            aliases,
+                            ctx,
+                            params,
+                            subq.as_deref(),
+                        )
+                    });
+                }
                 let eq = equals_item((target, v), (item, iv), list, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
                 if acc == TriBool::True {
@@ -14675,7 +14699,12 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
-            let (l, r) = row.both(left, right, subq.as_deref_mut())?;
+            let (l, r) = if choices::is_choice(left) || choices::is_choice(right) {
+                row.both(left, right, subq.as_deref_mut())?
+            } else {
+                let l = row.value(left, subq.as_deref_mut())?;
+                (l, row.value(right, subq.as_deref_mut())?)
+            };
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(
                     e.kind,
@@ -14692,6 +14721,12 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
+            let (mut l, mut r) = (l, r);
+            let digits = |column: &Expr<'_>| {
+                exact_time::fraction_digits(column, scope, aliases, ctx, params, subq.as_deref())
+            };
+            round_beside((left, &l), (right, &mut r), digits);
+            round_beside((right, &r), (left, &mut l), digits);
             compare_operands((left, l), (right, r), *op, coll, ctx, expr.span)
         }
         _ => eval_truth(&row.number(expr, subq)?, ctx, expr.span),
@@ -14881,8 +14916,49 @@ fn is_of_row(expr: &Expr<'_>) -> bool {
     expr_has_any_column(expr) && !constants::is_constant_result(expr)
 }
 
+/// Whether a value is a number that nothing beside it can turn into another value.
+const fn is_bare_number(value: &EvalValue<'_>) -> bool {
+    matches!(
+        value,
+        EvalValue::Int(_) | EvalValue::UInt(_) | EvalValue::Decimal(_) | EvalValue::Float(_)
+    )
+}
+
+/// Rounds a constant to the `digits` after the point that a date or time column has, see
+/// [`constants::rounded`].
+fn round_beside(
+    (column, stored): (&Expr<'_>, &EvalValue<'_>),
+    (constant, value): (&Expr<'_>, &mut EvalValue<'_>),
+    digits: impl FnOnce(&Expr<'_>) -> u8,
+) {
+    let col_type = match stored {
+        EvalValue::Time(_) => ColumnType::Time,
+        EvalValue::DateTime(_) => ColumnType::DateTime,
+        EvalValue::Date(_) => ColumnType::Date,
+        _ => return,
+    };
+    if matches!(column.kind, ExprKind::Column { .. })
+        && let Some(rounded) = constants::rounded(col_type, || digits(column), constant, value)
+    {
+        *value = rounded;
+    }
+}
+
 /// [`convert::beside`] for both operands of a comparison.
 fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut EvalValue<'a>)) {
+    // Next to a column a constant is not read as a `DOUBLE`.
+    let is_exact = |constant: &Expr<'_>, other: &Expr<'_>| {
+        expr_is_deterministic_const(constant) && matches!(other.kind, ExprKind::Column { .. })
+    };
+    if is_bare_number(left.1) && is_bare_number(right.1) {
+        if matches!(left.1, EvalValue::Float(_)) && is_exact(left.0, right.0) {
+            convert::whole_beside_integer(left.0, left.1, right.1);
+        }
+        if matches!(right.1, EvalValue::Float(_)) && is_exact(right.0, left.0) {
+            convert::whole_beside_integer(right.0, right.1, left.1);
+        }
+        return;
+    }
     let temporal = |v: &EvalValue<'_>| {
         matches!(
             v,
@@ -14897,21 +14973,11 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
             convert::beside_column(right.1, left.1);
         }
     }
-    // Next to a column a constant is not read as a `DOUBLE`.
-    let is_exact = |constant: &Expr<'_>, other: &Expr<'_>| {
-        expr_is_deterministic_const(constant) && matches!(other.kind, ExprKind::Column { .. })
-    };
     if !is_exact(left.0, right.0) {
         convert::read_quietly(left.0, left.1, right.1);
     }
     if !is_exact(right.0, left.0) {
         convert::read_quietly(right.0, right.1, left.1);
-    }
-    if is_exact(left.0, right.0) {
-        convert::whole_beside_integer(left.0, left.1, right.1);
-    }
-    if is_exact(right.0, left.0) {
-        convert::whole_beside_integer(right.0, right.1, left.1);
     }
     null_if_no_date(left.0, left.1, right.1);
     null_if_no_date(right.0, right.1, left.1);
@@ -19028,6 +19094,18 @@ fn classify_i128_bound_bigint(n: i128) -> BoundConst {
 /// `2^53`: smaller whole numbers are all exact as `f64`.
 const MAX_EXACT_INT_IN_F64: f64 = 9_007_199_254_740_992.0;
 
+/// [`classify_bound_const`] for a constant that is compared with `column`.
+fn bound_for_column(
+    column: &ColumnDef,
+    constant: &Expr<'_>,
+    value: &EvalValue<'_>,
+    ctx: EvalCtx<'_>,
+) -> Result<BoundConst, SqlError> {
+    let rounded = constants::rounded(column.col_type, || column.temporal_fsp, constant, value);
+    let value = rounded.as_ref().unwrap_or(value);
+    classify_bound_const(column.col_type, value, ctx, constant.span)
+}
+
 fn classify_bound_const(
     col_type: ColumnType,
     ev: &EvalValue<'_>,
@@ -19604,12 +19682,12 @@ fn extract_table_predicates_with_exprs(
                         push_cmp_pred(
                             preds.entry(local_idx).or_default(),
                             BinaryOp::GtEq,
-                            classify_bound_const(col_type, &lo_ev, ctx, low.span)?,
+                            bound_for_column(col_def, low, &lo_ev, ctx)?,
                         );
                         push_cmp_pred(
                             preds.entry(local_idx).or_default(),
                             BinaryOp::LtEq,
-                            classify_bound_const(col_type, &hi_ev, ctx, high.span)?,
+                            bound_for_column(col_def, high, &hi_ev, ctx)?,
                         );
                     }
                 }
@@ -19651,6 +19729,7 @@ fn extract_table_predicates_with_exprs(
                     if push_ok {
                         let mut vals = Vec::new();
                         let mut all_indexable = true;
+                        let rounds = constants::is_converted_list(list);
                         for item in list {
                             let iv = eval_expr_inner(
                                 item,
@@ -19661,7 +19740,11 @@ fn extract_table_predicates_with_exprs(
                                 params,
                                 "where clause",
                             )?;
-                            match classify_bound_const(col_type, &iv, ctx, item.span)? {
+                            let bound = match rounds {
+                                true => bound_for_column(col_def, item, &iv, ctx)?,
+                                false => classify_bound_const(col_type, &iv, ctx, item.span)?,
+                            };
+                            match bound {
                                 BoundConst::Exact(v) => vals.push(v),
                                 BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => {}
                                 BoundConst::NonIndexable => {
@@ -19767,7 +19850,7 @@ fn extract_table_predicates_with_exprs(
                             ev,
                             ctx.config.functions.strict_writes(),
                         );
-                        let bc = classify_bound_const(col_type, &ev, ctx, val_expr.span)?;
+                        let bc = bound_for_column(col_def, val_expr, &ev, ctx)?;
                         push_cmp_pred(preds.entry(local_idx).or_default(), eff_op, bc);
                     }
                 } else if has_expr_index {
@@ -21287,7 +21370,8 @@ fn plan_join_step<'a>(
         }
 
         let from_on = from_where_idx.is_none();
-        let inner_type = bt.schema.columns[local_idx].col_type;
+        let inner_column = &bt.schema.columns[local_idx];
+        let inner_type = inner_column.col_type;
 
         if refs.is_empty() {
             // Constant equality on inner table column: eligible for index probe prefix, NOT a hash-join key.
@@ -21302,7 +21386,7 @@ fn plan_join_step<'a>(
                     clause_ctx,
                 )
                 && let Ok(BoundConst::Exact(v)) =
-                    classify_bound_const(inner_type, &ev, ctx, other_expr.span)
+                    bound_for_column(inner_column, other_expr, &ev, ctx)
             {
                 eq_sources.entry(local_idx).or_insert((
                     JoinKeySource::ConstVal(v),
@@ -23027,10 +23111,7 @@ fn lookup_named_view(
         cur_db
     };
     let in_view = !ctx.active_views.is_empty();
-    if store
-        .find_table(target_db, name.name.as_ref(), in_view)
-        .is_some()
-    {
+    if store.has_table(target_db, name.name.as_ref(), in_view) {
         return None;
     }
     store.find_view(target_db, name.name.as_ref())
@@ -26660,6 +26741,39 @@ fn resolve_order_by_base_col(
     }
 }
 
+/// Whether [`where_fully_covered_by_single_col`] can hold for the first column of an index: the
+/// first condition must compare a column of that name. Copies nothing of the table.
+fn may_have_index_range(store: &QueryStore<'_>, stmt: &SelectStmt<'_>, ctx: EvalCtx<'_>) -> bool {
+    let (Some(from), Some(mut first)) = (stmt.from.as_ref(), stmt.where_clause.as_ref()) else {
+        return true;
+    };
+    while let ExprKind::Binary {
+        op: BinaryOp::And,
+        left,
+        ..
+    } = &first.kind
+    {
+        first = left;
+    }
+    let ExprKind::Binary { left, right, .. } = &first.kind else {
+        return false;
+    };
+    let TableSource::Named { schema, name } = &from.source else {
+        return true;
+    };
+    let db = (schema.as_ref().map(|s| s.name.as_ref())).or(ctx.config.database.as_deref());
+    let Some(table) = db.and_then(|db| store.own_schema(db, name.name.as_ref())) else {
+        return true;
+    };
+    let names = |side: &Expr<'_>, index: &IndexDef| {
+        matches!(&side.kind, ExprKind::Column { column, .. }
+            if table.columns[index.columns[0]].name.eq_ignore_ascii_case(&column.name))
+    };
+    (table.indexes.iter())
+        .filter(|index| index.is_plain_col_index())
+        .any(|index| names(left, index) || names(right, index))
+}
+
 /// Zero-allocation direct-to-wire fast path for single-table secondary-index `SELECT` queries
 /// on clean committed persistent storage (`retained_chains == 0 && staged_commits == 0`).
 ///
@@ -26745,6 +26859,10 @@ pub fn try_execute_select_wire_text(
             snapshot: None,
             virtual_schemas: VirtualSchemas::default(),
         };
+        // Most statements that end here read by primary key. The names already tell.
+        if !may_have_index_range(&qs, stmt, ctx) {
+            return Ok(None);
+        }
         let scope = build_query_scope_readonly(&qs, None, stmt, None, ctx, params, 0)?;
         // Without a condition on the first column of an index there is no range to read.
         let mut has_range = false;
@@ -28615,7 +28733,7 @@ fn execute_select_once(
         depth,
         wanted_here.as_ref(),
     )?;
-    let expanded = expand_select_projection(
+    let mut expanded = expand_select_projection(
         stmt,
         Some(&scope),
         Some(store),
@@ -28645,7 +28763,10 @@ fn execute_select_once(
     let folds_aggregates = plan.has_group_or_agg
         && !plan.scope.aggregates_in_subquery()
         && !outer_aggregates::selects_foreign(stmt, &expanded, &plan.scope, outer_scope.as_ref());
-    let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
+    // Only the result describes its columns from here on.
+    let columns: Vec<ColumnMeta> = (expanded.iter_mut())
+        .map(|it| std::mem::replace(&mut it.meta, ColumnMeta::unnamed()))
+        .collect();
     let untyped_nulls: Vec<bool> = expanded.iter().map(|it| it.is_untyped_null).collect();
     let derived_collations: Vec<DerivedCollation> =
         expanded.iter().map(|it| it.derived_collation).collect();
@@ -32797,7 +32918,8 @@ fn where_fully_covered_by_single_col(
         return Ok(true);
     };
     let schema = &scope.tables[0].schema;
-    let col_type = schema.columns[target_col].col_type;
+    let column_def = &schema.columns[target_col];
+    let col_type = column_def.col_type;
     // A range over the keys has no end where the key of the value is shortened, see `can_bound`.
     let is_exact_bound = |bound: BoundConst| matches!(bound, BoundConst::Exact(value) if can_bound(&schema.columns[target_col], &value));
     let mut terms = Vec::new();
@@ -32868,7 +32990,7 @@ fn where_fully_covered_by_single_col(
                     params,
                     "where clause",
                 )?;
-                if !is_exact_bound(classify_bound_const(col_type, &ev, ctx, val_expr.span)?) {
+                if !is_exact_bound(bound_for_column(column_def, val_expr, &ev, ctx)?) {
                     return Ok(false);
                 }
             }
@@ -32936,8 +33058,8 @@ fn where_fully_covered_by_single_col(
                     params,
                     "where clause",
                 )?;
-                if !is_exact_bound(classify_bound_const(col_type, &lo_ev, ctx, low.span)?)
-                    || !is_exact_bound(classify_bound_const(col_type, &hi_ev, ctx, high.span)?)
+                if !is_exact_bound(bound_for_column(column_def, low, &lo_ev, ctx)?)
+                    || !is_exact_bound(bound_for_column(column_def, high, &hi_ev, ctx)?)
                 {
                     return Ok(false);
                 }

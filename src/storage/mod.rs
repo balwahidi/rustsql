@@ -70,7 +70,8 @@ use crate::storage::format::{
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
-    DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageFlush, PageRef, PageStore, Pager,
+    DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageFlush, PageMap, PageRef, PageSet,
+    PageStore, Pager,
 };
 use crate::storage::tx::{
     DEFAULT_CHECKPOINT_WAL_BYTES, DEFAULT_MAX_TX_DIRTY_PAGES, OverlayPager, ReadOverlayPager,
@@ -886,7 +887,7 @@ pub struct PersistentStore {
     /// Publish epoch after which no new read view can reach a page of `pending_drop_roots`.
     pending_drops_epoch: u64,
     staged: VecDeque<StagedTx>,
-    staged_pages: HashMap<u32, PageRef>,
+    staged_pages: PageMap<PageRef>,
     staged_epoch: u64,
     /// How many commits were staged since the store was opened.
     staged_commits: u64,
@@ -895,7 +896,7 @@ pub struct PersistentStore {
     halted_error: Option<String>,
     max_tx_dirty_pages: usize,
     needs_page0_in_wal: bool,
-    fpi_logged_pages: HashSet<u32>,
+    fpi_logged_pages: PageSet,
     last_wal_page0: Option<Box<[u8; PAGE_SIZE]>>,
     /// Block O: immutable recovery telemetry captured at open time.
     recovery_metrics: Arc<RecoveryMetrics>,
@@ -1388,7 +1389,7 @@ impl PersistentStore {
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
-            staged_pages: HashMap::new(),
+            staged_pages: PageMap::default(),
             staged_epoch: 0,
             staged_commits: 0,
             wal,
@@ -1396,7 +1397,7 @@ impl PersistentStore {
             halted_error: None,
             max_tx_dirty_pages: config.max_tx_dirty_pages.max(1),
             needs_page0_in_wal: wal_len <= WAL_HEADER_SIZE as u64,
-            fpi_logged_pages: HashSet::new(),
+            fpi_logged_pages: PageSet::default(),
             last_wal_page0: initial_wal_page0,
             recovery_metrics,
             halted_flag: Arc::new(AtomicBool::new(false)),
@@ -1434,7 +1435,7 @@ impl PersistentStore {
             pending_drop_roots: Vec::new(),
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
-            staged_pages: HashMap::new(),
+            staged_pages: PageMap::default(),
             staged_epoch: self.staged_epoch,
             staged_commits: self.staged_commits,
             wal: Arc::clone(&self.wal),
@@ -1442,7 +1443,7 @@ impl PersistentStore {
             halted_error: None,
             max_tx_dirty_pages: self.max_tx_dirty_pages,
             needs_page0_in_wal: false,
-            fpi_logged_pages: HashSet::new(),
+            fpi_logged_pages: PageSet::default(),
             last_wal_page0: None,
             recovery_metrics: Arc::clone(&self.recovery_metrics),
             halted_flag: Arc::clone(&self.halted_flag),
@@ -1496,7 +1497,7 @@ impl PersistentStore {
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
-            staged_pages: HashMap::new(),
+            staged_pages: PageMap::default(),
             staged_epoch: 0,
             staged_commits: 0,
             wal,
@@ -1504,7 +1505,7 @@ impl PersistentStore {
             halted_error: None,
             max_tx_dirty_pages: DEFAULT_MAX_TX_DIRTY_PAGES,
             needs_page0_in_wal: true,
-            fpi_logged_pages: HashSet::new(),
+            fpi_logged_pages: PageSet::default(),
             last_wal_page0: None,
             recovery_metrics: Arc::new(RecoveryMetrics::default()),
             halted_flag: Arc::new(AtomicBool::new(false)),
