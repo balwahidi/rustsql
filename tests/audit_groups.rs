@@ -848,6 +848,7 @@ fn a_query_that_needs_too_much_memory_fails() {
         ..SessionConfig::default()
     };
     let mut s = Session::with_shared_catalog(config, sc.clone());
+    exec(&mut s, "SET group_concat_max_len = 100000000");
     // 62,500 rows of 400 bytes.
     for sql in [
         "SELECT x.g, GROUP_CONCAT(y.id, LPAD('', 400, 'x') ORDER BY y.id) FROM t x, t y GROUP BY x.g",

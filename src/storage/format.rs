@@ -450,6 +450,13 @@ pub struct Superblock {
     pub checkpoint_lsn: u64,
     /// Random 128-bit database timeline identifier (`[0; 16]` for legacy untimelined databases).
     pub timeline_id: [u8; 16],
+    /// The generation of the log that takes the commits after `checkpoint_lsn`. An earlier one is
+    /// of use only if it reaches `checkpoint_lsn`. 0 in a database whose last checkpoint is of a
+    /// build that does not write this field.
+    pub log_generation: u64,
+    /// The accounts are in a file next to the database (`rustsql.auth`), which must not get lost
+    /// unnoticed. Builds without this field drop it with their next checkpoint.
+    pub has_accounts: bool,
 }
 
 impl Superblock {
@@ -467,7 +474,15 @@ impl Superblock {
             generation: 1,
             checkpoint_lsn: 0,
             timeline_id: [0u8; 16],
+            log_generation: 0,
+            has_accounts: false,
         }
+    }
+
+    /// Sets `has_accounts` in an image of Page 0.
+    pub(crate) fn mark_accounts(page: &mut [u8; PAGE_SIZE]) {
+        page[108] = 1;
+        stamp_page_checksum(page);
     }
 
     /// Serializes this Superblock into a checksummed 8 KiB Page 0 image with `header.lsn = checkpoint_lsn`.
@@ -493,6 +508,8 @@ impl Superblock {
         page[68..76].copy_from_slice(&self.generation.to_le_bytes());
         page[76..84].copy_from_slice(&self.checkpoint_lsn.to_le_bytes());
         page[84..100].copy_from_slice(&self.timeline_id);
+        page[100..108].copy_from_slice(&self.log_generation.to_le_bytes());
+        page[108] = u8::from(self.has_accounts);
 
         stamp_page_checksum(&mut page);
         page
@@ -540,6 +557,10 @@ impl Superblock {
         ]);
         let mut timeline_id = [0u8; 16];
         timeline_id.copy_from_slice(&page[84..100]);
+        let mut log_generation = [0u8; 8];
+        log_generation.copy_from_slice(&page[100..108]);
+        let log_generation = u64::from_le_bytes(log_generation);
+        let has_accounts = page[108] != 0;
 
         if total_pages == 0 {
             return Err(StorageError::CorruptPage {
@@ -599,6 +620,8 @@ impl Superblock {
                 generation,
                 checkpoint_lsn,
                 timeline_id,
+                log_generation,
+                has_accounts,
             },
             header,
         ))

@@ -128,10 +128,10 @@ pub(super) struct Texts<'p, 'e> {
     memory: Charge,
 }
 
-/// The value for each group, and the warnings about those that were cut.
+/// The value for each group, and for those that were cut the number of the last row.
 pub(super) struct Joined {
     pub(super) values: Vec<Value>,
-    pub(super) cut: Vec<(usize, String)>,
+    pub(super) cut: Vec<(usize, u64, Span)>,
 }
 
 impl<'p, 'e> Texts<'p, 'e> {
@@ -344,8 +344,7 @@ impl<'p, 'e> Texts<'p, 'e> {
                 out.extend_from_slice(&texts[start(entry).map_or(0, |e| e.text)..text]);
                 row_number += 1;
                 if cut_group_concat(&mut out, self.max_length, concat.is_binary) {
-                    let message = format!("Row {row_number} was cut by GROUP_CONCAT()");
-                    joined.cut.push((i, message));
+                    joined.cut.push((i, row_number, concat.expr.span));
                     break;
                 }
             }

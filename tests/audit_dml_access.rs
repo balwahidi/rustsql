@@ -681,6 +681,14 @@ fn selective_dml_does_not_read_the_whole_table() {
         &mut s,
         "CREATE TABLE pair (x INT, y INT, n INT, PRIMARY KEY (x, y))",
     );
+    exec(
+        &mut s,
+        "CREATE VIEW big_view AS SELECT id, code AS c, n FROM big WHERE n >= 0",
+    );
+    exec(
+        &mut s,
+        "CREATE VIEW inner_view AS SELECT c AS cc, id FROM big_view",
+    );
     for chunk in 0..20 {
         let ids = || (chunk * 1000)..(chunk * 1000 + 1000);
         let big: Vec<String> = ids().map(|i| format!("({i},{},'t{i}',0)", i / 4)).collect();
@@ -701,6 +709,8 @@ fn selective_dml_does_not_read_the_whole_table() {
         "UPDATE big SET n = n + 1 WHERE id BETWEEN 9000 AND 9005",
         "UPDATE big SET n = n + 1 WHERE n >= 0 LIMIT 1",
         "SELECT * FROM big WHERE code = 77 FOR UPDATE",
+        "SELECT * FROM big_view WHERE c = 77 FOR UPDATE",
+        "SELECT * FROM inner_view v WHERE v.cc = 77 AND v.id > 0 FOR SHARE",
         "UPDATE pair SET n = n + 1 WHERE x = 1500 AND y = 3",
         "DELETE FROM pair WHERE x = 1501",
     ];

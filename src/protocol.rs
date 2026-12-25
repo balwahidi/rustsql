@@ -29,10 +29,12 @@ use crate::storage::WireTextRowBatch;
 use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, lob_max_bytes};
 
 mod client_file;
+mod compressed;
 mod login;
 mod outgoing;
 
 use client_file::ClientFile;
+use compressed::Compressed;
 use outgoing::Outgoing;
 
 /// Block O: records one finished statement into the server registry + session counters.
@@ -136,12 +138,15 @@ pub const SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_FOUND_ROWS
     | CLIENT_LONG_FLAG
     | CLIENT_CONNECT_WITH_DB
+    | CLIENT_COMPRESS
     | CLIENT_LOCAL_FILES
+    | CLIENT_IGNORE_SPACE
     | CLIENT_PROTOCOL_41
     | CLIENT_TRANSACTIONS
     | CLIENT_SECURE_CONNECTION
     | CLIENT_MULTI_STATEMENTS
     | CLIENT_MULTI_RESULTS
+    | CLIENT_PS_MULTI_RESULTS
     | CLIENT_PLUGIN_AUTH
     | CLIENT_CONNECT_ATTRS
     | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
@@ -150,8 +155,7 @@ pub const SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
 
 /// Client capability flags that change wire transport framing and must be rejected explicitly
 /// at handshake in Stage 2.
-pub const REJECTED_CLIENT_CAPABILITIES: u32 =
-    CLIENT_SSL | CLIENT_COMPRESS | CLIENT_ZSTD_COMPRESSION_ALGORITHM;
+pub const REJECTED_CLIENT_CAPABILITIES: u32 = CLIENT_SSL | CLIENT_ZSTD_COMPRESSION_ALGORITHM;
 
 // Server status flags.
 pub const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
@@ -459,13 +463,28 @@ impl ServerTelemetry {
 /// Errors encountered while reading a MySQL framed packet.
 #[derive(Debug)]
 pub enum PacketReadError {
-    TooLarge { len: usize, max: usize, seq: u8 },
+    TooLarge {
+        len: usize,
+        max: usize,
+        seq: u8,
+    },
+    /// The packet does not have the number after that of the packet before.
+    OutOfOrder {
+        expected: u8,
+    },
+    /// The contents of a compressed packet cannot be restored.
+    Corrupted {
+        seq: u8,
+    },
     Io(io::Error),
 }
 
 impl From<io::Error> for PacketReadError {
     fn from(err: io::Error) -> Self {
-        Self::Io(err)
+        match err.downcast::<compressed::BadFrame>() {
+            Ok(frame) => frame.into(),
+            Err(err) => Self::Io(err),
+        }
     }
 }
 
@@ -487,7 +506,7 @@ pub fn read_packet<R: Read>(
             }
             Ok(n) => read_so_far += n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(PacketReadError::Io(err)),
+            Err(err) => return Err(err.into()),
         }
     }
 
@@ -525,6 +544,9 @@ struct PacketReader {
     split: Option<SplitPayload>,
     /// Bytes taken from the socket, to tell a slow transfer from an idle connection.
     received: u64,
+    /// Whether the numbers of the packets are checked. Under the compressed protocol those of its
+    /// frames are.
+    numbers_count: bool,
 }
 
 struct SplitPayload {
@@ -553,6 +575,7 @@ impl PacketReader {
             filled: 0,
             split: None,
             received: 0,
+            numbers_count: true,
         }
     }
 
@@ -600,10 +623,13 @@ impl PacketReader {
         }
     }
 
+    /// Reads the next payload, whose first packet must have the number `first_seq`. Returns the
+    /// number of its last packet too.
     fn read_packet<R: Read>(
         &mut self,
         reader: &mut R,
         max_packet_bytes: usize,
+        first_seq: u8,
     ) -> Result<Option<(u8, &[u8])>, PacketReadError> {
         if self.split.as_ref().is_some_and(|split| split.complete) {
             self.split = None;
@@ -636,6 +662,11 @@ impl PacketReader {
             0,
         ]) as usize;
         let seq = self.buf[hdr_start + 3];
+        if self.numbers_count && seq != first_seq {
+            return Err(PacketReadError::OutOfOrder {
+                expected: first_seq,
+            });
+        }
         // MySQL refuses a payload of `max_allowed_packet` bytes or more.
         if len >= max_packet_bytes {
             return Err(PacketReadError::TooLarge {
@@ -745,11 +776,9 @@ impl PacketReader {
             let header = &self.buf[self.pos..self.pos + 4];
             let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
             let seq = header[3];
-            if seq != split.seq.wrapping_add(1) {
-                return Err(PacketReadError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "MySQL packets out of order",
-                )));
+            let expected = split.seq.wrapping_add(1);
+            if self.numbers_count && seq != expected {
+                return Err(PacketReadError::OutOfOrder { expected });
             }
             if split.data.len() + len >= max_packet_bytes {
                 return Err(PacketReadError::TooLarge {
@@ -1694,6 +1723,7 @@ impl Write for ClientSocket {
 pub enum ConnStream {
     Plain(ClientSocket),
     Tls(Box<StreamOwned<ServerConnection, ClientSocket>>),
+    Compressed(Box<Compressed>),
 }
 
 impl Read for ConnStream {
@@ -1701,6 +1731,7 @@ impl Read for ConnStream {
         match self {
             Self::Plain(tcp) => tcp.read(buf),
             Self::Tls(tls) => tls.read(buf),
+            Self::Compressed(frames) => frames.read(buf),
         }
     }
 }
@@ -1710,6 +1741,7 @@ impl Write for ConnStream {
         match self {
             Self::Plain(tcp) => tcp.write(buf),
             Self::Tls(tls) => tls.write(buf),
+            Self::Compressed(frames) => frames.write(buf),
         }
     }
 
@@ -1717,6 +1749,7 @@ impl Write for ConnStream {
         match self {
             Self::Plain(tcp) => tcp.flush(),
             Self::Tls(tls) => tls.flush(),
+            Self::Compressed(frames) => frames.flush(),
         }
     }
 }
@@ -1726,15 +1759,30 @@ impl ConnStream {
         match self {
             Self::Plain(socket) => socket,
             Self::Tls(tls) => &mut tls.sock,
+            Self::Compressed(frames) => frames.stream.socket(),
         }
     }
 
-    /// Where rows can go while a query runs. What goes over TLS has to be encrypted first, which only
-    /// this stream can do.
+    /// From here on all packets are compressed.
+    fn compress(self) -> Self {
+        Self::Compressed(Box::new(Compressed::new(self)))
+    }
+
+    fn is_compressed(&self) -> bool {
+        matches!(self, Self::Compressed(_))
+    }
+
+    fn begin_command(&mut self) {
+        if let Self::Compressed(frames) = self {
+            frames.begin_command();
+        }
+    }
+
+    /// Where rows can go while a query runs. Only this stream can encrypt or compress them.
     fn for_rows(&self) -> Option<Arc<TcpStream>> {
         match self {
             Self::Plain(socket) => socket.for_rows.clone(),
-            Self::Tls(_) => None,
+            Self::Tls(_) | Self::Compressed(_) => None,
         }
     }
 
@@ -1767,6 +1815,7 @@ impl ConnStream {
         match self {
             Self::Plain(_) => None,
             Self::Tls(tls) => extract_peer_client_cert_info(&tls.conn),
+            Self::Compressed(frames) => frames.stream.peer_client_cert_info(),
         }
     }
 
@@ -1797,6 +1846,7 @@ impl ConnStream {
                     }
                 }
             }
+            Self::Compressed(frames) => frames.stream.shutdown_write_and_drain(),
         }
     }
 }
@@ -1842,6 +1892,52 @@ fn send_terminal_err(
     };
     conn.shutdown_write_and_drain();
     sent
+}
+
+/// The error for a packet that cannot be read, with the number of the packet that tells it. The
+/// connection has to end then, because nobody knows where the next packet starts.
+fn refused_packet(error: &PacketReadError, max_packet_bytes: usize) -> (u8, SqlError) {
+    match error {
+        PacketReadError::TooLarge { seq, .. } => (
+            seq.wrapping_add(1),
+            SqlError::packet_too_large(max_packet_bytes),
+        ),
+        PacketReadError::OutOfOrder { expected } => (*expected, SqlError::packets_out_of_order()),
+        PacketReadError::Corrupted { seq } => {
+            (seq.wrapping_add(1), SqlError::corrupted_compressed_packet())
+        }
+        PacketReadError::Io(err) => unreachable!("nobody is there to be told of {err}"),
+    }
+}
+
+fn send_refused_packet(
+    conn: &mut ConnStream,
+    error: &PacketReadError,
+    max_packet_bytes: usize,
+    observability: &ObservabilityRegistry,
+) -> u64 {
+    let (seq, err) = refused_packet(error, max_packet_bytes);
+    send_terminal_err(
+        conn,
+        seq,
+        err.errno,
+        &err.sqlstate,
+        &err.message,
+        observability,
+    )
+}
+
+/// Reads a packet of the handshake, which must have the number `expected`.
+fn read_login_packet(
+    conn: &mut ConnStream,
+    max_packet_bytes: usize,
+    expected: u8,
+) -> Result<Option<(u8, Vec<u8>)>, PacketReadError> {
+    let packet = read_packet(conn, max_packet_bytes.min(MAX_HANDSHAKE_PACKET_BYTES))?;
+    match packet {
+        Some((seq, _)) if seq != expected => Err(PacketReadError::OutOfOrder { expected }),
+        packet => Ok(packet),
+    }
 }
 
 fn flush_wire_buf(
@@ -2088,205 +2184,71 @@ fn handle_com_query(
                     let mut file = ClientFile::new(config.max_spill_bytes, memory);
                     let mut file_error = None;
                     let mut wait_start = Instant::now();
-                    let mut stream_ok = true;
-                    loop {
+                    // Why the file ends early: the error number, and what the client is told.
+                    let ended = loop {
                         if cancel_guard.is_killed() {
-                            record_query_observability(
-                                observability,
-                                session,
-                                stmt_sql,
-                                nbe_before,
-                                "Query",
-                                t0.elapsed().as_micros() as u64,
-                                lock_wait_before,
-                                0,
-                                0,
-                                1317,
-                                connection_id,
-                            );
-                            stream_ok = false;
-                            keep_open = false;
-                            break;
+                            break Some((1317, None));
                         }
                         if cancel_guard.flag().load(Ordering::Acquire)
                             || deadline.is_some_and(|end| Instant::now() >= end)
                         {
-                            let err = SqlError::query_interrupted();
-                            record_query_observability(
-                                observability,
-                                session,
-                                stmt_sql,
-                                nbe_before,
-                                "Query",
-                                t0.elapsed().as_micros() as u64,
-                                lock_wait_before,
-                                0,
-                                0,
-                                err.errno,
-                                connection_id,
-                            );
-                            let sent = send_terminal_err(
-                                conn,
-                                next_seq,
-                                err.errno,
-                                &err.sqlstate,
-                                &err.message,
-                                observability,
-                            );
-                            session.record_bytes_sent(sent);
-                            stream_ok = false;
-                            keep_open = false;
-                            break;
+                            break Some((1317, Some((next_seq, SqlError::query_interrupted()))));
                         }
                         let eff_max_pkt = runtime_config.max_allowed_packet();
-                        match reader.read_packet(conn, eff_max_pkt) {
+                        match reader.read_packet(conn, eff_max_pkt, next_seq) {
                             Ok(Some((pkt_seq, data))) => {
-                                if pkt_seq != next_seq {
-                                    let err = SqlError::new(
-                                        crate::error::ErrorCategory::Protocol,
-                                        1156,
-                                        "08S01",
-                                        format!(
-                                            "Got packets out of order (expected {next_seq}, got {pkt_seq})"
-                                        ),
-                                        None,
-                                    );
-                                    record_query_observability(
-                                        observability,
-                                        session,
-                                        stmt_sql,
-                                        nbe_before,
-                                        "Query",
-                                        t0.elapsed().as_micros() as u64,
-                                        lock_wait_before,
-                                        0,
-                                        0,
-                                        err.errno,
-                                        connection_id,
-                                    );
-                                    let sent = send_terminal_err(
-                                        conn,
-                                        pkt_seq.wrapping_add(1),
-                                        err.errno,
-                                        &err.sqlstate,
-                                        &err.message,
-                                        observability,
-                                    );
-                                    session.record_bytes_sent(sent);
-                                    stream_ok = false;
-                                    keep_open = false;
-                                    break;
-                                }
                                 wait_start = Instant::now();
                                 let bytes_in = (data.len() + 4) as u64;
                                 observability.record_bytes_in(bytes_in);
                                 session.record_bytes_received(bytes_in);
                                 next_seq = pkt_seq.wrapping_add(1);
                                 if data.is_empty() {
-                                    break;
+                                    break None;
                                 }
                                 // As in MySQL the client sends the rest before it reads an error.
                                 if file_error.is_none() {
                                     file_error = file.push(data).err();
                                 }
                             }
-                            Ok(None) => {
-                                record_query_observability(
-                                    observability,
-                                    session,
-                                    stmt_sql,
-                                    nbe_before,
-                                    "Query",
-                                    t0.elapsed().as_micros() as u64,
-                                    lock_wait_before,
-                                    0,
-                                    0,
-                                    1158,
-                                    connection_id,
-                                );
-                                stream_ok = false;
-                                keep_open = false;
-                                break;
-                            }
-                            Err(PacketReadError::TooLarge { seq, .. }) => {
-                                let err = SqlError::packet_too_large(eff_max_pkt);
-                                record_query_observability(
-                                    observability,
-                                    session,
-                                    stmt_sql,
-                                    nbe_before,
-                                    "Query",
-                                    t0.elapsed().as_micros() as u64,
-                                    lock_wait_before,
-                                    0,
-                                    0,
-                                    err.errno,
-                                    connection_id,
-                                );
-                                let sent = send_terminal_err(
-                                    conn,
-                                    seq.wrapping_add(1),
-                                    err.errno,
-                                    &err.sqlstate,
-                                    &err.message,
-                                    observability,
-                                );
-                                session.record_bytes_sent(sent);
-                                stream_ok = false;
-                                keep_open = false;
-                                break;
-                            }
-                            Err(PacketReadError::Io(ref err))
+                            Err(PacketReadError::Io(err))
                                 if matches!(
                                     err.kind(),
                                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                                ) =>
-                            {
-                                if cancel_guard.is_killed()
-                                    || configured_read_timeout
-                                        .is_some_and(|lim| wait_start.elapsed() >= lim)
-                                {
-                                    let errno = if cancel_guard.is_killed() { 1317 } else { 1158 };
-                                    record_query_observability(
-                                        observability,
-                                        session,
-                                        stmt_sql,
-                                        nbe_before,
-                                        "Query",
-                                        t0.elapsed().as_micros() as u64,
-                                        lock_wait_before,
-                                        0,
-                                        0,
-                                        errno,
-                                        connection_id,
-                                    );
-                                    stream_ok = false;
-                                    keep_open = false;
-                                    break;
-                                }
-                                continue;
-                            }
-                            Err(PacketReadError::Io(_)) => {
-                                record_query_observability(
-                                    observability,
-                                    session,
-                                    stmt_sql,
-                                    nbe_before,
-                                    "Query",
-                                    t0.elapsed().as_micros() as u64,
-                                    lock_wait_before,
-                                    0,
-                                    0,
-                                    1158,
-                                    connection_id,
-                                );
-                                stream_ok = false;
-                                keep_open = false;
-                                break;
+                                ) && !configured_read_timeout
+                                    .is_some_and(|lim| wait_start.elapsed() >= lim) => {}
+                            Ok(None) | Err(PacketReadError::Io(_)) => break Some((1158, None)),
+                            Err(error) => {
+                                let refusal = refused_packet(&error, eff_max_pkt);
+                                break Some((refusal.1.errno, Some(refusal)));
                             }
                         }
-                    }
-                    if !stream_ok {
+                    };
+                    if let Some((errno, refusal)) = ended {
+                        record_query_observability(
+                            observability,
+                            session,
+                            stmt_sql,
+                            nbe_before,
+                            "Query",
+                            t0.elapsed().as_micros() as u64,
+                            lock_wait_before,
+                            0,
+                            0,
+                            errno,
+                            connection_id,
+                        );
+                        if let Some((seq, err)) = refusal {
+                            let sent = send_terminal_err(
+                                conn,
+                                seq,
+                                err.errno,
+                                &err.sqlstate,
+                                &err.message,
+                                observability,
+                            );
+                            session.record_bytes_sent(sent);
+                        }
+                        keep_open = false;
                         break;
                     }
                     session
@@ -2534,10 +2496,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     handshake_bytes_out = handshake_bytes_out.saturating_add(sent);
 
     // 2. Read client HandshakeResponse41 OR 32-byte SSLRequest (seq 1).
-    let (mut last_seq, mut payload) = match read_packet(
-        &mut conn,
-        ctx.max_packet_bytes.min(MAX_HANDSHAKE_PACKET_BYTES),
-    ) {
+    let (mut last_seq, mut payload) = match read_login_packet(&mut conn, ctx.max_packet_bytes, 1) {
         Ok(Some(pkt)) => {
             let n = (pkt.1.len() + 4) as u64;
             ctx.observability.record_bytes_in(n);
@@ -2545,20 +2504,12 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             pkt
         }
         Ok(None) => return,
-        Err(PacketReadError::TooLarge { seq, .. }) => {
-            let err = SqlError::packet_too_large(ctx.max_packet_bytes);
-            send_terminal_err(
-                &mut conn,
-                seq.wrapping_add(1),
-                err.errno,
-                &err.sqlstate,
-                &err.message,
-                &ctx.observability,
-            );
-            return;
-        }
         Err(PacketReadError::Io(err)) => {
             send_login_timeout(&mut conn, 1, &err, &ctx.observability);
+            return;
+        }
+        Err(error) => {
+            send_refused_packet(&mut conn, &error, ctx.max_packet_bytes, &ctx.observability);
             return;
         }
     };
@@ -2661,10 +2612,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             tls_active = true;
 
             // Read encrypted HandshakeResponse41 (seq 2).
-            match read_packet(
-                &mut conn,
-                ctx.max_packet_bytes.min(MAX_HANDSHAKE_PACKET_BYTES),
-            ) {
+            match read_login_packet(&mut conn, ctx.max_packet_bytes, 2) {
                 Ok(Some((seq2, payload2))) => {
                     let n = (payload2.len() + 4) as u64;
                     ctx.observability.record_bytes_in(n);
@@ -2690,18 +2638,6 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     });
                     return;
                 }
-                Err(PacketReadError::TooLarge { seq, .. }) => {
-                    let err = SqlError::packet_too_large(ctx.max_packet_bytes);
-                    send_terminal_err(
-                        &mut conn,
-                        seq.wrapping_add(1),
-                        err.errno,
-                        &err.sqlstate,
-                        &err.message,
-                        &ctx.observability,
-                    );
-                    return;
-                }
                 Err(PacketReadError::Io(err)) => {
                     ctx.telemetry.record_connection(ConnectionTelemetry {
                         connection_id: ctx.connection_id,
@@ -2717,6 +2653,15 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         startup_queries: Vec::new(),
                     });
                     send_login_timeout(&mut conn, 2, &err, &ctx.observability);
+                    return;
+                }
+                Err(error) => {
+                    send_refused_packet(
+                        &mut conn,
+                        &error,
+                        ctx.max_packet_bytes,
+                        &ctx.observability,
+                    );
                     return;
                 }
             }
@@ -2832,10 +2777,8 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 return;
             };
             handshake_bytes_out = handshake_bytes_out.saturating_add(sent);
-            match read_packet(
-                &mut conn,
-                ctx.max_packet_bytes.min(MAX_HANDSHAKE_PACKET_BYTES),
-            ) {
+            let expected = last_seq.wrapping_add(2);
+            match read_login_packet(&mut conn, ctx.max_packet_bytes, expected) {
                 Ok(Some((seq, switch_reply))) => {
                     let n = (switch_reply.len() + 4) as u64;
                     ctx.observability.record_bytes_in(n);
@@ -2845,18 +2788,14 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 }
                 Ok(None) => return,
                 Err(PacketReadError::Io(err)) => {
-                    let seq = last_seq.wrapping_add(2);
-                    send_login_timeout(&mut conn, seq, &err, &ctx.observability);
+                    send_login_timeout(&mut conn, expected, &err, &ctx.observability);
                     return;
                 }
-                Err(PacketReadError::TooLarge { seq, .. }) => {
-                    let err = SqlError::packet_too_large(ctx.max_packet_bytes);
-                    send_terminal_err(
+                Err(error) => {
+                    send_refused_packet(
                         &mut conn,
-                        seq.wrapping_add(1),
-                        err.errno,
-                        &err.sqlstate,
-                        &err.message,
+                        &error,
+                        ctx.max_packet_bytes,
                         &ctx.observability,
                     );
                     return;
@@ -3008,6 +2947,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     if let Some(backup_dir) = ctx.backup_base_dir {
         session = session.with_backup_dir(backup_dir);
     }
+    if negotiated & CLIENT_IGNORE_SPACE != 0 {
+        let config = session.config_mut();
+        config.set_sql_modes(config.sql_modes | crate::session::sysvars::MODE_IGNORE_SPACE);
+    }
     session.set_client_address(&ctx.peer_addr);
     session.set_handshake_collation(resp.charset);
     session.set_tls(conn.tls_info());
@@ -3019,6 +2962,11 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     let mut prepared_stmts = PreparedStmtStore::new(usize::MAX)
         .counted_in(Arc::clone(&prepared_stmt_gauge), ctx.runtime_config.clone());
     let mut pkt_reader = PacketReader::new();
+    if (negotiated & CLIENT_COMPRESS) != 0 {
+        conn = conn.compress();
+        pkt_reader.numbers_count = false;
+    }
+    session.set_compressed(conn.is_compressed());
     let configured_read_timeout = conn.socket().read_timeout;
     let kill_poll_slice = Duration::from_millis(25);
     let effective_poll =
@@ -3035,9 +2983,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         let at_start = received;
         let idle_limit = session.wait_timeout().or(configured_read_timeout);
         let idle_limit = idle_limit.unwrap_or(Duration::from_secs(28_800));
+        conn.begin_command();
         let (seq, cmd_pkt) = loop {
             let eff_max_pkt = ctx.runtime_config.max_allowed_packet();
-            match pkt_reader.read_packet(&mut conn, eff_max_pkt) {
+            match pkt_reader.read_packet(&mut conn, eff_max_pkt, 0) {
                 Ok(Some(pkt)) => {
                     let bytes_in = (pkt.1.len() + 4) as u64;
                     ctx.observability.record_bytes_in(bytes_in);
@@ -3045,22 +2994,6 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     break pkt;
                 }
                 Ok(None) => break 'cmd_loop,
-                Err(PacketReadError::TooLarge { seq, .. }) => {
-                    ctx.observability.record_command_error();
-                    session.record_session_error();
-                    let err = SqlError::packet_too_large(eff_max_pkt);
-                    let sent = send_terminal_err(
-                        &mut conn,
-                        seq.wrapping_add(1),
-                        err.errno,
-                        &err.sqlstate,
-                        &err.message,
-                        &ctx.observability,
-                    );
-                    session.record_bytes_sent(sent);
-                    conn.discard_input();
-                    break 'cmd_loop;
-                }
                 Err(PacketReadError::Io(ref err))
                     if matches!(
                         err.kind(),
@@ -3085,6 +3018,15 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     continue;
                 }
                 Err(PacketReadError::Io(_)) => break 'cmd_loop,
+                Err(error) => {
+                    ctx.observability.record_command_error();
+                    session.record_session_error();
+                    let sent =
+                        send_refused_packet(&mut conn, &error, eff_max_pkt, &ctx.observability);
+                    session.record_bytes_sent(sent);
+                    conn.discard_input();
+                    break 'cmd_loop;
+                }
             }
         };
 
@@ -3297,12 +3239,18 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                                 .config()
                                                 .character_set_results
                                                 .eq_ignore_ascii_case("binary");
+                                            let collation_id =
+                                                crate::collation::Collation::from_name(
+                                                    &session.config().collation_connection,
+                                                )
+                                                .map_or(CHARSET_UTF8MB4_BIN, |c| c.wire_id());
                                             let sent = write_stmt_prepare_response(
                                                 &mut out_buf,
                                                 reply_seq,
                                                 stmt_id,
                                                 num_params,
                                                 &param_types.types,
+                                                collation_id,
                                                 &cols,
                                                 current_db,
                                                 deprecate_eof,
@@ -3689,21 +3637,21 @@ mod tests {
         let mut reader = PacketReader::new();
 
         let (seq0, p0) = reader
-            .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+            .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES, 0)
             .unwrap()
             .unwrap();
         assert_eq!((seq0, p0), (0, b"\x03SELECT 1".as_slice()));
         assert_eq!(src.read_calls, 1);
 
         let (seq1, p1) = reader
-            .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+            .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES, 1)
             .unwrap()
             .unwrap();
         assert_eq!((seq1, p1), (1, b"".as_slice()));
         assert_eq!(src.read_calls, 1);
 
         let (seq2, p2) = reader
-            .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+            .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES, 2)
             .unwrap()
             .unwrap();
         assert_eq!((seq2, p2), (2, b"\x0e".as_slice()));
@@ -3711,7 +3659,7 @@ mod tests {
 
         assert!(
             reader
-                .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES, 0)
                 .unwrap()
                 .is_none()
         );
@@ -3733,19 +3681,19 @@ mod tests {
         let mut frag_reader = PacketReader::new();
         assert_eq!(
             frag_reader
-                .read_packet(&mut frag_src, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut frag_src, DEFAULT_MAX_PACKET_BYTES, 7)
                 .unwrap(),
             Some((7, b"abcd".as_slice()))
         );
         assert_eq!(
             frag_reader
-                .read_packet(&mut frag_src, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut frag_src, DEFAULT_MAX_PACKET_BYTES, 8)
                 .unwrap(),
             Some((8, b"efghij".as_slice()))
         );
         assert!(
             frag_reader
-                .read_packet(&mut frag_src, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut frag_src, DEFAULT_MAX_PACKET_BYTES, 0)
                 .unwrap()
                 .is_none()
         );
@@ -3758,14 +3706,14 @@ mod tests {
         let mut big_src = ChunkedReader::new(&big_chunks);
         let mut big_reader = PacketReader::new();
         let (seq_big, p_big) = big_reader
-            .read_packet(&mut big_src, DEFAULT_MAX_PACKET_BYTES)
+            .read_packet(&mut big_src, DEFAULT_MAX_PACKET_BYTES, 3)
             .unwrap()
             .unwrap();
         assert_eq!(seq_big, 3);
         assert_eq!(p_big, big_payload.as_slice());
         assert!(
             big_reader
-                .read_packet(&mut big_src, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut big_src, DEFAULT_MAX_PACKET_BYTES, 0)
                 .unwrap()
                 .is_none()
         );
@@ -3777,7 +3725,7 @@ mod tests {
         let chunks = [Ok(oversized_hdr.as_slice())];
         let mut src = ChunkedReader::new(&chunks);
         let mut reader = PacketReader::new();
-        match reader.read_packet(&mut src, 4) {
+        match reader.read_packet(&mut src, 4, 9) {
             Err(PacketReadError::TooLarge {
                 len: 5,
                 max: 4,
@@ -3790,7 +3738,7 @@ mod tests {
         let chunks = [Ok(trunc_hdr.as_slice())];
         let mut src = ChunkedReader::new(&chunks);
         let mut reader = PacketReader::new();
-        match reader.read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES) {
+        match reader.read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES, 0) {
             Err(PacketReadError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof),
             other => panic!("expected UnexpectedEof, got {other:?}"),
         }
@@ -3799,7 +3747,7 @@ mod tests {
         let chunks = [Ok(trunc_body.as_slice())];
         let mut src = ChunkedReader::new(&chunks);
         let mut reader = PacketReader::new();
-        match reader.read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES) {
+        match reader.read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES, 1) {
             Err(PacketReadError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof),
             other => panic!("expected UnexpectedEof, got {other:?}"),
         }
@@ -3812,11 +3760,11 @@ mod tests {
         let mut reader = PacketReader::new();
         assert_eq!(
             reader
-                .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES, 0)
                 .unwrap(),
             Some((0, b"ok".as_slice()))
         );
-        match reader.read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES) {
+        match reader.read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES, 1) {
             Err(PacketReadError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof),
             other => panic!("expected UnexpectedEof, got {other:?}"),
         }
@@ -3940,7 +3888,7 @@ mod tests {
         let mut pr = PacketReader::new();
         {
             let (s0, p0) = pr
-                .read_packet(&mut cursor, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut cursor, DEFAULT_MAX_PACKET_BYTES, 0)
                 .unwrap()
                 .unwrap();
             assert_eq!(s0, 0);
@@ -3949,7 +3897,7 @@ mod tests {
         assert!(pr.buf.capacity() >= 4 + large_a.len());
         {
             let (s1, p1) = pr
-                .read_packet(&mut cursor, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut cursor, DEFAULT_MAX_PACKET_BYTES, 1)
                 .unwrap()
                 .unwrap();
             assert_eq!(s1, 1);
@@ -3957,7 +3905,7 @@ mod tests {
         }
         assert_eq!(pr.buf.capacity(), PACKET_READER_INITIAL_BUF);
         assert!(
-            pr.read_packet(&mut cursor, DEFAULT_MAX_PACKET_BYTES)
+            pr.read_packet(&mut cursor, DEFAULT_MAX_PACKET_BYTES, 0)
                 .unwrap()
                 .is_none()
         );
@@ -3971,7 +3919,7 @@ mod tests {
         let mut pr2 = PacketReader::new();
         {
             let (s2, p2) = pr2
-                .read_packet(&mut cursor2, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut cursor2, DEFAULT_MAX_PACKET_BYTES, 2)
                 .unwrap()
                 .unwrap();
             assert_eq!(s2, 2);
@@ -3979,14 +3927,14 @@ mod tests {
         }
         {
             let (s3, p3) = pr2
-                .read_packet(&mut cursor2, DEFAULT_MAX_PACKET_BYTES)
+                .read_packet(&mut cursor2, DEFAULT_MAX_PACKET_BYTES, 3)
                 .unwrap()
                 .unwrap();
             assert_eq!(s3, 3);
             assert_eq!(p3, large_b.as_slice());
         }
         assert!(
-            pr2.read_packet(&mut cursor2, DEFAULT_MAX_PACKET_BYTES)
+            pr2.read_packet(&mut cursor2, DEFAULT_MAX_PACKET_BYTES, 0)
                 .unwrap()
                 .is_none()
         );

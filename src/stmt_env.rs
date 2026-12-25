@@ -52,7 +52,7 @@ impl StmtEnv {
         auto_inc_offset: 1,
         now_us: 0,
         time_truncate: false,
-        group_concat_max_len: 1024 * 1024,
+        group_concat_max_len: 1024,
         stored_expression: false,
         in_query: false,
     };

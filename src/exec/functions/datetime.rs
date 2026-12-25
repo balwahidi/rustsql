@@ -1264,7 +1264,7 @@ fn extract<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, Sql
                 day: d as u32,
                 ..Parsed::default()
             };
-            week_of(&p, 0).0
+            week_of(&p, crate::stmt_env::get().week_format.into()).0
         }
         IntervalUnit::Day => d,
         IntervalUnit::Hour => h,

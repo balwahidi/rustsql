@@ -12,6 +12,7 @@ use crate::ast::SelectLockClause;
 use crate::exec::lock_clauses::{clauses_by_table, has_shared_rows};
 use crate::exec::{CteScope, KeyedJoinRow, read_log};
 
+use super::locked_views::{Narrowed, RowId, Scanned, Source, ViewRows, place_of};
 use super::read_locks::{ReadLocks, StateBefore, read_and_lock};
 
 /// What a statement reads the tables at that it does not lock.
@@ -139,17 +140,11 @@ impl Session {
         clauses: &[Option<SelectLockClause>],
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
-        let reads_snapshot = reads_unlocked(stmt, clauses) && pins_snapshot(&self.config);
         let query = QueryRef::Select(stmt);
         let _env = crate::stmt_env::enter_query();
-        self.exec_locking_query(
-            query,
-            params,
-            reads_snapshot,
-            |tx, sc, schema_cache, env| {
-                exec_locking_select_on_tx(tx, sc, schema_cache, stmt, clauses, env)
-            },
-        )
+        self.exec_locking_query(query, params, |tx, sc, schemas, names, env| {
+            exec_locking_select_on_tx(tx, sc, schemas, names, stmt, clauses, env)
+        })
     }
 
     /// A plain read under `SERIALIZABLE` in a transaction: takes shared locks on all rows that it
@@ -159,7 +154,7 @@ impl Session {
         query: QueryRef<'_, '_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
-        self.exec_locking_query(query, params, false, |tx, sc, _, env| {
+        self.exec_locking_query(query, params, |tx, sc, _, _, env| {
             read_and_lock(tx, sc, env.ctx, |tx| {
                 let mut view = sc.open_read_view();
                 let seq = view.visible_seq();
@@ -180,16 +175,17 @@ impl Session {
         })
     }
 
-    /// Runs `f`, which locks rows, in the transaction of the session.
+    /// Runs `f`, which locks rows, in the transaction of the session. `f` also gets the names of
+    /// all that the query reads.
     fn exec_locking_query(
         &mut self,
         query: QueryRef<'_, '_>,
         params: &[Value],
-        reads_snapshot: bool,
         mut f: impl FnMut(
             &mut ConcurrentTx,
             &SharedCatalog,
             &mut SessionSchemaCache,
+            &[String],
             &Env<'_>,
         ) -> Result<QueryOutput, SqlError>,
     ) -> Result<QueryOutput, SqlError> {
@@ -240,7 +236,7 @@ impl Session {
             let mut tx = ConcurrentTx::new_autocommit(&sc);
             tx.ensure_schema_read(&sc);
             tx.write_buf.begin_statement();
-            let res = f(&mut tx, &sc, &mut self.schema_cache, &env);
+            let res = f(&mut tx, &sc, &mut self.schema_cache, &[], &env);
             let waited_us = tx.take_lock_wait_us();
             drop(tx);
             if waited_us > 0 {
@@ -271,12 +267,7 @@ impl Session {
                 ctx,
             )?;
             tx.write_buf.begin_statement();
-            let out = (if reads_snapshot {
-                tx.check_snapshot_covers(&names)
-            } else {
-                Ok(())
-            })
-            .and_then(|()| f(tx, &sc, &mut self.schema_cache, &env));
+            let out = f(tx, &sc, &mut self.schema_cache, &names, &env);
             match &out {
                 Ok(_) => tx.write_buf.commit_statement(),
                 Err(err) if err.category != ErrorCategory::Deadlock => {
@@ -302,16 +293,24 @@ impl Session {
 }
 
 /// Whether the statement reads tables that it does not lock.
-fn reads_unlocked(stmt: &SelectStmt<'_>, clauses: &[Option<SelectLockClause>]) -> bool {
+fn reads_unlocked(
+    stmt: &SelectStmt<'_>,
+    clauses: &[Option<SelectLockClause>],
+    sources: &[Source],
+) -> bool {
     let mut all = Vec::new();
     collect_select_table_refs(stmt, &mut all);
-    all.len() > clauses.iter().flatten().count()
+    let is_part = |(source, clause): (&Source, &Option<SelectLockClause>)| {
+        clause.is_some() && source.reads_unlocked()
+    };
+    all.len() > clauses.iter().flatten().count() || sources.iter().zip(clauses).any(is_part)
 }
 
 fn exec_locking_select_on_tx(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
     schema_cache: &mut SessionSchemaCache,
+    names: &[String],
     stmt: &SelectStmt<'_>,
     clauses: &[Option<SelectLockClause>],
     env: &Env<'_>,
@@ -325,11 +324,26 @@ fn exec_locking_select_on_tx(
             validate_select_and_columns(qs, stmt, ctx, params.len()).map(|_| ())
         })?;
     }
+    let session_db = ctx.config.database.as_deref();
+    let tables = (stmt.from.iter()).chain(stmt.joins.iter().map(|join| &join.table));
+    let sources = tables
+        .zip(clauses)
+        .map(|(table, clause)| {
+            if has_shared_rows(stmt, table, session_db) {
+                Source::of(sc, schema_cache, table, clause.is_some(), ctx.config)
+            } else {
+                Ok(Source::Plain)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let reads_unlocked = reads_unlocked(stmt, clauses, &sources);
+    if reads_unlocked && pins_snapshot(ctx.config) {
+        tx.check_snapshot_covers(names)?;
+    }
 
     // One table, of which rows are returned: locks no more of them than `LIMIT` asks for, and
     // finds them through an index.
-    if let (Some(from), [Some(clause)]) = (&stmt.from, clauses)
-        && let TableSource::Named { schema, name } = &from.source
+    if let (Some(from), [Some(clause)], [Source::Table(meta)]) = (&stmt.from, clauses, &*sources)
         && stmt.ctes.is_empty()
         && !stmt.distinct
         && stmt.group_by.is_empty()
@@ -337,11 +351,6 @@ fn exec_locking_select_on_tx(
         && !select_has_agg_or_window(stmt)
         && !crate::exec::order_by_refers_to_select_list(stmt)
     {
-        let table = QualifiedTable {
-            schema: schema.clone(),
-            table: name.clone(),
-        };
-        let meta = schema_cache.get_or_load(sc, &table, ctx.config)?;
         let alias = from.alias.as_ref().map(|a| a.name.as_ref());
         let env = Env {
             ctx: EvalCtx {
@@ -362,10 +371,10 @@ fn exec_locking_select_on_tx(
             .is_ok()
         };
         if stmt.order_by.iter().all(is_direct) {
-            return select_from_one_table(tx, sc, &meta, alias, stmt, *clause, &env);
+            return select_from_one_table(tx, sc, meta, alias, stmt, *clause, &env);
         }
     }
-    select_from_tables(tx, sc, schema_cache, stmt, clauses, env)
+    select_from_tables(tx, sc, stmt, clauses, &sources, reads_unlocked, env)
 }
 
 fn projects_subquery(stmt: &SelectStmt<'_>) -> bool {
@@ -449,7 +458,7 @@ fn select_from_one_table(
                 );
                 project_locked_rows(qs, None, stmt, &scope, rows, ctx, params)
             })
-            .map(Some)
+            .map(|(columns, rows)| Some(client_rows(columns, rows)))
         };
         let result = if locks_reads {
             let (result, log) = read_log::record(|| attempt(tx, &mut snapshot));
@@ -583,9 +592,6 @@ fn release_new_locks(
     }
 }
 
-/// A row of a table that a query joins, as `(table id, canonical key)`.
-type RowId = (u32, Vec<u8>);
-
 /// The locks of one joined row that are not held yet, in the order to take them in.
 type WantedLocks = Vec<(RowId, SelectLockClause)>;
 
@@ -594,9 +600,21 @@ enum Pass {
     Done(QueryOutput, HashSet<RowId>),
     /// The locks that are missing, per row of the join.
     Missing(Vec<WantedLocks>),
+    /// Locks that are missing for all rows of the join.
+    MissingForAll(WantedLocks),
 }
 
-/// A locking read of a join, or one that groups, is distinct or has aggregates or a `WITH` clause.
+/// Sorts `locks`, and keeps each once and with its strongest mode.
+fn in_lock_order(locks: &mut WantedLocks) {
+    let is_shared = |clause: &SelectLockClause| lock_mode(*clause) == LockMode::Shared;
+    locks.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| is_shared(&a.1).cmp(&is_shared(&b.1)))
+    });
+    locks.dedup_by(|b, a| a.0 == b.0);
+}
+
+/// A locking read of a join or of a view, or one that groups, is distinct or has aggregates or a `WITH` clause.
 ///
 /// Evaluates the query, locks the rows that it is made of, and starts again until these are all
 /// locked. A row that is skipped is left out of its table from then on, so that an outer join
@@ -604,43 +622,18 @@ enum Pass {
 fn select_from_tables(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
-    schema_cache: &mut SessionSchemaCache,
     stmt: &SelectStmt<'_>,
     clauses: &[Option<SelectLockClause>],
+    sources: &[Source],
+    reads_unlocked: bool,
     env: &Env<'_>,
 ) -> Result<QueryOutput, SqlError> {
     let Env { ctx, params, .. } = *env;
-    let session_db = ctx.config.database.as_deref();
     let from = stmt.from.as_ref().expect("a table is locked");
-    // The tables of the server among those in `FROM`. Views without a clause are not among them.
-    let mut tables: Vec<Option<CachedTableMeta>> = Vec::with_capacity(clauses.len());
-    let refs = std::iter::once(from).chain(stmt.joins.iter().map(|join| &join.table));
-    for (tr, clause) in refs.zip(clauses) {
-        let meta = match &tr.source {
-            TableSource::Named { schema, name } if has_shared_rows(stmt, tr, session_db) => {
-                let table = QualifiedTable {
-                    schema: schema.clone(),
-                    table: name.clone(),
-                };
-                match schema_cache.get_or_load(sc, &table, ctx.config) {
-                    Ok(meta) => Some(meta),
-                    Err(err) if err.errno == 1288 => match clause {
-                        // Also refused by the validation.
-                        Some(clause) => {
-                            return Err(SqlError::unsupported(
-                                "Locking reads on views are not supported",
-                                Some(clause.span),
-                            ));
-                        }
-                        None => None,
-                    },
-                    Err(err) => return Err(err),
-                }
-            }
-            _ => None,
-        };
-        tables.push(meta);
-    }
+    let narrowed = match sources {
+        [source] => Narrowed::of(sc, stmt, source, ctx.config)?,
+        _ => None,
+    };
 
     let limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let offset = limit.map_or(0, |l| l.offset);
@@ -673,64 +666,68 @@ fn select_from_tables(
         // What this transaction has met of other commits must show in all that it reads.
         read_locks.begin_attempt(tx, sc);
         let snapshot = (!locks_reads).then(|| Snapshot::open(tx, sc, ctx.config));
+        // Has a read view of its own, and only one can be open.
+        let mut found = None;
+        if let (Some(narrowed), true) = (&narrowed, needed > 0) {
+            found = Some(narrowed.scan(tx, sc, &sources[0], &skipped, ctx, params)?);
+            before.restore(ctx.config, ctx.user_vars);
+        }
         let mut view = sc.open_read_view();
         let seq = (snapshot.as_ref()).map_or_else(|| view.visible_seq(), |s| s.seq);
 
-        let mut rows_by_table: Vec<Option<Vec<KeyedRow>>> = Vec::with_capacity(tables.len());
-        for (meta, clause) in tables.iter().zip(clauses) {
-            let (Some(meta), Some(_)) = (meta, clause) else {
-                rows_by_table.push(None);
-                continue;
-            };
-            let mut rows = Vec::new();
-            if needed > 0 {
-                rows = scan_latest_canonical_rows(
-                    &mut view,
-                    &meta.storage_key,
-                    &meta.schema,
-                    meta.layout_mode,
-                    meta.table_id,
-                    &tx.write_buf,
-                )?;
-                if !skipped.is_empty() {
-                    rows.retain(|(ck, _)| !skipped.contains(&(meta.table_id, ck.clone())));
-                }
-            }
-            rows_by_table.push(Some(rows));
-        }
-
-        // The locks that `row` needs, each once and with its strongest mode.
-        let locks_of = |row: &KeyedJoinRow| -> WantedLocks {
-            let mut wanted: WantedLocks = Vec::new();
-            for (key, (meta, clause)) in row.keys.iter().zip(tables.iter().zip(clauses)) {
-                if let (Some(ck), Some(meta), Some(clause)) = (key, meta, clause)
-                    && !is_synthetic_heap_key(ck)
-                {
-                    wanted.push(((meta.table_id, ck.clone()), *clause));
-                }
-            }
-            wanted.sort_by(|a, b| {
-                (a.0.cmp(&b.0)).then_with(|| {
-                    let is_weaker = |c: &SelectLockClause| lock_mode(*c) != LockMode::Exclusive;
-                    is_weaker(&a.1).cmp(&is_weaker(&b.1))
-                })
+        let mut scanned = Vec::with_capacity(sources.len());
+        for (source, clause) in sources.iter().zip(clauses) {
+            scanned.push(if clause.is_none() {
+                Scanned::Plain
+            } else if needed == 0 {
+                source.no_rows()
+            } else if let Some(found) = found.take() {
+                found
+            } else {
+                source.scan(&mut view, &tx.write_buf, &skipped)?
             });
-            wanted.dedup_by(|b, a| a.0 == b.0);
-            wanted
-        };
+        }
 
         let mut pass = || {
             with_store_at(env, tx, sc, &mut view, seq, |qs| {
-                for (rows, meta) in rows_by_table.iter_mut().zip(&tables) {
-                    if let (None, Some(meta)) = (&rows, meta) {
-                        let unlocked = if needed > 0 {
-                            qs.full_scan(&meta.storage_key)?
-                        } else {
-                            Vec::new()
-                        };
-                        *rows = Some(unlocked.into_iter().map(|row| (Vec::new(), row)).collect());
+                let mut rows_by_table: Vec<Option<Vec<KeyedRow>>> = Vec::new();
+                let mut views: Vec<Option<ViewRows>> = Vec::new();
+                for (source, scanned) in sources.iter().zip(std::mem::take(&mut scanned)) {
+                    let mut rows_of_view = None;
+                    let rows = match (source, scanned) {
+                        (Source::View(view), Scanned::View(scanned)) => {
+                            let mut found = view.rows(qs, scanned, ctx)?;
+                            let rows = std::mem::take(&mut found.rows);
+                            rows_of_view = Some(found);
+                            Some(rows)
+                        }
+                        (_, Scanned::Rows(rows)) => Some(rows),
+                        // Not locked.
+                        (Source::Table(_), _) if needed == 0 => Some(Vec::new()),
+                        (Source::Table(meta), _) => {
+                            let rows = qs.full_scan(&meta.storage_key)?;
+                            Some(rows.into_iter().map(|row| (Vec::new(), row)).collect())
+                        }
+                        _ => None,
+                    };
+                    rows_by_table.push(rows);
+                    views.push(rows_of_view);
+                }
+
+                let mut for_all: WantedLocks = Vec::new();
+                for (view, clause) in views.iter().zip(clauses) {
+                    if let (Some(view), Some(clause)) = (view, clause) {
+                        for_all.extend(view.shared.iter().map(|id| (id.clone(), *clause)));
                     }
                 }
+                in_lock_order(&mut for_all);
+                let is_held =
+                    |(id, c): &(RowId, SelectLockClause)| is_locked(&locked, id, lock_mode(*c));
+                if !for_all.iter().all(is_held) {
+                    for_all.retain(|lock| !is_held(lock));
+                    return Ok(Pass::MissingForAll(for_all));
+                }
+
                 let ctes: Option<CteScope> =
                     materialize_ctes_for_select(qs, &stmt.ctes, ctx, params)?;
                 let ctes = ctes.as_ref();
@@ -744,50 +741,80 @@ fn select_from_tables(
                     ctx,
                     params,
                 )?;
+                drop(rows_by_table);
                 if returns_rows && !stmt.order_by.is_empty() && rows.len() > 1 {
                     let rows = &mut rows;
                     sort_keyed_join_rows_for_select(qs, ctes, stmt, &scope, rows, ctx, params)?;
                 }
+
+                // The locks that `row` needs, each once and with its strongest mode.
+                let locks_of = |row: &KeyedJoinRow| -> WantedLocks {
+                    let mut wanted: WantedLocks = Vec::new();
+                    for (place, key) in row.keys.iter().enumerate() {
+                        let (Some(key), Some(clause)) = (key, clauses[place]) else {
+                            continue;
+                        };
+                        if let Some(view) = &views[place] {
+                            let ids = view.made_of[place_of(key)].iter().cloned();
+                            wanted.extend(ids.map(|id| (id, clause)));
+                        } else if let Source::Table(meta) = &sources[place]
+                            && !is_synthetic_heap_key(key)
+                        {
+                            wanted.push(((meta.table_id, key.clone()), clause));
+                        }
+                    }
+                    in_lock_order(&mut wanted);
+                    wanted
+                };
                 let target = needed.min(rows.len());
-                let is_done = rows[..target].iter().all(|row| {
-                    (locks_of(row).iter()).all(|(id, c)| is_locked(&locked, id, lock_mode(*c)))
-                });
+                let is_done = rows[..target]
+                    .iter()
+                    .all(|row| locks_of(row).iter().all(is_held));
                 if !is_done {
                     // Further rows take the places of those that get skipped.
                     let candidates = if skips { rows.len() } else { target };
                     let missing = rows[..candidates].iter().map(|row| {
                         let mut wanted = locks_of(row);
-                        wanted.retain(|(id, c)| !is_locked(&locked, id, lock_mode(*c)));
+                        wanted.retain(|lock| !is_held(lock));
                         wanted
                     });
                     return Ok(Pass::Missing(missing.collect()));
                 }
                 rows.truncate(target);
-                let used = rows.iter().flat_map(&locks_of).map(|(id, _)| id).collect();
+                let used = (rows.iter().flat_map(&locks_of))
+                    .chain(for_all)
+                    .map(|(id, _)| id)
+                    .collect();
                 let rows = rows.into_iter().map(|row| row.row);
-                let output = if returns_rows {
+                let (columns, rows) = if returns_rows {
                     let rows = rows.skip(offset).take(count).collect();
                     project_locked_rows(qs, ctes, stmt, &scope, rows, ctx, params)?
                 } else {
                     let rows = rows.collect();
                     execute_select_from_locked_rows(qs, ctes, stmt, &scope, rows, ctx, params)?
                 };
-                Ok(Pass::Done(output, used))
+                Ok(Pass::Done(client_rows(columns, rows), used))
             })
         };
         let (pass, is_current) = if locks_reads {
             let (pass, log) = read_log::record(pass);
+            // It may have to wait.
+            drop(view);
             let is_current = read_locks.lock(tx, sc, ctx.config, ctx.cancel_flag, log)?;
             (pass, is_current)
         } else {
-            (pass(), true)
+            let pass = pass();
+            drop(view);
+            (pass, true)
         };
+        // So many rows with all their locks are enough.
+        let mut enough = needed;
         let missing = match pass? {
             Pass::Done(output, used) if is_current => {
                 newly_locked.retain(|id| !used.contains(id));
                 release_new_locks(tx, sc, newly_locked.into_iter());
                 if let Some(snapshot) = snapshot
-                    && reads_unlocked(stmt, clauses)
+                    && reads_unlocked
                 {
                     snapshot.used(tx, ctx.config)?;
                 }
@@ -795,10 +822,13 @@ fn select_from_tables(
             }
             Pass::Done(..) => Vec::new(),
             Pass::Missing(missing) => missing,
+            Pass::MissingForAll(missing) => {
+                enough = usize::MAX;
+                missing.into_iter().map(|lock| vec![lock]).collect()
+            }
         };
         // Not kept while waiting: others would have to keep history for it.
         drop(snapshot);
-        drop(view);
         before.restore(ctx.config, ctx.user_vars);
 
         if !skips {
@@ -818,7 +848,7 @@ fn select_from_tables(
         }
         let mut complete = 0;
         for wanted in missing {
-            if complete >= needed {
+            if complete >= enough {
                 break;
             }
             ctx.check_cancelled()?;

@@ -184,17 +184,28 @@ answers! {
     collations
     created_decimals
     created_types
+    dates_beside_numbers
     decimal_columns
     decimal_indexes
     decimals
+    digests
     duplicate_keys
+    found_rows
+    group_concat
+    group_concat_warnings
+    gtid_sets
     json_table
     json_values
+    odbc_escapes
+    regexps
+    settings_out_of_range
     stored_times
     times_as_numbers
     times_in_choices
     unsigned_numbers
     user_variables
+    week_format
+    xml
     years_of_dates
     zerofill
 }

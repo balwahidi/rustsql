@@ -19,7 +19,7 @@ use rustls_pki_types::{
 use crate::auth::{ClientCertInfo, parse_x509_cert_dn_info};
 
 use crate::error::{ErrorCategory, SqlError};
-use crate::exec::{ParamType, ParamTypes};
+use crate::exec::{ParamKind, ParamType, ParamTypes};
 use crate::protocol::{
     CHARSET_BINARY, FIELD_FLAG_BINARY, FIELD_FLAG_UNSIGNED, encode_column_definition_with_charset,
     encode_eof_packet, encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int,
@@ -357,21 +357,30 @@ pub fn encode_stmt_prepare_ok(
     out
 }
 
-/// Encodes the `ColumnDefinition41` packet of one `?` parameter. Some clients send a number as an
-/// integer only if the parameter has an integer type. Without a type it is described as a string.
-pub fn encode_param_definition(param_type: Option<ParamType>) -> Vec<u8> {
-    let (length, field_type, flags, decimals) = match param_type {
-        None | Some(ParamType::Compared { .. }) => (0, MYSQL_TYPE_VAR_STRING, 0, 0),
-        Some(ParamType::Integer { unsigned: false }) => {
-            (21, MYSQL_TYPE_LONGLONG, FIELD_FLAG_BINARY, 0)
+/// Encodes the `ColumnDefinition41` packet of one `?` parameter, as MySQL describes it. Some
+/// clients send a number as an integer only if the parameter has an integer type.
+pub fn encode_param_definition(kind: ParamKind, text_charset: u16) -> Vec<u8> {
+    /// `LONGTEXT` and `LONGBLOB`.
+    const MYSQL_TYPE_LONG_BLOB: u8 = 0xFB;
+    const BINARY: u16 = FIELD_FLAG_BINARY;
+    const UNSIGNED: u16 = FIELD_FLAG_UNSIGNED;
+    let (field_type, length, charset, flags, decimals) = match kind {
+        ParamKind::Integer { unsigned } => {
+            let flags = if unsigned { BINARY | UNSIGNED } else { BINARY };
+            (MYSQL_TYPE_LONGLONG, 21, CHARSET_BINARY, flags, 0)
         }
-        Some(ParamType::Integer { unsigned: true }) => (
-            21,
-            MYSQL_TYPE_LONGLONG,
-            FIELD_FLAG_BINARY | FIELD_FLAG_UNSIGNED,
-            0,
-        ),
-        Some(ParamType::Decimal) => (67, MYSQL_TYPE_NEWDECIMAL, FIELD_FLAG_BINARY, 30),
+        ParamKind::Decimal => (MYSQL_TYPE_NEWDECIMAL, 67, CHARSET_BINARY, BINARY, 30),
+        ParamKind::Double => (MYSQL_TYPE_DOUBLE, 23, CHARSET_BINARY, BINARY, 31),
+        ParamKind::Year => (MYSQL_TYPE_YEAR, 4, CHARSET_BINARY, BINARY | UNSIGNED, 0),
+        ParamKind::Bit => (MYSQL_TYPE_BIT, 64, CHARSET_BINARY, UNSIGNED, 0),
+        ParamKind::Binary => (MYSQL_TYPE_VAR_STRING, 65_535, CHARSET_BINARY, BINARY, 31),
+        ParamKind::LongBinary => (MYSQL_TYPE_LONG_BLOB, u32::MAX, CHARSET_BINARY, BINARY, 31),
+        ParamKind::Text => (MYSQL_TYPE_VAR_STRING, 65_532, text_charset, 0, 31),
+        ParamKind::LongText => (MYSQL_TYPE_LONG_BLOB, u32::MAX, text_charset, 0, 31),
+        ParamKind::Json => (MYSQL_TYPE_JSON, u32::MAX - 3, text_charset, BINARY, 31),
+        ParamKind::DateTime => (MYSQL_TYPE_DATETIME, 104, text_charset, 0, 6),
+        ParamKind::Date => (MYSQL_TYPE_DATE, 40, text_charset, 0, 0),
+        ParamKind::Time => (MYSQL_TYPE_TIME, 68, text_charset, 0, 6),
     };
     let mut buf = Vec::with_capacity(32);
     write_lenenc_str(&mut buf, b"def"); // catalog
@@ -381,7 +390,7 @@ pub fn encode_param_definition(param_type: Option<ParamType>) -> Vec<u8> {
     write_lenenc_str(&mut buf, b"?"); // name
     write_lenenc_str(&mut buf, b""); // org_name
     buf.push(0x0C); // fixed fields length
-    buf.extend_from_slice(&CHARSET_BINARY.to_le_bytes()); // charset
+    buf.extend_from_slice(&charset.to_le_bytes());
     buf.extend_from_slice(&u32::to_le_bytes(length)); // column_length
     buf.push(field_type);
     buf.extend_from_slice(&flags.to_le_bytes());
@@ -400,6 +409,7 @@ pub fn write_stmt_prepare_response<W: Write>(
     stmt_id: u32,
     num_params: usize,
     param_types: &[Option<ParamType>],
+    collation_id: u16,
     columns: &[ColumnMeta],
     schema: &str,
     deprecate_eof: bool,
@@ -413,7 +423,14 @@ pub fn write_stmt_prepare_response<W: Write>(
 
     if num_params > 0 {
         for index in 0..num_params {
-            let param_def = encode_param_definition(param_types.get(index).copied().flatten());
+            let kind = param_types.get(index).copied().flatten();
+            let kind = kind.map_or(ParamKind::Text, |param_type| param_type.kind);
+            let text_charset = if binary_results {
+                CHARSET_BINARY
+            } else {
+                collation_id
+            };
+            let param_def = encode_param_definition(kind, text_charset);
             seq = write_packet(writer, seq, &param_def)?;
         }
         if !deprecate_eof {

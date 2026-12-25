@@ -12,6 +12,8 @@ found most of the bugs in `docs/audit/`. Nothing here is part of the product or 
   `--sql-mode=STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION --default-time-zone=+00:00
   --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci --skip-log-bin
   --innodb-buffer-pool-size=64M`.
+- `./mysql84.sh start` sets up such a server under `run/` on x86-64 Linux without root rights, in half a
+  minute; `./mysql84.sh stop` ends it.
 - `./serve.sh start 34100` and `./serve.sh stop 34100` run RustSQL with a data directory under `run/`.
   `RUSTSQL_BIN` chooses another build. The password `auditpass` is only for these servers.
 

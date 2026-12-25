@@ -1,0 +1,385 @@
+# Regular expressions with the syntax of ICU: groups, references, looking around, classes and errors.
+SELECT 'aa' REGEXP '(a)\\1', REGEXP_INSTR('aa','(a)\\1'), REGEXP_SUBSTR('aa','(a)\\1'), REGEXP_REPLACE('aa','(a)\\1','<$0>'), REGEXP_LIKE('aa','(a)\\1','c')
+= 1 | 1 | aa | <aa> | 1
+SELECT 'a1' REGEXP 'a\\1', REGEXP_INSTR('a1','a\\1'), REGEXP_SUBSTR('a1','a\\1'), REGEXP_REPLACE('a1','a\\1','<$0>'), REGEXP_LIKE('a1','a\\1','c')
+! 3694 HY000 Invalid back-reference in regular expression.
+SELECT 'a1' REGEXP 'a1\\2', REGEXP_INSTR('a1','a1\\2'), REGEXP_SUBSTR('a1','a1\\2'), REGEXP_REPLACE('a1','a1\\2','<$0>'), REGEXP_LIKE('a1','a1\\2','c')
+! 3694 HY000 Invalid back-reference in regular expression.
+SELECT 'aAb' REGEXP '(?i)aab', REGEXP_INSTR('aAb','(?i)aab'), REGEXP_SUBSTR('aAb','(?i)aab'), REGEXP_REPLACE('aAb','(?i)aab','<$0>'), REGEXP_LIKE('aAb','(?i)aab','c')
+= 1 | 1 | aAb | <aAb> | 1
+SELECT 'aAb' REGEXP 'a(?i:a)b', REGEXP_INSTR('aAb','a(?i:a)b'), REGEXP_SUBSTR('aAb','a(?i:a)b'), REGEXP_REPLACE('aAb','a(?i:a)b','<$0>'), REGEXP_LIKE('aAb','a(?i:a)b','c')
+= 1 | 1 | aAb | <aAb> | 1
+SELECT 'ab' REGEXP '(?#c)ab', REGEXP_INSTR('ab','(?#c)ab'), REGEXP_SUBSTR('ab','(?#c)ab'), REGEXP_REPLACE('ab','(?#c)ab','<$0>'), REGEXP_LIKE('ab','(?#c)ab','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'aaab' REGEXP 'a(?>a*)ab', REGEXP_INSTR('aaab','a(?>a*)ab'), REGEXP_SUBSTR('aaab','a(?>a*)ab'), REGEXP_REPLACE('aaab','a(?>a*)ab','<$0>'), REGEXP_LIKE('aaab','a(?>a*)ab','c')
+= 0 | 0 | NULL | aaab | 0
+SELECT 'aaab' REGEXP 'a++b', REGEXP_INSTR('aaab','a++b'), REGEXP_SUBSTR('aaab','a++b'), REGEXP_REPLACE('aaab','a++b','<$0>'), REGEXP_LIKE('aaab','a++b','c')
+= 1 | 1 | aaab | <aaab> | 1
+SELECT 'aaab' REGEXP 'a*+ab', REGEXP_INSTR('aaab','a*+ab'), REGEXP_SUBSTR('aaab','a*+ab'), REGEXP_REPLACE('aaab','a*+ab','<$0>'), REGEXP_LIKE('aaab','a*+ab','c')
+= 0 | 0 | NULL | aaab | 0
+SELECT 'aab' REGEXP '(?<n>a)\\k<n>b', REGEXP_INSTR('aab','(?<n>a)\\k<n>b'), REGEXP_SUBSTR('aab','(?<n>a)\\k<n>b'), REGEXP_REPLACE('aab','(?<n>a)\\k<n>b','<$0>'), REGEXP_LIKE('aab','(?<n>a)\\k<n>b','c')
+= 1 | 1 | aab | <aab> | 1
+SELECT 'ab' REGEXP '\\Aab\\Z', REGEXP_INSTR('ab','\\Aab\\Z'), REGEXP_SUBSTR('ab','\\Aab\\Z'), REGEXP_REPLACE('ab','\\Aab\\Z','<$0>'), REGEXP_LIKE('ab','\\Aab\\Z','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'a.b' REGEXP '\\Qa.b\\E', REGEXP_INSTR('a.b','\\Qa.b\\E'), REGEXP_SUBSTR('a.b','\\Qa.b\\E'), REGEXP_REPLACE('a.b','\\Qa.b\\E','<$0>'), REGEXP_LIKE('a.b','\\Qa.b\\E','c')
+= 1 | 1 | a.b | <a.b> | 1
+SELECT 'axb' REGEXP '\\Qa.b\\E', REGEXP_INSTR('axb','\\Qa.b\\E'), REGEXP_SUBSTR('axb','\\Qa.b\\E'), REGEXP_REPLACE('axb','\\Qa.b\\E','<$0>'), REGEXP_LIKE('axb','\\Qa.b\\E','c')
+= 0 | 0 | NULL | axb | 0
+SELECT 'A' REGEXP '\\x41', REGEXP_INSTR('A','\\x41'), REGEXP_SUBSTR('A','\\x41'), REGEXP_REPLACE('A','\\x41','<$0>'), REGEXP_LIKE('A','\\x41','c')
+= 1 | 1 | A | <A> | 1
+SELECT 'A' REGEXP '\\x{41}', REGEXP_INSTR('A','\\x{41}'), REGEXP_SUBSTR('A','\\x{41}'), REGEXP_REPLACE('A','\\x{41}','<$0>'), REGEXP_LIKE('A','\\x{41}','c')
+= 1 | 1 | A | <A> | 1
+SELECT 'A' REGEXP '\\u0041', REGEXP_INSTR('A','\\u0041'), REGEXP_SUBSTR('A','\\u0041'), REGEXP_REPLACE('A','\\u0041','<$0>'), REGEXP_LIKE('A','\\u0041','c')
+= 1 | 1 | A | <A> | 1
+SELECT 'A' REGEXP '\\U00000041', REGEXP_INSTR('A','\\U00000041'), REGEXP_SUBSTR('A','\\U00000041'), REGEXP_REPLACE('A','\\U00000041','<$0>'), REGEXP_LIKE('A','\\U00000041','c')
+= 1 | 1 | A | <A> | 1
+SELECT 'A' REGEXP '\\0101', REGEXP_INSTR('A','\\0101'), REGEXP_SUBSTR('A','\\0101'), REGEXP_REPLACE('A','\\0101','<$0>'), REGEXP_LIKE('A','\\0101','c')
+= 1 | 1 | A | <A> | 1
+SELECT 'é' REGEXP '\\p{L}', REGEXP_INSTR('é','\\p{L}'), REGEXP_SUBSTR('é','\\p{L}'), REGEXP_REPLACE('é','\\p{L}','<$0>'), REGEXP_LIKE('é','\\p{L}','c')
+= 1 | 1 | é | <é> | 1
+SELECT 'é' REGEXP '\\p{Ll}', REGEXP_INSTR('é','\\p{Ll}'), REGEXP_SUBSTR('é','\\p{Ll}'), REGEXP_REPLACE('é','\\p{Ll}','<$0>'), REGEXP_LIKE('é','\\p{Ll}','c')
+= 1 | 1 | é | <é> | 1
+SELECT '1' REGEXP '\\p{L}', REGEXP_INSTR('1','\\p{L}'), REGEXP_SUBSTR('1','\\p{L}'), REGEXP_REPLACE('1','\\p{L}','<$0>'), REGEXP_LIKE('1','\\p{L}','c')
+= 0 | 0 | NULL | 1 | 0
+SELECT '1' REGEXP '\\P{L}', REGEXP_INSTR('1','\\P{L}'), REGEXP_SUBSTR('1','\\P{L}'), REGEXP_REPLACE('1','\\P{L}','<$0>'), REGEXP_LIKE('1','\\P{L}','c')
+= 1 | 1 | 1 | <1> | 1
+SELECT 'a' REGEXP '\\p{Alphabetic}', REGEXP_INSTR('a','\\p{Alphabetic}'), REGEXP_SUBSTR('a','\\p{Alphabetic}'), REGEXP_REPLACE('a','\\p{Alphabetic}','<$0>'), REGEXP_LIKE('a','\\p{Alphabetic}','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'a' REGEXP '\\pL', REGEXP_INSTR('a','\\pL'), REGEXP_SUBSTR('a','\\pL'), REGEXP_REPLACE('a','\\pL','<$0>'), REGEXP_LIKE('a','\\pL','c')
+! 3685 HY000 Illegal argument to a regular expression.
+SELECT 'ab' REGEXP '\\Gab', REGEXP_INSTR('ab','\\Gab'), REGEXP_SUBSTR('ab','\\Gab'), REGEXP_REPLACE('ab','\\Gab','<$0>'), REGEXP_LIKE('ab','\\Gab','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'ab' REGEXP 'a\\Gb', REGEXP_INSTR('ab','a\\Gb'), REGEXP_SUBSTR('ab','a\\Gb'), REGEXP_REPLACE('ab','a\\Gb','<$0>'), REGEXP_LIKE('ab','a\\Gb','c')
+= 0 | 0 | NULL | ab | 0
+SELECT ' ' REGEXP '\\h', REGEXP_INSTR(' ','\\h'), REGEXP_SUBSTR(' ','\\h'), REGEXP_REPLACE(' ','\\h','<$0>'), REGEXP_LIKE(' ','\\h','c')
+= 1 | 1 |   | < > | 1
+SELECT 'a' REGEXP '\\H', REGEXP_INSTR('a','\\H'), REGEXP_SUBSTR('a','\\H'), REGEXP_REPLACE('a','\\H','<$0>'), REGEXP_LIKE('a','\\H','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'a' REGEXP '\\q', REGEXP_INSTR('a','\\q'), REGEXP_SUBSTR('a','\\q'), REGEXP_REPLACE('a','\\q','<$0>'), REGEXP_LIKE('a','\\q','c')
+= 0 | 0 | NULL | a | 0
+SELECT 'a' REGEXP '\\y', REGEXP_INSTR('a','\\y'), REGEXP_SUBSTR('a','\\y'), REGEXP_REPLACE('a','\\y','<$0>'), REGEXP_LIKE('a','\\y','c')
+= 0 | 0 | NULL | a | 0
+SELECT 'a' REGEXP '\\c', REGEXP_INSTR('a','\\c'), REGEXP_SUBSTR('a','\\c'), REGEXP_REPLACE('a','\\c','<$0>'), REGEXP_LIKE('a','\\c','c')
+= 0 | 0 | NULL | a | 0
+SELECT 'ab' REGEXP '(?=ab)a', REGEXP_INSTR('ab','(?=ab)a'), REGEXP_SUBSTR('ab','(?=ab)a'), REGEXP_REPLACE('ab','(?=ab)a','<$0>'), REGEXP_LIKE('ab','(?=ab)a','c')
+= 1 | 1 | a | <a>b | 1
+SELECT 'ab' REGEXP 'a(?!b)', REGEXP_INSTR('ab','a(?!b)'), REGEXP_SUBSTR('ab','a(?!b)'), REGEXP_REPLACE('ab','a(?!b)','<$0>'), REGEXP_LIKE('ab','a(?!b)','c')
+= 0 | 0 | NULL | ab | 0
+SELECT 'ab' REGEXP '(?<=a)b', REGEXP_INSTR('ab','(?<=a)b'), REGEXP_SUBSTR('ab','(?<=a)b'), REGEXP_REPLACE('ab','(?<=a)b','<$0>'), REGEXP_LIKE('ab','(?<=a)b','c')
+= 1 | 2 | b | a<b> | 1
+SELECT 'ab' REGEXP '(?<!a)b', REGEXP_INSTR('ab','(?<!a)b'), REGEXP_SUBSTR('ab','(?<!a)b'), REGEXP_REPLACE('ab','(?<!a)b','<$0>'), REGEXP_LIKE('ab','(?<!a)b','c')
+= 0 | 0 | NULL | ab | 0
+SELECT 'ab' REGEXP '(?<=a*)b', REGEXP_INSTR('ab','(?<=a*)b'), REGEXP_SUBSTR('ab','(?<=a*)b'), REGEXP_REPLACE('ab','(?<=a*)b','<$0>'), REGEXP_LIKE('ab','(?<=a*)b','c')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT 'ab' REGEXP '(?<=a+)b', REGEXP_INSTR('ab','(?<=a+)b'), REGEXP_SUBSTR('ab','(?<=a+)b'), REGEXP_REPLACE('ab','(?<=a+)b','<$0>'), REGEXP_LIKE('ab','(?<=a+)b','c')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT 'aab' REGEXP '(?<=a{1,3})b', REGEXP_INSTR('aab','(?<=a{1,3})b'), REGEXP_SUBSTR('aab','(?<=a{1,3})b'), REGEXP_REPLACE('aab','(?<=a{1,3})b','<$0>'), REGEXP_LIKE('aab','(?<=a{1,3})b','c')
+= 1 | 3 | b | aa<b> | 1
+SELECT 'aab' REGEXP '(?<=(a)\\1)b', REGEXP_INSTR('aab','(?<=(a)\\1)b'), REGEXP_SUBSTR('aab','(?<=(a)\\1)b'), REGEXP_REPLACE('aab','(?<=(a)\\1)b','<$0>'), REGEXP_LIKE('aab','(?<=(a)\\1)b','c')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT 'ab' REGEXP '(?P<n>a)', REGEXP_INSTR('ab','(?P<n>a)'), REGEXP_SUBSTR('ab','(?P<n>a)'), REGEXP_REPLACE('ab','(?P<n>a)','<$0>'), REGEXP_LIKE('ab','(?P<n>a)','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 3.
+SELECT 'ab' REGEXP '(?', REGEXP_INSTR('ab','(?'), REGEXP_SUBSTR('ab','(?'), REGEXP_REPLACE('ab','(?','<$0>'), REGEXP_LIKE('ab','(?','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 2.
+SELECT 'ab' REGEXP '(?z)a', REGEXP_INSTR('ab','(?z)a'), REGEXP_SUBSTR('ab','(?z)a'), REGEXP_REPLACE('ab','(?z)a','<$0>'), REGEXP_LIKE('ab','(?z)a','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 3.
+SELECT 'ab' REGEXP '(?=a)*b', REGEXP_INSTR('ab','(?=a)*b'), REGEXP_SUBSTR('ab','(?=a)*b'), REGEXP_REPLACE('ab','(?=a)*b','<$0>'), REGEXP_LIKE('ab','(?=a)*b','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 6.
+SELECT 'ab' REGEXP '(?=a)+a', REGEXP_INSTR('ab','(?=a)+a'), REGEXP_SUBSTR('ab','(?=a)+a'), REGEXP_REPLACE('ab','(?=a)+a','<$0>'), REGEXP_LIKE('ab','(?=a)+a','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 6.
+SELECT 'ab' REGEXP '^*ab', REGEXP_INSTR('ab','^*ab'), REGEXP_SUBSTR('ab','^*ab'), REGEXP_REPLACE('ab','^*ab','<$0>'), REGEXP_LIKE('ab','^*ab','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'ab' REGEXP '(^)*ab', REGEXP_INSTR('ab','(^)*ab'), REGEXP_SUBSTR('ab','(^)*ab'), REGEXP_REPLACE('ab','(^)*ab','<$0>'), REGEXP_LIKE('ab','(^)*ab','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'ab' REGEXP '()ab', REGEXP_INSTR('ab','()ab'), REGEXP_SUBSTR('ab','()ab'), REGEXP_REPLACE('ab','()ab','<$0>'), REGEXP_LIKE('ab','()ab','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'ab' REGEXP '(a|)b', REGEXP_INSTR('ab','(a|)b'), REGEXP_SUBSTR('ab','(a|)b'), REGEXP_REPLACE('ab','(a|)b','<$0>'), REGEXP_LIKE('ab','(a|)b','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'ab' REGEXP '|', REGEXP_INSTR('ab','|'), REGEXP_SUBSTR('ab','|'), REGEXP_REPLACE('ab','|','<$0>'), REGEXP_LIKE('ab','|','c')
+= 1 | 1 |  | <>a<>b<> | 1
+SELECT 'ab' REGEXP 'a||b', REGEXP_INSTR('ab','a||b'), REGEXP_SUBSTR('ab','a||b'), REGEXP_REPLACE('ab','a||b','<$0>'), REGEXP_LIKE('ab','a||b','c')
+= 1 | 1 | a | <a><>b<> | 1
+SELECT 'ab' REGEXP 'a{,3}b', REGEXP_INSTR('ab','a{,3}b'), REGEXP_SUBSTR('ab','a{,3}b'), REGEXP_REPLACE('ab','a{,3}b','<$0>'), REGEXP_LIKE('ab','a{,3}b','c')
+! 3692 HY000 Incorrect description of a {min,max} interval.
+SELECT 'a{' REGEXP 'a{', REGEXP_INSTR('a{','a{'), REGEXP_SUBSTR('a{','a{'), REGEXP_REPLACE('a{','a{','<$0>'), REGEXP_LIKE('a{','a{','c')
+! 3692 HY000 Incorrect description of a {min,max} interval.
+SELECT 'a}' REGEXP 'a}', REGEXP_INSTR('a}','a}'), REGEXP_SUBSTR('a}','a}'), REGEXP_REPLACE('a}','a}','<$0>'), REGEXP_LIKE('a}','a}','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 2.
+SELECT 'ab' REGEXP 'a{2', REGEXP_INSTR('ab','a{2'), REGEXP_SUBSTR('ab','a{2'), REGEXP_REPLACE('ab','a{2','<$0>'), REGEXP_LIKE('ab','a{2','c')
+! 3692 HY000 Incorrect description of a {min,max} interval.
+SELECT 'ab' REGEXP 'a{2,1}', REGEXP_INSTR('ab','a{2,1}'), REGEXP_SUBSTR('ab','a{2,1}'), REGEXP_REPLACE('ab','a{2,1}','<$0>'), REGEXP_LIKE('ab','a{2,1}','c')
+! 3693 HY000 The maximum is less than the minumum in a {min,max} interval.
+SELECT 'ab' REGEXP '[a', REGEXP_INSTR('ab','[a'), REGEXP_SUBSTR('ab','[a'), REGEXP_REPLACE('ab','[a','<$0>'), REGEXP_LIKE('ab','[a','c')
+! 3696 HY000 The regular expression contains an unclosed bracket expression.
+SELECT 'ab' REGEXP 'a]', REGEXP_INSTR('ab','a]'), REGEXP_SUBSTR('ab','a]'), REGEXP_REPLACE('ab','a]','<$0>'), REGEXP_LIKE('ab','a]','c')
+= 0 | 0 | NULL | ab | 0
+SELECT 'a]' REGEXP 'a]', REGEXP_INSTR('a]','a]'), REGEXP_SUBSTR('a]','a]'), REGEXP_REPLACE('a]','a]','<$0>'), REGEXP_LIKE('a]','a]','c')
+= 1 | 1 | a] | <a]> | 1
+SELECT 'ab' REGEXP '[]a]', REGEXP_INSTR('ab','[]a]'), REGEXP_SUBSTR('ab','[]a]'), REGEXP_REPLACE('ab','[]a]','<$0>'), REGEXP_LIKE('ab','[]a]','c')
+= 1 | 1 | a | <a>b | 1
+SELECT 'ab' REGEXP '[a-]', REGEXP_INSTR('ab','[a-]'), REGEXP_SUBSTR('ab','[a-]'), REGEXP_REPLACE('ab','[a-]','<$0>'), REGEXP_LIKE('ab','[a-]','c')
+= 1 | 1 | a | <a>b | 1
+SELECT '-' REGEXP '[a-]', REGEXP_INSTR('-','[a-]'), REGEXP_SUBSTR('-','[a-]'), REGEXP_REPLACE('-','[a-]','<$0>'), REGEXP_LIKE('-','[a-]','c')
+= 1 | 1 | - | <-> | 1
+SELECT '-' REGEXP '[-a]', REGEXP_INSTR('-','[-a]'), REGEXP_SUBSTR('-','[-a]'), REGEXP_REPLACE('-','[-a]','<$0>'), REGEXP_LIKE('-','[-a]','c')
+= 1 | 1 | - | <-> | 1
+SELECT 'b' REGEXP '[a-c&&[b]]', REGEXP_INSTR('b','[a-c&&[b]]'), REGEXP_SUBSTR('b','[a-c&&[b]]'), REGEXP_REPLACE('b','[a-c&&[b]]','<$0>'), REGEXP_LIKE('b','[a-c&&[b]]','c')
+= 1 | 1 | b | <b> | 1
+SELECT 'a' REGEXP '[a-c&&[b]]', REGEXP_INSTR('a','[a-c&&[b]]'), REGEXP_SUBSTR('a','[a-c&&[b]]'), REGEXP_REPLACE('a','[a-c&&[b]]','<$0>'), REGEXP_LIKE('a','[a-c&&[b]]','c')
+= 0 | 0 | NULL | a | 0
+SELECT 'a' REGEXP '[a-c--[b]]', REGEXP_INSTR('a','[a-c--[b]]'), REGEXP_SUBSTR('a','[a-c--[b]]'), REGEXP_REPLACE('a','[a-c--[b]]','<$0>'), REGEXP_LIKE('a','[a-c--[b]]','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'b' REGEXP '[a-c--[b]]', REGEXP_INSTR('b','[a-c--[b]]'), REGEXP_SUBSTR('b','[a-c--[b]]'), REGEXP_REPLACE('b','[a-c--[b]]','<$0>'), REGEXP_LIKE('b','[a-c--[b]]','c')
+= 0 | 0 | NULL | b | 0
+SELECT 'a' REGEXP '[[a]b]', REGEXP_INSTR('a','[[a]b]'), REGEXP_SUBSTR('a','[[a]b]'), REGEXP_REPLACE('a','[[a]b]','<$0>'), REGEXP_LIKE('a','[[a]b]','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'a' REGEXP '[[:alpha:]]', REGEXP_INSTR('a','[[:alpha:]]'), REGEXP_SUBSTR('a','[[:alpha:]]'), REGEXP_REPLACE('a','[[:alpha:]]','<$0>'), REGEXP_LIKE('a','[[:alpha:]]','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'a' REGEXP '[[:^alpha:]]', REGEXP_INSTR('a','[[:^alpha:]]'), REGEXP_SUBSTR('a','[[:^alpha:]]'), REGEXP_REPLACE('a','[[:^alpha:]]','<$0>'), REGEXP_LIKE('a','[[:^alpha:]]','c')
+= 0 | 0 | NULL | a | 0
+SELECT 'a' REGEXP '[^[:alpha:]]', REGEXP_INSTR('a','[^[:alpha:]]'), REGEXP_SUBSTR('a','[^[:alpha:]]'), REGEXP_REPLACE('a','[^[:alpha:]]','<$0>'), REGEXP_LIKE('a','[^[:alpha:]]','c')
+= 0 | 0 | NULL | a | 0
+SELECT 'a' REGEXP '[\\p{L}]', REGEXP_INSTR('a','[\\p{L}]'), REGEXP_SUBSTR('a','[\\p{L}]'), REGEXP_REPLACE('a','[\\p{L}]','<$0>'), REGEXP_LIKE('a','[\\p{L}]','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'é' REGEXP '[[:alpha:]]', REGEXP_INSTR('é','[[:alpha:]]'), REGEXP_SUBSTR('é','[[:alpha:]]'), REGEXP_REPLACE('é','[[:alpha:]]','<$0>'), REGEXP_LIKE('é','[[:alpha:]]','c')
+= 1 | 1 | é | <é> | 1
+SELECT 'é' REGEXP '\\w', REGEXP_INSTR('é','\\w'), REGEXP_SUBSTR('é','\\w'), REGEXP_REPLACE('é','\\w','<$0>'), REGEXP_LIKE('é','\\w','c')
+= 1 | 1 | é | <é> | 1
+SELECT 'é' REGEXP '[[:lower:]]', REGEXP_INSTR('é','[[:lower:]]'), REGEXP_SUBSTR('é','[[:lower:]]'), REGEXP_REPLACE('é','[[:lower:]]','<$0>'), REGEXP_LIKE('é','[[:lower:]]','c')
+= 1 | 1 | é | <é> | 1
+SELECT '٣' REGEXP '\\d', REGEXP_INSTR('٣','\\d'), REGEXP_SUBSTR('٣','\\d'), REGEXP_REPLACE('٣','\\d','<$0>'), REGEXP_LIKE('٣','\\d','c')
+= 1 | 1 | ٣ | <٣> | 1
+SELECT ' ' REGEXP '\\s', REGEXP_INSTR(' ','\\s'), REGEXP_SUBSTR(' ','\\s'), REGEXP_REPLACE(' ','\\s','<$0>'), REGEXP_LIKE(' ','\\s','c')
+= 1 | 1 |   | < > | 1
+SELECT ' ' REGEXP '[[:space:]]', REGEXP_INSTR(' ','[[:space:]]'), REGEXP_SUBSTR(' ','[[:space:]]'), REGEXP_REPLACE(' ','[[:space:]]','<$0>'), REGEXP_LIKE(' ','[[:space:]]','c')
+= 1 | 1 |   | < > | 1
+SELECT 'ß' REGEXP '(?i)SS', REGEXP_INSTR('ß','(?i)SS'), REGEXP_SUBSTR('ß','(?i)SS'), REGEXP_REPLACE('ß','(?i)SS','<$0>'), REGEXP_LIKE('ß','(?i)SS','c')
+= 1 | 1 | ß | <ß> | 1
+SELECT 'ss' REGEXP '(?i)ß', REGEXP_INSTR('ss','(?i)ß'), REGEXP_SUBSTR('ss','(?i)ß'), REGEXP_REPLACE('ss','(?i)ß','<$0>'), REGEXP_LIKE('ss','(?i)ß','c')
+= 1 | 1 | ss | <ss> | 1
+SELECT 'É' REGEXP '(?i)é', REGEXP_INSTR('É','(?i)é'), REGEXP_SUBSTR('É','(?i)é'), REGEXP_REPLACE('É','(?i)é','<$0>'), REGEXP_LIKE('É','(?i)é','c')
+= 1 | 1 | É | <É> | 1
+SELECT 'K' REGEXP '(?i)K', REGEXP_INSTR('K','(?i)K'), REGEXP_SUBSTR('K','(?i)K'), REGEXP_REPLACE('K','(?i)K','<$0>'), REGEXP_LIKE('K','(?i)K','c')
+= 1 | 1 | K | <K> | 1
+SELECT 'ab' REGEXP 'a b', REGEXP_INSTR('ab','a b'), REGEXP_SUBSTR('ab','a b'), REGEXP_REPLACE('ab','a b','<$0>'), REGEXP_LIKE('ab','a b','c')
+= 0 | 0 | NULL | ab | 0
+SELECT 'ab' REGEXP '(?x)a b', REGEXP_INSTR('ab','(?x)a b'), REGEXP_SUBSTR('ab','(?x)a b'), REGEXP_REPLACE('ab','(?x)a b','<$0>'), REGEXP_LIKE('ab','(?x)a b','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'a b' REGEXP '(?m)^b', REGEXP_INSTR('a b','(?m)^b'), REGEXP_SUBSTR('a b','(?m)^b'), REGEXP_REPLACE('a b','(?m)^b','<$0>'), REGEXP_LIKE('a b','(?m)^b','c')
+= 1 | 3 | b | a <b> | 1
+SELECT 'ab' REGEXP 'a.b', REGEXP_INSTR('ab','a.b'), REGEXP_SUBSTR('ab','a.b'), REGEXP_REPLACE('ab','a.b','<$0>'), REGEXP_LIKE('ab','a.b','c')
+= 0 | 0 | NULL | ab | 0
+SELECT 'ab' REGEXP 'a(?-i)B', REGEXP_INSTR('ab','a(?-i)B'), REGEXP_SUBSTR('ab','a(?-i)B'), REGEXP_REPLACE('ab','a(?-i)B','<$0>'), REGEXP_LIKE('ab','a(?-i)B','c')
+= 0 | 0 | NULL | ab | 0
+SELECT 'ab' REGEXP 'a**', REGEXP_INSTR('ab','a**'), REGEXP_SUBSTR('ab','a**'), REGEXP_REPLACE('ab','a**','<$0>'), REGEXP_LIKE('ab','a**','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 3.
+SELECT 'ab' REGEXP 'a+*', REGEXP_INSTR('ab','a+*'), REGEXP_SUBSTR('ab','a+*'), REGEXP_REPLACE('ab','a+*','<$0>'), REGEXP_LIKE('ab','a+*','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 3.
+SELECT 'ab' REGEXP '(a*)*b', REGEXP_INSTR('ab','(a*)*b'), REGEXP_SUBSTR('ab','(a*)*b'), REGEXP_REPLACE('ab','(a*)*b','<$0>'), REGEXP_LIKE('ab','(a*)*b','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'ab' REGEXP '\\', REGEXP_INSTR('ab','\\'), REGEXP_SUBSTR('ab','\\'), REGEXP_REPLACE('ab','\\','<$0>'), REGEXP_LIKE('ab','\\','c')
+! 3689 HY000 Unrecognized escape sequence in regular expression.
+SELECT 'ab' REGEXP 'a\\', REGEXP_INSTR('ab','a\\'), REGEXP_SUBSTR('ab','a\\'), REGEXP_REPLACE('ab','a\\','<$0>'), REGEXP_LIKE('ab','a\\','c')
+! 3689 HY000 Unrecognized escape sequence in regular expression.
+SELECT 'ab' REGEXP '(ab', REGEXP_INSTR('ab','(ab'), REGEXP_SUBSTR('ab','(ab'), REGEXP_REPLACE('ab','(ab','<$0>'), REGEXP_LIKE('ab','(ab','c')
+! 3691 HY000 Mismatched parenthesis in regular expression.
+SELECT 'ab' REGEXP 'ab)', REGEXP_INSTR('ab','ab)'), REGEXP_SUBSTR('ab','ab)'), REGEXP_REPLACE('ab','ab)','<$0>'), REGEXP_LIKE('ab','ab)','c')
+! 3691 HY000 Mismatched parenthesis in regular expression.
+SELECT 'ab' REGEXP '(?<n>a)(?<n>b)', REGEXP_INSTR('ab','(?<n>a)(?<n>b)'), REGEXP_SUBSTR('ab','(?<n>a)(?<n>b)'), REGEXP_REPLACE('ab','(?<n>a)(?<n>b)','<$0>'), REGEXP_LIKE('ab','(?<n>a)(?<n>b)','c')
+! 3887 HY000 A capture group has an invalid name.
+SELECT 'ab' REGEXP '\\k<x>', REGEXP_INSTR('ab','\\k<x>'), REGEXP_SUBSTR('ab','\\k<x>'), REGEXP_REPLACE('ab','\\k<x>','<$0>'), REGEXP_LIKE('ab','\\k<x>','c')
+! 3887 HY000 A capture group has an invalid name.
+SELECT 'a' REGEXP '[z-a]', REGEXP_INSTR('a','[z-a]'), REGEXP_SUBSTR('a','[z-a]'), REGEXP_REPLACE('a','[z-a]','<$0>'), REGEXP_LIKE('a','[z-a]','c')
+! 3697 HY000 The regular expression contains an [x-y] character range where x comes after y.
+SELECT 'a' REGEXP '', REGEXP_INSTR('a',''), REGEXP_SUBSTR('a',''), REGEXP_REPLACE('a','','<$0>'), REGEXP_LIKE('a','','c')
+! 3685 HY000 Illegal argument to a regular expression.
+SELECT 'A' REGEXP 'a', REGEXP_INSTR('A','a'), REGEXP_SUBSTR('A','a'), REGEXP_REPLACE('A','a','<$0>'), REGEXP_LIKE('A','a','c')
+= 1 | 1 | A | <A> | 0
+SELECT 'a_b' REGEXP 'a\\_b', REGEXP_INSTR('a_b','a\\_b'), REGEXP_SUBSTR('a_b','a\\_b'), REGEXP_REPLACE('a_b','a\\_b','<$0>'), REGEXP_LIKE('a_b','a\\_b','c')
+= 1 | 1 | a_b | <a_b> | 1
+SELECT 'a-b' REGEXP 'a\\-b', REGEXP_INSTR('a-b','a\\-b'), REGEXP_SUBSTR('a-b','a\\-b'), REGEXP_REPLACE('a-b','a\\-b','<$0>'), REGEXP_LIKE('a-b','a\\-b','c')
+= 1 | 1 | a-b | <a-b> | 1
+SELECT 'é' REGEXP 'e', REGEXP_INSTR('é','e'), REGEXP_SUBSTR('é','e'), REGEXP_REPLACE('é','e','<$0>'), REGEXP_LIKE('é','e','c')
+= 0 | 0 | NULL | é | 0
+SELECT 'ab' REGEXP 'a{1001}', REGEXP_INSTR('ab','a{1001}'), REGEXP_SUBSTR('ab','a{1001}'), REGEXP_REPLACE('ab','a{1001}','<$0>'), REGEXP_LIKE('ab','a{1001}','c')
+= 0 | 0 | NULL | ab | 0
+SELECT 'ab' REGEXP '(?:a)b', REGEXP_INSTR('ab','(?:a)b'), REGEXP_SUBSTR('ab','(?:a)b'), REGEXP_REPLACE('ab','(?:a)b','<$0>'), REGEXP_LIKE('ab','(?:a)b','c')
+= 1 | 1 | ab | <ab> | 1
+SELECT 'foobar' REGEXP 'foo(?=bar)', REGEXP_INSTR('foobar','foo(?=bar)'), REGEXP_SUBSTR('foobar','foo(?=bar)'), REGEXP_REPLACE('foobar','foo(?=bar)','<$0>'), REGEXP_LIKE('foobar','foo(?=bar)','c')
+= 1 | 1 | foo | <foo>bar | 1
+SELECT 'foobar' REGEXP '(?=foo)(?!foobaz)f.*r', REGEXP_INSTR('foobar','(?=foo)(?!foobaz)f.*r'), REGEXP_SUBSTR('foobar','(?=foo)(?!foobaz)f.*r'), REGEXP_REPLACE('foobar','(?=foo)(?!foobaz)f.*r','<$0>'), REGEXP_LIKE('foobar','(?=foo)(?!foobaz)f.*r','c')
+= 1 | 1 | foobar | <foobar> | 1
+SELECT 'x' REGEXP '[\\q]', REGEXP_INSTR('x','[\\q]'), REGEXP_SUBSTR('x','[\\q]'), REGEXP_REPLACE('x','[\\q]','<$0>'), REGEXP_LIKE('x','[\\q]','c')
+= 0 | 0 | NULL | x | 0
+SELECT '\\' REGEXP '[\\\\]', REGEXP_INSTR('\\','[\\\\]'), REGEXP_SUBSTR('\\','[\\\\]'), REGEXP_REPLACE('\\','[\\\\]','<$0>'), REGEXP_LIKE('\\','[\\\\]','c')
+= 1 | 1 | \ | <\> | 1
+SELECT 'b' REGEXP '[\\x61-\\x63]', REGEXP_INSTR('b','[\\x61-\\x63]'), REGEXP_SUBSTR('b','[\\x61-\\x63]'), REGEXP_REPLACE('b','[\\x61-\\x63]','<$0>'), REGEXP_LIKE('b','[\\x61-\\x63]','c')
+= 1 | 1 | b | <b> | 1
+SELECT 'ab' REGEXP '(a)(b)(c)?\\3', REGEXP_INSTR('ab','(a)(b)(c)?\\3'), REGEXP_SUBSTR('ab','(a)(b)(c)?\\3'), REGEXP_REPLACE('ab','(a)(b)(c)?\\3','<$0>'), REGEXP_LIKE('ab','(a)(b)(c)?\\3','c')
+= 0 | 0 | NULL | ab | 0
+SELECT 'ab' REGEXP '\\b{2}a', REGEXP_INSTR('ab','\\b{2}a'), REGEXP_SUBSTR('ab','\\b{2}a'), REGEXP_REPLACE('ab','\\b{2}a','<$0>'), REGEXP_LIKE('ab','\\b{2}a','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 3.
+SELECT 'a' REGEXP '(?U)a', REGEXP_INSTR('a','(?U)a'), REGEXP_SUBSTR('a','(?U)a'), REGEXP_REPLACE('a','(?U)a','<$0>'), REGEXP_LIKE('a','(?U)a','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 3.
+SELECT 'a' REGEXP '[[=a=]]', REGEXP_INSTR('a','[[=a=]]'), REGEXP_SUBSTR('a','[[=a=]]'), REGEXP_REPLACE('a','[[=a=]]','<$0>'), REGEXP_LIKE('a','[[=a=]]','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'a' REGEXP '[[.a.]]', REGEXP_INSTR('a','[[.a.]]'), REGEXP_SUBSTR('a','[[.a.]]'), REGEXP_REPLACE('a','[[.a.]]','<$0>'), REGEXP_LIKE('a','[[.a.]]','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'a' REGEXP 'a{0}', REGEXP_INSTR('a','a{0}'), REGEXP_SUBSTR('a','a{0}'), REGEXP_REPLACE('a','a{0}','<$0>'), REGEXP_LIKE('a','a{0}','c')
+= 1 | 1 |  | <>a<> | 1
+SELECT '' REGEXP 'a{0}', REGEXP_INSTR('','a{0}'), REGEXP_SUBSTR('','a{0}'), REGEXP_REPLACE('','a{0}','<$0>'), REGEXP_LIKE('','a{0}','c')
+= 1 | 1 |  |  | 1
+SELECT '' REGEXP 'a*', REGEXP_INSTR('','a*'), REGEXP_SUBSTR('','a*'), REGEXP_REPLACE('','a*','<$0>'), REGEXP_LIKE('','a*','c')
+= 1 | 1 |  |  | 1
+SELECT '' REGEXP '^$', REGEXP_INSTR('','^$'), REGEXP_SUBSTR('','^$'), REGEXP_REPLACE('','^$','<$0>'), REGEXP_LIKE('','^$','c')
+= 1 | 1 |  |  | 1
+SELECT 'a' REGEXP '(?:)', REGEXP_INSTR('a','(?:)'), REGEXP_SUBSTR('a','(?:)'), REGEXP_REPLACE('a','(?:)','<$0>'), REGEXP_LIKE('a','(?:)','c')
+= 1 | 1 |  | <>a<> | 1
+SELECT 'aa' REGEXP 'a{2}{1}', REGEXP_INSTR('aa','a{2}{1}'), REGEXP_SUBSTR('aa','a{2}{1}'), REGEXP_REPLACE('aa','a{2}{1}','<$0>'), REGEXP_LIKE('aa','a{2}{1}','c')
+! 3688 HY000 Syntax error in regular expression on line 1, character 5.
+SELECT 'aa' REGEXP 'a{1}+a', REGEXP_INSTR('aa','a{1}+a'), REGEXP_SUBSTR('aa','a{1}+a'), REGEXP_REPLACE('aa','a{1}+a','<$0>'), REGEXP_LIKE('aa','a{1}+a','c')
+= 1 | 1 | aa | <aa> | 1
+SELECT 'aa' REGEXP 'a??a', REGEXP_INSTR('aa','a??a'), REGEXP_SUBSTR('aa','a??a'), REGEXP_REPLACE('aa','a??a','<$0>'), REGEXP_LIKE('aa','a??a','c')
+= 1 | 1 | a | <a><a> | 1
+SELECT 'aXbX' REGEXP '(.)(?=X)', REGEXP_INSTR('aXbX','(.)(?=X)'), REGEXP_SUBSTR('aXbX','(.)(?=X)'), REGEXP_REPLACE('aXbX','(.)(?=X)','<$0>'), REGEXP_LIKE('aXbX','(.)(?=X)','c')
+= 1 | 1 | a | <a>X<b>X | 1
+SELECT 'a' REGEXP 'x*', REGEXP_INSTR('a','x*'), REGEXP_SUBSTR('a','x*'), REGEXP_REPLACE('a','x*','<$0>'), REGEXP_LIKE('a','x*','c')
+= 1 | 1 |  | <>a<> | 1
+SELECT 'a' REGEXP '\\p{Lu}', REGEXP_INSTR('a','\\p{Lu}'), REGEXP_SUBSTR('a','\\p{Lu}'), REGEXP_REPLACE('a','\\p{Lu}','<$0>'), REGEXP_LIKE('a','\\p{Lu}','c')
+= 1 | 1 | a | <a> | 0
+SELECT 'a' REGEXP '\\p{Script=Latin}', REGEXP_INSTR('a','\\p{Script=Latin}'), REGEXP_SUBSTR('a','\\p{Script=Latin}'), REGEXP_REPLACE('a','\\p{Script=Latin}','<$0>'), REGEXP_LIKE('a','\\p{Script=Latin}','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'a' REGEXP '\\p{IsAlphabetic}', REGEXP_INSTR('a','\\p{IsAlphabetic}'), REGEXP_SUBSTR('a','\\p{IsAlphabetic}'), REGEXP_REPLACE('a','\\p{IsAlphabetic}','<$0>'), REGEXP_LIKE('a','\\p{IsAlphabetic}','c')
+= 1 | 1 | a | <a> | 1
+SELECT 'a' REGEXP '\\p{foo}', REGEXP_INSTR('a','\\p{foo}'), REGEXP_SUBSTR('a','\\p{foo}'), REGEXP_REPLACE('a','\\p{foo}','<$0>'), REGEXP_LIKE('a','\\p{foo}','c')
+! 3685 HY000 Illegal argument to a regular expression.
+SELECT 'a' REGEXP '\\p', REGEXP_INSTR('a','\\p'), REGEXP_SUBSTR('a','\\p'), REGEXP_REPLACE('a','\\p','<$0>'), REGEXP_LIKE('a','\\p','c')
+! 3685 HY000 Illegal argument to a regular expression.
+SELECT REGEXP_INSTR('', 'a*'), REGEXP_INSTR('', 'b'), REGEXP_INSTR('','a*',1,2), REGEXP_INSTR('','a*',1,1,1), REGEXP_SUBSTR('','a*'), REGEXP_SUBSTR('','a*',1,2), REGEXP_SUBSTR('','b'), REGEXP_REPLACE('','a*','x'), REGEXP_REPLACE('','^$','x'), REGEXP_LIKE('','^$')
+= 1 | 0 | 0 | 1 |  | NULL | NULL |  |  | 1
+SELECT REGEXP_INSTR('', 'a*')
+= 1
+SELECT REGEXP_SUBSTR('', 'a*')
+= 
+SELECT REGEXP_REPLACE('', 'a*', 'x')
+= 
+SELECT REGEXP_REPLACE('', 'a*', 'x', 1, 1)
+= 
+SELECT REGEXP_INSTR('', 'a*', 2)
+= 2
+CREATE TABLE rx(id INT PRIMARY KEY, s VARCHAR(10))
+INSERT INTO rx VALUES (1,''),(2,'a'),(3,'b'),(4,'')
+SELECT id, REGEXP_INSTR(s,'a*'), REGEXP_SUBSTR(s,'a*'), REGEXP_REPLACE(s,'a*','x'), REGEXP_INSTR(s,'^$'), s REGEXP '^$' FROM rx ORDER BY id
+= 1 | 1 |  |  | 1 | 1
+= 2 | 1 | a | xx | 0 | 0
+= 3 | 1 |  | xbx | 0 | 0
+= 4 | 1 |  |  | 1 | 1
+SELECT id, REGEXP_INSTR(s,'a*'), REGEXP_SUBSTR(s,'a*') FROM rx WHERE id=1
+= 1 | 1 | 
+SELECT id, REGEXP_SUBSTR(s,'a*') FROM rx ORDER BY id
+= 1 | 
+= 2 | a
+= 3 | 
+= 4 | 
+SELECT id, REGEXP_SUBSTR(s,'$') FROM rx ORDER BY id DESC
+= 4 | 
+= 3 | 
+= 2 | 
+= 1 | 
+SELECT id, REGEXP_INSTR(s,'$') FROM rx ORDER BY id DESC
+= 4 | 1
+= 3 | 2
+= 2 | 2
+= 1 | 1
+SELECT REGEXP_INSTR('', 'a*', 3)
+= 3
+SELECT REGEXP_INSTR('', 'a*', 5)
+= 5
+SELECT REGEXP_INSTR('', '^$', 5)
+= 5
+SELECT REGEXP_INSTR('', 'b', 5)
+= 0
+SELECT REGEXP_INSTR('', 'a*', 5, 1, 1)
+= 5
+SELECT REGEXP_INSTR('', 'a*', 0)
+= 0
+SELECT REGEXP_INSTR('', 'a*', -1)
+= -1
+SELECT REGEXP_SUBSTR('', 'a*', 2)
+! 3686 HY000 Index out of bounds in regular expression search.
+SELECT REGEXP_SUBSTR('', 'a*', 3)
+! 3686 HY000 Index out of bounds in regular expression search.
+SELECT REGEXP_SUBSTR('', 'a*', 0)
+! 1583 42000 Incorrect parameters in the call to native function 'regexp_substr'
+SELECT REGEXP_REPLACE('', 'a*', 'x', 2)
+! 3686 HY000 Index out of bounds in regular expression search.
+SELECT REGEXP_REPLACE('', 'a*', 'x', 3)
+! 3686 HY000 Index out of bounds in regular expression search.
+SELECT REGEXP_REPLACE('', 'a*', 'x', 0)
+! 1583 42000 Incorrect parameters in the call to native function 'regexp_replace'
+SELECT REGEXP_INSTR('a', '$', 2)
+! 3686 HY000 Index out of bounds in regular expression search.
+SELECT REGEXP_INSTR('a', '$', 3)
+! 3686 HY000 Index out of bounds in regular expression search.
+SELECT REGEXP_SUBSTR('a', '$', 2)
+= 
+SELECT REGEXP_SUBSTR('a', '$', 3)
+! 3686 HY000 Index out of bounds in regular expression search.
+SELECT REGEXP_SUBSTR('a', 'a*', 0)
+! 1583 42000 Incorrect parameters in the call to native function 'regexp_substr'
+SELECT REGEXP_REPLACE('a', 'a*', 'x', 0)
+! 1583 42000 Incorrect parameters in the call to native function 'regexp_replace'
+SELECT REGEXP_SUBSTR('a', 'a*', -1)
+! 1583 42000 Incorrect parameters in the call to native function 'regexp_substr'
+SELECT REGEXP_INSTR('a', 'a*', 0)
+! 3686 HY000 Index out of bounds in regular expression search.
+SELECT REGEXP_REPLACE('a', 'a*', 'x', -1)
+! 1583 42000 Incorrect parameters in the call to native function 'regexp_replace'
+SELECT REGEXP_SUBSTR('a', 'a*', 1, 0)
+= a
+SELECT REGEXP_SUBSTR('a', 'a*', 1, -1)
+= a
+SELECT REGEXP_SUBSTR(NULL, 'a*', 0)
+! 1583 42000 Incorrect parameters in the call to native function 'regexp_substr'
+SELECT REGEXP_REPLACE('a', 'a*', 'x', 1, -1)
+= x
+SELECT REGEXP_LIKE('ab','(?<!b|b{2,})')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT REGEXP_LIKE('ab','(?<!b|b{2,}){2}')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT REGEXP_LIKE('ab','(?<!b){2}')
+! 3688 HY000 Syntax error in regular expression on line 1, character 7.
+SELECT REGEXP_LIKE('ab','(?=b){1,2}')
+! 3688 HY000 Syntax error in regular expression on line 1, character 6.
+SELECT REGEXP_LIKE('ab','ab\\Z{1,2}')
+! 3688 HY000 Syntax error in regular expression on line 1, character 5.
+SELECT REGEXP_LIKE('ab','^{2}')
+= 1
+SELECT REGEXP_LIKE('ab','(?<=ba{2,}) ')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT REGEXP_LIKE('ab','(?<=a|b*)')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT REGEXP_LIKE('ab','(?<!ca*b{2,}){0,1}?')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT REGEXP_LIKE('ab','(?<=ba*)')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT REGEXP_LIKE('ab','(?<=ba+){0,1}')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT REGEXP_LIKE('ab','(?<=ba+)?')
+! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+SELECT REGEXP_LIKE('ab','(?<=ba)?')
+! 3688 HY000 Syntax error in regular expression on line 1, character 8.
+SELECT REGEXP_LIKE('ab','(?<=ba){0,1}')
+! 3688 HY000 Syntax error in regular expression on line 1, character 8.
+SELECT REGEXP_LIKE('ab','(?<=ba)*')
+! 3688 HY000 Syntax error in regular expression on line 1, character 8.
+SELECT REGEXP_LIKE('ab','(?<=ba)+')
+! 3688 HY000 Syntax error in regular expression on line 1, character 8.
+SELECT REGEXP_LIKE('ab','(?<=abb?)')
+= 1
+SELECT REGEXP_LIKE('ab','(?<=abb{0,1})')
+= 1
+SELECT REGEXP_LIKE('ab','(?<=abb{0,2}?)')
+= 1
+SELECT REGEXP_LIKE('ab','(?<=abb{1,2}?)')
+= 0
