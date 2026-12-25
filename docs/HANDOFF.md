@@ -44,7 +44,8 @@ report and notes on how the code works are in `docs/audit/`.
   waits for it with `wait_published` before it reads. Never call that with the catalog lock held.
 - Statements that write read the latest rows under REPEATABLE READ, triggers included, as in MySQL; only
   a plain `SELECT` reads the snapshot.
-- The log is replaced through `rustsql.wal.new` and a rename. A database without its log is refused.
+- The log is replaced through `rustsql.wal.new` and a rename. A database without its log is refused,
+  with a WAL archive too: no file says that the lost log had no commits. An empty `rustsql.wal` gives them up.
 - **`utf8mb4_bin`**, the default collation, is `NO PAD` on purpose (`COMPATIBILITY.md`). In MySQL it is
   `PAD SPACE`, so `WHERE s = 'a '` also finds `'a'` there.
 - **Accounts of a replica** are its own: the first one comes from its `--user` and `RUSTSQL_PASSWORD`, and
@@ -83,9 +84,9 @@ report and notes on how the code works are in `docs/audit/`.
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
 
-- Lost files that are not noticed: with a WAL archive, a missing log opens at the last checkpoint if the
-  archive holds nothing later; an older copy of the log of the same generation; an older database beside a
-  later log without commits. A standby without `rustsql.auth` creates a new one, as at its first start.
+- Lost files that are not noticed: an older copy of the log of the same generation; an older database beside
+  a later log without commits; a missing log of a database that was never checkpointed, has no
+  `rustsql.auth` and no WAL archive, as a crash while it was created leaves the same. A standby without `rustsql.auth` creates a new one, as at its first start.
 - `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
   rows MySQL reads the primary key instead, and so takes other rows.
 

@@ -16,7 +16,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - **Accounts:** an account that relied on `GRANT OPTION` alone to give away rights it does not hold, or that wrote to tables whose rows its statements read without having `SELECT` on them, now gets an error as in MySQL.
 - A log that is older than the database or the WAL archive is refused.
 - **`group_concat_max_len` is 1,024 bytes by default, as in MySQL (it was 64 MiB).** Longer results of `GROUP_CONCAT` are cut with a warning, which is an error in a strict `INSERT` or `UPDATE`. Set the variable if you need more.
-- A database without its log is refused, unless the log is not needed or a WAL archive is configured. Restore a backup instead of copying `rustsql.db` alone.
+- A database without its log (`rustsql.wal`) is refused, also after a clean stop and with a WAL archive. Restore a backup instead of copying `rustsql.db` alone.
 
 ### Added
 - **Replication, point-in-time recovery and hot backup:** asynchronous replicas (`--replica-of`, `replica-init`, `replica-promote`), a WAL archive with `restore --target-time | --target-lsn | --target-tx`, and `BACKUP DATABASE TO` while the server runs.

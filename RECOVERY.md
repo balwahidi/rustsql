@@ -75,7 +75,14 @@ RustSQL **intentionally refuses destructive automatic repair**. Silently discard
 
 A data directory whose `rustsql.db` is missing or empty while its log, accounts or archive settings remain is refused as well, and left as it is: restore it from a backup. So is a directory that an interrupted `restore` left without a database. The exception is a log that was never recycled and still holds every commit; the database is then rebuilt from it.
 
-A database that was in use but whose `rustsql.wal` is missing is refused too: the commits since the last checkpoint were in that file. Put the file back, or restore a backup. To give those commits up and open the database as of its last checkpoint, create an empty `rustsql.wal`. (With a WAL archive the directory still opens, and the log's numbering goes on from the archive.) A `rustsql.wal` that starts later than `rustsql.db` ends, such as an old copy of the database beside a newer log, is refused with `CorruptWal`: `commits are missing`.
+A database that was in use but whose `rustsql.wal` is missing is refused too, also after a clean stop, with a WAL archive, and on a replica (`serve`, `replica-promote`, `dump`, `check` and `backup`). The commits since the last checkpoint were in that file, and nothing else says whether there were any: the archive gets a log only when a checkpoint has completed it. What to do:
+
+1. Put the file back if you still have it.
+2. With a WAL archive, restore a backup and replay the archive into a new directory: `rustsql restore --backup-dir <DIR> --target-dir <DIR> --wal-archive <DIR>`. That brings back every commit up to the last checkpoint. Without an archive, restore a backup.
+3. Set a replica up again with `rustsql replica-init`.
+4. To give the commits since the last checkpoint up, create an empty `rustsql.wal`. The database opens as of that checkpoint, and with an archive the log's numbering goes on from there. A replica gets the commits again from its primary. Replicas of a primary that gave commits up may hold them: set those up again if they report `HistoryDiverged`.
+
+A `rustsql.wal` that starts later than `rustsql.db` ends, such as an old copy of the database beside a newer log, is refused with `CorruptWal`: `commits are missing`.
 
 A `rustsql.wal` that is older than `rustsql.db` is refused as well (`rustsql.wal is older than rustsql.db`), and so are files that are older than the WAL archive: the commits in between would be lost, and new commits would get their numbers. Put back the files that belong together, or restore a backup. A database last checkpointed by an older build does not say which log belongs to it; an older log without commits is noticed only after its next checkpoint.
 

@@ -11922,8 +11922,14 @@ mod tests {
             "{err}"
         );
 
-        // H6b: Existing DB (checkpoint_lsn > 0) with missing live WAL resumes at last_gen + 1 = 3.
-        std::fs::remove_file(data_a.join(wal::WAL_FILE_NAME)).expect("remove live wal");
+        // H6b: Existing DB (checkpoint_lsn > 0) with missing live WAL is refused: nothing says that
+        // it had no commits. An empty one gives them up and resumes at last_gen + 1 = 3.
+        let live_wal = data_a.join(wal::WAL_FILE_NAME);
+        std::fs::remove_file(&live_wal).expect("remove live wal");
+        let err = PersistentStore::open_with_config(&data_a, PersistentStoreConfig::default())
+            .expect_err("a database without its log must fail");
+        assert!(err.to_string().contains("rustsql.wal is missing"), "{err}");
+        std::fs::write(&live_wal, b"").expect("give the log up");
         let mut reopened = PersistentStore::open_with_config(
             &data_a,
             PersistentStoreConfig {
@@ -11931,7 +11937,7 @@ mod tests {
                 ..PersistentStoreConfig::default()
             },
         )
-        .expect("existing DB with missing WAL resumes at last_gen + 1");
+        .expect("existing DB with an empty WAL resumes at last_gen + 1");
         assert_eq!(reopened.wal_metrics().wal_generation, 3);
 
         // H3: Failing checkpoint recycle mirrors halt onto PersistentStore + halted_flag + reason.
