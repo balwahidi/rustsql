@@ -130,15 +130,46 @@ pub fn encode_page_delta(prev: &[u8; PAGE_SIZE], next: &[u8; PAGE_SIZE]) -> Vec<
         run_count += 1;
     };
 
-    for block in (0..PAGE_SIZE).step_by(BLOCK) {
-        if prev[block..block + BLOCK] == next[block..block + BLOCK] {
+    let (prev_blocks, next_blocks) = (prev.as_chunks::<BLOCK>().0, next.as_chunks::<BLOCK>().0);
+    for (number, (before, after)) in prev_blocks.iter().zip(next_blocks).enumerate() {
+        // Without a call or a branch for each part of the block: most blocks are equal.
+        let words = before
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .zip(after.as_chunks::<WORD>().0);
+        if words.fold(0, |all, (a, b)| {
+            all | (u64::from_ne_bytes(*a) ^ u64::from_ne_bytes(*b))
+        }) == 0
+        {
             continue;
         }
+        let block = number * BLOCK;
         for at in (block..block + BLOCK).step_by(WORD) {
             let word = |page: &[u8; PAGE_SIZE]| {
                 u64::from_le_bytes(page[at..at + WORD].try_into().expect("eight bytes"))
             };
             let mut changed = word(prev) ^ word(next);
+            if changed == 0 {
+                continue;
+            }
+            // The changed bytes of most words are one run, which needs no look at each of them: a
+            // longer gap between two of them has all of the four bytes in the middle.
+            const { assert!(DELTA_COALESCE_GAP == 4) };
+            let first = at + changed.trailing_zeros() as usize / 8;
+            let end = at + WORD - changed.leading_zeros() as usize / 8;
+            if changed & 0x0000_FFFF_FFFF_0000 != 0 || end - first <= DELTA_COALESCE_GAP + 2 {
+                run = match run {
+                    Some((start, before)) if first - before <= DELTA_COALESCE_GAP => {
+                        Some((start, end))
+                    }
+                    open => {
+                        open.into_iter().for_each(&mut close);
+                        Some((first, end))
+                    }
+                };
+                continue;
+            }
             while changed != 0 {
                 let byte = changed.trailing_zeros() as usize / 8;
                 changed &= !(0xFF << (byte * 8));

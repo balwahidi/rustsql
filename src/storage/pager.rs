@@ -361,9 +361,12 @@ impl PageVersions {
     }
 }
 
-/// Hashes a page id for the sparse slot table of read views (one multiply instead of SipHash).
+/// Hashes a page id (one multiply instead of SipHash).
 #[derive(Default)]
-struct PageIdHasher(u64);
+pub struct PageIdHasher(u64);
+
+pub type PageMap<T> = HashMap<u32, T, BuildHasherDefault<PageIdHasher>>;
+pub type PageSet = HashSet<u32, BuildHasherDefault<PageIdHasher>>;
 
 impl Hasher for PageIdHasher {
     fn finish(&self) -> u64 {
@@ -386,7 +389,7 @@ enum PageSlots {
     /// Direct-indexed table for the main cache; bounded by `total_pages`.
     Dense(Vec<u32>),
     /// Read views touch few pages, so opening one must not cost memory per database page.
-    Sparse(HashMap<u32, u32, BuildHasherDefault<PageIdHasher>>),
+    Sparse(PageMap<u32>),
 }
 
 impl PageSlots {
@@ -566,6 +569,17 @@ impl Drop for FilePageStore {
     }
 }
 
+/// Fills `buf` from the bytes at `offset`, with one system call where the system has it.
+fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(file, buf, offset);
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
+    }
+}
+
 impl PageStore for FilePageStore {
     fn page_count(&self) -> Result<u32, StorageError> {
         let len = self.db_file.metadata()?.len();
@@ -590,17 +604,15 @@ impl PageStore for FilePageStore {
 
     fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
         let offset = u64::from(page_id) * PAGE_SIZE as u64;
-        let end = offset + PAGE_SIZE as u64;
-        let file_len = self.db_file.metadata()?.len();
-        if end > file_len {
-            return Err(StorageError::TruncatedFile {
-                actual_bytes: file_len,
-                expected_min_bytes: end,
-            });
+        match read_exact_at(&mut self.db_file, buf, offset) {
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(StorageError::TruncatedFile {
+                    actual_bytes: self.db_file.metadata()?.len(),
+                    expected_min_bytes: offset + PAGE_SIZE as u64,
+                })
+            }
+            read => Ok(read?),
         }
-        self.db_file.seek(SeekFrom::Start(offset))?;
-        self.db_file.read_exact(buf)?;
-        Ok(())
     }
 
     fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
@@ -1046,14 +1058,15 @@ impl Pager {
         let page = if let Some(shared) = self.store.read_page_shared(page_id) {
             shared?
         } else {
-            let mut buf = Box::new([0u8; PAGE_SIZE]);
+            let mut page = PageRef::new([0u8; PAGE_SIZE]);
+            let buf = Arc::get_mut(&mut page).expect("nobody else has it yet");
             self.store
-                .read_page(page_id, &mut buf)
+                .read_page(page_id, buf)
                 .inspect_err(|err| crate::log::storage_error(&err.to_string()))?;
             self.stats.disk_reads.fetch_add(1, Ordering::Relaxed);
-            verify_page(&buf, page_id)
+            verify_page(buf, page_id)
                 .inspect_err(|err| crate::log::storage_error(&err.to_string()))?;
-            PageRef::from(buf)
+            page
         };
 
         let idx = self.insert_frame(page_id, page, 0, false)?;

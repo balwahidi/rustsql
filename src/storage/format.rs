@@ -844,6 +844,7 @@ pub const fn encode_i128_key(v: i128) -> [u8; 16] {
 }
 
 /// Decodes a 16-byte sign-flipped big-endian `i128` key.
+#[inline]
 pub fn decode_i128_key(bytes: &[u8]) -> Result<i128, StorageError> {
     if bytes.len() != 16 {
         return Err(StorageError::CorruptPage {
@@ -1287,6 +1288,9 @@ pub fn decode_index_col_typed(
                     .get(*pos..end)
                     .ok_or_else(|| corrupt("truncated DECIMAL in index key".to_owned()))?;
                 *pos = end;
+                if let Some(number) = decimal_codec::narrow_key(slice, precision) {
+                    return Ok(Value::Decimal(DecimalVal::new(number, scale)));
+                }
                 Ok(Value::Decimal(decimal_codec::read_key(
                     slice, precision, scale,
                 )?))
@@ -3984,6 +3988,13 @@ pub fn compare_raw_encoded_col_with_collation(
             VALUE_TAG_DECIMAL | VALUE_TAG_LONG_DECIMAL,
             VALUE_TAG_DECIMAL | VALUE_TAG_LONG_DECIMAL,
         ) => {
+            // Those of one column have the same scale, which comes first.
+            if let ([a_scale, a @ ..], [b_scale, b @ ..]) = (bytes_a, bytes_b)
+                && a_scale == b_scale
+                && let (Ok(a), Ok(b)) = (a.try_into(), b.try_into())
+            {
+                return i128::from_le_bytes(a).cmp(&i128::from_le_bytes(b));
+            }
             let read = |bytes| decimal_codec::read(bytes).expect("checked before");
             read(bytes_a).cmp_numeric(read(bytes_b))
         }

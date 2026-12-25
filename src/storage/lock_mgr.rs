@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::error::SqlError;
+use crate::fast_hash::FastMap;
 
 /// Default lock wait timeout (`5000 ms`, configurable via `SessionConfig::lock_wait_timeout_ms`
 /// or `SET SESSION innodb_lock_wait_timeout = <seconds>`).
@@ -721,8 +722,8 @@ impl RowLockEntry {
 
 #[derive(Debug, Default)]
 struct LockManagerState {
-    locks: HashMap<LockKey, RowLockEntry>,
-    held_by: HashMap<u64, Vec<LockKey>>,
+    locks: FastMap<LockKey, RowLockEntry>,
+    held_by: FastMap<u64, Vec<LockKey>>,
     /// Keys of `held_by` that do not count against `max_locks_per_tx`: the shared locks a child row
     /// takes on what its foreign keys refer to.
     reference_keys: HashMap<u64, HashSet<LockKey>>,

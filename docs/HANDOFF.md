@@ -147,18 +147,32 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Still slower than MySQL 8.4
 
-Ratios to MySQL 8.4.10 on the same machine with `tools/compare/perf2.cjs`, 100,000 rows, two runs of
-all 84 queries, 2026-12-24; 1.0x is equal, higher is slower. Runs vary by about 20%.
+Ratios to MySQL 8.4.10 (`8.4.10-0ubuntu0.25.10.1`) on the same machine with `tools/compare/perf2.cjs`,
+100,000 rows, two runs of all 84 queries, 2026-12-25; 1.0x is equal, higher is slower. Runs vary by
+about 20%, some queries by more. 67 are faster by more than 5%, 3 slower by more than 10%; the
+geometric mean is 0.66.
 
 | Query | Time |
 |---|---|
-| `STR_TO_DATE` with month names | 1.3-1.45x |
-| join of a few rows by key (`j point`) | 1.1-1.25x |
-| `DISTINCT` of an integer, full sort by an integer, `COALESCE`, `STR_TO_DATE`, update of 1,000 rows | 1.1x, within the noise |
+| update of 1,000 rows | 1.15-1.2x |
+| `MIN` and `MAX` from an index | 1.1x |
+| `JSON_TABLE` over a column | 0.9-1.4x; 1.0x in a longer run |
+| one row by key, join of a few rows by key | 1.05-1.15x |
 
-All others are as fast as MySQL or faster. In the first query the time goes to `CONCAT` and `SUBSTRING`
-(1.4-1.6x without `STR_TO_DATE`), not to reading the date (0.8x). On tables that have grown, inserts of
-1,000 rows take 1.0-1.1x.
+The profile of the update is flat: no function takes more than 8% of it (`malloc`). The reads by key spend
+their time on allocations and on parsing and planning each statement again; the copy of
+the `TableSchema` of each table is the largest part that could go. A digest is made before the reply is
+sent, so that the statistics are there when the client has its answer.
+
+With 8 and 32 connections, reads by key reach 0.8-1.0 of MySQL's rate, updates of one row 1.0-1.2, and
+inserts of one row with `AUTO_INCREMENT` into the same table only 0.5-0.6 (table in `README.md`).
+About seven commits share a sync, as for the updates, so the group commit works; writers go through one
+queue that hands over with a context switch, and each of these inserts also encodes the catalog.
+
+To find what became slower, count instructions with callgrind: wall times of two builds differ by up to
+20% for no reason, counts by about 1% if the pages
+are in the cache. But compare the time as well. A value that is written in
+small pieces and read back in larger ones stalls the processor, and no count shows it.
 
 Rows of a simple `SELECT` leave while the scan runs (`src/row_stream.rs`), but not over TLS and not for
 prepared statements. Link-time optimization was measured: no gain overall, 2.5 times the build time.

@@ -682,6 +682,17 @@ impl ColumnMeta {
         }
     }
 
+    /// Takes the place of a description that was moved out; needs no memory.
+    pub(crate) fn unnamed() -> Self {
+        Self::new(
+            String::new(),
+            String::new(),
+            ColumnType::BigInt,
+            false,
+            false,
+        )
+    }
+
     /// Whether the values are the labels of several `ENUM` or `SET` columns, as a `UNION` of them
     /// gives. Such a column keeps the type, but its values have no number and are strings.
     pub const fn has_labels(&self) -> bool {
