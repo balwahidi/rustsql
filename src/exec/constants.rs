@@ -3,6 +3,8 @@
 //! MySQL converts them to the type of the column once, before it reads rows. So a constant that
 //! does not fit is reported once, and also if no row is compared with it.
 
+use std::cell::OnceCell;
+
 use super::scan::expr_any;
 use super::*;
 
@@ -424,9 +426,58 @@ pub(super) fn rounded(
     convert::rounded(column, fsp(), value)
 }
 
-/// Whether an `IN` list is converted to the type of a column as a whole.
-pub(super) fn is_converted_list(list: &[Expr<'_>]) -> bool {
-    list.len() == 1 || are_of_one_kind(&list.iter().collect::<Vec<_>>())
+/// The items of an `IN` list with what they have in common. That is found out once and not again for
+/// each item, or a list of twice the length would take four times as long.
+pub(super) struct InItems<'e> {
+    pub(super) items: &'e [Expr<'e>],
+    is_converted: OnceCell<bool>,
+    are_numbers: OnceCell<bool>,
+    are_alike: OnceCell<bool>,
+    has_column: OnceCell<bool>,
+}
+
+impl<'e> InItems<'e> {
+    pub(super) const fn new(items: &'e [Expr<'e>]) -> Self {
+        Self {
+            items,
+            is_converted: OnceCell::new(),
+            are_numbers: OnceCell::new(),
+            are_alike: OnceCell::new(),
+            has_column: OnceCell::new(),
+        }
+    }
+
+    /// Whether the list is converted to the type of a column as a whole.
+    pub(super) fn is_converted(&self) -> bool {
+        *self.is_converted.get_or_init(|| {
+            self.items.len() == 1 || are_of_one_kind(&self.items.iter().collect::<Vec<_>>())
+        })
+    }
+
+    /// Whether all are numbers, which become dates next to a `DATE` column.
+    pub(super) fn are_numbers(&self) -> bool {
+        *self.are_numbers.get_or_init(|| {
+            (self.items.iter())
+                .all(|item| matches!(item.kind, ExprKind::IntLit(_) | ExprKind::DecLit(_)))
+        })
+    }
+
+    /// Whether all are expressions of the same kind.
+    pub(super) fn are_alike(&self) -> bool {
+        *self.are_alike.get_or_init(|| {
+            let Some(first) = self.items.first() else {
+                return true;
+            };
+            let kind = std::mem::discriminant(&first.kind);
+            (self.items.iter()).all(|item| std::mem::discriminant(&item.kind) == kind)
+        })
+    }
+
+    pub(super) fn has_column(&self) -> bool {
+        *self
+            .has_column
+            .get_or_init(|| self.items.iter().any(expr_has_any_column))
+    }
 }
 
 /// Whether an expression is a subquery whose result is a constant.

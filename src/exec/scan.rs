@@ -2786,6 +2786,7 @@ impl<'c> Compiler<'c> {
                     in_list_collation(value, list, expr.span, &mut |e| self.operand_collation(e))
                         .ok()?;
                 let mut items = Vec::with_capacity(list.len());
+                let listed = constants::InItems::new(list);
                 for item in list {
                     let Some(constant) = self.constant(item) else {
                         return self
@@ -2793,7 +2794,7 @@ impl<'c> Compiler<'c> {
                             .then(|| self.interpreted_pred(expr));
                     };
                     let mut constant = Node::Const(constant);
-                    if constants::is_converted_list(list) {
+                    if listed.is_converted() {
                         self.round_constant(item, &mut constant, &node);
                     }
                     let year_list =
@@ -2809,7 +2810,7 @@ impl<'c> Compiler<'c> {
                     // Without other constants beside them, numbers are read as dates without a time.
                     if self.column_type(&node) != Some(ColumnType::Date)
                         || !convert::is_plain_number(self.constant(item).as_ref()?)
-                        || are_number_literals(list)
+                        || listed.are_numbers()
                     {
                         self.convert_constant(item, &mut constant, &node);
                     }
@@ -2821,7 +2822,7 @@ impl<'c> Compiler<'c> {
                 let pred = self.int_in(&node, &items).unwrap_or_else(|| {
                     let mut in_list = InList::new(items, collation, expr.span);
                     if self.compares_by_row([&node]) {
-                        in_list.compare_by_expression(value, list);
+                        in_list.compare_by_expression(value, listed);
                     }
                     Pred::In(node, in_list)
                 });

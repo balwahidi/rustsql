@@ -14346,6 +14346,7 @@ fn eval_bool_with_upsert(
                 })?
             };
             let mut acc = TriBool::False;
+            let listed = constants::InItems::new(list);
             for item in list {
                 let iv = match convert::is_plain_number(&v) {
                     true => row.beside(item, &v, subq.as_deref_mut())?,
@@ -14360,7 +14361,7 @@ fn eval_bool_with_upsert(
                     v.clone()
                 };
                 let mut iv = iv;
-                if constants::is_converted_list(list) {
+                if listed.is_converted() {
                     round_beside((target, &v), (item, &mut iv), |column| {
                         exact_time::fraction_digits(
                             column,
@@ -14372,7 +14373,7 @@ fn eval_bool_with_upsert(
                         )
                     });
                 }
-                let eq = equals_item((target, v), (item, iv), list, coll, ctx, expr.span)?;
+                let eq = equals_item((target, v), (item, iv), &listed, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
                 if acc == TriBool::True {
                     // As in MySQL, the items after it are not evaluated.
@@ -14858,31 +14859,28 @@ fn is_between<'a>(
     Ok(ge.and(le))
 }
 
-/// Whether the target of an `IN` equals an item of its `list`.
+/// Whether the target of an `IN` equals an item of its list.
 fn equals_item<'a>(
     (target, mut v): (&Expr<'_>, EvalValue<'a>),
     (item, mut iv): (&Expr<'_>, EvalValue<'a>),
-    list: &[Expr<'_>],
+    listed: &constants::InItems<'_>,
     collation: Collation,
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<TriBool, SqlError> {
-    if list.len() == 1 {
+    if listed.items.len() == 1 {
         return compare_operands((target, v), (item, iv), BinaryOp::Eq, collation, ctx, span);
     }
     if matches!(v, EvalValue::Date(_))
         && matches!(target.kind, ExprKind::Column { .. })
-        && are_number_literals(list)
+        && listed.are_numbers()
     {
         convert::beside_date(&mut iv);
     }
     convert::beside(target, false, &mut v, &iv);
     // In a list a `YEAR` reads decimals, and strings if all are strings, as years; integers stay
     // as they are.
-    let year = matches!(item.kind, ExprKind::DecLit(_) | ExprKind::StrLit(_))
-        && list
-            .iter()
-            .all(|e| std::mem::discriminant(&e.kind) == std::mem::discriminant(&item.kind));
+    let year = matches!(item.kind, ExprKind::DecLit(_) | ExprKind::StrLit(_)) && listed.are_alike();
     convert::beside(item, year, &mut iv, &v);
     if convert::is_string(&v)
         && (expr_has_any_column(target) || is_time_beside_text(item, &iv, target))
@@ -14891,17 +14889,11 @@ fn equals_item<'a>(
     }
     if convert::is_string(&iv)
         && !matches!(target.kind, ExprKind::Column { .. })
-        && !list.iter().any(expr_has_any_column)
+        && !listed.has_column()
     {
         convert::time_as_text(&mut v);
     }
     compare_eval_values_collated(&v, &iv, BinaryOp::Eq, collation, ctx, span)
-}
-
-/// Whether an `IN` list has only numbers, which all become dates next to a `DATE` column.
-fn are_number_literals(list: &[Expr<'_>]) -> bool {
-    list.iter()
-        .all(|item| matches!(item.kind, ExprKind::IntLit(_) | ExprKind::DecLit(_)))
 }
 
 /// Whether an operand can have another value for each row.
@@ -19750,7 +19742,7 @@ fn extract_table_predicates_with_exprs(
                     if push_ok {
                         let mut vals = Vec::new();
                         let mut all_indexable = true;
-                        let rounds = constants::is_converted_list(list);
+                        let rounds = constants::InItems::new(list).is_converted();
                         for item in list {
                             let iv = eval_expr_inner(
                                 item,

@@ -4,6 +4,7 @@
 //! The constants are hashed, so a row is compared with those that its value equals, not with all.
 
 use super::*;
+use crate::exec::constants::InItems;
 
 /// Fewer constants than this are compared one after the other.
 const MIN_KEYS: usize = 4;
@@ -78,7 +79,7 @@ impl<T> Keys<T> {
 /// `x IN (...)` as it stands in the statement.
 struct InOperands<'e> {
     target: &'e Expr<'e>,
-    list: &'e [Expr<'e>],
+    list: InItems<'e>,
     /// What the constant strings of the list are next to a date, in microseconds since 1970.
     moments: Vec<Option<i64>>,
 }
@@ -117,7 +118,7 @@ impl<'e> InList<'e> {
     }
 
     /// Lets the expressions decide where the values do not say how they compare.
-    pub(super) fn compare_by_expression(&mut self, target: &'e Expr<'e>, list: &'e [Expr<'e>]) {
+    pub(super) fn compare_by_expression(&mut self, target: &'e Expr<'e>, list: InItems<'e>) {
         let moments = self.items.iter().map(|item| match item {
             EvalValue::Text(text) => whole_moment(text),
             _ => None,
@@ -152,7 +153,7 @@ impl<'e> InList<'e> {
             _ => None,
         };
         let mut found = TriBool::False;
-        for ((item, expr), item_moment) in self.items.iter().zip(*list).zip(moments) {
+        for ((item, expr), item_moment) in self.items.iter().zip(list.items).zip(moments) {
             found = found.or(match (moment, item_moment) {
                 (Some(a), Some(b)) => TriBool::from_bool(a == *b),
                 _ => equals_item(
