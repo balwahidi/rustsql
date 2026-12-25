@@ -202,43 +202,69 @@ fn decode_oid_subid(bytes: &[u8], pos: &mut usize) -> Option<u128> {
     }
 }
 
+/// The name that OpenSSL has for an attribute of a distinguished name, by its dotted number.
+fn x509_attribute_name(oid: &str) -> Option<&'static str> {
+    Some(match oid {
+        "2.5.4.3" => "CN",
+        "2.5.4.4" => "SN",
+        "2.5.4.5" => "serialNumber",
+        "2.5.4.6" => "C",
+        "2.5.4.7" => "L",
+        "2.5.4.8" => "ST",
+        "2.5.4.9" => "street",
+        "2.5.4.10" => "O",
+        "2.5.4.11" => "OU",
+        "2.5.4.12" => "title",
+        "2.5.4.13" => "description",
+        "2.5.4.15" => "businessCategory",
+        "2.5.4.17" => "postalCode",
+        "2.5.4.41" => "name",
+        "2.5.4.42" => "GN",
+        "2.5.4.43" => "initials",
+        "2.5.4.44" => "generationQualifier",
+        "2.5.4.45" => "x500UniqueIdentifier",
+        "2.5.4.46" => "dnQualifier",
+        "2.5.4.65" => "pseudonym",
+        "2.5.4.97" => "organizationIdentifier",
+        "0.9.2342.19200300.100.1.1" => "UID",
+        "0.9.2342.19200300.100.1.25" => "DC",
+        "1.2.840.113549.1.9.1" => "emailAddress",
+        "1.2.840.113549.1.9.2" => "unstructuredName",
+        "1.2.840.113549.1.9.8" => "unstructuredAddress",
+        "1.3.6.1.4.1.311.60.2.1.1" => "jurisdictionL",
+        "1.3.6.1.4.1.311.60.2.1.2" => "jurisdictionST",
+        "1.3.6.1.4.1.311.60.2.1.3" => "jurisdictionC",
+        _ => return None,
+    })
+}
+
 fn format_der_oid(oid: &[u8]) -> Option<String> {
-    match oid {
-        [0x55, 0x04, 0x06] => Some("C".to_owned()),
-        [0x55, 0x04, 0x08] => Some("ST".to_owned()),
-        [0x55, 0x04, 0x07] => Some("L".to_owned()),
-        [0x55, 0x04, 0x0A] => Some("O".to_owned()),
-        [0x55, 0x04, 0x0B] => Some("OU".to_owned()),
-        [0x55, 0x04, 0x03] => Some("CN".to_owned()),
-        [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01] => Some("emailAddress".to_owned()),
-        _ => {
-            if oid.is_empty() {
-                return None;
-            }
-            let mut pos = 0usize;
-            let first = decode_oid_subid(oid, &mut pos)?;
-            let (a, b) = if first < 40 {
-                (0u128, first)
-            } else if first < 80 {
-                (1u128, first - 40)
-            } else {
-                (2u128, first - 80)
-            };
-            let mut parts = vec![a.to_string(), b.to_string()];
-            while pos < oid.len() {
-                parts.push(decode_oid_subid(oid, &mut pos)?.to_string());
-            }
-            Some(parts.join("."))
-        }
+    if oid.is_empty() {
+        return None;
     }
+    let mut pos = 0usize;
+    let first = decode_oid_subid(oid, &mut pos)?;
+    let (a, b) = if first < 40 {
+        (0u128, first)
+    } else if first < 80 {
+        (1u128, first - 40)
+    } else {
+        (2u128, first - 80)
+    };
+    let mut parts = vec![a.to_string(), b.to_string()];
+    while pos < oid.len() {
+        parts.push(decode_oid_subid(oid, &mut pos)?.to_string());
+    }
+    let number = parts.join(".");
+    Some(x509_attribute_name(&number).map_or(number, str::to_owned))
 }
 
 fn decode_x509_attr_value(tag: u8, val: &[u8]) -> Option<String> {
     let s = match tag {
         // UTF8String, PrintableString, IA5String
         0x0C | 0x13 | 0x16 => std::str::from_utf8(val).ok()?.to_owned(),
-        // TeletexString (accept ASCII bytes strictly)
-        0x14 => {
+        // NumericString, TeletexString, VisibleString (accept ASCII bytes strictly)
+        0x12 | 0x14 | 0x1A => {
             if !val.is_ascii() {
                 return None;
             }
@@ -412,7 +438,11 @@ pub fn parse_x509_cert_dn_info(cert_der: &[u8]) -> Option<ClientCertInfo> {
 
     Some(ClientCertInfo {
         issuer: parse_x509_name_slash(issuer_der)?,
-        subject: parse_x509_name_slash(subject_der)?,
+        // A certificate can name its holder in the alternative names alone.
+        subject: match subject_der {
+            [] => String::new(),
+            name => parse_x509_name_slash(name)?,
+        },
     })
 }
 
@@ -2698,6 +2728,41 @@ mod tests {
         cert.extend(der_tlv(0x30, &[])); // cert sig alg
         cert.extend(der_tlv(0x03, &[sig_unused_bits, 0x00])); // sig value
         der_tlv(0x30, &cert)
+    }
+
+    #[test]
+    fn certificates_without_a_subject_and_with_other_attributes_are_read() {
+        let name = |parts: &[(&[u8], u8, &[u8])]| -> Vec<u8> {
+            (parts.iter())
+                .flat_map(|(oid, tag, value)| der_tlv(0x31, &der_atv(oid, *tag, value)))
+                .collect()
+        };
+        let domain_component = [0x09, 0x92, 0x26, 0x89, 0x93, 0xF2, 0x2C, 0x64, 0x01, 0x19];
+        let issuer = name(&[
+            (&domain_component, 0x16, b"example"),
+            (&[0x55, 0x04, 0x05], 0x13, b"42"),
+            (&[0x55, 0x04, 0x04], 0x0C, b"Lee"),
+            (&[0x2A, 0x03, 0x04], 0x1A, b"own"),
+        ]);
+        let parsed =
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(2), &issuer, &[], 0, &[])).unwrap();
+        // The names that `openssl x509 -subject -nameopt compat` shows.
+        assert_eq!(
+            parsed.issuer,
+            "/DC=example/serialNumber=42/SN=Lee/1.2.3.4=own"
+        );
+        // Its holder is named in the alternative names alone: a certificate all the same.
+        assert_eq!(parsed.subject, "");
+        let any = RequireTls::X509 {
+            issuer: None,
+            subject: None,
+        };
+        assert!(any.satisfied_by(true, Some(&parsed)));
+        let named = RequireTls::X509 {
+            issuer: None,
+            subject: Some("/CN=app".to_owned()),
+        };
+        assert!(!named.satisfied_by(true, Some(&parsed)));
     }
 
     #[test]
