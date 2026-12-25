@@ -77,6 +77,9 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - `_latin1 x'..'`, `CONVERT(... USING latin1)` and `UPPER` and `LOWER` of `latin1` texts. A column with `CHARACTER SET utf8mb4` in a `latin1` table refused characters that it should hold.
 - Error 1146 names the database of the table.
 - Constants next to date and time columns are rounded to the digits of the column (`t > 23.5`), whole `DOUBLE` values compare exactly with integers, and parameters next to `YEAR`, date and time columns mean what they mean in MySQL.
+- `ON DUPLICATE KEY UPDATE id = VALUES(id)` stored 0 if the server makes the id and the table has a trigger, or an assignment has a subquery. A string column that was set to the `MAX` of a `BIT` column stored the byte and not the number.
+- `ON UPDATE CASCADE` and `SET NULL` also act if only the case of the parent's key changes. `+column` of an `ENUM` or `SET` is the label, and `-column` of a `BIGINT UNSIGNED` that is out of range is error 1690.
+- `WHERE column IS NULL` and `IS NOT NULL` with an index that holds the column, columns of derived tables that are `NULL`, `NULL` in upserts and from triggers, and `HAVING` on the keys of `WITH ROLLUP`.
 - Dates compare with strings of rows as in MySQL, and `BIT` columns next to strings are binary strings.
 - Settings that are out of range are cut to it with a warning.
 - `STR_TO_DATE` takes a whole word for the name of a month or day (`'4 Maybe'` is no date).
