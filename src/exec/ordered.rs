@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use super::*;
+use crate::fast_hash::FastSet;
 use crate::storage::btree::ScanBounds;
 use crate::storage::format::decode_index_col;
 use crate::storage::ordered::{IndexBatch, IndexRead, RowTest, read_index_in_memory};
@@ -37,7 +38,7 @@ pub(super) struct IndexCursor {
 }
 
 struct Merge {
-    schema: TableSchema,
+    schema: Arc<TableSchema>,
     /// Canonical keys of the rows whose committed version the statement must not see.
     hidden: HashSet<Vec<u8>>,
     /// The rows it sees instead, with their index keys, in scan order.
@@ -246,7 +247,7 @@ impl IndexCursor {
             spec,
             done: false,
             merge: Some(Box::new(Merge {
-                schema,
+                schema: Arc::new(schema),
                 hidden,
                 added: added.into(),
                 committed: VecDeque::new(),
@@ -446,7 +447,7 @@ pub(super) struct Target<'q> {
     pub bt: &'q BoundTable,
     /// Its position in the scope.
     pub idx: usize,
-    pub needed: &'q HashSet<usize>,
+    pub needed: &'q FastSet<usize>,
     /// How the planner reads it to find the rows that meet `terms`.
     pub method: &'q AccessMethod,
     /// Conditions that all its rows in the result meet.
@@ -884,7 +885,7 @@ pub(super) struct OrderedPlan {
 }
 
 impl OrderedPlan {
-    pub(super) fn cursor(&self, bt: &BoundTable, needed: &HashSet<usize>, skip: u64) -> CursorSpec {
+    pub(super) fn cursor(&self, bt: &BoundTable, needed: &FastSet<usize>, skip: u64) -> CursorSpec {
         CursorSpec {
             table: bt.table_name.clone(),
             index: self.index,
@@ -1669,7 +1670,7 @@ struct Described {
 
 impl Described {
     /// `filtered`: there are conditions on the rows.
-    fn of(bt: &BoundTable, needed: &HashSet<usize>, plan: &OrderedPlan, filtered: bool) -> Self {
+    fn of(bt: &BoundTable, needed: &FastSet<usize>, plan: &OrderedPlan, filtered: bool) -> Self {
         let schema = &bt.schema;
         let bounded = plan.fixed + usize::from(plan.range);
         let used = if bounded > 0 { bounded } else { plan.key.own };
@@ -1753,7 +1754,7 @@ impl Described {
 /// columns from `type` to `Extra`.
 pub(super) fn describe_first_table(
     bt: &BoundTable,
-    needed: &HashSet<usize>,
+    needed: &FastSet<usize>,
     plan: &OrderedPlan,
     wanted: usize,
     filtered: bool,
@@ -1768,7 +1769,7 @@ pub(super) fn describe_first_table(
 /// The same for `EXPLAIN FORMAT=TREE`.
 pub(super) fn first_table_node(
     bt: &BoundTable,
-    needed: &HashSet<usize>,
+    needed: &FastSet<usize>,
     plan: &OrderedPlan,
     wanted: usize,
 ) -> PlanNode {

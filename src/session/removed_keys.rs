@@ -63,7 +63,7 @@ fn unique_table(
         Some(store) => (store.table_names())
             .filter_map(|name| Some((name, store.get_latest_entry(name)?)))
             .find(|(_, entry)| entry.table_id == table_id)
-            .map(|(name, entry)| (name, &entry.schema)),
+            .map(|(name, entry)| (name, entry.schema.as_ref())),
         None => (cat.in_memory_tables().into_iter().flatten())
             .find(|(_, table)| table.table_id == table_id)
             .map(|(name, table)| (name.as_str(), &table.schema)),

@@ -93,6 +93,7 @@ use crate::explain::{
     JoinExecTelemetry, OpTiming, PlanNode, QueryExecTelemetry, duration_ms, render_explain_json,
     render_explain_tree,
 };
+use crate::fast_hash::FastSet;
 use crate::fulltext::{self, FtMvccOverlay};
 use crate::hash_join::{
     HashJoinDomain, HashJoinTable, hash_join_domain_with_collations, numeric_join_domain,
@@ -386,7 +387,7 @@ pub enum QueryStore<'a> {
 /// Table metadata snapshot retrieved during query binding/planning.
 #[derive(Debug, Clone)]
 pub struct TablePlanInfo {
-    pub schema: TableSchema,
+    pub schema: Arc<TableSchema>,
     pub layout_mode: TableLayoutMode,
     pub has_pk_map: bool,
     pub table_stats: Option<Arc<TableStats>>,
@@ -568,7 +569,7 @@ fn extract_raw_col_filter(terms: &mut Vec<&Expr<'_>>, scope: &QueryScope) -> Opt
     extract_raw_col_filter_for_table(terms, scope, 0)
 }
 
-fn expand_virtual_needed_cols(cols: &mut HashSet<usize>, schema: &TableSchema) {
+fn expand_virtual_needed_cols(cols: &mut FastSet<usize>, schema: &TableSchema) {
     if !schema.has_virtual_column() {
         return;
     }
@@ -857,7 +858,12 @@ impl<'a> QueryStore<'a> {
                 let e = store
                     .get_entry_in_tx(*overlay, name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                Ok(Some((e.table_id, e.schema.clone(), e.layout_mode, *snap)))
+                Ok(Some((
+                    e.table_id,
+                    TableSchema::clone(&e.schema),
+                    e.layout_mode,
+                    *snap,
+                )))
             }
             Self::InMemory {
                 tables,
@@ -1060,7 +1066,7 @@ impl<'a> QueryStore<'a> {
                 let tbl = tables.get(name)?;
                 let stats = table_stats.and_then(|m| m.get(name)).cloned().map(Arc::new);
                 Some(TablePlanInfo {
-                    schema: tbl.schema.clone(),
+                    schema: Arc::new(tbl.schema.clone()),
                     layout_mode: tbl.layout_mode,
                     has_pk_map: tbl.pk_map.is_some(),
                     table_stats: stats,
@@ -2844,7 +2850,7 @@ impl<'a> WantedRows<'a> {
                 db_name: None,
                 alias: self.table.to_owned(),
                 has_explicit_alias: true,
-                schema,
+                schema: Arc::new(schema),
                 layout_mode: TableLayoutMode::RowId,
                 has_pk_map: false,
                 col_offset: 0,
@@ -2934,7 +2940,7 @@ pub struct BoundTable {
     pub db_name: Option<String>,
     pub alias: String,
     pub has_explicit_alias: bool,
-    pub schema: TableSchema,
+    pub schema: Arc<TableSchema>,
     pub layout_mode: TableLayoutMode,
     pub has_pk_map: bool,
     pub col_offset: usize,
@@ -3080,7 +3086,7 @@ impl QueryScope {
                 db_name,
                 has_explicit_alias,
                 table_name,
-                schema,
+                schema: Arc::new(schema),
                 layout_mode,
                 has_pk_map,
                 col_offset: 0,
@@ -8884,7 +8890,7 @@ fn table_ref_local_alias<'a>(tref: &'a TableRef<'a>) -> Option<&'a str> {
 fn collect_select_outer_table_refs(
     stmt: &SelectStmt<'_>,
     scope: &QueryScope,
-    out_tables: &mut HashSet<usize>,
+    out_tables: &mut FastSet<usize>,
     out_cols: &mut Vec<(usize, usize)>,
 ) {
     for cte in &stmt.ctes {
@@ -8952,7 +8958,7 @@ fn collect_select_outer_table_refs(
 fn collect_query_body_outer_table_refs(
     body: &QueryBody<'_>,
     scope: &QueryScope,
-    out_tables: &mut HashSet<usize>,
+    out_tables: &mut FastSet<usize>,
     out_cols: &mut Vec<(usize, usize)>,
 ) {
     match body {
@@ -8982,7 +8988,7 @@ fn collect_expr_outer_table_refs_best_effort(
     expr: &Expr<'_>,
     scope: &QueryScope,
     local_aliases: &[&str],
-    out_tables: &mut HashSet<usize>,
+    out_tables: &mut FastSet<usize>,
     out_cols: &mut Vec<(usize, usize)>,
 ) {
     match &expr.kind {
@@ -9361,7 +9367,7 @@ fn collect_expr_outer_table_refs_best_effort(
 fn collect_expr_table_refs(
     expr: &Expr<'_>,
     scope: &QueryScope,
-    out_tables: &mut HashSet<usize>,
+    out_tables: &mut FastSet<usize>,
     out_cols: &mut Vec<(usize, usize)>,
 ) -> Result<(), SqlError> {
     match &expr.kind {
@@ -18622,7 +18628,7 @@ struct QueryPlan<'a> {
     scope: QueryScope,
     base: BaseTablePlan,
     joins: Vec<JoinStepPlan<'a>>,
-    needed: Vec<HashSet<usize>>,
+    needed: Vec<FastSet<usize>>,
     has_group_or_agg: bool,
     has_window: bool,
     has_order_by: bool,
@@ -18782,7 +18788,7 @@ struct JoinEdgeInfo {
     selectivity: f64,
 }
 
-fn table_has_unique_or_pk_on(bt: &BoundTable, cols: &HashSet<usize>) -> bool {
+fn table_has_unique_or_pk_on(bt: &BoundTable, cols: &FastSet<usize>) -> bool {
     if bt.schema.has_pk()
         && bt.schema.repeated_rows().is_empty()
         && bt.schema.pk_cols().iter().all(|c| cols.contains(c))
@@ -18797,7 +18803,7 @@ fn table_has_unique_or_pk_on(bt: &BoundTable, cols: &HashSet<usize>) -> bool {
     })
 }
 
-fn table_has_sec_index_leading_on(bt: &BoundTable, cols: &HashSet<usize>) -> bool {
+fn table_has_sec_index_leading_on(bt: &BoundTable, cols: &FastSet<usize>) -> bool {
     bt.schema.indexes.iter().any(|idx| {
         idx.is_plain_col_index() && idx.columns.first().is_some_and(|c| cols.contains(c))
     })
@@ -18836,7 +18842,7 @@ fn compute_inner_join_exec_order<'a>(
                 // ON was validated against its lexical join prefix. A later table
                 // may make an unqualified column ambiguous in the full scope.
                 expr_has_subquery(on)
-                    || collect_expr_table_refs(on, scope, &mut HashSet::new(), &mut Vec::new())
+                    || collect_expr_table_refs(on, scope, &mut FastSet::default(), &mut Vec::new())
                         .is_err()
             })
         })
@@ -18944,7 +18950,7 @@ fn compute_inner_join_exec_order<'a>(
      -> (f64, f64, bool) {
         let mut connected = false;
         let mut edge_sel = 1.0f64;
-        let mut join_cols: HashSet<usize> = HashSet::new();
+        let mut join_cols: FastSet<usize> = FastSet::default();
         for e in &edges {
             if e.left_table == next_t && subset_contains(e.right_table) {
                 connected = true;
@@ -19100,7 +19106,7 @@ fn const_table_order<'a>(
             ExprKind::IntLit(_) | ExprKind::StrLit(_) | ExprKind::Placeholder(_)
         )
     };
-    let mut pinned: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
+    let mut pinned: Vec<FastSet<usize>> = vec![FastSet::default(); scope.tables.len()];
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for term in terms {
         let ExprKind::Binary {
@@ -20396,7 +20402,7 @@ fn value_satisfies_bounds(
     true
 }
 
-fn is_secondary_covering(bt: &BoundTable, idx: &IndexDef, needed_cols: &HashSet<usize>) -> bool {
+fn is_secondary_covering(bt: &BoundTable, idx: &IndexDef, needed_cols: &FastSet<usize>) -> bool {
     if idx.is_fulltext() || idx.has_prefix_part() || idx.has_expr_part() {
         return false;
     }
@@ -20413,7 +20419,7 @@ fn is_secondary_covering(bt: &BoundTable, idx: &IndexDef, needed_cols: &HashSet<
     })
 }
 
-fn is_pk_map_covering(bt: &BoundTable, needed_cols: &HashSet<usize>) -> bool {
+fn is_pk_map_covering(bt: &BoundTable, needed_cols: &FastSet<usize>) -> bool {
     bt.has_pk_map
         && bt.schema.pk_index.is_some_and(|pk| {
             let col = &bt.schema.columns[pk];
@@ -20449,7 +20455,7 @@ pub fn plan_dml_row_ranges(
     );
     scope.tables[0].table_stats = table_stats;
     hints::ban_varying(&mut scope.tables[0]);
-    let every_col: HashSet<usize> = (0..schema.columns.len()).collect();
+    let every_col: FastSet<usize> = (0..schema.columns.len()).collect();
     let bt = &scope.tables[0];
     // Reading the whole table reports an error in the clause for the right row, if at all.
     let plan = plan_base_table(bt, Some(where_expr), &scope, &every_col, ctx, params).ok()?;
@@ -20500,7 +20506,7 @@ fn plan_base_table(
     bt: &BoundTable,
     where_expr: Option<&Expr<'_>>,
     scope: &QueryScope,
-    needed_cols: &HashSet<usize>,
+    needed_cols: &FastSet<usize>,
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<BaseTablePlan, SqlError> {
@@ -20517,7 +20523,7 @@ fn plan_base_table_at(
     table_idx: usize,
     where_expr: Option<&Expr<'_>>,
     scope: &QueryScope,
-    needed_cols: &HashSet<usize>,
+    needed_cols: &FastSet<usize>,
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<BaseTablePlan, SqlError> {
@@ -21388,7 +21394,7 @@ fn plan_join_step<'a>(
     all_inner_joins: bool,
     allow_optimized_join: bool,
     where_terms: &[&'a Expr<'a>],
-    needed_cols: &HashSet<usize>,
+    needed_cols: &FastSet<usize>,
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<JoinStepPlan<'a>, SqlError> {
@@ -21489,7 +21495,7 @@ fn plan_join_step<'a>(
             continue;
         }
 
-        let mut refs = HashSet::new();
+        let mut refs = FastSet::default();
         let mut cols = Vec::new();
         if collect_expr_table_refs(other_expr, term_scope, &mut refs, &mut cols).is_err() {
             continue;
@@ -23112,7 +23118,7 @@ fn resolve_named_table(
             db_name: Some(eff_schema.to_ascii_lowercase()),
             alias: bound_alias,
             has_explicit_alias,
-            schema: tbl.schema.clone(),
+            schema: Arc::new(tbl.schema.clone()),
             layout_mode: tbl.layout_mode,
             has_pk_map: false,
             col_offset,
@@ -23171,7 +23177,7 @@ fn resolve_named_table(
             db_name: None,
             alias: bound_alias,
             has_explicit_alias,
-            schema: entry.schema.clone(),
+            schema: Arc::new(entry.schema.clone()),
             layout_mode: TableLayoutMode::RowId,
             has_pk_map: false,
             col_offset,
@@ -23413,7 +23419,7 @@ fn bind_table_ref_readonly_unhinted(
                     db_name: Some(view_db),
                     alias: bound_alias,
                     has_explicit_alias: tref.alias.is_some(),
-                    schema: view_schema,
+                    schema: Arc::new(view_schema),
                     layout_mode: TableLayoutMode::RowId,
                     has_pk_map: false,
                     col_offset,
@@ -23456,7 +23462,7 @@ fn bind_table_ref_readonly_unhinted(
                 db_name: None,
                 alias,
                 has_explicit_alias: true,
-                schema,
+                schema: Arc::new(schema),
                 layout_mode: TableLayoutMode::RowId,
                 has_pk_map: false,
                 col_offset,
@@ -23553,7 +23559,7 @@ fn bind_table_ref_infer_unhinted(
                     db_name: Some(view_db),
                     alias: bound_alias,
                     has_explicit_alias: tref.alias.is_some(),
-                    schema: view_schema,
+                    schema: Arc::new(view_schema),
                     layout_mode: TableLayoutMode::RowId,
                     has_pk_map: false,
                     col_offset,
@@ -23596,7 +23602,7 @@ fn bind_table_ref_infer_unhinted(
                 db_name: None,
                 alias,
                 has_explicit_alias: true,
-                schema,
+                schema: Arc::new(schema),
                 layout_mode: TableLayoutMode::RowId,
                 has_pk_map: false,
                 col_offset,
@@ -23699,7 +23705,7 @@ fn bind_table_ref_exec_unhinted(
                     db_name: Some(view_db),
                     alias: bound_alias,
                     has_explicit_alias: tref.alias.is_some(),
-                    schema: view_schema,
+                    schema: Arc::new(view_schema),
                     layout_mode: TableLayoutMode::RowId,
                     has_pk_map: false,
                     col_offset,
@@ -23773,7 +23779,7 @@ fn bind_table_ref_exec_unhinted(
                 db_name: None,
                 alias,
                 has_explicit_alias: true,
-                schema,
+                schema: Arc::new(schema),
                 layout_mode: TableLayoutMode::RowId,
                 has_pk_map: false,
                 col_offset,
@@ -24029,7 +24035,7 @@ fn build_query_scope_readonly(
                         )
                         .is_ok()
                             || if let TableSource::Derived(ref qb) = join.table.source {
-                                let mut ot = HashSet::new();
+                                let mut ot = FastSet::default();
                                 let mut oc = Vec::new();
                                 collect_query_body_outer_table_refs(
                                     qb,
@@ -24223,7 +24229,7 @@ fn build_query_scope_infer(
                         )
                         .is_ok()
                             || if let TableSource::Derived(ref qb) = join.table.source {
-                                let mut ot = HashSet::new();
+                                let mut ot = FastSet::default();
                                 let mut oc = Vec::new();
                                 collect_query_body_outer_table_refs(
                                     qb,
@@ -24420,7 +24426,7 @@ fn build_query_scope_exec(
                         )
                         .is_ok()
                             || if let TableSource::Derived(ref qb) = join.table.source {
-                                let mut ot = HashSet::new();
+                                let mut ot = FastSet::default();
                                 let mut oc = Vec::new();
                                 collect_query_body_outer_table_refs(
                                     qb,
@@ -24950,7 +24956,7 @@ fn expand_select_projection<'a>(
     Ok(items)
 }
 
-fn record_global_col(g_idx: usize, scope: &QueryScope, needed: &mut [HashSet<usize>]) {
+fn record_global_col(g_idx: usize, scope: &QueryScope, needed: &mut [FastSet<usize>]) {
     for (t_idx, bt) in scope.tables.iter().enumerate() {
         if g_idx >= bt.col_offset && g_idx < bt.col_offset + bt.schema.columns.len() {
             needed[t_idx].insert(g_idx - bt.col_offset);
@@ -24965,7 +24971,7 @@ fn record_expr_deps_with_aliases(
     expr: &Expr<'_>,
     scope: &QueryScope,
     aliases: Option<&AliasMap<'_>>,
-    needed: &mut [HashSet<usize>],
+    needed: &mut [FastSet<usize>],
 ) {
     match &expr.kind {
         ExprKind::SelectRef(idx) => match aliases.map(|am| &am.items[*idx].kind) {
@@ -25149,7 +25155,7 @@ fn record_expr_deps_with_aliases(
             record_expr_deps_with_aliases(amount, scope, aliases, needed);
         }
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
-            let mut out_tables = HashSet::new();
+            let mut out_tables = FastSet::default();
             let mut out_cols = Vec::new();
             collect_query_body_outer_table_refs(q, scope, &mut out_tables, &mut out_cols);
             for (t_idx, local_idx) in out_cols {
@@ -25159,7 +25165,7 @@ fn record_expr_deps_with_aliases(
         ExprKind::InSubquery { expr, query, .. }
         | ExprKind::QuantifiedSubquery { expr, query, .. } => {
             record_expr_deps_with_aliases(expr, scope, aliases, needed);
-            let mut out_tables = HashSet::new();
+            let mut out_tables = FastSet::default();
             let mut out_cols = Vec::new();
             collect_query_body_outer_table_refs(query, scope, &mut out_tables, &mut out_cols);
             for (t_idx, local_idx) in out_cols {
@@ -25174,7 +25180,7 @@ fn record_lateral_join_deps(
     j: &JoinClause<'_>,
     chain_t0: usize,
     scope: &QueryScope,
-    needed: &mut [HashSet<usize>],
+    needed: &mut [FastSet<usize>],
 ) {
     if j.table.lateral
         && let TableSource::Derived(ref qb) = j.table.source
@@ -25188,7 +25194,7 @@ fn record_lateral_join_deps(
             j_idx
         };
         let prefix_scope = on_clause_scope(scope, 0..=end);
-        let mut out_tables = HashSet::new();
+        let mut out_tables = FastSet::default();
         let mut out_cols = Vec::new();
         collect_query_body_outer_table_refs(
             qb,
@@ -25202,7 +25208,7 @@ fn record_lateral_join_deps(
     }
 }
 
-fn record_using_cond_deps(scope: &QueryScope, needed: &mut [HashSet<usize>]) {
+fn record_using_cond_deps(scope: &QueryScope, needed: &mut [FastSet<usize>]) {
     for uc in scope.using_conds.iter().flatten() {
         for pair in &uc.pairs {
             for &(ti, li) in &pair.left_locs {
@@ -25217,9 +25223,9 @@ fn collect_all_needed_cols(
     stmt: &SelectStmt<'_>,
     expanded: &[ExpandedSelectItem<'_>],
     scope: &QueryScope,
-) -> Vec<HashSet<usize>> {
+) -> Vec<FastSet<usize>> {
     let aliases = AliasMap::new(expanded);
-    let mut needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
+    let mut needed: Vec<FastSet<usize>> = vec![FastSet::default(); scope.tables.len()];
 
     for item in expanded {
         match item.kind {
@@ -29131,7 +29137,7 @@ fn execute_select_once(
                     post_join_terms_indexed.push((w_idx, term));
                     continue;
                 }
-                let mut trefs = HashSet::new();
+                let mut trefs = FastSet::default();
                 let mut cols = Vec::new();
                 if !expr_has_subquery(term)
                     && collect_expr_table_refs(term, &plan.scope, &mut trefs, &mut cols).is_ok()
@@ -29977,7 +29983,7 @@ fn execute_select_once(
         let mut surviving_groups = groups;
         if let Some(aggregates) = aggregates.filter(|a| !a.cut_texts.is_empty()) {
             let kept = (0..surviving_groups.len()).map(|group| surviving_groups.number(group));
-            let kept: HashSet<usize> = kept.collect();
+            let kept: FastSet<usize> = kept.collect();
             for &(group, row, span) in &aggregates.cut_texts {
                 if kept.contains(&group) {
                     group_concat::warn_of_cut(ctx, row, span)?;
@@ -30525,7 +30531,7 @@ fn execute_select_once(
 fn collect_window_exprs<'a>(
     expr: &'a Expr<'a>,
     use_aliases: bool,
-    seen: &mut HashSet<usize>,
+    seen: &mut FastSet<usize>,
     out: &mut Vec<(&'a Expr<'a>, bool)>,
 ) {
     match &expr.kind {
@@ -32023,7 +32029,7 @@ fn evaluate_windows<'a>(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<WindowResults, SqlError> {
-    let mut seen_ptrs: HashSet<usize> = HashSet::new();
+    let mut seen_ptrs: FastSet<usize> = FastSet::default();
     let mut win_exprs: Vec<(&'a Expr<'a>, bool)> = Vec::new();
     for item in expanded {
         if let ExpandedSelectKind::Expr(e) = item.kind {
@@ -33996,9 +34002,9 @@ fn collect_table_needed_without_where_filter(
     remaining_base_terms: &[&Expr<'_>],
     post_join_terms: &[&Expr<'_>],
     target_table_idx: usize,
-) -> HashSet<usize> {
+) -> FastSet<usize> {
     let aliases = AliasMap::new(expanded);
-    let mut all_needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
+    let mut all_needed: Vec<FastSet<usize>> = vec![FastSet::default(); scope.tables.len()];
     for item in expanded {
         match item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => {
@@ -34055,9 +34061,9 @@ fn collect_inner_needed_without_this_on(
     scope: &QueryScope,
     skip_join_idx: usize,
     target_table_idx: usize,
-) -> HashSet<usize> {
+) -> FastSet<usize> {
     let aliases = AliasMap::new(expanded);
-    let mut all_needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
+    let mut all_needed: Vec<FastSet<usize>> = vec![FastSet::default(); scope.tables.len()];
     for item in expanded {
         match item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => {
@@ -35767,7 +35773,7 @@ fn build_select_plan_tree(
                     post_join_terms_indexed.push((w_idx, term));
                     continue;
                 }
-                let mut trefs = HashSet::new();
+                let mut trefs = FastSet::default();
                 let mut cols = Vec::new();
                 if !expr_has_subquery(term)
                     && collect_expr_table_refs(term, &plan.scope, &mut trefs, &mut cols).is_ok()
@@ -36031,7 +36037,7 @@ fn build_select_plan_tree(
             .with_actual_opt(telemetry.map(|t| t.base_scan.to_actual_stats()))
     });
 
-    let mut enforced_where_terms: HashSet<usize> = HashSet::new();
+    let mut enforced_where_terms: FastSet<usize> = FastSet::default();
     let (cur_node_base, reordered_used) = if !is_identity_order(&plan.exec_order) {
         let rplan = build_reordered_join_plan(store, stmt, &plan, ctx, params)?;
         enforced_where_terms = rplan.enforced_where;
@@ -40553,7 +40559,7 @@ struct ReorderedJoinPlanMeta<'a> {
     driving_plan: BaseTablePlan,
     driving_terms: Vec<&'a Expr<'a>>,
     steps: Vec<ReorderedStepMeta<'a>>,
-    enforced_where: HashSet<usize>,
+    enforced_where: FastSet<usize>,
 }
 
 /// Builds the shared per-step plan metadata for a CBO-reordered pure `INNER`/`CROSS` join,
@@ -40567,14 +40573,14 @@ fn build_reordered_join_plan<'a>(
     params: &[Value],
 ) -> Result<ReorderedJoinPlanMeta<'a>, SqlError> {
     // Collect all ON and WHERE conjuncts (recording WHERE indices so post-join skips duplicates).
-    let mut remaining: Vec<(Option<usize>, &'a Expr<'a>, HashSet<usize>)> = Vec::new();
-    let mut enforced_where: HashSet<usize> = HashSet::new();
+    let mut remaining: Vec<(Option<usize>, &'a Expr<'a>, FastSet<usize>)> = Vec::new();
+    let mut enforced_where: FastSet<usize> = FastSet::default();
     if let Some(ref w) = stmt.where_clause {
         let mut w_terms = Vec::new();
         flatten_and_terms(w, &mut w_terms);
         for (w_idx, term) in w_terms.into_iter().enumerate() {
             if !expr_has_subquery(term) {
-                let mut refs = HashSet::new();
+                let mut refs = FastSet::default();
                 let mut cols = Vec::new();
                 if collect_expr_table_refs(term, &plan.scope, &mut refs, &mut cols).is_ok() {
                     remaining.push((Some(w_idx), term, refs));
@@ -40588,7 +40594,7 @@ fn build_reordered_join_plan<'a>(
             flatten_and_terms(on, &mut o_terms);
             for term in o_terms {
                 if !expr_has_subquery(term) {
-                    let mut refs = HashSet::new();
+                    let mut refs = FastSet::default();
                     let mut cols = Vec::new();
                     collect_expr_table_refs(term, &plan.scope, &mut refs, &mut cols)?;
                     remaining.push((None, term, refs));
@@ -40599,7 +40605,7 @@ fn build_reordered_join_plan<'a>(
 
     let order = &plan.exec_order;
     let t0 = order[0];
-    let mut joined_set: HashSet<usize> = HashSet::new();
+    let mut joined_set: FastSet<usize> = FastSet::default();
     joined_set.insert(t0);
 
     // Extract single-table predicates on driving table `t0`.

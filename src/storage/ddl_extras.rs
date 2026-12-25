@@ -152,7 +152,7 @@ pub(super) fn decode(
         let column = entries
             .get_mut(&key)
             .map(Arc::make_mut)
-            .and_then(|entry| entry.schema.columns.get_mut(index))
+            .and_then(|entry| Arc::make_mut(&mut entry.schema).columns.get_mut(index))
             .filter(|_| flags & !KNOWN == 0)
             .ok_or_else(|| reader.corrupt())?;
         column.set_invisible(flags & INVISIBLE != 0);
@@ -166,7 +166,9 @@ pub(super) fn decode(
             .get_mut(&key)
             .map(Arc::make_mut)
             .and_then(|entry| {
-                let mut checks = entry.schema.check_constraints.iter_mut();
+                let mut checks = Arc::make_mut(&mut entry.schema)
+                    .check_constraints
+                    .iter_mut();
                 checks.find(|check| check.name == name)
             })
             .ok_or_else(|| reader.corrupt())?;

@@ -16,7 +16,7 @@ use super::ordered::IndexCursor;
 use super::scan::RowRef;
 use super::scan::batches::{TableRead, TableRows, write_columns};
 use super::*;
-use crate::fast_hash::FastMap;
+use crate::fast_hash::{FastMap, FastSet};
 use crate::hash_join::canonicalize_hash_key_from_slice;
 use crate::spill::GracePartitions;
 
@@ -1494,7 +1494,7 @@ pub(super) fn run_join<'q>(
         tmp_limit,
         can_spill: chain_starts.is_empty() && !q.preserve_order,
     };
-    let mut enforced: HashSet<usize> = HashSet::new();
+    let mut enforced: FastSet<usize> = FastSet::default();
     let where_env = scan::Env {
         scope: &plan.scope,
         outer: env.outer_ctx,
@@ -1625,7 +1625,7 @@ pub(super) fn run_join<'q>(
             let mut terms = Vec::new();
             flatten_and_terms(expr, &mut terms);
             load_terms.extend(terms.into_iter().filter(|term| {
-                let mut tables = HashSet::new();
+                let mut tables = FastSet::default();
                 collect_expr_table_refs(term, on_env.scope, &mut tables, &mut Vec::new()).is_ok()
                     && tables.iter().eq([&target])
                     && cannot_fail(term, on_env.scope, params)
@@ -1636,7 +1636,7 @@ pub(super) fn run_join<'q>(
         if rplan.is_none() && kind == Kind::Inner && !has_right && !probes && planned.hash.is_some()
         {
             for &(w_idx, term) in q.post_terms {
-                let mut tables = HashSet::new();
+                let mut tables = FastSet::default();
                 if cannot_fail(term, &plan.scope, params)
                     && collect_expr_table_refs(term, &plan.scope, &mut tables, &mut Vec::new())
                         .is_ok()
@@ -1980,7 +1980,7 @@ pub(super) fn run_join<'q>(
         if enforced.contains(&w_idx) || reordered_enforced.is_some_and(|e| e.contains(&w_idx)) {
             continue;
         }
-        let mut tables = HashSet::new();
+        let mut tables = FastSet::default();
         let early = !q.preserve_order
             && cannot_fail(term, &plan.scope, params)
             && collect_expr_table_refs(term, &plan.scope, &mut tables, &mut Vec::new()).is_ok();

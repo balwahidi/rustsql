@@ -181,7 +181,7 @@ pub(super) fn decode_text_keys(
             .and_then(|name| entries.get_mut(name).map(Arc::make_mut))
             .ok_or_else(|| corrupt(page_id, "index keys of a table that is not in the catalog"))?;
         let (rows, _) = take(rows)?.as_chunks();
-        entry.schema.set_repeated_rows(rows.to_vec());
+        Arc::make_mut(&mut entry.schema).set_repeated_rows(rows.to_vec());
     }
     Ok(revision)
 }
@@ -238,7 +238,7 @@ pub(super) fn mark_old_keys(
             .map(|(position, _)| position)
             .chain(revisions.is_primary_old(schema).then_some(OLD_PRIMARY))
             .collect();
-        entry.schema.set_old_keys(old);
+        Arc::make_mut(&mut entry.schema).set_old_keys(old);
     }
 }
 
@@ -311,7 +311,7 @@ impl PersistentStore {
                 .values_mut()
                 .map(Arc::make_mut)
             {
-                infer_key_types(&mut entry.schema);
+                infer_key_types(Arc::make_mut(&mut entry.schema));
             }
         }
         for (table, tree) in &trees {
@@ -324,7 +324,7 @@ impl PersistentStore {
             .values_mut()
             .map(Arc::make_mut)
         {
-            entry.schema.set_old_keys(Vec::new());
+            Arc::make_mut(&mut entry.schema).set_old_keys(Vec::new());
         }
         self.key_revisions = KeyRevisions::CURRENT;
         let saved = self.begin_overlay().and_then(|mut overlay| {
@@ -349,9 +349,9 @@ impl PersistentStore {
         overlay.max_dirty_pages = usize::MAX;
         let mut entry = find_entry(&overlay.staged_entries, table)?.clone();
         // For the new keys nothing is old.
-        entry.schema.set_old_keys(Vec::new());
+        Arc::make_mut(&mut entry.schema).set_old_keys(Vec::new());
         let had_repeated = !entry.schema.repeated_rows().is_empty();
-        entry.schema.set_repeated_rows(Vec::new());
+        Arc::make_mut(&mut entry.schema).set_repeated_rows(Vec::new());
         let name = table.replace(TABLE_KEY_SEP, ".");
         let root = match tree {
             Tree::Primary => {
@@ -370,7 +370,7 @@ impl PersistentStore {
                         .get_mut(table)
                         .map(Arc::make_mut)
                 {
-                    entry.schema.set_repeated_rows(repeated);
+                    Arc::make_mut(&mut entry.schema).set_repeated_rows(repeated);
                 }
                 root
             }
@@ -418,7 +418,9 @@ impl PersistentStore {
         {
             let place = match tree {
                 Tree::Primary => &mut entry.pk_index_root_page,
-                Tree::Index(position) => &mut entry.schema.indexes[position].root_page_id,
+                Tree::Index(position) => {
+                    &mut Arc::make_mut(&mut entry.schema).indexes[position].root_page_id
+                }
             };
             old_root = std::mem::replace(place, root);
         }
@@ -620,9 +622,8 @@ mod tests {
                 root = BTree::insert(&mut pager, root, &key, &[], false).unwrap().0;
             }
             let entries = Arc::make_mut(&mut overlay.staged_entries);
-            Arc::make_mut(entries.get_mut(table).unwrap())
-                .schema
-                .indexes[position]
+            Arc::make_mut(&mut Arc::make_mut(entries.get_mut(table).unwrap()).schema).indexes
+                [position]
                 .root_page_id = root;
         }
         overlay.catalog_dirty = true;
@@ -717,7 +718,9 @@ mod tests {
         let mut overlay = store.begin_overlay().unwrap();
         let entries = Arc::make_mut(&mut overlay.staged_entries);
         let mut found = Vec::new();
-        for index in &mut Arc::make_mut(entries.get_mut("t").unwrap()).schema.indexes {
+        for index in
+            &mut Arc::make_mut(&mut Arc::make_mut(entries.get_mut("t").unwrap()).schema).indexes
+        {
             for part in &mut index.key_parts {
                 let IndexKeyPart::Expr { inferred_type, .. } = part else {
                     panic!("no expression");
@@ -761,9 +764,8 @@ mod tests {
         store.key_revisions.text = 0;
         let mut overlay = store.begin_overlay().unwrap();
         let entries = Arc::make_mut(&mut overlay.staged_entries);
-        for column in &mut Arc::make_mut(entries.get_mut(table).unwrap())
-            .schema
-            .columns
+        for column in
+            &mut Arc::make_mut(&mut Arc::make_mut(entries.get_mut(table).unwrap()).schema).columns
         {
             assert_eq!(column.collation, Collation::Utf8mb40900AsCs);
             column.collation = Collation::Utf8mb40900AiCi;
@@ -872,7 +874,9 @@ mod tests {
         store.key_revisions.text = 0;
         let mut overlay = store.begin_overlay().unwrap();
         let entries = Arc::make_mut(&mut overlay.staged_entries);
-        for column in &mut Arc::make_mut(entries.get_mut("t").unwrap()).schema.columns[..3] {
+        for column in &mut Arc::make_mut(&mut Arc::make_mut(entries.get_mut("t").unwrap()).schema)
+            .columns[..3]
+        {
             column.col_type = ColumnType::Varchar(1000);
             column.collation = Collation::Utf8mb40900AiCi;
         }
@@ -949,7 +953,7 @@ mod tests {
         let decode = |store: &PersistentStore, bytes: &[u8]| {
             let mut entries = (*store.entries).clone();
             for entry in entries.values_mut().map(Arc::make_mut) {
-                for column in &mut entry.schema.columns {
+                for column in &mut Arc::make_mut(&mut entry.schema).columns {
                     column.generated = None;
                 }
             }

@@ -4233,7 +4233,7 @@ impl Catalog {
                 .ok_or_else(|| SqlError::unknown_table(name, None)),
             CatalogInner::Persistent(store) => store
                 .get_entry(name)
-                .map(|e| &e.schema)
+                .map(|e| e.schema.as_ref())
                 .ok_or_else(|| SqlError::unknown_table(name, None)),
         }
     }

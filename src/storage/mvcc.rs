@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -513,12 +513,15 @@ impl MvccVersionStore {
         let commit_seq = st.next_commit_seq;
         st.next_commit_seq += 1;
 
-        let touched_set: HashSet<u32> = before_images
-            .iter()
-            .map(|image| image.table_id)
+        // The rows of a table come together.
+        let mut touched_tables: Vec<u32> = Vec::new();
+        for table_id in (before_images.iter().map(|image| image.table_id))
             .chain(added.as_ref().map(|rows| rows.table_id))
-            .collect();
-        let touched_tables: Vec<u32> = touched_set.into_iter().collect();
+        {
+            if touched_tables.last() != Some(&table_id) {
+                touched_tables.push(table_id);
+            }
+        }
         if let Some(rows) = added {
             st.retained_undo_entries += rows.ends.len();
             st.retained_undo_bytes += rows.approx_bytes();
@@ -1294,7 +1297,14 @@ impl TxWriteBuffer {
     }
 
     pub fn get_mutation(&self, table_id: u32, key: &[u8]) -> Option<&RowMutation> {
-        self.tables.get(&table_id)?.get(key)
+        let rows = self.tables.get(&table_id)?;
+        // Statements mostly come to the rows in the order of their keys.
+        let (last, mutation) = rows.last_key_value()?;
+        match key.cmp(last) {
+            std::cmp::Ordering::Greater => None,
+            std::cmp::Ordering::Equal => Some(mutation),
+            std::cmp::Ordering::Less => rows.get(key),
+        }
     }
 
     /// Starts an O(touched-rows) statement savepoint for atomic statement-level rollback.
@@ -1476,9 +1486,7 @@ impl TxWriteBuffer {
     ) -> Result<(), SqlError> {
         let new_bytes = new_val.as_ref().map_or(0, |m| m.approx_bytes(key.len()));
         let old_bytes = self
-            .tables
-            .get(&table_id)
-            .and_then(|t| t.get(&key))
+            .get_mutation(table_id, &key)
             .map_or(0, |m| m.approx_bytes(key.len()));
         let projected = self
             .approx_bytes

@@ -122,7 +122,7 @@ pub(super) fn decode(
             .get_mut(&key)
             .map(Arc::make_mut)
             .ok_or_else(|| reader.corrupt())?;
-        entry.schema.extra = Some(Box::new(extra));
+        Arc::make_mut(&mut entry.schema).extra = Some(Box::new(extra));
     }
     for _ in 0..reader.number(4)? {
         let key = reader.text()?;
@@ -134,7 +134,7 @@ pub(super) fn decode(
         let column = entries
             .get_mut(&key)
             .map(Arc::make_mut)
-            .and_then(|e| e.schema.columns.get_mut(index))
+            .and_then(|e| Arc::make_mut(&mut e.schema).columns.get_mut(index))
             .ok_or_else(|| reader.corrupt())?;
         let extra = column.extra.get_or_insert_default();
         extra.float_scale = (m != 0).then_some((m, d));

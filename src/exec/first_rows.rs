@@ -3,6 +3,7 @@
 
 use super::ordered::{self, Conditions, IndexCursor, OrderedPlan, Target};
 use super::*;
+use crate::fast_hash::FastSet;
 use crate::storage::ordered::IndexRead;
 
 /// How the first table of a join is read in the order that `ORDER BY` asks for.
@@ -114,7 +115,7 @@ pub(super) fn plan_first_rows<'a>(
     let scope = &plan.scope;
     let terms_of = |table: usize, terms: &[&'a Expr<'a>]| -> Vec<&'a Expr<'a>> {
         let is_on_table = |term: &Expr<'_>| {
-            let mut tables = HashSet::new();
+            let mut tables = FastSet::default();
             !expr_has_subquery(term)
                 && collect_expr_table_refs(term, scope, &mut tables, &mut Vec::new()).is_ok()
                 && tables.iter().eq([&table])
@@ -235,7 +236,7 @@ fn may_reorder(
         && scope.tables.iter().all(BoundTable::is_user_table)
         && terms.iter().all(|&term| {
             cannot_fail(term, scope, params)
-                && collect_expr_table_refs(term, scope, &mut HashSet::new(), &mut Vec::new())
+                && collect_expr_table_refs(term, scope, &mut FastSet::default(), &mut Vec::new())
                     .is_ok()
         })
 }
@@ -268,7 +269,7 @@ fn order_from(first: usize, scope: &QueryScope, terms: &[&Expr<'_>]) -> Vec<usiz
     let mut order = vec![first];
     while order.len() < scope.tables.len() {
         let rank = |t: usize| {
-            let joined: HashSet<usize> = edges
+            let joined: FastSet<usize> = edges
                 .iter()
                 .flat_map(|&(a, b)| [(a, b), (b, a)])
                 .filter(|((table, _), (other, _))| *table == t && order.contains(other))

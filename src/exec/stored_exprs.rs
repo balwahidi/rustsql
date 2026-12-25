@@ -72,7 +72,7 @@ pub(super) fn row_scope(
         table.db_name.as_deref() == db_name
             && table.has_explicit_alias == alias.is_some()
             && alias.is_none_or(|alias| table.alias == alias)
-            && table.schema == *schema
+            && *table.schema == *schema
     };
     CACHE.with_borrow_mut(|cache| {
         if let Some(at) = cache.scopes.iter().position(is_wanted) {

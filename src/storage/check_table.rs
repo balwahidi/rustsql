@@ -255,7 +255,7 @@ mod tests {
         let entry = Arc::make_mut(entries.get_mut(table).unwrap());
         match position {
             None => entry.pk_index_root_page = root,
-            Some(n) => entry.schema.indexes[n].root_page_id = root,
+            Some(n) => Arc::make_mut(&mut entry.schema).indexes[n].root_page_id = root,
         }
         overlay.catalog_dirty = true;
         store.persist_catalog_in_tx(&mut overlay).unwrap();

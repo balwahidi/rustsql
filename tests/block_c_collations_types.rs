@@ -2126,8 +2126,7 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
         let store = c.persistent_store_mut().unwrap();
         let mut ov = store.begin_overlay().unwrap();
         let mut entry = store.get_entry("fk_wc").unwrap().clone();
-        entry
-            .schema
+        std::sync::Arc::make_mut(&mut entry.schema)
             .foreign_keys
             .push(rustsql::catalog::ForeignKeyDef {
                 name: "fk_cross_int".to_owned(),
@@ -2138,8 +2137,7 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
                 on_delete: rustsql::catalog::OnDeleteAction::Restrict,
                 on_update: rustsql::catalog::OnDeleteAction::Restrict,
             });
-        entry
-            .schema
+        std::sync::Arc::make_mut(&mut entry.schema)
             .foreign_keys
             .push(rustsql::catalog::ForeignKeyDef {
                 name: "fk_cross_dec".to_owned(),
@@ -2158,7 +2156,14 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
             .collect();
         let next_ai = entry.next_auto_inc;
         store
-            .alter_table_rebuild_in_tx(&mut ov, "fk_wc", entry.schema, rows, next_ai, None)
+            .alter_table_rebuild_in_tx(
+                &mut ov,
+                "fk_wc",
+                (*entry.schema).clone(),
+                rows,
+                next_ai,
+                None,
+            )
             .unwrap();
         store.commit_overlay_owned(ov).unwrap();
     });

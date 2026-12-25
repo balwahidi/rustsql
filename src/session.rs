@@ -1631,7 +1631,7 @@ impl SessionSchemaCache {
                     db_name: canonical_db,
                     storage_key,
                     table_id: e.table_id,
-                    schema: Arc::new(e.schema.clone()),
+                    schema: Arc::clone(&e.schema),
                     layout_mode: e.layout_mode,
                     has_referencing_fks,
                     next_auto_inc_floor: e.next_auto_inc,
@@ -4789,7 +4789,7 @@ impl Session {
                         overlay
                             .staged_entries
                             .get(&key)
-                            .map(|e| (cdb.to_owned(), key, e.schema.clone()))
+                            .map(|e| (cdb.to_owned(), key, TableSchema::clone(&e.schema)))
                     } else {
                         None
                     }
@@ -10848,7 +10848,7 @@ impl Session {
                             overlay
                                 .staged_entries
                                 .iter()
-                                .map(|(k, e)| (k.as_str(), &e.schema)),
+                                .map(|(k, e)| (k.as_str(), e.schema.as_ref())),
                         )?;
                     }
                     let dropped_tids = store
@@ -10938,7 +10938,7 @@ impl Session {
                                     overlay
                                         .staged_entries
                                         .iter()
-                                        .map(|(k, e)| (k.as_str(), &e.schema)),
+                                        .map(|(k, e)| (k.as_str(), e.schema.as_ref())),
                                 )?;
                             }
                             let dkeys: Vec<String> = overlay
@@ -11157,7 +11157,7 @@ impl Session {
                         if let Some(store) = cat.persistent_store_mut() {
                             let schema_matches = store
                                 .get_entry(&storage_key)
-                                .is_some_and(|e| e.schema == schema);
+                                .is_some_and(|e| *e.schema == schema);
                             if !schema_matches {
                                 (false, None)
                             } else {
@@ -11839,7 +11839,7 @@ impl Session {
                                     &eff_default,
                                 )
                                 .and_then(|k| overlay.staged_entries.get(k))
-                                .map(|e| e.schema.clone())
+                                .map(|e| TableSchema::clone(&e.schema))
                             },
                             Some(user_filter),
                             &self.config,
@@ -11848,7 +11848,7 @@ impl Session {
                         check_new_table(
                             &target.storage_key,
                             &schema,
-                            || entries.iter().map(|(key, e)| (key, &e.schema)),
+                            || entries.iter().map(|(key, e)| (key, e.schema.as_ref())),
                             &eff_default,
                             &self.config,
                         )?;
@@ -12105,7 +12105,7 @@ impl Session {
                     let all_schemas: Vec<(String, TableSchema)> = overlay
                         .staged_entries
                         .iter()
-                        .map(|(k, e)| (k.clone(), e.schema.clone()))
+                        .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
                         .collect();
                     let to_drop = validate_drop_tables_safety(
                         if_exists,
@@ -12213,7 +12213,7 @@ impl Session {
                         let all_schemas: Vec<(String, TableSchema)> = overlay
                             .staged_entries
                             .iter()
-                            .map(|(k, e)| (k.clone(), e.schema.clone()))
+                            .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
                             .collect();
                         let to_drop = validate_drop_tables_safety(
                             if_exists,
@@ -12346,7 +12346,7 @@ impl Session {
                     let all_schemas: Vec<(String, TableSchema)> = overlay
                         .staged_entries
                         .iter()
-                        .map(|(k, e)| (k.clone(), e.schema.clone()))
+                        .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
                         .collect();
                     let target_key = validate_truncate_table_safety(
                         table,
@@ -12430,7 +12430,7 @@ impl Session {
                         let all_schemas: Vec<(String, TableSchema)> = overlay
                             .staged_entries
                             .iter()
-                            .map(|(k, e)| (k.clone(), e.schema.clone()))
+                            .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
                             .collect();
                         let target_key = validate_truncate_table_safety(
                             table,
@@ -15667,7 +15667,12 @@ fn collect_persistent_table_infos(
             .iter()
             .map(|(k, e)| {
                 let (db, _) = split_storage_table_key(k, &eff_default);
-                (k.clone(), db.to_owned(), e.schema.clone(), e.next_auto_inc)
+                (
+                    k.clone(),
+                    db.to_owned(),
+                    TableSchema::clone(&e.schema),
+                    e.next_auto_inc,
+                )
             })
             .collect(),
         None => store
@@ -15676,7 +15681,7 @@ fn collect_persistent_table_infos(
             .map(|(k, e)| {
                 let (db, _) = split_storage_table_key(&k, &eff_default);
                 let db_owned = db.to_owned();
-                (k, db_owned, e.schema.clone(), e.next_auto_inc)
+                (k, db_owned, TableSchema::clone(&e.schema), e.next_auto_inc)
             })
             .collect(),
     };
@@ -19667,7 +19672,7 @@ fn resolve_view_chain_from_catalog(
             if let Some(store) = cat.persistent_store() {
                 store
                     .get_latest_entry(&key)
-                    .map(|e| (key, e.schema.clone()))
+                    .map(|e| (key, TableSchema::clone(&e.schema)))
             } else {
                 cat.in_memory_tables()
                     .and_then(|t| t.get(&key))
@@ -19723,7 +19728,7 @@ fn resolve_view_chain_from_overlay(
             overlay
                 .staged_entries
                 .get(&key)
-                .map(|e| (key, e.schema.clone()))
+                .map(|e| (key, TableSchema::clone(&e.schema)))
         },
         &|db, name| {
             let key = resolve_table_key_ci_in_map(&overlay.staged_views, db, name, eff_default)?;
@@ -22347,9 +22352,9 @@ fn set_index_extra_in_tx(
     let Some(entry) = overlay.staged_entries.get(storage_key) else {
         return Ok(());
     };
-    let mut schema = entry.schema.clone();
+    let mut schema = TableSchema::clone(&entry.schema);
     set_checked_index_extra(&mut schema, index, extra)?;
-    if schema != entry.schema {
+    if schema != *entry.schema {
         store
             .alter_table_replace_schema_in_tx(overlay, storage_key, schema)
             .map_err(SqlError::from)?;
@@ -22660,13 +22665,13 @@ fn parent_has_tuple_persistent(
                 .and_then(|k| {
                     ov.staged_entries
                         .get(k)
-                        .map(|e| (k.to_owned(), e.schema.clone()))
+                        .map(|e| (k.to_owned(), TableSchema::clone(&e.schema)))
                 })
         }
         None => {
             let exact = encode_storage_table_key(parent_db, parent_table, &eff_default);
             if let Some(e) = store.get_entry(&exact) {
-                Some((exact, e.schema.clone()))
+                Some((exact, TableSchema::clone(&e.schema)))
             } else {
                 store
                     .table_names()
@@ -22676,7 +22681,11 @@ fn parent_has_tuple_persistent(
                             && k_tbl.eq_ignore_ascii_case(parent_table)
                     })
                     .map(str::to_owned)
-                    .and_then(|k| store.get_entry(&k).map(|e| (k, e.schema.clone())))
+                    .and_then(|k| {
+                        store
+                            .get_entry(&k)
+                            .map(|e| (k, TableSchema::clone(&e.schema)))
+                    })
             }
         }
     };
@@ -23370,13 +23379,14 @@ fn exec_alter_table_persistent(
         .get(&storage_key)
         .ok_or_else(|| SqlError::unknown_table_in(&target_db, table_name, Some(table_span)))?
         .schema
+        .as_ref()
         .clone();
     let row_count = store
         .table_entry_count_in_tx(Some(&*overlay), &storage_key)
         .map_err(SqlError::from)?;
     let plan = plan_alter(&schema, &stmt.actions, ctx.config)?;
     let tables = overlay.staged_entries.iter();
-    let tables = tables.map(|(key, e)| (key, &e.schema));
+    let tables = tables.map(|(key, e)| (key, e.schema.as_ref()));
     let changed = changed_columns(&schema, &stmt.actions, plan.copies);
     changed.check(&storage_key, tables.clone(), &eff_default, ctx.config)?;
     let waiting = waiting_for_new_name(&storage_key, &stmt.actions, tables, &eff_default, ctx);
@@ -23405,7 +23415,7 @@ fn exec_alter_table_persistent(
             && let Some(mut after) = overlay
                 .staged_entries
                 .get(&storage_key)
-                .map(|e| e.schema.clone())
+                .map(|e| TableSchema::clone(&e.schema))
             && after.reconcile_index_extras(&before)
         {
             store
@@ -23416,7 +23426,7 @@ fn exec_alter_table_persistent(
     if let Some(entry) = overlay.staged_entries.get(&storage_key) {
         let before = (target_db == first_db).then_some(&schema);
         let tables = overlay.staged_entries.iter();
-        let tables = tables.map(|(key, e)| (key, &e.schema));
+        let tables = tables.map(|(key, e)| (key, e.schema.as_ref()));
         check_constraint_names(
             &storage_key,
             &entry.schema,
@@ -23459,7 +23469,7 @@ fn exec_alter_table_action_persistent(
     let entry = overlay.staged_entries.get(&storage_key).ok_or_else(|| {
         SqlError::unknown_table_in(&target_db, initial_table_name, Some(table_span))
     })?;
-    let schema = entry.schema.clone();
+    let schema = TableSchema::clone(&entry.schema);
     let existing_next_auto_inc = entry.next_auto_inc;
 
     let mut renamed: Option<(String, String)> = None;
@@ -23674,7 +23684,7 @@ fn exec_alter_table_action_persistent(
                 let all_schemas: Vec<(String, TableSchema)> = overlay
                     .staged_entries
                     .iter()
-                    .map(|(k, e)| (k.clone(), e.schema.clone()))
+                    .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
                     .collect();
                 let existing_rows: Vec<Vec<Value>> = store
                     .scan_rows_in_tx(Some(&*overlay), &storage_key)
@@ -23802,7 +23812,7 @@ fn exec_alter_table_action_persistent(
                             &eff_default,
                         )
                         .and_then(|k| overlay.staged_entries.get(k))
-                        .map(|e| e.schema.clone())
+                        .map(|e| TableSchema::clone(&e.schema))
                     },
                     user_filter,
                     ctx.config,
@@ -23850,7 +23860,7 @@ fn exec_alter_table_action_persistent(
                 let all_tables: Vec<(String, TableSchema)> = overlay
                     .staged_entries
                     .iter()
-                    .map(|(k, e)| (k.clone(), e.schema.clone()))
+                    .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
                     .collect();
                 let existing_rows: Vec<Vec<Value>> = store
                     .scan_rows_in_tx(Some(&*overlay), &storage_key)
@@ -23904,7 +23914,7 @@ fn exec_alter_table_action_persistent(
                 let all_tables: Vec<(String, TableSchema)> = overlay
                     .staged_entries
                     .iter()
-                    .map(|(k, e)| (k.clone(), e.schema.clone()))
+                    .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
                     .collect();
                 let existing_rows: Vec<Vec<Value>> = store
                     .scan_rows_in_tx(Some(&*overlay), &storage_key)
@@ -24157,7 +24167,7 @@ fn exec_alter_table_action_persistent(
                 let all_tables: Vec<(String, TableSchema)> = overlay
                     .staged_entries
                     .iter()
-                    .map(|(k, e)| (k.clone(), e.schema.clone()))
+                    .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
                     .collect();
                 let mut new_schema = schema.clone();
                 new_schema.default_collation = *collation;
@@ -25606,7 +25616,7 @@ fn plan_update_with_fks_persistent(
     let all_entries: Vec<(String, TableSchema, TableLayoutMode)> = overlay
         .staged_entries
         .iter()
-        .map(|(k, e)| (k.clone(), e.schema.clone(), e.layout_mode))
+        .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema), e.layout_mode))
         .collect();
 
     let (db, _) = split_storage_table_key(target_key, eff_default);
@@ -26510,7 +26520,7 @@ fn plan_multi_delete_with_fks_persistent(
     let all_schemas: Vec<(String, TableSchema)> = overlay
         .staged_entries
         .iter()
-        .map(|(k, e)| (k.clone(), e.schema.clone()))
+        .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
         .collect();
 
     for (tbl_key, rows) in &queue {
@@ -29417,7 +29427,7 @@ fn exec_insert_replace_persistent(
 
         let is_same = replaces_with_itself(schema, &conflicts, &proposed_row) && {
             let entries = store.table_names().filter_map(|t| store.get_entry(t));
-            !is_named_by_foreign_key(entries.map(|e| &e.schema), schema)
+            !is_named_by_foreign_key(entries.map(|e| e.schema.as_ref()), schema)
         };
         let deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
         if !conflicts.is_empty() {
@@ -35263,7 +35273,7 @@ fn catalog_all_table_metas(cat: &Catalog) -> Vec<TableMetaRow> {
                     k.to_owned(),
                     db.to_owned(),
                     e.table_id,
-                    e.schema.clone(),
+                    TableSchema::clone(&e.schema),
                     e.layout_mode,
                 )
             })
@@ -35306,7 +35316,7 @@ fn fk_parent_table(
     let persistent = cat.persistent_store().into_iter().flat_map(|store| {
         store.table_names().filter_map(move |k| {
             let e = store.get_latest_entry(k)?;
-            Some((k, e.table_id, &e.schema, e.layout_mode))
+            Some((k, e.table_id, e.schema.as_ref(), e.layout_mode))
         })
     });
     let in_memory = cat.in_memory_tables().into_iter().flat_map(|tables| {
@@ -37862,7 +37872,7 @@ fn verify_and_cascade_multi_update_fks_persistent(
     let all_schemas: Vec<(String, TableSchema, TableLayoutMode)> = overlay
         .staged_entries
         .iter()
-        .map(|(k, e)| (k.clone(), e.schema.clone(), e.layout_mode))
+        .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema), e.layout_mode))
         .collect();
 
     // 1. Propagate incoming ON UPDATE CASCADE / SET NULL on child rows still holding removed parent tuples.
@@ -40866,7 +40876,7 @@ impl Session {
                             db: canonical_db,
                             storage_key: skey,
                             table_id: e.table_id,
-                            schema: Arc::new(e.schema.clone()),
+                            schema: Arc::clone(&e.schema),
                             layout_mode: e.layout_mode,
                             triggers,
                             view_chain: None,
@@ -40884,7 +40894,7 @@ impl Session {
                                     db: chain.base_db.clone(),
                                     storage_key: chain.base_storage_key.clone(),
                                     table_id: e.table_id,
-                                    schema: Arc::new(e.schema.clone()),
+                                    schema: Arc::clone(&e.schema),
                                     layout_mode: e.layout_mode,
                                     triggers,
                                     view_chain: Some(chain),
@@ -44613,7 +44623,7 @@ impl Session {
                                         ));
                                         (
                                             tdb.clone(),
-                                            Arc::new(bt.schema.clone()),
+                                            Arc::clone(&bt.schema),
                                             bt.layout_mode,
                                             jr.row[start..end].to_vec(),
                                             jr.row[start..end].to_vec(),
@@ -44775,7 +44785,7 @@ impl Session {
                                         ));
                                         (
                                             tdb.clone(),
-                                            Arc::new(bt.schema.clone()),
+                                            Arc::clone(&bt.schema),
                                             bt.layout_mode,
                                             jr.row[start..end].to_vec(),
                                             jr.row[start..end].to_vec(),
@@ -44870,29 +44880,32 @@ impl Session {
                                             cat.databases_set(),
                                             &eff_default,
                                         ) {
-                                            let (tid, lm, sc_tbl) = if let Some(st) =
-                                                cat.persistent_store()
-                                            {
-                                                st.get_entry(&k).map(|e| {
-                                                    (e.table_id, e.layout_mode, e.schema.clone())
-                                                })
-                                            } else {
-                                                cat.in_memory_tables().and_then(|m| m.get(&k)).map(
-                                                    |t| {
+                                            let (tid, lm, sc_tbl) =
+                                                if let Some(st) = cat.persistent_store() {
+                                                    st.get_entry(&k).map(|e| {
                                                         (
-                                                            t.table_id,
-                                                            t.layout_mode,
-                                                            t.schema.clone(),
+                                                            e.table_id,
+                                                            e.layout_mode,
+                                                            TableSchema::clone(&e.schema),
                                                         )
-                                                    },
-                                                )
-                                            }
-                                            .ok_or_else(|| {
-                                                SqlError::unknown_table(
-                                                    name.name.as_ref(),
-                                                    Some(name.span),
-                                                )
-                                            })?;
+                                                    })
+                                                } else {
+                                                    cat.in_memory_tables()
+                                                        .and_then(|m| m.get(&k))
+                                                        .map(|t| {
+                                                            (
+                                                                t.table_id,
+                                                                t.layout_mode,
+                                                                TableSchema::clone(&t.schema),
+                                                            )
+                                                        })
+                                                }
+                                                .ok_or_else(|| {
+                                                    SqlError::unknown_table(
+                                                        name.name.as_ref(),
+                                                        Some(name.span),
+                                                    )
+                                                })?;
                                             let rows = scan_latest_canonical_rows(
                                                 &mut cat,
                                                 &k,
@@ -44993,7 +45006,7 @@ impl Session {
                                                     (
                                                         tid,
                                                         tdb.clone(),
-                                                        Arc::new(bt.schema.clone()),
+                                                        Arc::clone(&bt.schema),
                                                         bt.layout_mode,
                                                         jr.row[start..end].to_vec(),
                                                         jr.row[start..end].to_vec(),
@@ -45085,7 +45098,7 @@ impl Session {
                                                         .or_insert_with(|| {
                                                             (
                                                                 bt.table_name.clone(),
-                                                                Arc::new(bt.schema.clone()),
+                                                                Arc::clone(&bt.schema),
                                                                 jr.row[start..end].to_vec(),
                                                             )
                                                         });
@@ -45482,11 +45495,7 @@ impl Session {
                                 .entry((bt.table_name.clone(), ck.clone()))
                                 .or_insert_with(|| {
                                     keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
-                                    (
-                                        tdb,
-                                        Arc::new(bt.schema.clone()),
-                                        jr.row[start..end].to_vec(),
-                                    )
+                                    (tdb, Arc::clone(&bt.schema), jr.row[start..end].to_vec())
                                 });
                         }
                     }
@@ -45532,29 +45541,32 @@ impl Session {
                                             cat.databases_set(),
                                             &eff_default,
                                         ) {
-                                            let (tid, lm, sc_tbl) = if let Some(st) =
-                                                cat.persistent_store()
-                                            {
-                                                st.get_entry(&k).map(|e| {
-                                                    (e.table_id, e.layout_mode, e.schema.clone())
-                                                })
-                                            } else {
-                                                cat.in_memory_tables().and_then(|m| m.get(&k)).map(
-                                                    |t| {
+                                            let (tid, lm, sc_tbl) =
+                                                if let Some(st) = cat.persistent_store() {
+                                                    st.get_entry(&k).map(|e| {
                                                         (
-                                                            t.table_id,
-                                                            t.layout_mode,
-                                                            t.schema.clone(),
+                                                            e.table_id,
+                                                            e.layout_mode,
+                                                            TableSchema::clone(&e.schema),
                                                         )
-                                                    },
-                                                )
-                                            }
-                                            .ok_or_else(|| {
-                                                SqlError::unknown_table(
-                                                    name.name.as_ref(),
-                                                    Some(name.span),
-                                                )
-                                            })?;
+                                                    })
+                                                } else {
+                                                    cat.in_memory_tables()
+                                                        .and_then(|m| m.get(&k))
+                                                        .map(|t| {
+                                                            (
+                                                                t.table_id,
+                                                                t.layout_mode,
+                                                                TableSchema::clone(&t.schema),
+                                                            )
+                                                        })
+                                                }
+                                                .ok_or_else(|| {
+                                                    SqlError::unknown_table(
+                                                        name.name.as_ref(),
+                                                        Some(name.span),
+                                                    )
+                                                })?;
                                             let rows = scan_latest_canonical_rows(
                                                 &mut cat,
                                                 &k,
@@ -45643,7 +45655,7 @@ impl Session {
                                             (
                                                 tid,
                                                 tdb,
-                                                Arc::new(bt.schema.clone()),
+                                                Arc::clone(&bt.schema),
                                                 jr.row[start..end].to_vec(),
                                             )
                                         });
@@ -45684,7 +45696,7 @@ impl Session {
                                                 .or_insert_with(|| {
                                                     (
                                                         bt.table_name.clone(),
-                                                        Arc::new(bt.schema.clone()),
+                                                        Arc::clone(&bt.schema),
                                                         jr.row[start..end].to_vec(),
                                                     )
                                                 });

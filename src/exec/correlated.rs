@@ -7,6 +7,7 @@
 //! results are the same as from running the subquery from scratch. Subqueries of any other shape, and
 //! those that fail while being prepared, take the normal path.
 
+use crate::fast_hash::FastSet;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -891,7 +892,7 @@ fn uses(
         return Ok(None);
     }
     let mut out = Uses::default();
-    let mut tables = HashSet::new();
+    let mut tables = FastSet::default();
     let mut cols = Vec::new();
     if collect_expr_table_refs(expr, scope, &mut tables, &mut cols).is_ok() {
         out.inner

@@ -1,5 +1,6 @@
 //! Rows of one table for a join: only the columns that the statement uses, a batch at a time.
 
+use crate::fast_hash::FastSet;
 use std::collections::VecDeque;
 
 use super::*;
@@ -194,7 +195,7 @@ pub(in crate::exec) struct TableRead<'e, 't> {
     pub(in crate::exec) bt: &'e BoundTable,
     pub(in crate::exec) method: &'e AccessMethod,
     /// Columns the statement uses.
-    pub(in crate::exec) needed: &'t HashSet<usize>,
+    pub(in crate::exec) needed: &'t FastSet<usize>,
     /// Conditions on this table alone, in the scope of `env`.
     pub(in crate::exec) terms: &'t [&'e Expr<'e>],
     pub(in crate::exec) env: Env<'e>,

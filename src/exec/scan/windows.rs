@@ -6,6 +6,7 @@
 //! Frames start with the partition and end with the current row, its peers or the partition. All
 //! others are left to `evaluate_windows`.
 
+use crate::fast_hash::FastSet;
 use std::ops::Range;
 
 use super::batches::{NO_SPAN, TableRows};
@@ -101,7 +102,7 @@ impl<'e> WindowPlan<'e> {
     /// `None` if a function has to be left to the general path.
     pub(super) fn new(compiler: &Compiler<'e>, output: &Output<'e>) -> Option<Self> {
         let mut calls = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FastSet::default();
         for item in output.items {
             if let ExpandedSelectKind::Expr(e) = item.kind {
                 collect_window_exprs(e, false, &mut seen, &mut calls);

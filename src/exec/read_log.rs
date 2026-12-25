@@ -213,9 +213,9 @@ impl Paused {
 impl QueryStore<'_> {
     pub(super) fn table_schema(&self, name: &str) -> Option<&TableSchema> {
         match self {
-            Self::Persistent { store, overlay, .. } => {
-                store.get_entry_in_tx(*overlay, name).map(|e| &e.schema)
-            }
+            Self::Persistent { store, overlay, .. } => store
+                .get_entry_in_tx(*overlay, name)
+                .map(|e| e.schema.as_ref()),
             Self::InMemory { tables, .. } => tables.get(name).map(|t| &t.schema),
         }
     }

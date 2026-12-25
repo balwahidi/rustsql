@@ -2166,7 +2166,13 @@ impl<'c> Compiler<'c> {
 
     /// Whether the query's tables have all columns of `expr`.
     fn has_columns_of(&self, expr: &Expr<'_>) -> bool {
-        collect_expr_table_refs(expr, self.env.scope, &mut HashSet::new(), &mut Vec::new()).is_ok()
+        collect_expr_table_refs(
+            expr,
+            self.env.scope,
+            &mut FastSet::default(),
+            &mut Vec::new(),
+        )
+        .is_ok()
     }
 
     fn node<'e>(&self, expr: &'e Expr<'e>) -> Option<Node<'e>> {

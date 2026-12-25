@@ -772,7 +772,7 @@ pub struct WireTextRowBatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogEntry {
     pub table_id: u32,
-    pub schema: TableSchema,
+    pub schema: Arc<TableSchema>,
     pub layout_mode: TableLayoutMode,
     pub root_page_id: u32,
     /// Hidden unique PK -> 8-byte RowID mapping B+ tree root page for `TableLayoutMode::RowId`
@@ -1710,7 +1710,7 @@ impl PersistentStore {
         let mut entries = self.entries.values();
         entries
             .find(|entry| entry.table_id == table_id)
-            .map(|entry| &entry.schema)
+            .map(|entry| entry.schema.as_ref())
     }
 
     pub fn get_entry_in_tx<'a>(
@@ -2588,12 +2588,22 @@ impl PersistentStore {
         overlay: &mut TxOverlay,
         write_buf: TxWriteBuffer,
     ) -> Result<Vec<BeforeImage>, StorageError> {
+        /// Adds the first of at most `most` elements. Most statements only do one kind of change.
+        fn push<T>(list: &mut Vec<T>, element: T, most: usize) {
+            if list.is_empty() {
+                list.reserve_exact(most);
+            }
+            list.push(element);
+        }
+
         let mut before_images = Vec::new();
 
         for (table_id, key_muts) in write_buf.into_tables() {
             if key_muts.is_empty() {
                 continue;
             }
+            let changes = key_muts.len();
+            before_images.reserve(changes);
             let entries_arc = Arc::clone(&overlay.staged_entries);
             let (storage_key, entry) = entries_arc
                 .iter()
@@ -2631,7 +2641,7 @@ impl PersistentStore {
                             is_synthetic_heap: true,
                             ..
                         } if !has_pk => {
-                            heap_inserts.push((None, row));
+                            push(&mut heap_inserts, (None, row), changes);
                             continue;
                         }
                         RowMutation::Upsert { row, replaces, .. } => (Some(row), replaces),
@@ -2651,21 +2661,24 @@ impl PersistentStore {
                                 }
                                 None => key,
                             };
-                            updates.push(RowUpdateOp {
+                            let update = RowUpdateOp {
                                 old_primary_key,
                                 old_row,
                                 new_row,
                                 changed: true,
-                            });
+                            };
+                            push(&mut updates, update, changes);
                         }
                         (Some((Some(row_id), old_row)), None) => {
                             delete_keys.push(key);
-                            deletes.push((row_id, old_row));
+                            push(&mut deletes, (row_id, old_row), changes);
                         }
-                        (Some((None, old_row)), None) => deletes.push((key, old_row)),
+                        (Some((None, old_row)), None) => {
+                            push(&mut deletes, (key, old_row), changes);
+                        }
                         (None, Some(new_row)) if has_pk => {
                             before_images.push(image(key.clone(), None));
-                            inserts.push((Some(key), new_row));
+                            push(&mut inserts, (Some(key), new_row), changes);
                         }
                         (None, _) => {}
                     }
@@ -3959,7 +3972,7 @@ impl PersistentStore {
             storage_key,
             Arc::new(CatalogEntry {
                 table_id,
-                schema,
+                schema: Arc::new(schema),
                 layout_mode,
                 root_page_id,
                 pk_index_root_page,
@@ -4321,10 +4334,14 @@ impl PersistentStore {
             .get_mut(table_name)
             .map(Arc::make_mut)
         {
-            e.schema.set_repeated_rows(Vec::new());
+            Arc::make_mut(&mut e.schema).set_repeated_rows(Vec::new());
             e.root_page_id = new_root;
             e.pk_index_root_page = new_pk_map;
-            for (idx, root) in e.schema.indexes.iter_mut().zip(new_idx_roots) {
+            for (idx, root) in Arc::make_mut(&mut e.schema)
+                .indexes
+                .iter_mut()
+                .zip(new_idx_roots)
+            {
                 idx.root_page_id = root;
             }
             e.next_row_id = 1;
@@ -4484,7 +4501,7 @@ impl PersistentStore {
             .get_mut(table_name)
             .map(Arc::make_mut)
         {
-            e.schema.indexes.push(index);
+            Arc::make_mut(&mut e.schema).indexes.push(index);
         }
         Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
@@ -4507,7 +4524,10 @@ impl PersistentStore {
                     page_id: 0,
                     reason: format!("missing catalog entry for table '{table_name}'"),
                 })?;
-            entry.schema.indexes.remove(idx_pos).root_page_id
+            Arc::make_mut(&mut entry.schema)
+                .indexes
+                .remove(idx_pos)
+                .root_page_id
         };
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
@@ -4545,7 +4565,7 @@ impl PersistentStore {
             BTree::scan_all(&mut reader, entry.root_page_id)?
         };
 
-        let mut new_schema = entry.schema.clone();
+        let mut new_schema = TableSchema::clone(&entry.schema);
         new_schema.columns.push(col);
         new_schema.column_defaults.push(default_val);
 
@@ -4598,7 +4618,7 @@ impl PersistentStore {
             .map(Arc::make_mut)
         {
             e.root_page_id = root;
-            e.schema = new_schema;
+            e.schema = Arc::new(new_schema);
         }
         Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
@@ -4628,7 +4648,7 @@ impl PersistentStore {
             BTree::scan_all(&mut reader, entry.root_page_id)?
         };
 
-        let mut new_schema = entry.schema.clone();
+        let mut new_schema = TableSchema::clone(&entry.schema);
         new_schema.columns.remove(col_idx);
         if col_idx < new_schema.column_defaults.len() {
             new_schema.column_defaults.remove(col_idx);
@@ -4749,7 +4769,7 @@ impl PersistentStore {
             .map(Arc::make_mut)
         {
             e.root_page_id = root;
-            e.schema = new_schema;
+            e.schema = Arc::new(new_schema);
         }
         Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
@@ -4794,7 +4814,10 @@ impl PersistentStore {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{old_key}'"),
             })?;
-        crate::exec::rename_table(&mut Arc::make_mut(&mut entry).schema, new_display_name);
+        crate::exec::rename_table(
+            Arc::make_mut(&mut Arc::make_mut(&mut entry).schema),
+            new_display_name,
+        );
         // If moving across databases, adjust outgoing FKs on the moved table so their parent
         // database resolution remains exact before updating incoming FKs across all tables.
         if !old_db.eq_ignore_ascii_case(&new_db) {
@@ -4809,7 +4832,7 @@ impl PersistentStore {
                     reason: "Trigger in wrong schema".to_owned(),
                 });
             }
-            for fk in &mut Arc::make_mut(&mut entry).schema.foreign_keys {
+            for fk in &mut Arc::make_mut(&mut Arc::make_mut(&mut entry).schema).foreign_keys {
                 let parent_db = fk.ref_db.as_deref().unwrap_or(&old_db);
                 if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
                     // Self-referencing FK moves with the table.
@@ -4841,7 +4864,7 @@ impl PersistentStore {
                 continue;
             }
             let (child_db, _) = split_storage_table_key(child_key, &eff_default);
-            for fk in &mut Arc::make_mut(e).schema.foreign_keys {
+            for fk in &mut Arc::make_mut(&mut Arc::make_mut(e).schema).foreign_keys {
                 let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
                 if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
                     fk.ref_table = new_display_name.to_owned();
@@ -4875,7 +4898,7 @@ impl PersistentStore {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
-        entry.schema.foreign_keys.push(fk);
+        Arc::make_mut(&mut entry.schema).foreign_keys.push(fk);
         Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
@@ -4896,7 +4919,7 @@ impl PersistentStore {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
-        entry.schema.foreign_keys.remove(fk_pos);
+        Arc::make_mut(&mut entry.schema).foreign_keys.remove(fk_pos);
         Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
@@ -4917,7 +4940,7 @@ impl PersistentStore {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
-        entry.schema = schema;
+        entry.schema = Arc::new(schema);
         Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
@@ -4955,16 +4978,15 @@ impl PersistentStore {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_key}'"),
             })?;
-        entry.schema.columns[col_idx].name = new_col_name.to_owned();
-        entry.schema.check_constraints = updated_checks;
+        Arc::make_mut(&mut entry.schema).columns[col_idx].name = new_col_name.to_owned();
+        Arc::make_mut(&mut entry.schema).check_constraints = updated_checks;
         for (g_col_idx, new_expr_sql) in updated_gen_exprs {
-            if let Some(ref mut g) = entry.schema.columns[g_col_idx].generated {
+            if let Some(ref mut g) = Arc::make_mut(&mut entry.schema).columns[g_col_idx].generated {
                 g.expr_sql = new_expr_sql;
             }
         }
         for (i_idx, p_idx, new_expr_sql) in updated_idx_exprs {
-            if let Some(IndexKeyPart::Expr { expr_sql, .. }) = entry
-                .schema
+            if let Some(IndexKeyPart::Expr { expr_sql, .. }) = Arc::make_mut(&mut entry.schema)
                 .indexes
                 .get_mut(i_idx)
                 .and_then(|idx| idx.key_parts.get_mut(p_idx))
@@ -4974,7 +4996,7 @@ impl PersistentStore {
         }
         for (child_key, e) in entries_mut.iter_mut() {
             let (child_db, _) = split_storage_table_key(child_key, &eff_default);
-            for fk in &mut Arc::make_mut(e).schema.foreign_keys {
+            for fk in &mut Arc::make_mut(&mut Arc::make_mut(e).schema).foreign_keys {
                 let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
                 if parent_db.eq_ignore_ascii_case(&target_db) && fk.ref_table == target_disp {
                     for rc in &mut fk.ref_columns {
@@ -5115,7 +5137,7 @@ impl PersistentStore {
         let target_disp = target_disp_ref.to_owned();
         let entries_mut = Arc::make_mut(&mut overlay.staged_entries);
         if let Some(e) = entries_mut.get_mut(table_name).map(Arc::make_mut) {
-            e.schema = new_schema;
+            e.schema = Arc::new(new_schema);
             e.layout_mode = new_layout;
             e.root_page_id = new_root;
             e.pk_index_root_page = new_pk_map;
@@ -5125,7 +5147,7 @@ impl PersistentStore {
         if let Some((old_col_name, new_col_name)) = renamed_col {
             for (child_key, e) in entries_mut.iter_mut() {
                 let (child_db, _) = split_storage_table_key(child_key, &eff_default);
-                for fk in &mut Arc::make_mut(e).schema.foreign_keys {
+                for fk in &mut Arc::make_mut(&mut Arc::make_mut(e).schema).foreign_keys {
                     let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
                     if parent_db.eq_ignore_ascii_case(&target_db) && fk.ref_table == target_disp {
                         for rc in &mut fk.ref_columns {
@@ -5166,7 +5188,10 @@ impl PersistentStore {
             let new_db = new_db_ref.to_owned();
             let new_display = new_disp_ref.to_owned();
             if let Some(mut entry) = entries_mut.remove(old_key) {
-                crate::exec::rename_table(&mut Arc::make_mut(&mut entry).schema, &new_display);
+                crate::exec::rename_table(
+                    Arc::make_mut(&mut Arc::make_mut(&mut entry).schema),
+                    &new_display,
+                );
                 if !old_db.eq_ignore_ascii_case(&new_db) {
                     if table_has_triggers_in_map(
                         &overlay.staged_triggers,
@@ -5179,7 +5204,8 @@ impl PersistentStore {
                             reason: "Trigger in wrong schema".to_owned(),
                         });
                     }
-                    for fk in &mut Arc::make_mut(&mut entry).schema.foreign_keys {
+                    for fk in &mut Arc::make_mut(&mut Arc::make_mut(&mut entry).schema).foreign_keys
+                    {
                         let parent_db = fk.ref_db.as_deref().unwrap_or(&old_db);
                         if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
                             fk.ref_db = None;
@@ -5210,7 +5236,7 @@ impl PersistentStore {
                         continue;
                     }
                     let (child_db, _) = split_storage_table_key(child_key, &eff_default);
-                    for fk in &mut Arc::make_mut(e).schema.foreign_keys {
+                    for fk in &mut Arc::make_mut(&mut Arc::make_mut(e).schema).foreign_keys {
                         let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
                         if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
                             fk.ref_table = new_display.clone();
@@ -5539,7 +5565,11 @@ impl PersistentStore {
                 e.pk_index_root_page = pk_map_root;
                 e.next_row_id = next_row_id;
                 e.next_auto_inc = next_auto_inc;
-                for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
+                for (idx, new_r) in Arc::make_mut(&mut e.schema)
+                    .indexes
+                    .iter_mut()
+                    .zip(idx_roots)
+                {
                     idx.root_page_id = new_r;
                 }
             }
@@ -5714,7 +5744,11 @@ impl PersistentStore {
                 e.root_page_id = root;
                 e.pk_index_root_page = pk_map_root;
                 e.next_auto_inc = next_auto_inc;
-                for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
+                for (idx, new_r) in Arc::make_mut(&mut e.schema)
+                    .indexes
+                    .iter_mut()
+                    .zip(idx_roots)
+                {
                     idx.root_page_id = new_r;
                 }
             }
@@ -5817,7 +5851,11 @@ impl PersistentStore {
             {
                 e.root_page_id = root;
                 e.pk_index_root_page = pk_map_root;
-                for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
+                for (idx, new_r) in Arc::make_mut(&mut e.schema)
+                    .indexes
+                    .iter_mut()
+                    .zip(idx_roots)
+                {
                     idx.root_page_id = new_r;
                 }
             }
@@ -8033,11 +8071,14 @@ fn decode_catalog_ext_tlvs(
                         .column_defaults
                         .get(cidx)
                         .is_some_and(Option::is_some);
-                    let col = entry.schema.columns.get_mut(cidx).ok_or_else(|| {
-                        corrupt(format!(
-                            "TLV 0x0001 column index {cidx} out of bounds for '{skey}'"
-                        ))
-                    })?;
+                    let col = Arc::make_mut(&mut entry.schema)
+                        .columns
+                        .get_mut(cidx)
+                        .ok_or_else(|| {
+                            corrupt(format!(
+                                "TLV 0x0001 column index {cidx} out of bounds for '{skey}'"
+                            ))
+                        })?;
                     if col.auto_increment {
                         return Err(corrupt(format!(
                             "TLV 0x0001 generated column '{skey}' col {cidx} cannot be AUTO_INCREMENT"
@@ -8256,7 +8297,7 @@ fn decode_catalog_ext_tlvs(
                             }
                         }
                     }
-                    let idx = &mut entry.schema.indexes[ipos];
+                    let idx = &mut Arc::make_mut(&mut entry.schema).indexes[ipos];
                     idx.kind = kind;
                     idx.key_parts = parts;
                     idx.sync_columns_from_key_parts();
@@ -8292,11 +8333,14 @@ fn decode_catalog_ext_tlvs(
                     let entry = entries.get_mut(skey).map(Arc::make_mut).ok_or_else(|| {
                         corrupt(format!("TLV 0x0004 references unknown table '{skey}'"))
                     })?;
-                    let col = entry.schema.columns.get_mut(cidx).ok_or_else(|| {
-                        corrupt(format!(
-                            "TLV 0x0004 column index {cidx} out of bounds for '{skey}'"
-                        ))
-                    })?;
+                    let col = Arc::make_mut(&mut entry.schema)
+                        .columns
+                        .get_mut(cidx)
+                        .ok_or_else(|| {
+                            corrupt(format!(
+                                "TLV 0x0004 column index {cidx} out of bounds for '{skey}'"
+                            ))
+                        })?;
                     col.extra.get_or_insert_with(Default::default).comment = comment;
                 }
             }
@@ -9539,7 +9583,7 @@ fn decode_catalog(
                 storage_key.clone(),
                 Arc::new(CatalogEntry {
                     table_id,
-                    schema,
+                    schema: Arc::new(schema),
                     layout_mode,
                     root_page_id,
                     pk_index_root_page,
@@ -10255,7 +10299,7 @@ mod tests {
             "orders".to_owned(),
             Arc::new(CatalogEntry {
                 table_id: 7,
-                schema: v5_schema,
+                schema: Arc::new(v5_schema),
                 layout_mode: TableLayoutMode::Clustered,
                 root_page_id: 2,
                 pk_index_root_page: 0,
@@ -10328,7 +10372,7 @@ mod tests {
             "memberships".to_owned(),
             Arc::new(CatalogEntry {
                 table_id: 8,
-                schema: comp_schema,
+                schema: Arc::new(comp_schema),
                 layout_mode: TableLayoutMode::RowId,
                 root_page_id: 3,
                 pk_index_root_page: 4,
@@ -10367,7 +10411,7 @@ mod tests {
             "audit_log".to_owned(),
             Arc::new(CatalogEntry {
                 table_id: 9,
-                schema: heap_schema,
+                schema: Arc::new(heap_schema),
                 layout_mode: TableLayoutMode::RowId,
                 root_page_id: 5,
                 pk_index_root_page: 0,
@@ -10453,16 +10497,17 @@ mod tests {
         {
             let mut tlv_entries = v5_entries.clone();
             let ord = Arc::make_mut(tlv_entries.get_mut("orders").expect("orders"));
-            ord.schema.columns[6].extra = Some(Box::new(crate::catalog::ColumnExtra {
-                comment: "free-form memo".to_owned(),
-                ..Default::default()
-            }));
-            ord.schema.columns[1].generated = Some(GeneratedColDef {
+            Arc::make_mut(&mut ord.schema).columns[6].extra =
+                Some(Box::new(crate::catalog::ColumnExtra {
+                    comment: "free-form memo".to_owned(),
+                    ..Default::default()
+                }));
+            Arc::make_mut(&mut ord.schema).columns[1].generated = Some(GeneratedColDef {
                 expr_sql: "id > 0".to_owned(),
                 storage: GeneratedStorage::Virtual,
             });
-            ord.schema.column_defaults[1] = None;
-            ord.schema.indexes.push(IndexDef {
+            Arc::make_mut(&mut ord.schema).column_defaults[1] = None;
+            Arc::make_mut(&mut ord.schema).indexes.push(IndexDef {
                 name: "idx_notes_pfx".to_owned(),
                 columns: vec![6],
                 unique: false,
@@ -10473,7 +10518,7 @@ mod tests {
                     prefix_len: Some(16),
                 }],
             });
-            ord.schema.indexes.push(IndexDef {
+            Arc::make_mut(&mut ord.schema).indexes.push(IndexDef {
                 name: "idx_fn_abs".to_owned(),
                 columns: Vec::new(),
                 unique: false,
@@ -10485,7 +10530,7 @@ mod tests {
                     collation: Collation::Binary,
                 }],
             });
-            ord.schema.indexes.push(IndexDef {
+            Arc::make_mut(&mut ord.schema).indexes.push(IndexDef {
                 name: "ft_notes".to_owned(),
                 columns: vec![6],
                 unique: false,
@@ -10702,17 +10747,15 @@ mod tests {
 
             // V11 index with 0 columns and missing TLV 0x0002 fails closed.
             let mut zero_idx_entries = v5_entries.clone();
-            Arc::make_mut(zero_idx_entries.get_mut("orders").expect("orders"))
-                .schema
-                .indexes
-                .push(IndexDef {
-                    name: "empty_fn".to_owned(),
-                    columns: Vec::new(),
-                    unique: false,
-                    root_page_id: 2,
-                    kind: IndexKind::BTree,
-                    key_parts: Vec::new(),
-                });
+            let orders = Arc::make_mut(zero_idx_entries.get_mut("orders").expect("orders"));
+            Arc::make_mut(&mut orders.schema).indexes.push(IndexDef {
+                name: "empty_fn".to_owned(),
+                columns: Vec::new(),
+                unique: false,
+                root_page_id: 2,
+                kind: IndexKind::BTree,
+                key_parts: Vec::new(),
+            });
             let bad_zero = encode_catalog(
                 &zero_idx_entries,
                 &[],
@@ -11774,7 +11817,7 @@ mod tests {
             layout_mode: TableLayoutMode::Clustered,
             next_row_id: 1,
             next_auto_inc: 1,
-            schema: TableSchema {
+            schema: Arc::new(TableSchema {
                 name: "legacy_ts".to_owned(),
                 columns: vec![
                     ColumnDef {
@@ -11819,7 +11862,7 @@ mod tests {
                 check_constraints: Vec::new(),
                 default_collation: Collation::Utf8mb4Bin,
                 extra: None,
-            },
+            }),
         });
         let mut entries = BTreeMap::new();
         entries.insert("legacy_ts".to_owned(), legacy_entry);
@@ -12065,7 +12108,7 @@ mod tests {
         fn make_entry(cols: Vec<ColumnDef>, idxs: Vec<IndexDef>) -> CatalogEntry {
             let col_len = cols.len();
             CatalogEntry {
-                schema: TableSchema {
+                schema: Arc::new(TableSchema {
                     name: "t".to_owned(),
                     columns: cols,
                     pk_index: Some(0),
@@ -12076,7 +12119,7 @@ mod tests {
                     check_constraints: Vec::new(),
                     default_collation: Collation::Utf8mb40900AiCi,
                     extra: None,
-                },
+                }),
                 layout_mode: TableLayoutMode::Clustered,
                 root_page_id: 2,
                 pk_index_root_page: INVALID_PAGE_ID,
@@ -12187,7 +12230,7 @@ mod tests {
                 vec![mk_col("id", ColumnType::Int, bad_case != 4), col],
                 vec![],
             );
-            ent.schema.column_defaults[1] = default_val;
+            Arc::make_mut(&mut ent.schema).column_defaults[1] = default_val;
             let mut map = BTreeMap::new();
             map.insert("t".to_owned(), Arc::new(ent));
             let buf = encode_gen_tlv("t", 1, skind, expr);
@@ -12385,7 +12428,8 @@ mod tests {
                 )),
             );
             // The keys of other texts would have a section too.
-            for column in &mut Arc::make_mut(entries.get_mut("t").unwrap()).schema.columns {
+            let t = Arc::make_mut(entries.get_mut("t").unwrap());
+            for column in &mut Arc::make_mut(&mut t.schema).columns {
                 column.collation = Collation::Utf8mb4Bin;
             }
             let mut payload = encode_catalog(

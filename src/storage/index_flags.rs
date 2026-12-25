@@ -70,7 +70,7 @@ pub(super) fn decode(
         let flags = reader.number(1)? as u8;
         let schema = entries
             .get_mut(&key)
-            .map(|entry| &mut Arc::make_mut(entry).schema)
+            .map(|entry| Arc::make_mut(&mut Arc::make_mut(entry).schema))
             .filter(|schema| flags & !KNOWN == 0 && schema.find_index(&name).is_some())
             .ok_or_else(|| reader.corrupt())?;
         let mut extra = schema.index_extra(&name).cloned().unwrap_or_default();

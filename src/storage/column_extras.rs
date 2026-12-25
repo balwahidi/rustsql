@@ -115,7 +115,7 @@ pub(super) fn decode(
         let column = entries
             .get_mut(&key)
             .map(Arc::make_mut)
-            .and_then(|e| e.schema.columns.get_mut(index))
+            .and_then(|e| Arc::make_mut(&mut e.schema).columns.get_mut(index))
             .ok_or_else(corrupt)?;
         let extra = column.extra.get_or_insert_with(Default::default);
         extra.on_update_now = flags & ON_UPDATE_NOW != 0;

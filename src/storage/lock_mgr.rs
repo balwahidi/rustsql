@@ -1,12 +1,12 @@
-use std::collections::hash_map::{DefaultHasher, Entry};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::error::SqlError;
-use crate::fast_hash::FastMap;
+use crate::fast_hash::{FastMap, FastState};
 
 /// Default lock wait timeout (`5000 ms`, configurable via `SessionConfig::lock_wait_timeout_ms`
 /// or `SET SESSION innodb_lock_wait_timeout = <seconds>`).
@@ -868,6 +868,7 @@ pub struct RowLockManager {
     max_locks_per_tx: usize,
     /// By hash of the key: the newest commit that gave up a lock on it before being published.
     released_by: Box<[AtomicU64]>,
+    release_hash: FastState,
     /// The newest such commit that had claimed a whole table.
     claim_released_by: AtomicU64,
 }
@@ -892,14 +893,13 @@ impl RowLockManager {
             next_tx_id: AtomicU64::new(1),
             max_locks_per_tx: max_locks_per_tx.max(1),
             released_by: (0..RELEASE_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            release_hash: FastState::default(),
             claim_released_by: AtomicU64::new(0),
         }
     }
 
     fn release_slot(&self, key: &LockKey) -> &AtomicU64 {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        &self.released_by[hasher.finish() as usize % RELEASE_SLOTS]
+        &self.released_by[self.release_hash.hash_one(key) as usize % RELEASE_SLOTS]
     }
 
     /// Sequence of the newest commit that held a lock on `key` and gave it up while its log

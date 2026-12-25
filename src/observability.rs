@@ -4,6 +4,7 @@
 //! into catalog/storage/lock subsystems.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
@@ -726,16 +727,27 @@ fn normalize_sql_digest_parts(sql: &str, no_backslash_escapes: bool) -> ([u8; 16
         lex_and_normalize_sql(&sanitized, no_backslash_escapes)
     };
 
-    let digest_bytes: [u8; 16] = {
-        let mut hasher = Sha256::new();
-        hasher.update(normalized.as_bytes());
-        let hash: [u8; 32] = hasher.finalize().into();
-        let mut prefix = [0u8; 16];
-        prefix.copy_from_slice(&hash[..16]);
-        prefix
-    };
+    let digest_bytes = digest_of(&normalized);
     truncate_in_place(&mut normalized, MAX_DIGEST_TEXT_BYTES);
     (digest_bytes, normalized)
+}
+
+fn digest_of(normalized: &str) -> [u8; 16] {
+    thread_local! {
+        /// The last statement of this thread: a connection often repeats one with other values.
+        static LAST: RefCell<(String, [u8; 16])> = const { RefCell::new((String::new(), [0; 16])) };
+    }
+    LAST.with_borrow_mut(|(text, digest)| {
+        if text.is_empty() || text != normalized {
+            let hash: [u8; 32] = Sha256::digest(normalized.as_bytes()).into();
+            digest.copy_from_slice(&hash[..16]);
+            text.clear();
+            if normalized.len() <= MAX_DIGEST_TEXT_BYTES {
+                text.push_str(normalized);
+            }
+        }
+        *digest
+    })
 }
 
 fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {

@@ -4,6 +4,7 @@
 use super::super::scan::TableFilter;
 use super::super::scan::batches::{BatchScan, TableRead};
 use super::*;
+use crate::fast_hash::FastSet;
 
 /// Rows in the first batch when the result needs only the first rows, and in every one otherwise.
 const FIRST_BATCH_ROWS: usize = 64;
@@ -329,7 +330,7 @@ pub(super) struct Switch<'p> {
     /// Rows looked up until then.
     pub(super) after: u64,
     pub(super) bt: &'p BoundTable,
-    pub(super) needed: &'p HashSet<usize>,
+    pub(super) needed: &'p FastSet<usize>,
     pub(super) keys: &'p [HashJoinKeySpec<'p>],
     /// The keys cover the whole condition.
     pub(super) exact: bool,
