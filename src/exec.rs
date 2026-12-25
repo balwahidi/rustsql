@@ -34,6 +34,7 @@ mod row_subquery;
 mod scan;
 mod sort;
 mod stored_exprs;
+mod stored_json;
 mod stored_time;
 mod text_rows;
 mod unique_rows;
@@ -5378,6 +5379,16 @@ fn coerce_bit_value(
     } else {
         (1u64 << width) - 1
     };
+    let too_long = || {
+        if strict_mode {
+            Err(SqlError::data_too_long(&col.name, row_num))
+        } else {
+            Ok(Value::Bit {
+                value: max_val,
+                width,
+            })
+        }
+    };
     let val = match val {
         EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
             EvalValue::Int(coerce_eval_to_i128_int(&val, col, row_num)?)
@@ -5388,27 +5399,21 @@ fn coerce_bit_value(
         EvalValue::Bit { value, .. } => value,
         EvalValue::Int(n) => {
             if n < 0 || n > i128::from(max_val) {
-                return if strict_mode {
-                    Err(SqlError::data_too_long(&col.name, row_num))
-                } else {
-                    Ok(Value::Bit {
-                        value: max_val,
-                        width,
-                    })
-                };
+                return too_long();
             }
             n as u64
         }
         EvalValue::UInt(u) => u,
         EvalValue::Bool(b) => u64::from(b),
-        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
-            bytes_to_u64_be(&b).ok_or_else(|| SqlError::data_too_long(&col.name, row_num))?
-        }
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => match bytes_to_u64_be(&b) {
+            Some(number) => number,
+            None => return too_long(),
+        },
         EvalValue::Text(s) => {
             let mut acc = 0u64;
             let bytes = s.as_bytes();
             if bytes.len() > 8 {
-                return Err(SqlError::data_too_long(&col.name, row_num));
+                return too_long();
             }
             for &byte in bytes {
                 acc = (acc << 8) | u64::from(byte);
@@ -5426,14 +5431,7 @@ fn coerce_bit_value(
         }
     };
     if raw_u64 > max_val {
-        if strict_mode {
-            Err(SqlError::data_too_long(&col.name, row_num))
-        } else {
-            Ok(Value::Bit {
-                value: max_val,
-                width,
-            })
-        }
+        too_long()
     } else {
         Ok(Value::Bit {
             value: raw_u64,
@@ -5532,6 +5530,16 @@ pub fn coerce_for_column(
     row_num: usize,
     strict_mode: bool,
 ) -> Result<Value, SqlError> {
+    if let EvalValue::Json(text) = &val
+        && let Some(converted) = stored_json::for_column(text, col, row_num)
+    {
+        match converted.problem {
+            Some(problem) if strict_mode => return Err(problem),
+            Some(problem) => crate::stmt_env::warn(problem.errno, problem.message),
+            None => {}
+        }
+        return coerce_for_column(converted.value, col, row_num, strict_mode);
+    }
     let val = convert::for_time_column(val, col, row_num, strict_mode);
     if strict_mode {
         return coerce_column_value(val, col, row_num, true);

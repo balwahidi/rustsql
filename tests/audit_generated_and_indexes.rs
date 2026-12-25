@@ -82,6 +82,7 @@ macro_rules! answers {
 
 answers! {
     clipped_generated_values
+    json_in_columns
     tables_from_generated_columns
 }
 

@@ -137,6 +137,10 @@ fn field_value<'v>(
         (Value::Enum { label, .. }, T::Set) | (Value::Set { label, .. }, T::Enum) => {
             EvalValue::Text(Cow::Borrowed(label))
         }
+        // The text of the document, with the quotes of a string.
+        (Value::Json(text), t) if t.is_number() || is_moment(t) => {
+            EvalValue::Text(Cow::Borrowed(text))
+        }
         (_, T::Bit(_)) if let Some(text) = text => bit_of_text(text, to, row, strict)?,
         (_, T::Time) if let Some(text) = text => {
             if text.trim().is_empty() {
@@ -147,6 +151,11 @@ fn field_value<'v>(
         }
         _ => plain(),
     })
+}
+
+fn is_moment(col_type: ColumnType) -> bool {
+    use ColumnType as T;
+    matches!(col_type, T::Date | T::DateTime | T::Timestamp | T::Year)
 }
 
 /// A string becomes a bit value by the number that it spells, not by its bytes.
