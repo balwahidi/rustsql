@@ -49,6 +49,9 @@ report and notes on how the code works are in `docs/audit/`.
   `PAD SPACE`, so `WHERE s = 'a '` also finds `'a'` there.
 - **Accounts of a replica** are its own: the first one comes from its `--user` and `RUSTSQL_PASSWORD`, and
   `GRANT` and the like are not replicated.
+- **Order of texts from an index:** the key of a text can be shortened (`src/storage/text_key.rs`) and is
+  then out of place. Whoever takes an order, or the first rows of one, from keys has to ask `LongTexts` for
+  each key that it reads, and has to sort if one may be out of place.
 - **Lock order** is unchanged: backup, metadata locks, schema lock, row locks, checkpoint gate, write
   gate, catalog, then MVCC and WAL. Never take the catalog lock twice on one thread.
 - **Broken foreign keys in backups:** reported, and the backup or restore goes on (decided by the owner).
@@ -89,13 +92,11 @@ report and notes on how the code works are in `docs/audit/`.
 - Warnings of statements inside a trigger are shown after the statement that fired it.
 - `group_concat_max_len` is 67,108,864 by default (MySQL: 1,024). `MIN(e) + 0` of an
   `ENUM` gives the member's number; MySQL reads the text as a number and gives 0.
-- `ORDER BY` through an index is wrong among texts whose keys are shortened (`src/storage/text_key.rs`), and
-  so are the rows of a `LIMIT` after it. That takes characters like `㌀`, which weigh as much as several.
 - The first start of an older database drops an index whose keys got too long, a unique one too, with an
   error in the log. Primary keys are kept (`src/storage/repeated_keys.rs`).
-- `rustsql dump` does not warn of rows with equal keys, or of keys longer than 3,072 bytes, which
-  older versions allowed; `rustsql import` then refuses the file with 1062 or 1071.
-- If the disk is full at a checkpoint, writes stop until the restart. No commit is lost.
+- If the disk gets full while a checkpoint writes the pages, the log goes on, and the checkpoint is tried
+  again after 5 seconds. Writes still stop until the restart if there is no room for the checkpoint's own
+  record in the log or for the next log file, or if a sync fails. No commit is lost then either.
 - `ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id), MODIFY id INT AUTO_INCREMENT` gives 1075; MySQL accepts it.
 - Not supported: `COM_CHANGE_USER` (`changeUser` in mysql2), zstd compression, `DIV` in an index expression.
 - A few parameters of prepared statements are described with another type than MySQL's: in subqueries of

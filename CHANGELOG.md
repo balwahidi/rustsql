@@ -8,7 +8,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 
 ### Upgrading
 - Expressions with `LOCATE`, `INSTR`, `POSITION`, `LIKE`, `IF`/`CASE` and times now give MySQL's results. Indexes on expressions and `VIRTUAL` columns made by an older version are therefore built again once, at the first start (or when a replica is promoted). That start takes longer on large tables, and older versions cannot open the database afterwards. Databases without such indexes are not changed.
-- Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose keys in a primary key or a unique index have become equal are all kept, and the log has a warning for each such table; so are rows whose primary key is now too long. Another index whose keys are now too long is dropped, a unique one too, and the log has an error for it. **Look at the log after the first start.** A dump of a table with equal keys cannot be imported until they are changed.
+- Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose keys in a primary key or a unique index have become equal are all kept, and the log has a warning for each such table; so are rows whose primary key is now too long. Another index whose keys are now too long is dropped, a unique one too, and the log has an error for it. **Look at the log after the first start.** A dump of a table with equal keys cannot be imported until they are changed. `rustsql dump` names these rows, and keys that can be longer than 3,072 bytes, in warnings on stderr.
 - `STORED` generated columns keep the values that the older version computed until the row is updated.
 - Backups are now written in format 4, which older versions cannot restore. Older backups can still be restored.
 - Upgrade the replicas first, then the primary. For this version a replica waits until its primary is upgraded too, and says so in `Last_Error` and the log.
@@ -41,6 +41,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 Durability:
 - A database of an older version starts although a primary key of a `TEXT` or of several long columns gets longer than a page allows. Before, the first start failed, and every one after it.
 - The server starts after a power failure that left the last commit half written in the log. That commit was never confirmed; it is dropped with a warning. Before, the server refused to start. Damage followed by a later commit is still refused.
+- A disk that is full at a checkpoint no longer stops all writes until a restart. The checkpoint is tried again, and writes go on as long as there is room for the log.
 - The log is replaced in one step, so that a crash at that moment cannot lose it. An interrupted restore is refused instead of opened.
 - A broken foreign key in the data no longer stops every backup of the server; it is reported.
 
@@ -66,6 +67,7 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - Comments, character sets and collations are listed as in MySQL, and `SHOW INDEX` uses MySQL's order.
 - `STR_TO_DATE` takes a whole word for the name of a month or day (`'4 Maybe'` is no date).
 - `LOAD DATA LOCAL` treats bad values like `IGNORE`, and a failed `LOAD DATA` leaves user variables as they are.
+- `ORDER BY` through an index, and `LIMIT` after it, among texts of characters that weigh as much as many others (`㌀`, `ﷺ`).
 - `LIMIT` with `ORDER BY` on some indexes, binary keys of nine bytes, and `TIMESTAMP` values of rows that are not committed yet.
 - Types and labels of nested set operations, `ROLLUP`, `LAG` and `LEAD`; aggregates of an outer query; `YEAR` in prepared statements; results for `latin1` clients; string functions over binary strings.
 - `ALTER TABLE` in a session whose `time_zone` is not UTC moved values by the offset of the zone when a column became a `TIMESTAMP` or stopped being one, when a `TIMESTAMP` column with a default was added, and in `STORED` columns computed from one. Rows changed that way by an older version keep the wrong time.
