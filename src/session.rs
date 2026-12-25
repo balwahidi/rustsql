@@ -67,6 +67,7 @@ mod foreign_key_details;
 mod found_rows;
 mod ignored_rows;
 mod load_rows;
+mod locked_views;
 pub(crate) use alter_plan::{
     check_dependencies, implicit_default, in_session_zone, number_rows, plan_alter, stored_backfill,
 };
