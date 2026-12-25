@@ -7,6 +7,7 @@ mod conditions;
 mod constants;
 mod convert;
 mod correlated;
+mod dates;
 mod default_exprs;
 mod derived;
 mod first_rows;
@@ -36,6 +37,7 @@ mod written_tables;
 pub use written_tables::NamedColumn;
 
 use self::conditions::Conditions;
+pub(crate) use self::dates::enter_joining_change;
 pub(crate) use self::ignore::{coerce_dml, ignored_default};
 pub use self::json_table::JsonTablePlan;
 pub use self::param_types::ParamType;
@@ -3747,6 +3749,8 @@ enum CachedInFamily {
 struct CachedInSet {
     /// Whether the values are not constants, so that a `TIME` next to a string is its text.
     are_of_rows: bool,
+    /// A `DATE` compares with a string among them, or a string with a `DATE`, without its time.
+    drops_times: bool,
     is_empty: bool,
     has_null: bool,
     family: Option<CachedInFamily>,
@@ -5628,6 +5632,7 @@ fn coerce_to_column_type(
         ColumnType::Time => {
             let us = match val {
                 EvalValue::Time(us) => truncate_time_us_to_fsp(us, col.temporal_fsp),
+                EvalValue::Date(_) => 0,
                 EvalValue::DateTime(dt_us) => {
                     let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(dt_us);
                     let total = ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss))
@@ -5635,7 +5640,10 @@ fn coerce_to_column_type(
                         + i64::from(micro);
                     truncate_time_us_to_fsp(total, col.temporal_fsp)
                 }
-                EvalValue::Int(_) | EvalValue::UInt(_) | EvalValue::Decimal(_)
+                EvalValue::Int(_)
+                | EvalValue::UInt(_)
+                | EvalValue::Decimal(_)
+                | EvalValue::Year(_)
                     if eval_as_f64(&val)
                         .and_then(convert::time_of_number)
                         .is_some() =>
@@ -6192,6 +6200,7 @@ pub fn eval_single_table_where_with_cache(
     ctx.check_cancelled()?;
     if !cache.initialized {
         collect_uncorrelated_in_expr(expr, store, None, ctx, params, 0, &mut cache.uncorrelated);
+        dates::note_joined(expr, &mut cache.uncorrelated);
         let db_name = ctx
             .dml_target_db
             .or(ctx.config.database.as_deref())
@@ -6470,6 +6479,7 @@ pub fn eval_single_table_where_with_cache_and_alias(
     ctx.check_cancelled()?;
     if !cache.initialized {
         collect_uncorrelated_in_expr(expr, store, None, ctx, params, 0, &mut cache.uncorrelated);
+        dates::note_joined(expr, &mut cache.uncorrelated);
         let db_name = ctx
             .dml_target_db
             .or(ctx.config.database.as_deref())
@@ -6998,6 +7008,7 @@ pub fn eval_keyed_join_with_store(
                     0,
                     &mut uncorrelated,
                 );
+                dates::note_joined(on_expr, &mut uncorrelated);
             }
         }
     }
@@ -7019,6 +7030,7 @@ pub fn eval_keyed_join_with_store(
         )?;
         if expr_has_subquery(w) {
             collect_uncorrelated_in_expr(w, store, active_ctes, ctx, params, 0, &mut uncorrelated);
+            dates::note_joined(w, &mut uncorrelated);
         }
     }
 
@@ -10966,7 +10978,7 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
     let all_temporal = types.iter().all(|t| {
         matches!(
             t,
-            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
         )
     });
     if all_temporal {
@@ -13358,6 +13370,7 @@ fn build_cached_in_set(
     }
     CachedInSet {
         are_of_rows: false,
+        drops_times: false,
         is_empty,
         has_null,
         family,
@@ -13401,6 +13414,14 @@ fn eval_in_set(
         let mut lhs = lhs.clone();
         convert::time_as_text(&mut lhs);
         return eval_in_set(&lhs, cached, negated, ctx, span);
+    }
+    if cached.drops_times
+        && let Some(found) = dates::is_day_in(lhs, &cached.values, ctx, span)?
+    {
+        return Ok(match found {
+            false if cached.has_null => TriBool::Unknown,
+            found => TriBool::from_bool(found != negated),
+        });
     }
     let lhs_fam = eval_value_in_family(lhs);
     if lhs_fam.is_some() && lhs_fam == cached.family && cached.family != Some(CachedInFamily::Mixed)
@@ -13689,6 +13710,7 @@ fn eval_in_subquery(
         );
         let mut rebuilt = rebuilt;
         rebuilt.are_of_rows = cached.are_of_rows;
+        rebuilt.drops_times = cached.drops_times;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_in_set(lhs, &rebuilt, negated, ctx, expr_span);
@@ -13747,6 +13769,7 @@ fn eval_in_subquery(
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
+    in_set.drops_times = dates::is_joined(expr_span, sq.uncorrelated);
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -13865,6 +13888,7 @@ fn eval_quantified_subquery(
             resolved,
         );
         rebuilt.are_of_rows = cached.are_of_rows;
+        rebuilt.drops_times = cached.drops_times;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_quantified_set(lhs, op, quantifier, &rebuilt, expr_span, ctx);
@@ -13923,6 +13947,7 @@ fn eval_quantified_subquery(
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
+    in_set.drops_times = dates::is_joined(expr_span, sq.uncorrelated);
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -14123,12 +14148,14 @@ fn collect_uncorrelated_subqueries_for_select(
             && expr_has_subquery(on)
         {
             collect_uncorrelated_in_expr(on, store, ctes, ctx, params, depth, &mut out);
+            dates::note_joined(on, &mut out);
         }
     }
     if let Some(ref w) = stmt.where_clause
         && expr_has_subquery(w)
     {
         collect_uncorrelated_in_expr(w, store, ctes, ctx, params, depth, &mut out);
+        dates::note_joined(w, &mut out);
     }
     for g in &stmt.group_by {
         if expr_has_subquery(g) {
@@ -14738,6 +14765,7 @@ fn compare_operands<'a>(
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<TriBool, SqlError> {
+    dates::cut_times((left, &mut l), (right, &mut r), ctx, span)?;
     conform((left, &mut l), (right, &mut r));
     reject_invalid_temporal((left, &l), (right, &r), ctx)?;
     compare_eval_values_collated(&l, &r, op, collation, ctx, span)
@@ -22457,7 +22485,12 @@ fn execute_recursive_cte(
         None,
     )?;
     let mut anchor_rows = first_res.rows;
-    coerce_union_rows(&mut anchor_rows, first_res.columns.iter(), &final_metas);
+    coerce_union_rows(
+        &mut anchor_rows,
+        first_res.columns.iter(),
+        &final_metas,
+        ctx,
+    );
 
     for &(br_all, br_sel, _) in &flat_branches[..rec_start] {
         ctx.check_cancelled()?;
@@ -22472,7 +22505,7 @@ fn execute_recursive_cte(
             false,
             None,
         )?;
-        coerce_union_rows(&mut br_res.rows, br_res.columns.iter(), &final_metas);
+        coerce_union_rows(&mut br_res.rows, br_res.columns.iter(), &final_metas, ctx);
         anchor_rows.append(&mut br_res.rows);
         if !br_all {
             anchor_rows = distinct_rows(anchor_rows, &final_metas, ctx)?;
@@ -27357,6 +27390,7 @@ fn coerce_union_rows<'m>(
     rows: &mut [Vec<Value>],
     from: impl Iterator<Item = &'m ColumnMeta> + Clone,
     to: &[ColumnMeta],
+    ctx: EvalCtx<'_>,
 ) {
     for row in rows {
         for ((cell, from), to) in row.iter_mut().zip(from.clone()).zip(to) {
@@ -27366,6 +27400,9 @@ fn coerce_union_rows<'m>(
                     Value::DateTime(_) | Value::Time(_),
                     ColumnType::Varchar(_) | ColumnType::Char(_) | ColumnType::Text,
                 ) => Value::Text(temporal_text(&value_to_eval(&v), from.decimals)),
+                (&Value::Time(us), ColumnType::DateTime | ColumnType::Timestamp) => {
+                    Value::DateTime(convert::today(us, ctx))
+                }
                 _ => coerce_union_value(v, to.column_type()),
             };
         }
@@ -27865,13 +27902,13 @@ fn execute_union_inner(
         // Without other operands the first one's columns are the merged ones.
         let first = all_branch_cols.first().unwrap_or(&merged_cols);
         let from = first.iter().map(|c| &c.meta);
-        coerce_union_rows(&mut rows, from, &row_cols);
+        coerce_union_rows(&mut rows, from, &row_cols, ctx);
     }
 
     for (i, (op, all, mut br_rows)) in branch_results.into_iter().enumerate() {
         ctx.check_cancelled()?;
         let from = all_branch_cols[i + 1].iter().map(|c| &c.meta);
-        coerce_union_rows(&mut br_rows, from, &row_cols);
+        coerce_union_rows(&mut br_rows, from, &row_cols, ctx);
         rows = apply_set_op_step(op, all, rows, br_rows, &row_cols, ctx)?;
     }
     if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_union) {
@@ -28036,6 +28073,7 @@ fn execute_select_for(
             rows,
         });
     }
+    let _env = crate::stmt_env::enter_query();
     let reduced = unused_columns::without_unused_columns(store, stmt, ctx, params, ctes, depth);
     let stmt = reduced.as_ref().unwrap_or(stmt);
     let mut joined_rows = JoinedRows::MayReduce;

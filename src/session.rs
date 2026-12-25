@@ -14663,6 +14663,11 @@ impl Session {
         stmt: &UpdateStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        let _env = crate::exec::enter_joining_change(
+            stmt.where_clause.as_ref(),
+            &stmt.order_by,
+            stmt.limit,
+        );
         if self.is_temporary(&stmt.table) {
             return self.update_temporary(stmt, params);
         }
@@ -14813,6 +14818,11 @@ impl Session {
         stmt: &DeleteStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        let _env = crate::exec::enter_joining_change(
+            stmt.where_clause.as_ref(),
+            &stmt.order_by,
+            stmt.limit,
+        );
         if self.is_temporary(&stmt.table) {
             return self.delete_temporary(stmt, params);
         }
@@ -32635,6 +32645,7 @@ fn apply_set_assignments(
     params: &[Value],
     mut subquery: Option<&mut SetSubquery<'_>>,
 ) -> Result<(), SqlError> {
+    let _env = crate::stmt_env::enter_set();
     let before = schema
         .columns
         .iter()
@@ -39819,6 +39830,7 @@ fn evaluate_multi_update_rows(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(PendingTableUpdates, u64, u64), SqlError> {
+    let _env = crate::stmt_env::enter_set();
     let assignments = &stmt.assignments;
     let strict_mode = ctx.config.strict_mode;
     let mut pending: PendingTableUpdates = BTreeMap::new();

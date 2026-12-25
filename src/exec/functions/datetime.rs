@@ -1755,6 +1755,8 @@ pub(super) fn argument_fsp(a: &ArgType<'_, '_>) -> u8 {
         ColumnType::Decimal { scale, .. } => scale.min(6),
         ColumnType::Float | ColumnType::Double => 6,
         ColumnType::Varchar(_) | ColumnType::Char(_) | ColumnType::Text => 6,
+        ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob => 6,
+        ColumnType::Enum | ColumnType::Set => 6,
         _ => 0,
     }
 }

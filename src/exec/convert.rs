@@ -553,7 +553,7 @@ pub(super) fn time_of_number(value: f64) -> Option<i64> {
 }
 
 /// A `TIME` next to a date is that time of today.
-fn today(time: i64, ctx: EvalCtx<'_>) -> i64 {
+pub(super) fn today(time: i64, ctx: EvalCtx<'_>) -> i64 {
     ctx.now_utc_us - ctx.now_utc_us.rem_euclid(MICROS_PER_DAY) + time
 }
 
@@ -695,6 +695,73 @@ fn moment_from(number: &EvalValue<'_>, reading: Reading) -> Option<i64> {
 /// Whether a value is a number that is no date. `0` is the zero date, which is before every date.
 pub(super) fn is_no_moment(value: &EvalValue<'_>) -> bool {
     is_plain_number(value) && double(value) != Some(0.0) && moment_at(value).is_none()
+}
+
+/// The place of what is no date, before all dates.
+const NO_MOMENT: i64 = i64::MIN;
+
+/// Whether a place among dates is that of a date itself, and not that of one with a zero month or
+/// day.
+pub(super) fn is_moment(place: i64) -> bool {
+    place != NO_MOMENT && place.rem_euclid(MICROS_PER_DAY) != MICROS_PER_DAY - 1
+}
+
+/// Where a value stands among dates that it is compared with, in microseconds. A `DATE` has no
+/// time.
+pub(super) fn place_among_dates(
+    value: &EvalValue<'_>,
+    is_date: bool,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<i64, SqlError> {
+    let (place, is_whole) = match value {
+        EvalValue::Date(days) => return Ok(i64::from(*days) * MICROS_PER_DAY),
+        EvalValue::DateTime(micros) => (Some(*micros), true),
+        EvalValue::Time(time) => (Some(today(*time, ctx)), true),
+        value => match text_next_to_temporal(value) {
+            Some(text) => match compared_moment(&text) {
+                Some(moment) => (Some(moment.micros), !moment.truncated),
+                None => (None, false),
+            },
+            None if double(value) == Some(0.0) => (None, true),
+            None => {
+                let place = moment_at(value);
+                (place, place.is_some())
+            }
+        },
+    };
+    if !is_whole {
+        let kind = if is_date { "date" } else { "datetime" };
+        let text = super::eval_value_to_string(value);
+        truncated(ctx, format!("Incorrect {kind} value: '{text}'"), span)?;
+    }
+    Ok(match place {
+        Some(place) if is_date && is_moment(place) => {
+            place.div_euclid(MICROS_PER_DAY) * MICROS_PER_DAY
+        }
+        place => place.unwrap_or(NO_MOMENT),
+    })
+}
+
+/// A string that is compared with a `DATE` becomes a date without a time.
+pub(super) fn cut_time(
+    value: &mut EvalValue<'_>,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<(), SqlError> {
+    let place = match &*value {
+        EvalValue::DateTime(micros) => *micros,
+        value => match text_next_to_temporal(value) {
+            Some(text) if compared_moment(&text).is_some() => {
+                place_among_dates(value, true, ctx, span)?
+            }
+            _ => return Ok(()),
+        },
+    };
+    if is_moment(place) {
+        *value = EvalValue::Date(place.div_euclid(MICROS_PER_DAY) as i32);
+    }
+    Ok(())
 }
 
 /// A date or date and time against a string or a number. What is no date sorts before all dates.

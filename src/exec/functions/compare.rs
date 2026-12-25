@@ -105,6 +105,89 @@ fn extremum_type(args: &[ArgType<'_, '_>]) -> Result<ResultType, SqlError> {
     })
 }
 
+/// Whether a date among other arguments makes MySQL compare all of them as dates, and if so
+/// whether as `DATE` and not as `DATETIME`.
+fn compared_as_dates(types: &[ArgType<'_, '_>]) -> Option<bool> {
+    if !matches!(kind_of(types), Kind::Text { .. }) {
+        return None;
+    }
+    let has = |found: fn(ColumnType) -> bool| types.iter().any(|t| found(t.col));
+    if has(|col| matches!(col, ColumnType::DateTime | ColumnType::Timestamp)) {
+        Some(false)
+    } else {
+        has(|col| col == ColumnType::Date).then_some(true)
+    }
+}
+
+/// The greatest or least of `values` as dates, in microseconds. `None` if that is no date.
+fn extreme_moment(
+    call: &Call<'_, '_, '_, '_, '_>,
+    values: &[EvalValue<'_>],
+    is_date: bool,
+    keep_if: BinaryOp,
+) -> Result<Option<i64>, SqlError> {
+    let mut best = None;
+    for value in values {
+        let place = convert::place_among_dates(value, is_date, call.ctx, call.span)?;
+        best = Some(match best {
+            Some(best) if keep_if == BinaryOp::Gt => place.max(best),
+            Some(best) => place.min(best),
+            None => place,
+        });
+    }
+    Ok(best.filter(|&place| convert::is_moment(place)))
+}
+
+/// The number that `GREATEST` or `LEAST` is if it compares as dates: the digits of the date, or 0
+/// if it is none.
+pub(in crate::exec) fn number_of_dates<'a>(
+    call: &mut Call<'_, 'a, '_, '_, '_>,
+) -> Result<Option<EvalValue<'a>>, SqlError> {
+    let keep_if = match call.name {
+        name if name.eq_ignore_ascii_case("GREATEST") => BinaryOp::Gt,
+        name if name.eq_ignore_ascii_case("LEAST") => BinaryOp::Lt,
+        _ => return Ok(None),
+    };
+    let Some(is_date) = compared_as_dates(&call.arg_types()?) else {
+        return Ok(None);
+    };
+    let Some(values) = call.non_null_values()? else {
+        return Ok(Some(EvalValue::Null));
+    };
+    let number = match extreme_moment(call, &values, is_date, keep_if)? {
+        Some(us) if is_date => convert::number_of_string(EvalValue::Date(day_of(us))),
+        Some(us) => convert::number_of_string(EvalValue::DateTime(us)),
+        None => EvalValue::Float(0.0),
+    };
+    Ok(Some(number))
+}
+
+/// Whether `GREATEST` or `LEAST` compares as dates.
+pub(in crate::exec) fn is_of_dates(name: &str, types: &[ArgType<'_, '_>]) -> bool {
+    ["GREATEST", "LEAST"]
+        .iter()
+        .any(|extremum| name.eq_ignore_ascii_case(extremum))
+        && compared_as_dates(types).is_some()
+}
+
+fn day_of(micros: i64) -> i32 {
+    micros.div_euclid(MICROS_PER_DAY) as i32
+}
+
+/// The fractional digits that `GREATEST` or `LEAST` shows because of an argument.
+fn digits_shown(arg: &ArgType<'_, '_>, value: &EvalValue<'_>) -> u8 {
+    match value {
+        EvalValue::Text(text) if expr_is_deterministic_const(arg.expr) => {
+            let fraction = text
+                .trim()
+                .rsplit_once('.')
+                .map_or("", |(_, digits)| digits);
+            fraction.len().min(6) as u8
+        }
+        _ => datetime::argument_fsp(arg),
+    }
+}
+
 fn extremum(
     call: &mut Call<'_, '_, '_, '_, '_>,
     keep_if: BinaryOp,
@@ -114,6 +197,20 @@ fn extremum(
     };
     let types = call.arg_types()?;
     let kind = kind_of(&types);
+    if let Some(is_date) = compared_as_dates(&types)
+        && let Some(us) = extreme_moment(call, &values, is_date, keep_if)?
+    {
+        let text = if is_date {
+            format_date(day_of(us))
+        } else {
+            let shown = types.iter().zip(&values).map(|(t, v)| digits_shown(t, v));
+            datetime::with_precision(format_datetime(us), shown.max().unwrap_or(0))
+        };
+        return Ok(match kind {
+            Kind::Text { binary: true } => EvalValue::Bytes(Cow::Owned(text.into_bytes())),
+            _ => EvalValue::Text(Cow::Owned(text)),
+        });
+    }
     let mut collation = DerivedCollation::ignorable();
     if matches!(kind, Kind::Text { .. }) {
         for t in &types {
@@ -141,6 +238,7 @@ fn extremum(
             Kind::Double => EvalValue::Float(call.real(i, &v)),
             Kind::DateTime => match v {
                 EvalValue::Date(days) => EvalValue::DateTime(i64::from(days) * MICROS_PER_DAY),
+                EvalValue::Time(time) => EvalValue::DateTime(convert::today(time, call.ctx)),
                 v => v.into_owned(),
             },
             Kind::Date | Kind::Time => v.into_owned(),

@@ -13,7 +13,7 @@ use super::*;
 use crate::fast_hash::FastMap;
 
 mod codec;
-mod compare;
+pub(in crate::exec) mod compare;
 pub(in crate::exec) mod datetime;
 mod hash;
 mod info;

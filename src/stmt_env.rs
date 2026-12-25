@@ -32,6 +32,9 @@ pub struct StmtEnv {
     pub group_concat_max_len: usize,
     /// A generated column or an index key is computed.
     pub stored_expression: bool,
+    /// A query runs, or a change of several tables. Not set while an `UPDATE` or `DELETE` of one
+    /// table evaluates its own clauses.
+    pub in_query: bool,
 }
 
 impl StmtEnv {
@@ -45,6 +48,7 @@ impl StmtEnv {
         auto_inc_offset: 1,
         group_concat_max_len: 1024 * 1024,
         stored_expression: false,
+        in_query: false,
     };
 }
 
@@ -65,6 +69,24 @@ impl Drop for EnvGuard {
 #[must_use]
 pub fn enter(env: StmtEnv) -> EnvGuard {
     EnvGuard(ENV.replace(env))
+}
+
+/// Notes that a query runs, until the guard is dropped.
+#[must_use]
+pub fn enter_query() -> EnvGuard {
+    enter(StmtEnv {
+        in_query: true,
+        ..get()
+    })
+}
+
+/// Notes that the values of a `SET` clause are computed, until the guard is dropped.
+#[must_use]
+pub fn enter_set() -> EnvGuard {
+    enter(StmtEnv {
+        in_query: false,
+        ..get()
+    })
 }
 
 #[inline]

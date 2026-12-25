@@ -291,6 +291,8 @@ fn coalesced_columns(compiler: &Compiler<'_>, expr: &Expr<'_>) -> Option<Vec<usi
             ColumnType::Decimal { .. }
                 | ColumnType::Double
                 | ColumnType::Float
+                | ColumnType::Date
+                | ColumnType::Time
                 | ColumnType::DateTime
                 | ColumnType::Timestamp
                 | ColumnType::Bit(_)

@@ -3274,7 +3274,8 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             1235,
             "backend={backend}"
         );
-        // Multi-UPDATE joining read-only view succeeds; attempting to mutate view fails 1288
+        // A multi-table change writes through a view whose rows are those of a table. Any other
+        // view fails with 1288.
         s.execute_one(
             "UPDATE m_par p JOIN v_src v ON p.id = v.id SET p.score = p.score + v.bonus;",
         )
@@ -3287,20 +3288,36 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             ],
             "backend={backend}"
         );
-        assert_eq!(
-            s.execute_one("UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
-                .unwrap_err()
-                .errno,
-            1288,
-            "backend={backend}"
-        );
-        assert_eq!(
-            s.execute_one("DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;")
-                .unwrap_err()
-                .errno,
-            1288,
-            "backend={backend}"
-        );
+        s.execute_one("BEGIN;").unwrap();
+        for change in [
+            "UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;",
+            "DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;",
+        ] {
+            assert!(
+                matches!(
+                    s.execute_one(change).unwrap(),
+                    QueryOutput::Exec {
+                        affected_rows: 2,
+                        ..
+                    }
+                ),
+                "backend={backend}: {change}"
+            );
+        }
+        s.execute_one("ROLLBACK;").unwrap();
+        s.execute_one("CREATE VIEW v_fixed AS SELECT DISTINCT id, bonus FROM m_src;")
+            .unwrap();
+        for change in [
+            "UPDATE v_fixed v JOIN m_par p ON v.id = p.id SET v.bonus = 0;",
+            "DELETE v FROM v_fixed v JOIN m_par p ON v.id = p.id;",
+        ] {
+            assert_eq!(
+                s.execute_one(change).unwrap_err().errno,
+                1288,
+                "backend={backend}: {change}"
+            );
+        }
+        s.execute_one("DROP VIEW v_fixed;").unwrap();
 
         // 4. Multi-UPDATE CHECK violation rolls back atomically (3819)
         assert_eq!(

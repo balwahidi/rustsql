@@ -1572,6 +1572,7 @@ impl Pred<'_> {
                 }
                 if let Some(operands) = operands
                     && (kinds.are_mixed()
+                        || matches!(value, EvalValue::Year(_))
                         || matches!(low, EvalValue::Null)
                         || matches!(high, EvalValue::Null))
                 {
@@ -1964,6 +1965,15 @@ impl<'c> Compiler<'c> {
         }
     }
 
+    /// Whether an operand is computed for each row (see [`is_computed`]) or a column of a table
+    /// that has no stored types, as the result of a subquery.
+    fn compares_by_row<const N: usize>(&self, operands: [&Node<'_>; N]) -> bool {
+        is_computed(operands)
+            || operands
+                .iter()
+                .any(|node| matches!(node, Node::Column(_)) && self.column_type(node).is_none())
+    }
+
     /// The value of an expression that is the same for every row.
     fn constant(&self, expr: &Expr<'_>) -> Option<EvalValue<'static>> {
         let varies = expr_any(expr, &|kind| {
@@ -2158,8 +2168,9 @@ impl<'c> Compiler<'c> {
         exprs: [&'e Expr<'e>; 2],
         span: Span,
     ) -> Pred<'e> {
-        let operands =
-            is_computed([&left, &right]).then(|| Box::new(Operands::new(exprs, [&left, &right])));
+        let operands = self
+            .compares_by_row([&left, &right])
+            .then(|| Box::new(Operands::new(exprs, [&left, &right])));
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
             node => (self.int_node(&node), node),
@@ -2510,6 +2521,7 @@ impl<'c> Compiler<'c> {
                 if self.is_read_beside(left, right)
                     || self.is_read_beside(right, left)
                     || self.is_column_pair_to_interpret(&l, &r)
+                    || self.is_day_of_outer_row([left, right], [&l, &r])
                     || self.is_result_to_interpret(left, &l, &r)
                     || self.is_result_to_interpret(right, &r, &l)
                     || self.is_invalid_date(&l, &r)
@@ -2576,7 +2588,7 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
-                let is_computed = is_computed([&value, &low, &high]);
+                let is_computed = self.compares_by_row([&value, &low, &high]);
                 let pred = match (
                     self.int_range(BinaryOp::GtEq, &value, &low),
                     self.int_range(BinaryOp::LtEq, &value, &high),
@@ -2646,7 +2658,7 @@ impl<'c> Compiler<'c> {
                 }
                 let pred = self.int_in(&node, &items).unwrap_or_else(|| {
                     let mut in_list = InList::new(items, collation, expr.span);
-                    if is_computed([&node]) {
+                    if self.compares_by_row([&node]) {
                         in_list.compare_by_expression(value, list);
                     }
                     Pred::In(node, in_list)
@@ -2789,6 +2801,18 @@ impl<'c> Compiler<'c> {
             (self.column_type(left), self.column_type(right)),
             (Some(a), Some(b)) if is_temporal_type(a) != is_temporal_type(b)
         )
+    }
+
+    /// Whether a column compares with one of an enclosing query, which is a constant here, and one
+    /// is a `DATE` and the other a string (see [`dates`]).
+    fn is_day_of_outer_row(&self, exprs: [&Expr<'_>; 2], nodes: [&Node<'_>; 2]) -> bool {
+        let is_date = |node: &Node<'_>| match node {
+            Node::Const(value) => matches!(value, EvalValue::Date(_)),
+            _ => self.column_type(node) == Some(ColumnType::Date),
+        };
+        nodes.iter().any(|node| matches!(node, Node::Const(_)))
+            && is_date(nodes[0]) != is_date(nodes[1])
+            && dates::have_no_time(exprs[0], exprs[1])
     }
 
     /// Whether the result of a subquery compares with a column as another column would and only one

@@ -1283,6 +1283,7 @@ impl Session {
         stmt: &Statement<'_>,
         f: impl FnOnce(&mut Self) -> Result<QueryOutput, SqlError>,
     ) -> Result<QueryOutput, SqlError> {
+        let _env = crate::stmt_env::enter_query();
         if !self.uses_temporary(stmt) {
             return f(self);
         }

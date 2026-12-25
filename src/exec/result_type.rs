@@ -22,7 +22,10 @@ pub(super) enum CommonType {
     Double {
         float: bool,
     },
-    DateTime,
+    /// `today` is the first moment of the day, which a `TIME` is on.
+    DateTime {
+        today: i64,
+    },
 }
 
 /// How a `DECIMAL` result is printed.
@@ -73,7 +76,9 @@ impl CommonType {
             ColumnType::Decimal { scale, .. } => Self::Decimal(scale, digits),
             ColumnType::Double => Self::Double { float: false },
             ColumnType::Float => Self::Double { float: true },
-            ColumnType::DateTime => Self::DateTime,
+            ColumnType::DateTime => Self::DateTime {
+                today: convert::today(0, ctx),
+            },
             // A number and a date have only their text in common.
             ColumnType::Varchar(_) => Self::Text(session_connection_collation(ctx)),
             col if col.is_integer() && digits == Digits::OfType => Self::Integer,
@@ -131,9 +136,10 @@ impl CommonType {
             (Self::Double { float: false }, EvalValue::Float32(f)) => {
                 EvalValue::Float(f64::from(f))
             }
-            (Self::DateTime, EvalValue::Date(days)) => {
+            (Self::DateTime { .. }, EvalValue::Date(days)) => {
                 EvalValue::DateTime(i64::from(days) * MICROS_PER_DAY)
             }
+            (Self::DateTime { today }, EvalValue::Time(us)) => EvalValue::DateTime(today + us),
             (_, value) => value,
         }
     }

@@ -105,6 +105,7 @@ fn eval(
     let expr = parsed(sql)?;
     let _guard = stmt_env::enter(StmtEnv {
         stored_expression: true,
+        in_query: false,
         ..stmt_env::get()
     });
     let value = eval_expr_inner(

@@ -141,6 +141,7 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         let reads_snapshot = reads_unlocked(stmt, clauses) && pins_snapshot(&self.config);
         let query = QueryRef::Select(stmt);
+        let _env = crate::stmt_env::enter_query();
         self.exec_locking_query(
             query,
             params,
