@@ -1,0 +1,122 @@
+# COLLATE gives the text of a number, a date or an ENUM.
+CREATE TABLE t (id INT PRIMARY KEY, a INT, d DATE, m DECIMAL(5,2), f DOUBLE, en ENUM('z','a'), tm TIME, y YEAR, bt BIT(8), j JSON, vb VARBINARY(5))
+INSERT INTO t VALUES (1,10,'2024-01-05',1.50,2.5,'z','10:00:00',2024,65,'"x"','ab'),(2,9,'2023-01-05',10.50,1e20,'a','09:00:00',1999,66,'1','B'),(3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)
+SELECT id, a COLLATE utf8mb4_bin, d COLLATE utf8mb4_bin, m COLLATE utf8mb4_bin, f COLLATE utf8mb4_bin, en COLLATE utf8mb4_bin, tm COLLATE utf8mb4_bin, y COLLATE utf8mb4_bin FROM t ORDER BY id
+= 1 | 10 | 2024-01-05 | 1.50 | 2.5 | z | 10:00:00 | 2024
+= 2 | 9 | 2023-01-05 | 10.50 | 1e20 | a | 09:00:00 | 1999
+= 3 | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+SELECT id, a COLLATE utf8mb4_bin + 1, m COLLATE utf8mb4_bin + 1, en COLLATE utf8mb4_bin + 0, d COLLATE utf8mb4_bin + 0, tm COLLATE utf8mb4_bin + 0, y COLLATE utf8mb4_bin + 1 FROM t ORDER BY id
+= 1 | 11 | 2.5 | 0 | 2024 | 10 | 2025
+= 2 | 10 | 11.5 | 0 | 2023 | 9 | 2000
+= 3 | NULL | NULL | NULL | NULL | NULL | NULL
+SELECT id, a COLLATE utf8mb4_bin < '5', d COLLATE utf8mb4_bin < '2024-1-1', d COLLATE utf8mb4_bin = '2024-1-5', tm COLLATE utf8mb4_bin = '100000', m COLLATE utf8mb4_bin = '1.5', y COLLATE utf8mb4_bin < '3' FROM t ORDER BY id
+= 1 | 1 | 1 | 0 | 0 | 0 | 1
+= 2 | 0 | 1 | 0 | 0 | 0 | 1
+= 3 | NULL | NULL | NULL | NULL | NULL | NULL
+SELECT id, a COLLATE utf8mb4_bin < 5, d COLLATE utf8mb4_bin < 20240101 FROM t ORDER BY id
+= 1 | 0 | 1
+= 2 | 0 | 1
+= 3 | NULL | NULL
+SELECT id FROM t WHERE a COLLATE utf8mb4_bin < '5'
+= 1
+SELECT id FROM t WHERE a COLLATE utf8mb4_bin BETWEEN '0' AND '5'
+= 1
+SELECT id FROM t WHERE a COLLATE utf8mb4_bin IN ('010', '9')
+= 2
+SELECT id FROM t ORDER BY a COLLATE utf8mb4_bin
+= 3
+= 1
+= 2
+SELECT id FROM t ORDER BY m COLLATE utf8mb4_bin DESC
+= 2
+= 1
+= 3
+SELECT MAX(a COLLATE utf8mb4_bin), MIN(m COLLATE utf8mb4_bin), MAX(d COLLATE utf8mb4_bin) FROM t
+= 9 | 1.50 | 2024-01-05
+SELECT GREATEST(a COLLATE utf8mb4_bin, '5'), IF(a COLLATE utf8mb4_bin, 1, 0), NOT a COLLATE utf8mb4_bin FROM t ORDER BY id
+= 5 | 1 | 0
+= 9 | 1 | 0
+= NULL | 0 | NULL
+SELECT COUNT(*) FROM t WHERE a COLLATE utf8mb4_bin
+= 2
+SELECT COUNT(*) FROM t WHERE m COLLATE utf8mb4_bin
+= 2
+SELECT x.id, y.id FROM t x JOIN t y ON x.a COLLATE utf8mb4_bin < y.m COLLATE utf8mb4_bin  ORDER BY 1, 2
+= 1 | 2
+SELECT x.id, y.id FROM t x JOIN t y ON x.a COLLATE utf8mb4_bin = CONCAT(y.a) ORDER BY 1
+= 1 | 1
+= 2 | 2
+SELECT a COLLATE utf8mb4_bin c, COUNT(*) FROM t GROUP BY c ORDER BY c
+= NULL | 1
+= 10 | 1
+= 9 | 1
+SELECT DISTINCT a COLLATE utf8mb4_bin c FROM t ORDER BY 1
+= NULL
+= 10
+= 9
+SELECT CASE a COLLATE utf8mb4_bin WHEN '010' THEN 1 WHEN '10' THEN 2 END FROM t ORDER BY id
+= 2
+= NULL
+= NULL
+SELECT NULLIF(a COLLATE utf8mb4_bin, '010') FROM t ORDER BY id
+= 10
+= 9
+= NULL
+CREATE TABLE ct AS SELECT a COLLATE utf8mb4_bin c, d COLLATE utf8mb4_bin e, m COLLATE utf8mb4_bin g, en COLLATE utf8mb4_bin h FROM t
+SELECT COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'ct' ORDER BY 1
+= c | varchar(11) | utf8mb4_bin
+= e | varchar(10) | utf8mb4_bin
+= g | varchar(7) | utf8mb4_bin
+= h | varchar(1) | utf8mb4_bin
+SELECT * FROM ct ORDER BY 1
+= NULL | NULL | NULL | NULL
+= 10 | 2024-01-05 | 1.50 | z
+= 9 | 2023-01-05 | 10.50 | a
+SELECT 10 COLLATE utf8mb4_bin < '5', 1 COLLATE utf8mb4_bin = '01', TRUE COLLATE utf8mb4_bin
+= 1 | 0 | 1
+SELECT SUM(a COLLATE utf8mb4_bin), ROW_NUMBER() OVER (ORDER BY MAX(a) COLLATE utf8mb4_bin) FROM t
+= 19 | 1
+SELECT id, ROW_NUMBER() OVER (ORDER BY a COLLATE utf8mb4_bin) FROM t ORDER BY id
+= 1 | 2
+= 2 | 3
+= 3 | 1
+SELECT id FROM t WHERE id COLLATE utf8mb4_bin = '01'
+SELECT id FROM t WHERE id COLLATE utf8mb4_bin = 1
+= 1
+SELECT id FROM t WHERE id COLLATE utf8mb4_bin > 1
+= 2
+= 3
+SELECT 'a' COLLATE utf8mb4_bin
+= a
+CREATE TABLE t5 (a INT, b BIGINT)
+INSERT INTO t5 VALUES (10,9),(9,10),(5,5),(2,10),(NULL,1)
+SELECT a,b, CAST(a AS CHAR(20)) > b COLLATE utf8mb4_bin, CAST(a AS CHAR) > b, a > b COLLATE utf8mb4_bin, CONCAT(a) > b COLLATE utf8mb4_bin, '10' > b COLLATE utf8mb4_bin, a COLLATE utf8mb4_bin, a COLLATE utf8mb4_bin > b, 10 COLLATE utf8mb4_bin > 9, '10' > 9 COLLATE utf8mb4_bin, a = b COLLATE utf8mb4_bin FROM t5 ORDER BY a, b
+= NULL | 1 | NULL | NULL | NULL | NULL | 1 | NULL | NULL | 1 | 0 | NULL
+= 2 | 10 | 1 | 0 | 0 | 1 | 0 | 2 | 0 | 1 | 0 | 0
+= 5 | 5 | 0 | 0 | 0 | 0 | 0 | 5 | 0 | 1 | 0 | 1
+= 9 | 10 | 1 | 0 | 0 | 1 | 0 | 9 | 0 | 1 | 0 | 0
+= 10 | 9 | 0 | 1 | 1 | 0 | 0 | 10 | 1 | 1 | 0 | 0
+SELECT * FROM t5 WHERE CAST(a AS CHAR(20)) > b COLLATE utf8mb4_bin ORDER BY a, b
+= 2 | 10
+= 9 | 10
+SELECT * FROM (SELECT a, b FROM t5 ORDER BY a, b LIMIT 4) d WHERE CAST(d.a AS CHAR(20)) > d.b COLLATE utf8mb4_bin
+= 2 | 10
+= 9 | 10
+SELECT * FROM t5 ORDER BY a COLLATE utf8mb4_bin
+= NULL | 1
+= 10 | 9
+= 2 | 10
+= 5 | 5
+= 9 | 10
+SELECT * FROM t5 WHERE b COLLATE utf8mb4_bin LIKE '1%' ORDER BY a, b
+= NULL | 1
+= 2 | 10
+= 9 | 10
+SELECT MAX(b COLLATE utf8mb4_bin), MIN(a COLLATE utf8mb4_general_ci) FROM t5 ORDER BY a, b
+= 9 | 10
+SELECT LEAST(a COLLATE utf8mb4_bin, b) FROM t5 ORDER BY a, b
+= NULL
+= 10
+= 5
+= 10
+= 10

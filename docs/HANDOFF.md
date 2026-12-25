@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,451 tests in 108 binaries, none ignored, debug build, 2026-12-25.
+The full suite passes on Linux: 1,476 tests in 108 binaries, none ignored, debug build, 2026-12-25.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -161,6 +161,30 @@ report and notes on how the code works are in `docs/audit/`.
 - Character sets: others than `utf8mb4`, `utf8mb3`, `ascii`, `latin1` and `binary` give 1115; texts of the
   smaller ones compare with the nearest collation of `utf8mb4`, and `LENGTH` counts their bytes in UTF-8.
 
+Found by the random comparisons (`tools/compare`) and left as they are:
+
+- Writes: a string that is no number, compared with a number in a correlated subquery or a join, is error
+  1292 for every row that is read. MySQL raises it depending on its plan and on the order of the rows.
+- `REPLACE` counts 3 rows instead of 2 if a cascade removed the second conflicting row. An upsert that
+  assigns `NULL` to a `NULL`, or whose trigger restores the old value, may count as no change.
+- Deleting several parents: 1451 also if a later cascade of the same statement would remove the child.
+- A few refusals are missing: 3823, 1215 for some generated columns, 1235 for `LIMIT` in an `IN` subquery,
+  and 1690 where a branch of `IF` or `CASE` with a huge `DOUBLE` is cast to an integer (it saturates).
+- Without a data directory, rows that the transaction changed are read last. If several rows have a bad
+  value, error 1292 may name another one than MySQL does.
+- `COERCIBILITY` of `CAST(.. AS CHAR)` and `CONVERT(.. USING ..)`, and of `@v` and `GROUP_CONCAT(number)` in
+  a derived table, is 4, in MySQL 2: some comparisons with columns of another collation are not refused with
+  1267. `CONVERT(.. USING utf8mb4)` has the collation of the connection, in MySQL that of the character set.
+- Two string parameters in one `IN` beside a number (`? IN (n, ?)`) compare as strings, in MySQL as numbers.
+- If a row has two errors, the other one may be reported (1364 before 1048, 1264, 1265 and 1366).
+- `DELETE ... WHERE x IN (SELECT ..) ORDER BY .. LIMIT` decides on all rows first; in MySQL a row's cascade changes what
+  the subquery finds for the next one.
+- Gaps in `AUTO_INCREMENT` values differ after a rollback, so generated ids can differ.
+- `1 IN (1 COLLATE utf8mb4_bin, column with another explicit collation)` is refused with 1267.
+- Not analysed: error 1442 for the table that a trigger reads in an upsert (`dmlfuzz.cjs`, seed 54).
+- The number of decimals of `IF`, `CASE`, `UNION` and parameters; the last digit of `VAR_SAMP` and
+  `STDDEV_POP` over a frame.
+
 ## Not a problem
 
 - MySQL 8.4.10 gives wrong rows for a CTE with `INTERSECT` or `EXCEPT` that is read twice, `'0.00' INTERSECT
@@ -177,6 +201,10 @@ report and notes on how the code works are in `docs/audit/`.
   that index (`src/exec/stored_exprs.rs`).
 - A `DATE` in a number column is `20240102`. MySQL does the same, except that it stores
   `20240102000000` when `INSERT ... SELECT` reads the date from a column.
+- MySQL 8.4.10 is wrong, or depends on its plan, in: `INTERSECT ALL` and `EXCEPT ALL` in a CTE that is read
+  twice; `HAVING` on a key of `WITH ROLLUP` (it tests another value than it selects); `ENUM` and `SET` in
+  `IN (subquery)`; error 1048 for a row without `NULL` after an `UPDATE IGNORE` of a join; view columns in
+  `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE`.
 - `RIGHT JOIN` with `(a.x * b.y) IN (SELECT ...)`: the rows were right. MySQL 8.4.2 and 8.4.10 are wrong here
   unless `optimizer_switch='semijoin=off'`; all differences found by the random comparison went away
   with it. `tests/audit_result_types.rs` pins the correct rows. Run the comparison with semi-joins

@@ -70,7 +70,7 @@ pub(super) fn without_default(col: &ColumnDef, ctx: EvalCtx<'_>) -> Result<Value
         return Ok(Value::Null);
     }
     if has_implicit_default(col)
-        && let Some(value) = ignored_default(col)
+        && let Some(value) = omitted_default(col)
     {
         return Ok(value);
     }

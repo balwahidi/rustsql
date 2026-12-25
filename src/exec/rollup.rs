@@ -382,9 +382,53 @@ fn level<'a>(
             keys,
             aliased: Some(stmt),
         };
+        keep_keys(
+            having,
+            &keys[..keys.len() - rolled],
+            &keys[keys.len() - rolled..],
+        );
         rewrite(having, names, rolled)?;
     }
     Ok(query)
+}
+
+/// Makes aggregates of the keys in `HAVING` that a level groups by although it leaves out a column
+/// in them: the column itself is not grouped there. All rows of a group have the same key.
+fn keep_keys<'a>(expr: &mut Expr<'a>, kept: &[Expr<'a>], rolled: &[Expr<'a>]) {
+    if matches!(
+        expr.kind,
+        ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. }
+    ) || matches!(&expr.kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("GROUPING"))
+    {
+        return;
+    }
+    if !kept.iter().any(|key| same_expr(key, expr)) {
+        let Ok(()) = expr.for_each_child_mut(&mut |child| {
+            keep_keys(child, kept, rolled);
+            Ok::<(), std::convert::Infallible>(())
+        });
+        return;
+    }
+    let is_rolled = |part: &Expr<'a>| rolled.iter().any(|key| same_expr(key, part));
+    if !has_part(expr, &is_rolled) {
+        return;
+    }
+    let args = vec![expr.clone()];
+    expr.kind = ExprKind::Aggregate {
+        func: AggFunc::Min,
+        distinct: false,
+        args,
+    };
+}
+
+/// Whether an expression has a part inside it for which `is_part` holds.
+fn has_part<'a>(expr: &Expr<'a>, is_part: &impl Fn(&Expr<'a>) -> bool) -> bool {
+    let mut found = false;
+    let Ok(()) = expr.clone().for_each_child_mut(&mut |child| {
+        found |= is_part(child) || has_part(child, is_part);
+        Ok::<(), std::convert::Infallible>(())
+    });
+    found
 }
 
 /// Names the table of each key that is a column of `FROM`, although a select item has its name.

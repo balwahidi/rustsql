@@ -88,6 +88,8 @@ struct Data {
     constants: Vec<ConstantNote>,
     /// Parts of its conditions that another part makes irrelevant.
     folded_away: Vec<Span>,
+    /// See [`SessionFunctions::set_semijoins`].
+    semijoins: Vec<Span>,
     null_rule: NullRule,
     /// The types of the parameters of the statement that was prepared last.
     param_types: Vec<Option<ParamType>>,
@@ -176,6 +178,8 @@ pub(crate) struct NullRule {
     pub(crate) warns_once: bool,
     /// See [`SessionFunctions::keep_nulls`].
     pub(crate) kept: bool,
+    /// See [`SessionFunctions::assign_nulls`].
+    pub(crate) fails_in_upsert: bool,
 }
 
 pub(crate) struct KeptNulls {
@@ -274,6 +278,7 @@ impl SessionFunctions {
             data.failure = None;
             data.constants.clear();
             data.folded_away.clear();
+            data.semijoins.clear();
             self.0.failed.store(false, Ordering::Relaxed);
             data.null_rule = NullRule::default();
             data.seeded.clear();
@@ -404,6 +409,16 @@ impl SessionFunctions {
         self.data().strict_writes = strict;
     }
 
+    /// Notes the `IN (subquery)` that MySQL runs as joins: a string that is no number then fails in a
+    /// comparison, and is not looked up among the results.
+    pub(crate) fn set_semijoins(&self, spans: Vec<Span>) {
+        self.data().semijoins = spans;
+    }
+
+    pub(in crate::exec) fn is_semijoin(&self, span: Span) -> bool {
+        self.data().semijoins.contains(&span)
+    }
+
     /// Whether bad values fail and whether `IGNORE` turns such errors into warnings.
     pub(crate) fn write_rules(&self) -> (bool, bool) {
         let data = self.data();
@@ -470,6 +485,20 @@ impl SessionFunctions {
         KeptNulls {
             functions: self.clone(),
             before: self.set_null_rule(NullRule { kept: true, ..rule }),
+        }
+    }
+
+    /// Until the result is dropped, `NULL` does what it does in the assignments of an upsert: they
+    /// fail also without strict mode if the rows come from a query.
+    pub(crate) fn assign_nulls(&self) -> KeptNulls {
+        let rule = self.null_rule();
+        let stores_default = rule.stores_default && !rule.fails_in_upsert;
+        KeptNulls {
+            functions: self.clone(),
+            before: self.set_null_rule(NullRule {
+                stores_default,
+                ..rule
+            }),
         }
     }
 

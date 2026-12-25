@@ -1,0 +1,168 @@
+# What a required column stores that is given NULL, DEFAULT or nothing.
+CREATE TABLE a (id INT PRIMARY KEY, n INT NOT NULL, e ENUM('x','y') NOT NULL, st SET('p','q') NOT NULL, s VARCHAR(5) NOT NULL)
+INSERT INTO a VALUES (1,5,'y','q','k'),(2,6,'y','q','k')
+INSERT INTO a VALUES (1,9,'x','p','z') ON DUPLICATE KEY UPDATE n = NULL
+! 1048 23000 Column 'n' cannot be null
+SELECT * FROM a
+= 1 | 5 | y | q | k
+= 2 | 6 | y | q | k
+INSERT INTO a VALUES (1,9,'x','p','z') ON DUPLICATE KEY UPDATE n = (SELECT NULL)
+! 1048 23000 Column 'n' cannot be null
+SELECT * FROM a
+= 1 | 5 | y | q | k
+= 2 | 6 | y | q | k
+UPDATE a SET n=5 WHERE id=1
+INSERT INTO a VALUES (1,9,'x','p','z'),(2,9,'x','p','z') ON DUPLICATE KEY UPDATE n = NULL
+! 1048 23000 Column 'n' cannot be null
+SELECT * FROM a
+= 1 | 5 | y | q | k
+= 2 | 6 | y | q | k
+UPDATE a SET n=5
+INSERT INTO a VALUES (1,9,'x','p','z') ON DUPLICATE KEY UPDATE n = NULLIF(1,1)
+! 1048 23000 Column 'n' cannot be null
+INSERT INTO a VALUES (1,9,'x','p','z') ON DUPLICATE KEY UPDATE e = NULL
+! 1048 23000 Column 'e' cannot be null
+SELECT * FROM a
+= 1 | 5 | y | q | k
+= 2 | 5 | y | q | k
+UPDATE a SET n=5, e='y'
+INSERT INTO a SELECT 1,9,'x','p','z' ON DUPLICATE KEY UPDATE n = NULL
+! 1048 23000 Column 'n' cannot be null
+SELECT * FROM a
+= 1 | 5 | y | q | k
+= 2 | 5 | y | q | k
+UPDATE a SET n=5
+INSERT INTO a SELECT 1,9,'x','p','z' ON DUPLICATE KEY UPDATE n = (SELECT MAX(id) FROM (SELECT 1 AS id) d WHERE id > 5)
+! 1048 23000 Column 'n' cannot be null
+SELECT * FROM a
+= 1 | 5 | y | q | k
+= 2 | 5 | y | q | k
+INSERT IGNORE INTO a VALUES (3,NULL,NULL,NULL,NULL)
+INSERT IGNORE INTO a (id) VALUES (4)
+UPDATE IGNORE a SET e=NULL, st=NULL, n=NULL, s=NULL WHERE id=1
+SELECT id,n,e,e+0,st,st+0,s FROM a
+= 1 | 0 |  | 0 |  | 0 | 
+= 2 | 5 | y | 2 | q | 2 | k
+= 3 | 0 |  | 0 |  | 0 | 
+= 4 | 0 | x | 1 |  | 0 | 
+INSERT INTO a (id,n,e,st,s) VALUES (7,1,'x','p','z'),(8,NULL,'x','p','z')
+! 1048 23000 Column 'n' cannot be null
+INSERT INTO a (id,n,e,st,s) SELECT 8,NULL,'x','p','z'
+! 1048 23000 Column 'n' cannot be null
+SET sql_mode=''
+INSERT INTO a VALUES (5,NULL,'x','p','z')
+! 1048 23000 Column 'n' cannot be null
+INSERT INTO a VALUES (5,1,NULL,NULL,NULL),(6,NULL,NULL,NULL,NULL)
+INSERT INTO a SELECT 9,NULL,NULL,NULL,NULL
+UPDATE a SET e=NULL WHERE id=2
+REPLACE INTO a VALUES (2,1,NULL,NULL,NULL),(3,1,NULL,NULL,NULL)
+SELECT id,n,e,e+0,st,st+0,s FROM a
+= 1 | 0 |  | 0 |  | 0 | 
+= 2 | 1 |  | 0 |  | 0 | 
+= 3 | 1 |  | 0 |  | 0 | 
+= 4 | 0 | x | 1 |  | 0 | 
+= 5 | 1 |  | 0 |  | 0 | 
+= 6 | 0 |  | 0 |  | 0 | 
+= 9 | 0 |  | 0 |  | 0 | 
+DROP TABLE a
+SET sql_mode=''
+CREATE TABLE a (id INT PRIMARY KEY, e ENUM('x','y'), b VARCHAR(3))
+INSERT INTO a VALUES (1,NULL,NULL),(2,'y',NULL)
+ALTER TABLE a MODIFY e ENUM('x','y') NOT NULL
+SELECT id, e, e+0 FROM a
+= 1 |  | 0
+= 2 | y | 2
+ALTER TABLE a ADD f ENUM('p','q') NOT NULL
+SELECT id, f, f+0 FROM a
+= 1 | p | 1
+= 2 | p | 1
+SET sql_mode='STRICT_ALL_TABLES'
+CREATE TABLE e1 (id INT PRIMARY KEY, e ENUM('x','y') NOT NULL, n INT NOT NULL, s VARCHAR(3) NOT NULL, d DATE NOT NULL, z SET('a','b') NOT NULL)
+INSERT INTO e1 VALUES (1, e, n, s, '2020-01-01', z)
+REPLACE INTO e1 VALUES (2, e, n, s, '2020-01-01', z)
+INSERT INTO e1 (id, n, s, d, z) VALUES (3, 1, 'a', '2020-01-01', 'a')
+REPLACE INTO e1 (id, n, s, d, z) VALUES (4, 1, 'a', '2020-01-01', 'a')
+SELECT * FROM e1
+= 1 | x | 0 |  | 2020-01-01 | 
+= 2 | x | 0 |  | 2020-01-01 | 
+= 3 | x | 1 | a | 2020-01-01 | a
+= 4 | x | 1 | a | 2020-01-01 | a
+CREATE TABLE q (a INT PRIMARY KEY, x INT NOT NULL, s VARCHAR(5) NOT NULL DEFAULT 'd', y INT)
+CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, t VARCHAR(50))
+CREATE TRIGGER q_bi BEFORE INSERT ON q FOR EACH ROW BEGIN INSERT INTO log (t) VALUES (CONCAT(NEW.a,'/',IFNULL(NEW.x,'null'),'/',IFNULL(NEW.s,'null'))); SET NEW.x = NEW.x + 1; END
+INSERT IGNORE INTO q (a,x) VALUES (1,NULL)
+INSERT IGNORE INTO q (a,x) VALUES (2,1),(3,NULL),(4,1)
+INSERT IGNORE INTO q (a,x) SELECT 5,NULL
+INSERT INTO q (a,x) VALUES (6,NULL)
+! 1048 23000 Column 'x' cannot be null
+INSERT IGNORE INTO q (a) VALUES (7)
+INSERT IGNORE INTO q (a,x) VALUES (2,NULL)
+INSERT IGNORE INTO q (a,x) VALUES (2,NULL) ON DUPLICATE KEY UPDATE y=5
+REPLACE INTO q (a,x) VALUES (2,NULL)
+! 1048 23000 Column 'x' cannot be null
+INSERT IGNORE INTO q (a,x,s) VALUES (10,3,NULL)
+SELECT * FROM q
+= 2 | 2 | d | NULL
+= 5 | 0 | d | NULL
+= 10 | 4 |  | NULL
+SELECT * FROM log
+= 1 | 1/null/d
+= 2 | 2/1/d
+= 3 | 3/null/d
+= 4 | 5/null/d
+= 6 | 7/null/d
+= 7 | 2/null/d
+= 8 | 2/null/d
+= 10 | 10/3/null
+DROP TRIGGER q_bi
+CREATE TRIGGER q_bi BEFORE INSERT ON q FOR EACH ROW SET NEW.y = 1
+INSERT IGNORE INTO q (a,x) VALUES (11,NULL)
+INSERT IGNORE INTO q (a,x) VALUES (12,1),(13,NULL),(14,1)
+INSERT IGNORE INTO q (a,x) SELECT 15,NULL
+INSERT INTO q (a,x) VALUES (16,1),(17,NULL)
+! 1048 23000 Column 'x' cannot be null
+SET sql_mode=''
+INSERT INTO q (a,x) VALUES (18,1),(19,NULL)
+INSERT INTO q (a,x) VALUES (20,NULL)
+! 1048 23000 Column 'x' cannot be null
+INSERT INTO q (a,x) SELECT 21,NULL
+SELECT * FROM q
+= 2 | 2 | d | NULL
+= 5 | 0 | d | NULL
+= 10 | 4 |  | NULL
+= 11 | 0 | d | 1
+= 12 | 1 | d | 1
+= 13 | 0 | d | 1
+= 14 | 1 | d | 1
+= 15 | 0 | d | 1
+= 18 | 1 | d | 1
+= 19 | 0 | d | 1
+= 21 | 0 | d | 1
+SET sql_mode='STRICT_ALL_TABLES'
+CREATE TRIGGER q_bu BEFORE UPDATE ON q FOR EACH ROW SET NEW.y = 2
+UPDATE IGNORE q SET x = NULL WHERE a IN (2,12) ORDER BY a
+UPDATE q SET x = NULL WHERE a = 14
+! 1048 23000 Column 'x' cannot be null
+INSERT INTO q (a,x) VALUES (2,1) ON DUPLICATE KEY UPDATE x = NULL
+! 1048 23000 Column 'x' cannot be null
+INSERT IGNORE INTO q (a,x) VALUES (2,1) ON DUPLICATE KEY UPDATE x = NULL
+SELECT * FROM q
+= 2 | 0 | d | 2
+= 5 | 0 | d | NULL
+= 10 | 4 |  | NULL
+= 11 | 0 | d | 1
+= 12 | 0 | d | 2
+= 13 | 0 | d | 1
+= 14 | 1 | d | 1
+= 15 | 0 | d | 1
+= 18 | 1 | d | 1
+= 19 | 0 | d | 1
+= 21 | 0 | d | 1
+DROP TRIGGER q_bu
+CREATE TRIGGER q_ai AFTER INSERT ON q FOR EACH ROW SET @z = NEW.x
+DROP TRIGGER q_bi
+INSERT IGNORE INTO q (a,x) VALUES (31,NULL)
+SELECT @z
+= 0
+SELECT * FROM q WHERE a=31
+= 31 | 0 | d | NULL

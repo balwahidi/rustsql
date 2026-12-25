@@ -8,7 +8,7 @@ use crate::log::{self, LogLevel};
 /// The results that the keys of indexes on expressions and `VIRTUAL` columns are made with. It goes
 /// up when an expression gets another result that such a key can hold: `PersistentStore` then
 /// builds these indexes again the first time it opens a database of an older build.
-pub(super) const INDEX_KEY_REVISION: u32 = 5;
+pub(super) const INDEX_KEY_REVISION: u32 = 6;
 
 /// The same for the keys of texts with a collation that does not compare bytes, in all indexes and
 /// primary keys: [`Collation::sort_key`], [`text_key`] and the words of full-text indexes.

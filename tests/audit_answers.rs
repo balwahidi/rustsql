@@ -136,6 +136,10 @@ fn cells(row: &[u8], columns: u64) -> Vec<String> {
 fn replay(file: &str) {
     let server = LoopbackServer::bind(ServerConfig::new(0, "app", "secret", "appdb")).unwrap();
     let mut client = Client::connect(server.port());
+    // The database of `record.cjs`, which some errors name.
+    for sql in ["CREATE DATABASE answers", "USE answers"] {
+        assert!(client.answer(sql).is_empty(), "{sql}");
+    }
     let mut wrong = String::new();
     let mut lines = file
         .lines()
@@ -178,10 +182,16 @@ macro_rules! answers {
 
 answers! {
     aggregate_numbers
+    between_in_derived_tables
+    between_of_two_collations
     binary_numbers
     binary_strings
     bit_literals
+    bits_of_subqueries
+    collated_numbers
     collations
+    collations_of_derived_columns
+    converted_strings
     created_decimals
     created_types
     dates_beside_numbers
@@ -194,15 +204,29 @@ answers! {
     group_concat
     group_concat_warnings
     gtid_sets
+    ids_in_upserts
+    index_only_rows
     json_table
     json_values
+    keys_in_rollup_having
+    negated_numbers
+    nulls_for_required
+    nulls_in_upserts
     odbc_escapes
+    plus_signs
     regexps
+    replaced_rows
+    respelled_parents
+    semijoin_strings
     settings_out_of_range
     stored_times
+    subquery_values
     times_as_numbers
     times_in_choices
     unsigned_numbers
+    upserted_rows
+    upserted_views
+    upserts_beside_triggers
     user_variables
     week_format
     xml

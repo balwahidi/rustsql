@@ -525,6 +525,9 @@ fn as_decimal(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<Dec
     if let Some(d) = super::eval_as_decimal(value) {
         return Ok(d);
     }
+    if let EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) = value {
+        return Ok(DecimalVal::from_i128(temporal_number(value)));
+    }
     Ok(DecimalVal::new(i128::from(bits(value, ctx, span)?), 0))
 }
 

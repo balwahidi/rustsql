@@ -74,7 +74,7 @@ pub fn coerce_dml(
     }
 }
 
-/// The value MySQL stores in a `NOT NULL` column that is given none. `None` for the types whose
+/// The value MySQL stores in a `NOT NULL` column that is given `NULL`. `None` for the types whose
 /// zero value RustSQL cannot hold.
 pub fn ignored_default(col: &ColumnDef) -> Option<Value> {
     let zero = match col.col_type {
@@ -84,7 +84,12 @@ pub fn ignored_default(col: &ColumnDef) -> Option<Value> {
         | ColumnType::Blob
         | ColumnType::VarBinary(_)
         | ColumnType::Binary(_) => EvalValue::Text("".into()),
-        ColumnType::Enum => EvalValue::Int(1),
+        ColumnType::Enum => {
+            return Some(Value::Enum {
+                idx: 0,
+                label: "".into(),
+            });
+        }
         ColumnType::Json => EvalValue::Text("null".into()),
         ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => return None,
         _ => EvalValue::Int(0),
@@ -94,10 +99,13 @@ pub fn ignored_default(col: &ColumnDef) -> Option<Value> {
 
 /// What a column without a default stores when nothing names it and the statement goes on.
 pub fn omitted_default(col: &ColumnDef) -> Option<Value> {
-    if col.not_null {
-        ignored_default(col)
-    } else {
+    if !col.not_null {
         Some(Value::Null)
+    } else if col.col_type == ColumnType::Enum {
+        // The first member, and not the empty value that a given `NULL` becomes.
+        coerce_for_column(EvalValue::Int(1), col, 1, true).ok()
+    } else {
+        ignored_default(col)
     }
 }
 

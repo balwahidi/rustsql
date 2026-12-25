@@ -404,6 +404,11 @@ fn source_name<'q>(
             }
             SelectProjectionItem::Expr { expr, .. } => {
                 if at == position {
+                    let mut expr = expr;
+                    // MySQL drops a plus sign when it reads the statement.
+                    while let ExprKind::UnaryPos(inner) = &expr.kind {
+                        expr = inner;
+                    }
                     let ExprKind::Column { table, column, .. } = &expr.kind else {
                         return None;
                     };

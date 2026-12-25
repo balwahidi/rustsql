@@ -33,11 +33,55 @@ fn ambiguous(name: &str) -> SqlError {
     )
 }
 
-fn has_column(schema: &TableSchema, name: &str) -> bool {
-    schema
-        .columns
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case(name))
+fn has_column(columns: &[String], name: &str) -> bool {
+    columns.iter().any(|c| c.eq_ignore_ascii_case(name))
+}
+
+/// Finds the names in the assignments of an insert into the view `chain` that the new row called
+/// `alias` does not have, or has as well as the view. `given` are the columns of the table that
+/// the statement gives values for.
+pub(super) fn check_view_names(
+    stmt: &InsertStmt<'_>,
+    alias: &Ident<'_>,
+    chain: &ResolvedViewChain,
+    given: &[Ident<'_>],
+) -> Result<(), SqlError> {
+    if alias.name == chain.outer_view_name {
+        return Err(SqlError::non_unique_table_alias(
+            &alias.name,
+            Some(alias.span),
+        ));
+    }
+    let is_given = |name: &str| given.iter().any(|c| c.name.eq_ignore_ascii_case(name));
+    let is_shown = |name: &str| {
+        let mut columns = chain.col_map.iter();
+        columns.any(|(shown, _)| shown.eq_ignore_ascii_case(name))
+    };
+    for assignment in &stmt.on_duplicate {
+        let wrong = std::cell::Cell::new(None);
+        crate::exec::expr_any(&assignment.value, &|kind| {
+            let ExprKind::Column { table, column, .. } = kind else {
+                return false;
+            };
+            let name = column.name.as_ref();
+            match table {
+                None if is_given(name) && is_shown(name) => wrong.set(Some(ambiguous(name))),
+                Some(table) if table.name.eq_ignore_ascii_case(&alias.name) && !is_given(name) => {
+                    wrong.set(Some(SqlError::unknown_column(
+                        &format!("{}.{name}", table.name),
+                        "field list",
+                        Some(column.span),
+                    )));
+                }
+                _ => {}
+            }
+            false
+        });
+        if let Some(err) = wrong.take() {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 impl Session {
@@ -75,20 +119,49 @@ impl Session {
                 Some(alias.span),
             ));
         }
-        let Ok((db, _, schema)) = base else {
-            return if stmt.row_columns.is_empty() {
-                Ok(None)
-            } else {
-                Err(base.expect_err("no table"))
-            };
-        };
-        let targets: Vec<String> = if stmt.columns.is_empty() {
-            schema
-                .visible_columns()
-                .map(|(_, c)| c.name.clone())
-                .collect()
-        } else {
-            stmt.columns.iter().map(|c| c.name.to_string()).collect()
+        let (db, called, columns, targets) = match base {
+            Ok((db, _, schema)) => {
+                let targets: Vec<String> = if stmt.columns.is_empty() {
+                    schema
+                        .visible_columns()
+                        .map(|(_, c)| c.name.clone())
+                        .collect()
+                } else {
+                    stmt.columns.iter().map(|c| c.name.to_string()).collect()
+                };
+                let columns: Vec<String> = schema.columns.into_iter().map(|c| c.name).collect();
+                (db, schema.name, columns, targets)
+            }
+            // The names of a view are checked when the statement is rewritten for its table.
+            Err(_) if stmt.row_columns.is_empty() => return Ok(None),
+            Err(err) => {
+                let found = (stmt.table.schema_name())
+                    .or(self.config.database.as_deref())
+                    .and_then(|db| self.lookup_view_def_in_db(db, stmt.table.table_name()));
+                let Some((db, view)) = found else {
+                    return Err(err);
+                };
+                let Some(chain) = self.resolve_view_chain_in_session(&db, &view) else {
+                    return Ok(None);
+                };
+                let of_table = |at: Option<usize>| match at {
+                    Some(at) => chain.base_schema.columns[at].name.clone(),
+                    None => String::new(),
+                };
+                let targets: Vec<String> = if stmt.columns.is_empty() {
+                    chain.col_map.iter().map(|(_, at)| of_table(*at)).collect()
+                } else {
+                    (stmt.columns.iter())
+                        .map(|given| {
+                            let mut shown = chain.col_map.iter();
+                            let named = shown.find(|(n, _)| n.eq_ignore_ascii_case(&given.name));
+                            named.map_or_else(String::new, |(_, at)| of_table(*at))
+                        })
+                        .collect()
+                };
+                let columns = chain.col_map.iter().map(|(n, _)| n.clone()).collect();
+                (db, chain.outer_view_name, columns, targets)
+            }
         };
         let unknown = |table: &Ident<'_>, column: &Ident<'_>| {
             SqlError::unknown_column(
@@ -105,7 +178,7 @@ impl Session {
                 ..column.clone()
             })),
             table: Some(Ident {
-                name: Cow::Owned(schema.name.clone()),
+                name: Cow::Owned(called.clone()),
                 ..column.clone()
             }),
             column: column.clone(),
@@ -121,13 +194,17 @@ impl Session {
                         return Ok(());
                     };
                     if targets.iter().any(|t| t.eq_ignore_ascii_case(&column.name)) {
-                        return Ok(());
+                        // The table and the new row both have it.
+                        return match table {
+                            None if !reads_tables => Err(ambiguous(&column.name)),
+                            _ => Ok(()),
+                        };
                     }
                     match table {
                         Some(table) if table.name.eq_ignore_ascii_case(&alias.name) => {
                             return Err(unknown(table, column));
                         }
-                        None if reads_tables && has_column(&schema, &column.name) => {
+                        None if reads_tables && has_column(&columns, &column.name) => {
                             expr.kind = of_table(column);
                         }
                         _ => {}
@@ -184,12 +261,12 @@ impl Session {
                     Some(_) => {}
                     None => {
                         if let Some(target) = target_of(&column.name) {
-                            if has_column(&schema, &column.name) {
+                            if has_column(&columns, &column.name) {
                                 return Err(ambiguous(&column.name));
                             }
                             column.name = Cow::Owned(target);
                             *table = Some(alias.clone());
-                        } else if reads_tables && has_column(&schema, &column.name) {
+                        } else if reads_tables && has_column(&columns, &column.name) {
                             expr.kind = of_table(column);
                         }
                     }
@@ -235,7 +312,11 @@ impl Session {
                 }
             }
         }
-        let (_, _, target) = self.lookup_table_schema(&stmt.table, false)?;
+        let target = match self.lookup_table_schema(&stmt.table, false) {
+            Ok((_, _, schema)) => schema.columns.into_iter().map(|c| c.name).collect(),
+            // A view.
+            Err(err) => self.columns_of_table(&stmt.table).ok_or(err)?,
+        };
         let mut source = SourceColumns {
             tables,
             read: Vec::new(),
@@ -265,7 +346,7 @@ impl Session {
                 };
                 let in_target = match table {
                     Some(t) => t.name.eq_ignore_ascii_case(stmt.table.table_name()),
-                    None => has_column(&target, &column.name),
+                    None => (target.iter()).any(|c| c.eq_ignore_ascii_case(&column.name)),
                 };
                 if in_target {
                     return Err(ambiguous(&match table {
@@ -338,8 +419,9 @@ impl Session {
             // The assignments are still checked.
             read.push(vec![Value::Null; extra]);
         }
-        let (_, _, target) = self.lookup_table_schema(&stmt.table, false)?;
-        if let Ok(targets) = resolve_insert_column_indices(&target, stmt) {
+        if let Ok((_, _, target)) = self.lookup_table_schema(&stmt.table, false)
+            && let Ok(targets) = resolve_insert_column_indices(&target, stmt)
+        {
             assign_query_rows(&mut rows, &columns[..width], body, &target, &targets);
         }
         self.config.functions.set_row_params(read);

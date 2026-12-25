@@ -1,0 +1,234 @@
+# REPLACE: which rows go, and how many count.
+CREATE TABLE r1 (id INT PRIMARY KEY, v INT, u INT UNIQUE)
+CREATE TABLE r2 (id INT PRIMARY KEY, v INT, u INT, UNIQUE KEY (u), KEY(v))
+CREATE TABLE r3 (id INT PRIMARY KEY, v INT)
+CREATE TABLE ch (p INT, FOREIGN KEY (p) REFERENCES r3(id) ON DELETE CASCADE)
+INSERT INTO r1 VALUES (1,1,1),(2,2,2)
+SELECT ROW_COUNT()
+= 2
+INSERT INTO r2 VALUES (1,1,1),(2,2,2)
+SELECT ROW_COUNT()
+= 2
+INSERT INTO r3 VALUES (1,1),(2,2)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO r1 VALUES (1,1,1)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO r1 VALUES (1,1,1),(2,2,2),(3,3,3)
+SELECT ROW_COUNT()
+= 5
+REPLACE INTO r1 VALUES (1,2,1)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO r1 VALUES (5,2,1)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO r2 VALUES (1,1,NULL)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO r2 VALUES (1,1,NULL)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO r2 VALUES (1,1,5)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO r2 VALUES (1,1,5)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO r3 VALUES (1,1)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO r1 SELECT * FROM r1 ORDER BY id
+SELECT ROW_COUNT()
+= 6
+CREATE TRIGGER t1 BEFORE UPDATE ON r2 FOR EACH ROW SET NEW.v=NEW.v
+REPLACE INTO r2 VALUES (1,1,5)
+SELECT ROW_COUNT()
+= 2
+CREATE TRIGGER t2 AFTER DELETE ON r2 FOR EACH ROW SET @a=1
+REPLACE INTO r2 VALUES (1,1,5)
+SELECT ROW_COUNT()
+= 2
+CREATE TABLE r4 (id INT, v INT, UNIQUE KEY (id))
+INSERT INTO r4 VALUES (1,1)
+SELECT ROW_COUNT()
+= 1
+REPLACE INTO r4 VALUES (1,1)
+SELECT ROW_COUNT()
+= 1
+CREATE TABLE r5 (id INT PRIMARY KEY, v INT, g INT AS (v+1) VIRTUAL, h INT AS (v*2) STORED)
+INSERT INTO r5 (id,v) VALUES (1,1)
+SELECT ROW_COUNT()
+= 1
+REPLACE INTO r5 (id,v) VALUES (1,1)
+SELECT ROW_COUNT()
+= 1
+CREATE TABLE r6 (id INT PRIMARY KEY, t TEXT, d DECIMAL(5,2), s VARCHAR(5) COLLATE utf8mb4_0900_ai_ci)
+INSERT INTO r6 VALUES (1,'abc',1.5,'a')
+SELECT ROW_COUNT()
+= 1
+REPLACE INTO r6 VALUES (1,'abc',1.50,'a')
+SELECT ROW_COUNT()
+= 1
+REPLACE INTO r6 VALUES (1,'abc',1.50,'A')
+SELECT ROW_COUNT()
+= 2
+CREATE TABLE k (a INT NOT NULL, b INT NOT NULL, x INT, PRIMARY KEY (a,b))
+INSERT INTO k (b) VALUES (1)
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (b) VALUES (1)
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+INSERT INTO k (b) SELECT 1
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+INSERT INTO k (b) SELECT id FROM r1 WHERE id > 99
+SELECT ROW_COUNT()
+= 0
+INSERT IGNORE INTO k (b) SELECT 1
+SELECT ROW_COUNT()
+= 1
+INSERT INTO k (a,b) SELECT NULL, 1
+! 1048 23000 Column 'a' cannot be null
+SELECT ROW_COUNT()
+= -1
+SELECT * FROM k
+= 0 | 1 | NULL
+DROP TABLE k
+CREATE TABLE k (a INT NOT NULL, b VARCHAR(6) NOT NULL, x INT, y INT, PRIMARY KEY (a,b))
+CREATE TABLE s (id INT PRIMARY KEY, x VARCHAR(5))
+INSERT INTO s VALUES (1,'a'),(2,NULL),(3,'b')
+SELECT ROW_COUNT()
+= 3
+REPLACE INTO k (b) SELECT 'a'
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (b) SELECT x FROM s
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (b,x) SELECT x, -3 FROM s WHERE id=1 ORDER BY id
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+INSERT INTO k (b,x) SELECT x, -3 FROM s ORDER BY id
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (a,b) SELECT id, x FROM s
+! 1048 23000 Column 'b' cannot be null
+SELECT ROW_COUNT()
+= -1
+INSERT INTO k (a,b) SELECT id, x FROM s
+! 1048 23000 Column 'b' cannot be null
+SELECT ROW_COUNT()
+= -1
+INSERT IGNORE INTO k (a,b) SELECT id, x FROM s
+SELECT ROW_COUNT()
+= 3
+REPLACE INTO k (b) VALUES ('a')
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (a,b) VALUES (1,NULL)
+! 1048 23000 Column 'b' cannot be null
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (a,b) VALUES (1,'c'),(1,NULL)
+! 1048 23000 Column 'b' cannot be null
+SELECT ROW_COUNT()
+= -1
+INSERT INTO k (a,b) VALUES (1,'c'),(1,NULL)
+! 1048 23000 Column 'b' cannot be null
+SELECT ROW_COUNT()
+= -1
+SELECT * FROM k
+= 1 | a | NULL | NULL
+= 2 |  | NULL | NULL
+= 3 | b | NULL | NULL
+CREATE TABLE l (n INT)
+CREATE TRIGGER kt AFTER INSERT ON k FOR EACH ROW INSERT INTO l VALUES (NEW.x)
+REPLACE INTO k (b) SELECT 'a'
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (b,x) SELECT x, -3 FROM s WHERE id=1 ORDER BY id
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+INSERT INTO k (b,x) SELECT x, -3 FROM s WHERE id=1 ORDER BY id
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+INSERT INTO k (b,x) VALUES ('a',2)
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (b,x) VALUES ('a',2)
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (a,b) SELECT id, x FROM s
+! 1048 23000 Column 'b' cannot be null
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO k (a,b) VALUES (1,'c'),(1,NULL)
+! 1048 23000 Column 'b' cannot be null
+SELECT ROW_COUNT()
+= -1
+SELECT * FROM k
+= 1 | a | NULL | NULL
+= 2 |  | NULL | NULL
+= 3 | b | NULL | NULL
+SELECT * FROM l
+DROP TRIGGER kt
+CREATE TRIGGER kt AFTER DELETE ON k FOR EACH ROW INSERT INTO l VALUES (OLD.x)
+REPLACE INTO k (b,x) SELECT x, -3 FROM s WHERE id=1 ORDER BY id
+! 1364 HY000 Field 'a' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+UPDATE k SET b=NULL
+! 1048 23000 Column 'b' cannot be null
+SELECT ROW_COUNT()
+= -1
+CREATE TABLE v1 (id INT PRIMARY KEY, v INT, s VARCHAR(5) NOT NULL, k INT, UNIQUE(k))
+CREATE VIEW w2 AS SELECT id, v, s, k FROM v1 WHERE v < 6 WITH CHECK OPTION
+CREATE VIEW w3 AS SELECT id, v, s, k FROM v1 WHERE v < 6
+INSERT INTO v1 VALUES (1, 7, 'a', 1), (2, 3, 'b', 2)
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO w2 (id, v, s) VALUES (1, 1, 'x')
+! 3059 HY000 REPLACE cannot be executed as it requires deleting rows that are not in the view
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO w2 (id, v, s) VALUES (2, 1, 'x')
+SELECT ROW_COUNT()
+= 2
+REPLACE INTO w2 (id, v, s) SELECT 1, 1, 'x'
+! 3059 HY000 REPLACE cannot be executed as it requires deleting rows that are not in the view
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO w2 (id, v, s, k) VALUES (3, 1, 'y', 1)
+! 3059 HY000 REPLACE cannot be executed as it requires deleting rows that are not in the view
+SELECT ROW_COUNT()
+= -1
+REPLACE INTO w2 (id, v, s, k) VALUES (3, 1, 'y', 3), (1, 1, 'y', 3)
+! 3059 HY000 REPLACE cannot be executed as it requires deleting rows that are not in the view
+SELECT ROW_COUNT()
+= -1
+SELECT * FROM v1
+= 1 | 7 | a | 1
+= 2 | 1 | x | NULL
+REPLACE INTO w3 (id, v, s) VALUES (1, 1, 'x')
+! 3059 HY000 REPLACE cannot be executed as it requires deleting rows that are not in the view
+SELECT ROW_COUNT()
+= -1
+SELECT * FROM v1
+= 1 | 7 | a | 1
+= 2 | 1 | x | NULL

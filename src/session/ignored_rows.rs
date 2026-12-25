@@ -140,7 +140,7 @@ impl Session {
         for (idx, col) in schema.columns.iter().enumerate() {
             if omitted.get(idx) == Some(&true)
                 && matches!(row[idx], Value::Null)
-                && let Some(zero) = ignored_default(col)
+                && let Some(zero) = omitted_default(col)
             {
                 row[idx] = zero;
             }

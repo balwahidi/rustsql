@@ -1,0 +1,95 @@
+# INSERT ... ON DUPLICATE KEY UPDATE with omitted keys, views and row aliases.
+SET sql_mode='STRICT_ALL_TABLES'
+CREATE TABLE r1 (id INT PRIMARY KEY)
+INSERT INTO r1 VALUES (1)
+SELECT ROW_COUNT()
+= 1
+CREATE TABLE amb (id INT PRIMARY KEY, v INT)
+INSERT INTO amb VALUES (1,1) AS new ON DUPLICATE KEY UPDATE v = v + 1
+! 1052 23000 Column 'v' in field list is ambiguous
+SELECT ROW_COUNT()
+= -1
+INSERT INTO amb VALUES (1,1) AS new ON DUPLICATE KEY UPDATE v = v + 1
+! 1052 23000 Column 'v' in field list is ambiguous
+SELECT ROW_COUNT()
+= -1
+INSERT INTO amb VALUES (1,1) AS new ON DUPLICATE KEY UPDATE v = LAST_INSERT_ID(id)
+! 1052 23000 Column 'id' in field list is ambiguous
+SELECT ROW_COUNT()
+= -1
+INSERT INTO amb VALUES (2,1) AS new ON DUPLICATE KEY UPDATE v = LAST_INSERT_ID(id)
+! 1052 23000 Column 'id' in field list is ambiguous
+SELECT ROW_COUNT()
+= -1
+SELECT * FROM amb
+CREATE VIEW va AS SELECT id, v FROM amb
+CREATE VIEW vb AS SELECT id AS i, v AS w FROM amb
+INSERT INTO va (id, v) SELECT 1, id FROM r1 WHERE id=1 ON DUPLICATE KEY UPDATE va.v = 7
+SELECT ROW_COUNT()
+= 1
+INSERT INTO va (id, v) SELECT z.id, z.id FROM r1 z WHERE id=1 ON DUPLICATE KEY UPDATE va.v = va.v + z.id
+SELECT ROW_COUNT()
+= 2
+INSERT INTO vb (i, w) SELECT z.id, z.id FROM r1 z WHERE id=1 ON DUPLICATE KEY UPDATE vb.w = vb.w + z.id
+SELECT ROW_COUNT()
+= 2
+INSERT INTO va (id, v) VALUES (1,1) ON DUPLICATE KEY UPDATE va.v = va.v + 1
+SELECT ROW_COUNT()
+= 2
+SELECT * FROM amb
+= 1 | 4
+CREATE TABLE u1 (id INT PRIMARY KEY, n INT, c VARCHAR(3) NOT NULL, UNIQUE(n), UNIQUE(c))
+INSERT INTO u1 (n) VALUES (7) ON DUPLICATE KEY UPDATE n = 1
+! 1364 HY000 Field 'id' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+INSERT IGNORE INTO u1 (n) VALUES (7), (8), (9) ON DUPLICATE KEY UPDATE n = n + 10
+SELECT ROW_COUNT()
+= 5
+SELECT * FROM u1
+= 0 | 27 | 
+SET sql_mode = ''
+INSERT INTO u1 (id, n) VALUES (3, 7), (4, 9) ON DUPLICATE KEY UPDATE n = n + 10
+SELECT ROW_COUNT()
+= 4
+INSERT INTO u1 (n) SELECT 5 ON DUPLICATE KEY UPDATE n = n + 10
+SELECT ROW_COUNT()
+= 2
+INSERT INTO u1 (n) VALUES (5) AS nw ON DUPLICATE KEY UPDATE n = nw.n + nw.id
+! 1054 42S22 Unknown column 'nw.id' in 'field list'
+SELECT ROW_COUNT()
+= -1
+SELECT * FROM u1
+= 0 | 57 | 
+SET sql_mode='STRICT_ALL_TABLES'
+CREATE TABLE tg (id INT PRIMARY KEY, n INT NOT NULL, c VARCHAR(3) NOT NULL, e ENUM('x','y') NOT NULL, UNIQUE(n))
+CREATE TRIGGER tg_ai AFTER INSERT ON tg FOR EACH ROW SET @x = NEW.id
+CREATE TRIGGER tg_au AFTER UPDATE ON tg FOR EACH ROW SET @y = NEW.id
+INSERT INTO tg (id) VALUES (1) ON DUPLICATE KEY UPDATE n = 2
+! 1364 HY000 Field 'n' doesn't have a default value
+SELECT ROW_COUNT()
+= -1
+INSERT INTO tg (id, n, c) VALUES (1, 1, 'a') ON DUPLICATE KEY UPDATE n = 2
+SELECT ROW_COUNT()
+= 1
+INSERT IGNORE INTO tg (id, c) VALUES (2, 'a'), (3, 'b') ON DUPLICATE KEY UPDATE n = 5
+SELECT ROW_COUNT()
+= 3
+INSERT IGNORE INTO tg (n) VALUES (7), (8) ON DUPLICATE KEY UPDATE n = 9
+SELECT ROW_COUNT()
+= 3
+SELECT * FROM tg
+= 0 | 9 |  | x
+= 1 | 1 | a | x
+= 2 | 5 | a | x
+SET sql_mode=''
+INSERT INTO tg (n) VALUES (7), (8) ON DUPLICATE KEY UPDATE c = DEFAULT, e = DEFAULT
+REPLACE INTO tg (n) VALUES (9), (10)
+SELECT ROW_COUNT()
+= 4
+SELECT * FROM tg
+= 0 | 10 |  | x
+= 1 | 1 | a | x
+= 2 | 5 | a | x
+SELECT @x, @y
+= 0 | 0
