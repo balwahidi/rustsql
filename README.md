@@ -142,7 +142,9 @@ rustsql import  --data-dir ./mydb-imported --input ./mydb.sql
 | between that and 10% slower | 11 |
 | slower by more than 10% | 2 |
 
-The geometric mean of the times is 0.66 of MySQL's. The two are `SELECT DISTINCT` of an indexed integer column (1.22 times MySQL's time) and `STR_TO_DATE` with names of months (1.10). Of the 10 writes of 1,000 rows each, two are slower by more than 10%: an `UPDATE` of a column without an index (1.22) and `INSERT ... SELECT` (1.14); their geometric mean is 0.90. Runs differ by about 20%, for some statements by more. Some of the others:
+The geometric mean of the times is 0.66 of MySQL's. The two are `SELECT DISTINCT` of an indexed integer column (1.22 times MySQL's time) and `STR_TO_DATE` with names of months (1.10). Of the 10 writes of 1,000 rows each, two are slower by more than 10%: an `UPDATE` of a column without an index (1.22) and `INSERT ... SELECT` (1.14); their geometric mean is 0.90. Runs differ by about 20%, for some statements by more. Everything that was slower at all is listed in [docs/HANDOFF.md](docs/HANDOFF.md).
+
+RustSQL was a release build of commit `75e209f` with its default page cache of 32 MB. MySQL had a buffer pool of 64 MB. Some of the others:
 
 | Statement | Time relative to MySQL |
 |---|---:|
@@ -159,21 +161,24 @@ The geometric mean of the times is 0.66 of MySQL's. The two are `SELECT DISTINCT
 | one row by primary key | 0.93 |
 | join of a few rows by key | 1.07 |
 
-Many connections at once, on the same day and machine, with the client on it too. Both servers sync the log before they answer a write (`innodb_flush_log_at_trx_commit=1`, no binary log). Statements per second, the median of nine runs of 1.5 seconds. The machine was faster than for the earlier numbers of this table, so only compare the two servers:
+Many connections at once, on the same day and machine, with the client on it too. Both servers sync the log before they answer a write (`innodb_flush_log_at_trx_commit=1`, no binary log). Statements per second, the median of nine runs of 1.5 seconds. Only the ratio of the two servers says something: the same machine was about half as fast on another occasion.
 
 | Statement | Connections | RustSQL | MySQL |
 |---|---:|---:|---:|
-| one row by primary key | 1 | 13,786 | 13,265 |
-| | 8 | 55,066 | 55,883 |
-| | 32 | 67,849 | 72,321 |
-| `UPDATE` of one row by primary key | 1 | 6,367 | 3,911 |
-| | 8 | 16,107 | 12,806 |
-| | 32 | 23,718 | 20,710 |
-| `INSERT` of one row with `AUTO_INCREMENT` | 1 | 5,962 | 4,657 |
-| | 8 | 12,870 | 15,942 |
-| | 32 | 17,366 | 21,879 |
+| one row by primary key | 1 | 14,265 | 13,559 |
+| | 8 | 53,992 | 49,165 |
+| | 32 | 62,618 | 68,240 |
+| `UPDATE` of one row by primary key | 1 | 6,121 | 3,793 |
+| | 8 | 16,318 | 14,557 |
+| | 32 | 23,152 | 22,207 |
+| `INSERT` of one row with `AUTO_INCREMENT`, new table | 1 | 6,122 | 5,010 |
+| | 8 | 12,725 | 14,525 |
+| | 32 | 17,963 | 20,067 |
+| the same, table of 3.9 million rows | 1 | 4,671 | 4,097 |
+| | 8 | 11,091 | 12,966 |
+| | 32 | 15,389 | 18,057 |
 
-Inserts from many connections into one table are still slower: about 0.8 of MySQL's rate into a small table, and 0.7 into one of 3.9 million rows. Tables larger than the memory of the machine have not been measured on this version.
+Slower than MySQL are inserts from 8 and 32 connections into one table (0.85-0.9 of its rate, 0.8 in another run) and reads by key from 32 connections (0.92). Tables larger than the memory of the machine have not been measured on this version.
 
 ## Earlier measurements on Windows (`0.1.0-rc`)
 
