@@ -3199,47 +3199,39 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
         s.execute_one("CREATE VIEW v_src AS SELECT id, bonus FROM m_src;")
             .unwrap();
 
-        // Locking SELECT over views (primary or joined, execute OR prepare) MUST fail with 1235
-        // rather than silently returning unlocked rows!
-        assert_eq!(
-            s.execute_one("SELECT id, bonus FROM v_src ORDER BY id FOR UPDATE;")
-                .unwrap_err()
-                .errno,
-            1235,
-            "backend={backend}"
-        );
-        assert_eq!(
-            s.execute_one("SELECT id, bonus FROM v_src FOR SHARE;")
-                .unwrap_err()
-                .errno,
-            1235,
-            "backend={backend}"
-        );
-        assert_eq!(
-            s.execute_one(
-                "SELECT p.id, v.bonus FROM m_par p JOIN v_src v ON p.id = v.id FOR UPDATE;"
-            )
-            .unwrap_err()
-            .errno,
-            1235,
-            "backend={backend}"
-        );
-        assert_eq!(
-            s.prepare_statement("SELECT id, bonus FROM v_src WHERE id = ? FOR UPDATE;")
-                .unwrap_err()
-                .errno,
-            1235,
-            "backend={backend}"
-        );
-        assert_eq!(
-            s.prepare_statement(
-                "SELECT p.id FROM m_par p JOIN v_src v ON p.id = v.id WHERE p.id = ? FOR SHARE;"
-            )
-            .unwrap_err()
-            .errno,
-            1235,
-            "backend={backend}"
-        );
+        // Locking SELECT over views (primary or joined, execute OR prepare) returns the rows of the
+        // view, as on MySQL 8.4. `audit_dml_locked_views.rs` tests which rows get locked.
+        let both = vec![
+            vec![Value::Int(1), Value::Int(5)],
+            vec![Value::Int(2), Value::Int(15)],
+        ];
+        for sql in [
+            "SELECT id, bonus FROM v_src ORDER BY id FOR UPDATE;",
+            "SELECT id, bonus FROM v_src FOR SHARE;",
+            "SELECT p.id, v.bonus FROM m_par p JOIN v_src v ON p.id = v.id FOR UPDATE;",
+        ] {
+            assert_eq!(select_rows(s, sql), both, "backend={backend}, {sql}");
+        }
+        for (sql, row) in [
+            (
+                "SELECT id, bonus FROM v_src WHERE id = ? FOR UPDATE;",
+                vec![Value::Int(2), Value::Int(15)],
+            ),
+            (
+                "SELECT p.id FROM m_par p JOIN v_src v ON p.id = v.id WHERE p.id = ? FOR SHARE;",
+                vec![Value::Int(2)],
+            ),
+        ] {
+            let (num_params, columns) = s.prepare_statement(sql).unwrap();
+            assert_eq!(num_params, 1, "backend={backend}, {sql}");
+            assert_eq!(columns.len(), row.len(), "backend={backend}, {sql}");
+            let QueryOutput::Rows { rows, .. } =
+                s.execute_with_params(sql, &[Value::Int(2)]).unwrap()
+            else {
+                panic!("rows expected");
+            };
+            assert_eq!(rows, vec![row], "backend={backend}, {sql}");
+        }
         // Non-locking read of the view still works cleanly, and CTE shadowing view name is allowed
         assert_eq!(
             select_rows(s, "SELECT id, bonus FROM v_src ORDER BY id;"),
@@ -3257,7 +3249,7 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             vec![vec![Value::BigInt(1)]],
             "backend={backend}"
         );
-        // Case-variant table `CaseItems` + view `caseitems`: exact table lock succeeds, view lock fails 1235!
+        // Case-variant table `CaseItems` + view `caseitems`: each name finds its own.
         s.execute_one("CREATE TABLE CaseItems (id INT PRIMARY KEY);")
             .unwrap();
         s.execute_one("INSERT INTO CaseItems VALUES (42);").unwrap();
@@ -3269,10 +3261,8 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("SELECT id FROM caseitems FOR UPDATE;")
-                .unwrap_err()
-                .errno,
-            1235,
+            select_rows(s, "SELECT id FROM caseitems FOR UPDATE;"),
+            vec![vec![Value::BigInt(99)]],
             "backend={backend}"
         );
         // Multi-UPDATE joining a view succeeds; changing a view that groups rows fails with 1288
@@ -3507,18 +3497,15 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
         let mut reader = make_session("reader", "%");
         let mut writer = make_session("root", "127.0.0.1");
 
-        // Reader CAN read view `caseitems`, gets 1235 on FOR SHARE against view `caseitems`,
-        // and 1142 on FOR UPDATE (lacks UPDATE/DELETE privilege). Root gets 1235 on view FOR UPDATE.
+        // Reader CAN read view `caseitems`, also with FOR SHARE, and gets 1142 on FOR UPDATE (lacks
+        // UPDATE/DELETE privilege). Root can read the view FOR UPDATE.
         assert_eq!(
             select_rows(&mut reader, "SELECT id FROM caseitems;"),
             vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
-            reader
-                .execute_one("SELECT id FROM caseitems FOR SHARE;")
-                .unwrap_err()
-                .errno,
-            1235
+            select_rows(&mut reader, "SELECT id FROM caseitems FOR SHARE;"),
+            vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
             reader
@@ -3528,10 +3515,8 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
             1142
         );
         assert_eq!(
-            root.execute_one("SELECT id FROM caseitems FOR UPDATE;")
-                .unwrap_err()
-                .errno,
-            1235
+            select_rows(&mut root, "SELECT id FROM caseitems FOR UPDATE;"),
+            vec![vec![Value::BigInt(99)]]
         );
 
         // Reader CANNOT read or lock base table `CaseItems` (1142) even inside an explicit tx!
@@ -3717,10 +3702,8 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
             vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
-            s.execute_one("SELECT id FROM caseitems FOR SHARE;")
-                .unwrap_err()
-                .errno,
-            1235
+            select_rows(&mut s, "SELECT id FROM caseitems FOR SHARE;"),
+            vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
             s.execute_one("SELECT id FROM CaseItems FOR SHARE;")

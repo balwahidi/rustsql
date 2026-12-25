@@ -1289,8 +1289,31 @@ fn a_missing_file_of_accounts_is_logged() {
     assert_eq!(warnings(&log), 0, "{log}");
     let log = stop_and_read_log(start());
     assert_eq!(warnings(&log), 0, "{log}");
+    // The database has a mark that there were accounts, so it does not start without them.
     fs::remove_file(data.join("rustsql.auth")).unwrap();
-    let log = stop_and_read_log(start());
+    let refused = Command::new(BIN)
+        .args(["serve", "--port", "0", "--user", "root"])
+        .args(["--database", "app", "--data-dir"])
+        .arg(&data)
+        .env("RUSTSQL_PASSWORD", PW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut refused = Server {
+        child: refused,
+        port: 0,
+    };
+    wait_exit(&mut refused);
+    let mut log = String::new();
+    let mut stderr = refused.child.stderr.take().unwrap();
+    stderr.read_to_string(&mut log).unwrap();
+    assert!(log.contains("rustsql.auth is missing"), "{log}");
+
+    let server = Server::start_with(&data, |c| {
+        c.arg("--new-accounts").stderr(Stdio::piped());
+    });
+    let log = stop_and_read_log(server);
     assert_eq!(warnings(&log), 1, "{log}");
 }
 

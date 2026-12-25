@@ -1375,6 +1375,28 @@ impl Pager {
         Ok(())
     }
 
+    /// Marks in the database file that its accounts are in a file next to it. Page 0 stays as the
+    /// last checkpoint left it otherwise, and only its first sector changes, so that a crash cannot
+    /// tear it.
+    pub(crate) fn note_accounts(&mut self) -> Result<(), StorageError> {
+        if self.superblock.has_accounts {
+            return Ok(());
+        }
+        self.superblock.has_accounts = true;
+        if self.flushing {
+            // Page 0 is being written. The next checkpoint writes the mark.
+            self.superblock_dirty = true;
+            return Ok(());
+        }
+        let mut page0 = Box::new([0u8; PAGE_SIZE]);
+        self.store.read_page(0, &mut page0)?;
+        Superblock::decode_without_size_check(&page0)?;
+        Superblock::mark_accounts(&mut page0);
+        self.store.write_page(0, &page0)?;
+        self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+        self.store.sync_all()
+    }
+
     /// Publishes an already WAL-synced transaction's dirty pages and updated Superblock into
     /// `Pager` frames. Every page image must already be stamped with `commit_lsn` and CRC32.
     pub fn apply_committed_batch(
@@ -1385,7 +1407,9 @@ impl Pager {
         let old_total_pages = self.superblock.total_pages;
         let newest_view = self.versions.newest_active();
         if let Some(sb) = superblock {
-            self.superblock = sb;
+            // The mark can be younger than the transaction.
+            let has_accounts = self.superblock.has_accounts || sb.has_accounts;
+            self.superblock = Superblock { has_accounts, ..sb };
             self.superblock_dirty = true;
             self.stats
                 .total_pages

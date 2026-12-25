@@ -599,6 +599,19 @@ impl SessionFunctions {
         self.data().warnings.truncate(count);
     }
 
+    /// How many warnings are kept and how many were too many.
+    pub(crate) fn warnings_so_far(&self) -> (usize, usize) {
+        let data = self.data();
+        (data.warnings.len(), data.lost_warnings)
+    }
+
+    /// Drops the warnings since [`Self::warnings_so_far`] gave `before`.
+    pub(crate) fn keep_warnings(&self, before: (usize, usize)) {
+        let mut data = self.data();
+        data.warnings.truncate(before.0);
+        data.lost_warnings = before.1;
+    }
+
     pub(super) fn row_count(&self) -> i64 {
         self.data().row_count
     }

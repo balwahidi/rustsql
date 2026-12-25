@@ -110,6 +110,9 @@ pub struct ServerConfig {
     // `--secure-file-priv <DIR>` directory (`None` disables server-side `LOAD DATA INFILE`).
     pub local_infile: bool,
     pub secure_file_priv: Option<PathBuf>,
+    /// Start although the file with the accounts of the database is missing. The configured
+    /// administrator is then the only account.
+    pub new_accounts: bool,
     // Block R3: Async WAL-streaming replication settings.
     /// Optional replication listener port (`None` = disabled, `Some(0)` = ephemeral).
     pub replication_port: Option<u16>,
@@ -223,6 +226,7 @@ impl ServerConfig {
             backup_base_dir: None,
             local_infile: false,
             secure_file_priv: None,
+            new_accounts: false,
             replication_port: None,
             max_replicas: crate::replication::DEFAULT_MAX_REPLICAS,
             wal_keep_bytes: None,
@@ -382,6 +386,12 @@ impl ServerConfig {
     /// Block N1: enables or disables `LOAD DATA LOCAL INFILE` server-side (default `false`).
     pub fn with_local_infile(mut self, enabled: bool) -> Self {
         self.local_infile = enabled;
+        self
+    }
+
+    /// Starts with new accounts if the file with those of the database is missing.
+    pub fn with_new_accounts(mut self, enabled: bool) -> Self {
+        self.new_accounts = enabled;
         self
     }
 
@@ -813,6 +823,22 @@ impl LoopbackServer {
                 "--wal-archive-dir cannot be used on a standby replica (--replica-of)",
             ));
         }
+        // A seeded standby has no accounts before its first start.
+        if let Some(dir) = &config.data_dir
+            && !standby_mode
+            && !config.new_accounts
+            && catalog.has_accounts()
+            && !dir.join("rustsql.auth").exists()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "rustsql.auth is missing in '{}': it held the accounts and privileges of this database. Put it back, or restore the directory from a backup. To start with '{}' as the only account, use --new-accounts",
+                    dir.display(),
+                    config.user
+                ),
+            ));
+        }
         catalog
             .ensure_startup_database(&config.database, !standby_mode)
             .map_err(|err| io::Error::other(err.to_string()))?;
@@ -861,6 +887,11 @@ impl LoopbackServer {
             None => AccountStore::new_in_memory(&config.user, &config.password)
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
         };
+        if config.data_dir.is_some() && !standby_mode {
+            catalog
+                .note_accounts()
+                .map_err(|err| io::Error::other(err.to_string()))?;
+        }
 
         if config.bind_address.is_ipv6() {
             accounts.ensure_bootstrap_loopback(&config.user, &config.password, "::1")?;

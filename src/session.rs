@@ -70,6 +70,7 @@ mod foreign_key_details;
 mod found_rows;
 mod ignored_rows;
 mod load_rows;
+mod locked_views;
 pub(crate) use alter_plan::{
     check_dependencies, implicit_default, in_session_zone, number_rows, plan_alter, stored_backfill,
 };
@@ -87,8 +88,10 @@ mod removed_keys;
 mod row_faults;
 mod scan_order;
 use read_locks::{ReadLocks, StateBefore};
+use trigger_rules::TriggerPart;
 mod temp_tables;
 mod trigger_access;
+mod trigger_rules;
 mod upsert_names;
 mod upsert_rows;
 mod used_tables;
@@ -1236,6 +1239,9 @@ struct TriggerExecStack {
     read_tables: Vec<(String, String)>,
     depth: usize,
     active_omitted: Option<Vec<bool>>,
+    /// One of the statements that led to the running trigger fails on bad values.
+    has_strict_caller: bool,
+    warnings_before: trigger_rules::WarningsBefore,
 }
 
 const MAX_TRIGGER_DEPTH: usize = 16;
@@ -42525,6 +42531,11 @@ impl Session {
         let prev_trigger_ctx = self.active_trigger_ctx.take();
         let prev_omitted = self.trigger_stack.active_omitted.take();
         let prev_rules = self.config.functions.write_rules();
+        let prev_info = self.last_info.take();
+        let was_strict = self.trigger_stack.has_strict_caller;
+        self.trigger_stack.has_strict_caller |= self.config.functions.strict_writes();
+        let before = self.warnings_before();
+        let prev_warnings = std::mem::replace(&mut self.trigger_stack.warnings_before, before);
         self.trigger_stack.active_omitted = omitted_no_default;
         self.trigger_stack.depth += 1;
 
@@ -42599,6 +42610,12 @@ impl Session {
         self.config.restore_sql_modes(prev_modes);
         self.config.collation_connection = prev_collation;
         self.config.functions.set_write_rules(prev_rules);
+        self.last_info = prev_info;
+        if matches!(res, Ok(Ok(_))) {
+            self.forget_trigger_warnings();
+        }
+        self.trigger_stack.has_strict_caller = was_strict;
+        self.trigger_stack.warnings_before = prev_warnings;
         self.last_insert_id = prev_last_insert_id;
         self.last_ok_insert_id = prev_last_ok_insert_id;
         self.active_trigger_ctx = prev_trigger_ctx;
@@ -42611,10 +42628,7 @@ impl Session {
 
     fn exec_trigger_stmts(&mut self, stmts: &[TriggerStmt<'_>]) -> Result<(), SqlError> {
         for s in stmts {
-            // The mode the trigger was created with counts, and an `IGNORE` of another statement
-            // does not.
-            let rules = (self.config.strict_mode, false);
-            self.config.functions.set_write_rules(rules);
+            self.forget_trigger_warnings();
             match s {
                 TriggerStmt::Set(items) => {
                     for it in items {
@@ -42636,6 +42650,7 @@ impl Session {
                             }
                             TriggerSetTarget::UserVar { name, value, .. } => {
                                 self.check_trigger_expr_privileges(value)?;
+                                let _env = self.enter_trigger_part(TriggerPart::UserVariable);
                                 let assign = Expr {
                                     kind: ExprKind::AssignUserVar {
                                         name: name.as_ref().into(),
@@ -42687,6 +42702,7 @@ impl Session {
                                     ));
                                 }
                                 self.check_trigger_expr_privileges(value)?;
+                                let _env = self.enter_trigger_part(TriggerPart::NewColumn);
                                 let raw = self.eval_trigger_scalar_expr(
                                     value,
                                     "field list",
@@ -42725,7 +42741,9 @@ impl Session {
                     let mut matched = false;
                     for (cond, body) in branches {
                         self.check_trigger_expr_privileges(cond)?;
+                        let env = self.enter_trigger_part(TriggerPart::Condition);
                         let val = self.eval_trigger_scalar_expr(cond, "trigger IF", false)?;
+                        drop(env);
                         if value_is_truthy(&val) {
                             self.exec_trigger_stmts(body)?;
                             matched = true;
@@ -42742,6 +42760,7 @@ impl Session {
                     mysql_errno,
                     span,
                 } => {
+                    let _env = self.enter_trigger_part(TriggerPart::Condition);
                     let state_str = sqlstate.as_ref();
                     let is_warning = state_str.starts_with("01");
                     let is_not_found = state_str.starts_with("02");
@@ -42812,6 +42831,7 @@ impl Session {
                     self.check_temporary_reads(dml)?;
                     dml_forms::check_target_not_read(dml, self.config.database.as_deref())?;
                     let mut table_locks = self.acquire_stmt_table_locks(dml)?;
+                    let _env = self.enter_trigger_part(TriggerPart::Statement(dml));
                     let null_rule = dml_syntax::null_rule(dml, self.config.strict_mode);
                     let outer_rule = self.config.functions.set_null_rule(null_rule);
                     let done = match dml.as_ref() {
