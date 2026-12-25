@@ -145,6 +145,54 @@ impl Session {
         })
     }
 
+    /// Gives the new `row`, which another one is in the way of, the `AUTO_INCREMENT` value that it
+    /// would have got: the assignments can read it.
+    pub(super) fn make_upsert_id(
+        &mut self,
+        table_id: u32,
+        storage_key: &str,
+        schema: &TableSchema,
+        row: &mut [Value],
+        row_num: usize,
+    ) -> Result<(), SqlError> {
+        let Some(column) = schema.auto_increment_index() else {
+            return Ok(());
+        };
+        let is_zero = row[column].as_u64() == Some(0) && !self.config.no_auto_value_on_zero;
+        if !is_zero && !matches!(row[column], Value::Null) {
+            return Ok(());
+        }
+        let col = &schema.columns[column];
+        let state = self.active_tx.as_mut().map(|tx| &mut tx.state);
+        let id = match (&mut self.catalog, state) {
+            (CatalogBackend::Shared(sc), _) => {
+                let floor = (sc.lock().get_table_next_auto_inc(storage_key)).unwrap_or(1);
+                let id = sc.try_reserve_auto_inc(table_id, floor, 1, max_auto_inc_for_col(col));
+                auto_ids::usable_id(col, id, true)?
+            }
+            (CatalogBackend::Owned(_), Some(ActiveTxState::InMemory { tables, .. })) => {
+                let Some(table) = tables.get_mut(storage_key) else {
+                    return Ok(());
+                };
+                let id = next_own_id(col, table.next_auto_inc)?;
+                table.next_auto_inc = id.saturating_add(1);
+                id
+            }
+            (CatalogBackend::Owned(cat), Some(ActiveTxState::Persistent { overlay })) => {
+                let Some(entry) = overlay.staged_entries.get(storage_key) else {
+                    return Ok(());
+                };
+                let id = next_own_id(col, entry.next_auto_inc)?;
+                let store = cat.persistent_store_mut().expect("persistent store");
+                store.set_auto_inc_in_tx(overlay, storage_key, id.saturating_add(1))?;
+                id
+            }
+            _ => return Ok(()),
+        };
+        row[column] = auto_inc_id_to_value(id, col, row_num)?;
+        Ok(())
+    }
+
     /// The row that replaces `old`, which is in the way of the row `new`.
     pub(super) fn upserted_row(
         &mut self,
@@ -291,4 +339,10 @@ fn assign(
     // As without triggers, `ON UPDATE` values are set before they run.
     stamp_on_update(schema, old, &mut row, |column| upsert.sets(column), ctx);
     Ok(row)
+}
+
+/// The value after `next` that a session that has the database for itself can use.
+fn next_own_id(col: &ColumnDef, next: u64) -> Result<u64, SqlError> {
+    let next = crate::stmt_env::align_auto_inc(u128::from(next.max(1)));
+    auto_ids::usable_id(col, u64::try_from(next).ok(), true)
 }

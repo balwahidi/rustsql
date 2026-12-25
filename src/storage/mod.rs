@@ -4067,6 +4067,21 @@ impl PersistentStore {
         Ok(())
     }
 
+    /// Makes `next` the next `AUTO_INCREMENT` value of the table for the transaction and those after.
+    pub(crate) fn set_auto_inc_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_name: &str,
+        next: u64,
+    ) -> Result<(), StorageError> {
+        let Some(entry) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) else {
+            return Ok(());
+        };
+        entry.next_auto_inc = next;
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)
+    }
+
     /// Raises `next_auto_inc` of the tables whose entry in `marks` (by table id, the next value
     /// to hand out) is ahead of the catalog. `None` when there is nothing to write.
     pub(crate) fn raise_auto_inc_staged(

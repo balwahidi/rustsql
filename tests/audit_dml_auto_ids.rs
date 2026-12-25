@@ -73,3 +73,26 @@ fn upserts_run_out_of_values() {
         "#,
     );
 }
+
+/// The assignments of an upsert read the value that the new row would have got, also beside
+/// triggers and subqueries.
+#[test]
+fn upserts_read_the_made_value() {
+    dml_support::check_everywhere(
+        "upserts_read_the_made_value",
+        r#"
+        0: CREATE TABLE p (id INT PRIMARY KEY AUTO_INCREMENT, code VARCHAR(6) UNIQUE, n INT)
+        0: INSERT INTO p VALUES (3,'',1),(12,'A',1)
+        0: CREATE TRIGGER p_au AFTER UPDATE ON p FOR EACH ROW SET @x = CONCAT(OLD.id, '>', NEW.id)
+        A: INSERT INTO p (id, code, n) VALUES (NULL, 'A', 5) AS w ON DUPLICATE KEY UPDATE id = w.id -> 2
+        A: SELECT * FROM p ORDER BY id -> 3,,1; 13,A,1
+        A: SELECT @x -> 12>13
+        A: INSERT INTO p (id, code) VALUES (0, 'q'), (0, 'q') AS w ON DUPLICATE KEY UPDATE id = w.id, n = 7 -> 3
+        A: SELECT * FROM p ORDER BY id -> 3,,1; 13,A,1; 15,q,7
+        A: INSERT INTO p (code) VALUES ('new') -> 1
+        A: DROP TRIGGER p_au -> 0
+        A: INSERT INTO p (id, code) VALUES (0, 'A') AS w ON DUPLICATE KEY UPDATE id = w.id, n = (SELECT 8) -> 2
+        A: SELECT * FROM p ORDER BY id -> 3,,1; 15,q,7; 16,new,NULL; 17,A,8
+        "#,
+    );
+}

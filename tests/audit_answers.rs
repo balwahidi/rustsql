@@ -194,6 +194,7 @@ answers! {
     decimal_indexes
     decimals
     duplicate_keys
+    ids_in_upserts
     index_only_rows
     json_table
     json_values

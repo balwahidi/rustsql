@@ -44494,6 +44494,13 @@ impl Session {
                                 }
                                 return Err(e);
                             }
+                            sess.make_upsert_id(
+                                table_id,
+                                &storage_key,
+                                &schema,
+                                &mut probe_row,
+                                rows_before + idx + 1,
+                            )?;
                             let mut upd_row = sess.upserted_row(
                                 upsert.as_mut().expect("an upsert has assignments"),
                                 &old_row,

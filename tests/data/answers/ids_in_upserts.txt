@@ -1,0 +1,147 @@
+# The AUTO_INCREMENT value of the new row in an upsert, for tables with triggers and with subqueries.
+CREATE TABLE p (id INT PRIMARY KEY AUTO_INCREMENT, code VARCHAR(6), n INT, UNIQUE KEY pc (code))
+CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, txt VARCHAR(200))
+INSERT INTO p VALUES (3,'',1),(12,'A',1)
+CREATE TRIGGER p_au AFTER UPDATE ON p FOR EACH ROW INSERT INTO log (txt) VALUES (CONCAT(OLD.id, '>', NEW.id))
+INSERT INTO p (id, code, n) VALUES (0, 'A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 13 | A | 1
+INSERT INTO p (id, code, n) VALUES (NULL, 'A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 14 | A | 1
+INSERT INTO p (code, n) VALUES ('A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 15 | A | 1
+INSERT INTO p (id, code, n) VALUES (0, 'q', 5), (0, 'q', 6) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 15 | A | 1
+= 17 | q | 5
+INSERT INTO p (id, code, n) VALUES (0, 'A', 5) AS w ON DUPLICATE KEY UPDATE id = w.id, n = w.id
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 18 | A | 18
+INSERT IGNORE INTO p (id, code, n) SELECT 'x', 'c', id FROM p z ORDER BY id DESC ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 18 | A | 18
+= 21 | c | 18
+INSERT INTO p (id, code, n) VALUES (40, 'A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 40 | A | 18
+INSERT INTO p (code) VALUES ('new')
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 40 | A | 18
+= 41 | new | NULL
+INSERT INTO p (code, n) VALUES ('A', 6) ON DUPLICATE KEY UPDATE n = VALUES(n)
+INSERT INTO p (code) VALUES ('after')
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 40 | A | 6
+= 41 | new | NULL
+= 43 | after | NULL
+SELECT * FROM log ORDER BY n
+= 1 | 12>13
+= 2 | 13>14
+= 3 | 14>15
+= 4 | 16>17
+= 5 | 15>18
+= 6 | 19>20
+= 7 | 20>21
+= 8 | 18>40
+= 9 | 40>40
+DROP TRIGGER p_au
+CREATE TRIGGER p_bi BEFORE INSERT ON p FOR EACH ROW INSERT INTO log (txt) VALUES (CONCAT('new ', IFNULL(NEW.id, 'null')))
+INSERT INTO p (code, n) VALUES ('A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 41 | new | NULL
+= 43 | after | NULL
+= 44 | A | 6
+SELECT txt FROM log ORDER BY n DESC LIMIT 1
+= new 0
+DROP TRIGGER p_bi
+INSERT INTO p (code, n) VALUES ('A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id), n = (SELECT COUNT(*) FROM log)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 41 | new | NULL
+= 43 | after | NULL
+= 45 | A | 10
+CREATE TRIGGER p_au AFTER UPDATE ON p FOR EACH ROW INSERT INTO log (txt) VALUES (CONCAT(OLD.id, '>', NEW.id))
+SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'
+INSERT INTO p (id, code, n) VALUES (0, 'A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 0 | A | 10
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 41 | new | NULL
+= 43 | after | NULL
+SET SESSION sql_mode = DEFAULT
+INSERT INTO p (id, code, n) VALUES (0, 'A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 41 | new | NULL
+= 43 | after | NULL
+= 46 | A | 10
+CREATE TABLE s (k INT PRIMARY KEY, id TINYINT NOT NULL AUTO_INCREMENT, KEY (id))
+CREATE TRIGGER s_bu BEFORE UPDATE ON s FOR EACH ROW SET NEW.k = NEW.k
+INSERT INTO s VALUES (1, 5), (2, 126)
+INSERT INTO s (k) VALUES (1) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM s ORDER BY k
+= 1 | 127
+= 2 | 126
+INSERT INTO s (k) VALUES (2) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM s ORDER BY k
+= 1 | 127
+= 2 | 127
+START TRANSACTION
+INSERT INTO p (code, n) VALUES ('A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id)
+INSERT INTO p (code) VALUES ('tx')
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 41 | new | NULL
+= 43 | after | NULL
+= 47 | A | 10
+= 48 | tx | NULL
+ROLLBACK
+INSERT INTO p (code) VALUES ('later')
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 41 | new | NULL
+= 43 | after | NULL
+= 46 | A | 10
+= 49 | later | NULL
+SET SESSION auto_increment_increment = 10
+INSERT INTO p (code, n) VALUES ('A', 5) ON DUPLICATE KEY UPDATE id = VALUES(id)
+SELECT * FROM p ORDER BY id
+= 3 |  | 1
+= 17 | q | 5
+= 21 | c | 18
+= 41 | new | NULL
+= 43 | after | NULL
+= 49 | later | NULL
+= 51 | A | 10
