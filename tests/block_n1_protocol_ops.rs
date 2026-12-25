@@ -1764,11 +1764,17 @@ fn load_data_typed_fields_defaults_nulls_and_atomic_errors() {
             vec![Some("43".into()), Some("44".into())],
         ]
     );
-    c.query_ok("CREATE TABLE stamped (id INT PRIMARY KEY, n INT, created DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6), copied DATETIME(6))");
-    c.query_ok("LOAD DATA INFILE 'short.tsv' INTO TABLE stamped CHARACTER SET binary (@id) SET id=IFNULL(@id,'0'), n=IFNULL(NULL,X'31'), copied=created");
+    c.query_ok("CREATE TABLE stamped (id INT PRIMARY KEY, n INT, m INT, created DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6), copied DATETIME(6))");
+    c.query_ok("LOAD DATA INFILE 'short.tsv' INTO TABLE stamped CHARACTER SET binary (@id) SET id=IFNULL(@id,'0'), n=IFNULL(NULL,X'31'), m=X'31', copied=created");
     assert_eq!(
-        c.query_rows("SELECT id,n,created=copied FROM stamped"),
-        vec![vec![Some("43".into()), Some("49".into()), Some("1".into())],]
+        c.query_rows("SELECT id,n,m,created=copied FROM stamped"),
+        // As in MySQL 8.4.10, only the literal itself is the number of its bytes.
+        vec![vec![
+            Some("43".into()),
+            Some("1".into()),
+            Some("49".into()),
+            Some("1".into())
+        ]]
     );
     fs::write(root.path().join("bad-int.bin"), b"\xFF\n").unwrap();
     assert_eq!(c.query_err("LOAD DATA INFILE 'bad-int.bin' INTO TABLE stamped CHARACTER SET binary (@id) SET id=IFNULL(@id,'0')").0, 1300);

@@ -93,8 +93,14 @@ impl Split {
 
 impl Session {
     /// Takes the values that follow the user variables of the triggers out of a select list. `None`
-    /// if there are none: MySQL computes some with the rows of the query, see [`buffered_rows`].
-    fn split_late_values(&self, query: &QueryBody<'_>, reads_target: bool) -> Option<Split> {
+    /// if there are none: MySQL computes some with the rows of the query, see [`buffered_rows`]. The
+    /// table gets `width` columns.
+    fn split_late_values(
+        &self,
+        query: &QueryBody<'_>,
+        reads_target: bool,
+        width: usize,
+    ) -> Option<Split> {
         let QueryBody::Select(select) = query else {
             return None;
         };
@@ -112,6 +118,14 @@ impl Session {
         let mut select = (**select).clone().into_owned();
         let count = select.projection.len();
         let first_star = select.projection.iter().position(is_star).unwrap_or(count);
+        let last_star = select.projection.iter().rposition(is_star);
+        // The number of the column in the result, if it does not depend on how many a `*` gives. A
+        // query with more or fewer columns than the table gets fails.
+        let position = |index: usize| match last_star {
+            _ if index < first_star => Some(index + 1),
+            Some(star) if index > star => (width + index + 1).checked_sub(count),
+            _ => None,
+        };
         let has_positions = (select.group_by.iter())
             .chain(select.order_by.iter().map(|item| &item.expr))
             .any(|e| (e.positional_literal()).is_some_and(|n| n > first_star as u64));
@@ -121,8 +135,8 @@ impl Session {
             if !is_late(&select.projection[index]) {
                 continue;
             }
-            if has_positions && index > first_star {
-                // How many columns come before this one is not known here.
+            let position = position(index);
+            if has_positions && position.is_none() {
                 return None;
             }
             let SelectProjectionItem::Expr {
@@ -140,7 +154,9 @@ impl Session {
                     column,
                     ..
                 } => name.eq_ignore_ascii_case(&column.name),
-                _ => e.positional_literal() == Some(index as u64 + 1),
+                _ => e
+                    .positional_literal()
+                    .is_some_and(|n| position.is_some_and(|p| p as u64 == n)),
             };
             if (select.group_by.iter().chain(&select.having)).any(|e| any_part(e, &is_this)) {
                 return None;
@@ -260,7 +276,7 @@ impl Session {
         reads_target: bool,
         memory: &mut crate::memory::Charge,
     ) -> Result<NewRows<'s, 'a>, SqlError> {
-        let split = self.split_late_values(query, reads_target);
+        let split = self.split_late_values(query, reads_target, targets.len());
         let (query, extra) = match &split {
             Some(split) => (&split.query, split.extra),
             None => (query, 0),
@@ -332,7 +348,7 @@ impl Session {
         let scope = single_table_scope(&late.given, Some(GIVEN), ctx);
         let result = eval_scoped_expr(value, &scope, given, ctx, params, "field list")?;
         let result = assigned_value(value, result, column, Some(&scope), None, ctx, params);
-        Ok(eval_val_to_value(crate::exec::to_store(value, result)))
+        Ok(eval_val_to_value(result))
     }
 
     /// Finds mistakes in a `VALUES` list that do not depend on the values.

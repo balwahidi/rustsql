@@ -232,6 +232,10 @@ Found by the random comparisons (`tools/compare`) and left as they are:
   MySQL. `LOCK TABLES ... WRITE` does not wait for a transaction whose trigger used the table, and
   `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` locks child tables of tables that it only reads.
 
+- `FIELD`, `GREATEST`, `LEAST` and `NULLIF` over a user variable and a column of another collation fail
+  with 1267 where MySQL takes one of the two. `KILL QUERY` does not interrupt an insert that waits for
+  the uncommitted duplicate of another transaction; it ends with 1205.
+
 ## Not a problem
 
 - MySQL 8.4.10 gives wrong rows for a CTE with `INTERSECT` or `EXCEPT` that is read twice, `'0.00' INTERSECT

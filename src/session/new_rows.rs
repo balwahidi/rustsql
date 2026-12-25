@@ -36,6 +36,39 @@ pub(super) struct NewRow<'r> {
     pub(super) pending_auto_inc: bool,
 }
 
+/// Which values of the row `row` of `source` are hexadecimal literals or parameters: a numeric column
+/// takes the number of their bytes, but the number that any other binary string spells.
+pub(super) fn hex_literals(source: &InsertSource<'_>, row: usize) -> Vec<usize> {
+    match source {
+        InsertSource::Values(rows) => (rows.get(row).into_iter().flatten().enumerate())
+            .filter(|(_, expr)| {
+                crate::exec::is_hex_literal(expr) || matches!(expr.kind, ExprKind::Placeholder(_))
+            })
+            .map(|(at, _)| at)
+            .collect(),
+        InsertSource::Query(query) => match &**query {
+            QueryBody::Select(select) => (select.projection.iter())
+                .map_while(|item| match item {
+                    SelectProjectionItem::Expr { expr, .. } => Some(expr),
+                    SelectProjectionItem::Wildcard { .. } => None,
+                })
+                .enumerate()
+                .filter(|(_, expr)| crate::exec::is_hex_literal(expr))
+                .map(|(at, _)| at)
+                .collect(),
+            QueryBody::Union(_) => Vec::new(),
+        },
+    }
+}
+
+/// `value` as a column stores it, see [`hex_literals`].
+pub(super) fn to_store(value: Value, is_literal: bool) -> EvalValue<'static> {
+    match value {
+        Value::Bytes(bytes) if is_literal => EvalValue::Bytes(Cow::Owned(bytes.into_vec())),
+        value => sql_value_to_eval_value(value),
+    }
+}
+
 impl StagedInsertEntry {
     pub(super) fn new_row(&self) -> NewRow<'_> {
         NewRow {

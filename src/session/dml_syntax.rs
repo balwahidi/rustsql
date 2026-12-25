@@ -2,6 +2,7 @@
 //! subqueries in `VALUES` and `SET`, and `VALUES` that read other columns of the new row.
 
 use super::*;
+use crate::exec::is_hex_literal;
 use crate::exec::temporal_text;
 use crate::exec::{
     NullRule, default_reads_columns, eval_dml_set_subquery, expr_reads_columns, table_scope,
@@ -70,8 +71,9 @@ pub(super) fn reads_before_insert(stmt: &InsertStmt<'_>) -> bool {
     }
 }
 
-/// The literal that stores the same as `value`.
-fn literal(value: Value, span: Span) -> Expr<'static> {
+/// The literal that stores the same as `value`, the result of `expr`.
+fn literal(value: Value, expr: &Expr<'_>) -> Expr<'static> {
+    let span = expr.span;
     let kind = match value {
         Value::Null => ExprKind::NullLit,
         Value::TinyInt(v) => ExprKind::IntLit(v.into()),
@@ -82,7 +84,12 @@ fn literal(value: Value, span: Span) -> Expr<'static> {
         Value::Year(v) => ExprKind::IntLit(v.into()),
         Value::Bit { value, .. } => ExprKind::IntLit(value.into()),
         Value::Decimal(d) => ExprKind::DecLit(Cow::Owned(d.to_string())),
-        Value::Bytes(b) => ExprKind::HexLit(b),
+        Value::Bytes(b) if is_hex_literal(expr) => ExprKind::HexLit(b),
+        // Only a literal gives a numeric column the number of its bytes.
+        Value::Bytes(b) => ExprKind::UnaryPos(Box::new(Expr {
+            kind: ExprKind::HexLit(b),
+            span,
+        })),
         Value::Text(s) => ExprKind::StrLit(Cow::Owned(s)),
         // A column for numbers takes a document as another number than a string.
         Value::Json(s) => ExprKind::Cast {
@@ -169,7 +176,7 @@ impl Session {
                 let value = self.read_and_lock(|sess| {
                     sess.eval_tableless_expr(expr, params, "field list", true)
                 })?;
-                literal(value, expr.span)
+                literal(value, expr)
             } else {
                 expr.clone().into_owned()
             });
@@ -245,7 +252,7 @@ impl Session {
         Ok((row.iter().zip(values))
             .map(|(expr, value)| match expr.kind {
                 ExprKind::DefaultVal => expr.clone().into_owned(),
-                _ => literal(eval_val_to_value(value), expr.span),
+                _ => literal(eval_val_to_value(value), expr),
             })
             .collect())
     }

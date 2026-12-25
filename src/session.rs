@@ -1343,6 +1343,7 @@ fn ignores_kill_query(stmt: &Statement<'_>) -> bool {
             | Statement::StartTransaction { .. }
             | Statement::Commit
             | Statement::Rollback
+            | Statement::EndTransaction { .. }
             | Statement::Savepoint(_)
             | Statement::RollbackToSavepoint(_)
             | Statement::ReleaseSavepoint(_)
@@ -1848,10 +1849,11 @@ impl ConcurrentTx {
     ) -> Result<Arc<Vec<String>>, SqlError> {
         self.end_table_access();
         loop {
+            let version = sc.schema_version();
             let names = find(cache, self.schema_read_guard.is_some());
             self.metadata_locks.lock(&names, check_cancelled)?;
             self.ensure_schema_read(sc);
-            if cache.version == sc.schema_version() {
+            if version == sc.schema_version() {
                 return Ok(names);
             }
             let names = find(cache, true);
@@ -16717,10 +16719,17 @@ fn apply_load_assignments(
             )?;
             let is_raw = matches!(result, EvalValue::RawStringBytes(_));
             let value = result.to_sql_value(assign.value.span)?;
-            if is_raw {
-                load_field_for_column(value, col)?
-            } else {
-                value
+            match value {
+                value if is_raw => load_field_for_column(value, col)?,
+                // The number of the bytes. Any other binary string is the number that it spells.
+                Value::Bytes(bytes)
+                    if (col.col_type.is_number() || col.col_type == ColumnType::Year)
+                        && crate::exec::is_hex_literal(&assign.value) =>
+                {
+                    let add = |n: u64, &byte: &u8| Some(n.checked_mul(256)? + u64::from(byte));
+                    Value::UInt(bytes.iter().try_fold(0, add).unwrap_or(u64::MAX))
+                }
+                value => value,
             }
         };
         row[col_idx] = load_expression_value(&value, col, row_num, ctx)?;
@@ -27869,15 +27878,9 @@ fn stage_and_validate_insert_rows(
                 if vals.len() != target_indices.len() {
                     return Err(SqlError::column_count_mismatch(row_num));
                 }
-                let eval_iter = vals.into_iter().map(|v| {
-                    Ok(match v {
-                        // A value of a `VALUES` list may be a hexadecimal literal.
-                        Value::Bytes(b) if !matches!(stmt.source, InsertSource::Query(_)) => {
-                            EvalValue::Bytes(Cow::Owned(b.into_vec()))
-                        }
-                        v => sql_value_to_eval_value(v),
-                    })
-                });
+                let literals = new_rows::hex_literals(&stmt.source, row_offset);
+                let eval_iter = (vals.into_iter().enumerate())
+                    .map(|(at, value)| Ok(new_rows::to_store(value, literals.contains(&at))));
                 match stage_one_insert_row(
                     schema,
                     layout_mode,
@@ -42238,6 +42241,7 @@ impl Session {
         schema: &TableSchema,
         target_indices: &[usize],
         vals: Vec<Value>,
+        literals: &[usize],
         row_num: usize,
     ) -> Result<(Vec<Value>, Vec<bool>), SqlError> {
         let ctx = self.make_eval_ctx();
@@ -42272,7 +42276,7 @@ impl Session {
                 row.push(Value::Null);
             }
         }
-        for (&cidx, raw_val) in target_indices.iter().zip(vals) {
+        for (at, (&cidx, raw_val)) in target_indices.iter().zip(vals).enumerate() {
             let col = &schema.columns[cidx];
             if col.is_generated() {
                 continue;
@@ -42284,7 +42288,7 @@ impl Session {
                     row[cidx] = Value::Null;
                 }
             } else {
-                let ev = value_to_eval_val(raw_val);
+                let ev = new_rows::to_store(raw_val, literals.contains(&at));
                 let coerced = coerce_dml(ev, col, row_num, strict_mode, ctx)?;
                 if Some(cidx) == ai_col
                     && !ctx.config.no_auto_value_on_zero
@@ -43587,6 +43591,7 @@ impl Session {
                             &with_defaults,
                             &target_indices,
                             vals,
+                            &new_rows::hex_literals(&eff_stmt.source, idx),
                             row_num,
                         )?;
                     if !trigs.before_insert.is_empty() {

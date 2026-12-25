@@ -275,8 +275,12 @@ impl Buffering {
                         .any(|branch| self.is_read_once(&branch.body));
             }
         };
-        let is_kept = |kind: &ExprKind<'_>| matches!(kind, ExprKind::UserVar(name) if !self.assigned.contains(&name.to_lowercase()));
-        let reads_vars = |expr: &Expr<'_>| has_part(expr, &is_kept);
+        // One that reads a variable which the query assigns runs for each row.
+        let is_assigned = |kind: &ExprKind<'_>| matches!(kind, ExprKind::UserVar(name) if self.assigned.contains(&name.to_lowercase()));
+        let is_run_again = query_has_part(query, &is_assigned);
+        let reads_vars = |expr: &Expr<'_>| {
+            !is_run_again && has_part(expr, &|kind| matches!(kind, ExprKind::UserVar(_)))
+        };
         let is_derived = |table: &TableRef<'_>| matches!(&table.source, TableSource::Derived(query) if query_has_part(query, &is_user_var));
         let is_of_group = |kind: &ExprKind<'_>| {
             matches!(

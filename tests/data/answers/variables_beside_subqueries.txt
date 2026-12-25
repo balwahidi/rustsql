@@ -1,0 +1,92 @@
+# A subquery that reads a variable which the query assigns runs for each row, and values after a * follow
+# the variables that triggers set.
+CREATE TABLE q(a INT PRIMARY KEY,b INT)
+INSERT INTO q VALUES(1,30),(2,20),(3,10)
+CREATE TABLE t(id INT AUTO_INCREMENT PRIMARY KEY,i INT,k INT,s INT)
+CREATE TRIGGER tt BEFORE INSERT ON t FOR EACH ROW SET @w=@w+1
+SELECT @n:=q.a,(SELECT COUNT(*) FROM q r WHERE r.a<@n) FROM q
+= 1 | 0
+= 2 | 1
+= 3 | 2
+SELECT (SELECT COUNT(*) FROM q r WHERE r.a<@n),@n:=q.a FROM q
+= 2 | 1
+= 0 | 2
+= 1 | 3
+SELECT @n:=q.a,EXISTS(SELECT 1 FROM q r WHERE r.a<@n) FROM q
+= 1 | 0
+= 2 | 1
+= 3 | 1
+SELECT @n:=q.a,2 IN (SELECT a FROM q r WHERE r.a<=@n) FROM q
+= 1 | 0
+= 2 | 1
+= 3 | 1
+SELECT @n:=q.a,(SELECT @n+MAX(r.a) FROM q r) FROM q
+= 1 | 4
+= 2 | 5
+= 3 | 6
+SELECT @n:=q.a,(SELECT COUNT(*) FROM q r WHERE r.a<@n UNION SELECT 9 LIMIT 1) FROM q
+= 1 | 0
+= 2 | 1
+= 3 | 2
+SELECT @n:=q.a FROM q WHERE (SELECT COUNT(*) FROM q r)=3
+= 1
+= 2
+= 3
+DELETE FROM t
+SET @w=1
+INSERT INTO t(i,k) SELECT SQL_BUFFER_RESULT @n:=q.a,(SELECT COUNT(*) FROM q r WHERE r.a<@n) FROM q
+SELECT i,k FROM t ORDER BY id
+= 1 | 0
+= 2 | 1
+= 3 | 2
+DELETE FROM t
+SET @w=1
+INSERT INTO t(k,i) SELECT SQL_BUFFER_RESULT (SELECT COUNT(*) FROM q r WHERE r.a<@n),@n:=q.a FROM q
+SELECT i,k FROM t ORDER BY id
+= 1 | 2
+= 2 | 0
+= 3 | 1
+DELETE FROM t
+SET @w=1
+INSERT INTO t(i,k) SELECT @n:=q.a,(SELECT COUNT(*) FROM q r WHERE r.a<@n AND r.a<=@w) FROM q ORDER BY q.a DESC
+SELECT i,k FROM t ORDER BY id
+= 3 | 1
+= 2 | 1
+= 1 | 0
+DELETE FROM t
+SET @w=1
+INSERT INTO t(i,k,s) SELECT x.*,@w FROM (SELECT a,b FROM q) x ORDER BY 1
+SELECT i,k,s FROM t ORDER BY id
+= 1 | 30 | 1
+= 2 | 20 | 2
+= 3 | 10 | 3
+DELETE FROM t
+SET @w=1
+INSERT INTO t(i,k,s) SELECT x.*,@w FROM (SELECT a,b FROM q) x ORDER BY 2
+SELECT i,k,s FROM t ORDER BY id
+= 3 | 10 | 1
+= 2 | 20 | 2
+= 1 | 30 | 3
+DELETE FROM t
+SET @w=1
+INSERT INTO t(i,k,s) SELECT x.*,@w+x.b FROM (SELECT a,b FROM q) x ORDER BY 3
+SELECT i,k,s FROM t ORDER BY id
+= 3 | 10 | 11
+= 2 | 20 | 22
+= 1 | 30 | 33
+DELETE FROM t
+SET @w=1
+INSERT INTO t(s,i,k) SELECT @w,x.* FROM (SELECT a,b FROM q) x ORDER BY 3
+SELECT i,k,s FROM t ORDER BY id
+= 3 | 10 | 1
+= 2 | 20 | 2
+= 1 | 30 | 3
+DELETE FROM t
+SET @w=1
+INSERT INTO t(i,k,s) SELECT x.*,@w FROM (SELECT a FROM q) x ORDER BY 1
+! 1136 21S01 Column count doesn't match value count at row 1
+INSERT INTO t(i,k) SELECT x.*,@w FROM (SELECT a FROM q) x ORDER BY 3
+! 1054 42S22 Unknown column '3' in 'order clause'
+INSERT INTO t(i,k) SELECT x.*,@w FROM (SELECT a FROM q) x ORDER BY 4
+! 1054 42S22 Unknown column '4' in 'order clause'
+SELECT i,k,s FROM t ORDER BY id

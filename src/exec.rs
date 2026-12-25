@@ -5556,16 +5556,30 @@ fn coerce_text(
     }
 }
 
+/// Whether `expr` is a hexadecimal literal. MySQL replaces a subquery that only selects one by it.
+pub(crate) fn is_hex_literal(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::HexLit(_) | ExprKind::BitLit(_) => true,
+        ExprKind::ScalarSubquery(query) => match &**query {
+            QueryBody::Select(select) => {
+                select.from.is_none()
+                    && select.where_clause.is_none()
+                    && select.having.is_none()
+                    && matches!(&select.projection[..], [SelectProjectionItem::Expr { expr, .. }] if is_hex_literal(expr))
+            }
+            QueryBody::Union(_) => false,
+        },
+        _ => false,
+    }
+}
+
 /// The value of `expr` as a column stores it: only a hexadecimal literal or a parameter gives a
 /// numeric column the number of its bytes, any other binary string the number that its characters
 /// spell.
 pub(crate) fn to_store<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalValue<'a> {
     match value {
         EvalValue::Bytes(bytes)
-            if !matches!(
-                expr.kind,
-                ExprKind::HexLit(_) | ExprKind::BitLit(_) | ExprKind::Placeholder(_)
-            ) =>
+            if !is_hex_literal(expr) && !matches!(expr.kind, ExprKind::Placeholder(_)) =>
         {
             EvalValue::RawStringBytes(bytes)
         }
@@ -14013,6 +14027,53 @@ fn follows_user_variables(query: &QueryBody<'_>) -> bool {
         || matches!(query, QueryBody::Select(stmt) if reads_only_variables(stmt))
 }
 
+/// Takes the subqueries out of `once` that read a variable which `stmt` assigns: they have another
+/// value for each row. MySQL keeps the rows of a derived table, so one in there does not count.
+fn drop_followers_of_assigned(stmt: &SelectStmt<'_>, once: &mut HashSet<(usize, usize)>) {
+    let parts = || {
+        let selected = stmt.projection.iter().filter_map(|item| match item {
+            SelectProjectionItem::Expr { expr, .. } => Some(expr),
+            SelectProjectionItem::Wildcard { .. } => None,
+        });
+        (selected.chain(stmt.joins.iter().filter_map(|join| join.on.as_ref())))
+            .chain(&stmt.where_clause)
+            .chain(&stmt.group_by)
+            .chain(&stmt.having)
+            .chain(stmt.order_by.iter().map(|item| &item.expr))
+    };
+    let assigned = RefCell::new(Vec::new());
+    for expr in parts() {
+        scan::any_part(expr, &|part| {
+            if let ExprKind::AssignUserVar { name, .. } = &part.kind {
+                assigned.borrow_mut().push(name.to_lowercase());
+            }
+            false
+        });
+    }
+    let assigned = assigned.into_inner();
+    if assigned.is_empty() {
+        return;
+    }
+    let is_assigned = |kind: &ExprKind<'_>| matches!(kind, ExprKind::UserVar(name) if assigned.contains(&name.to_lowercase()));
+    let followers = RefCell::new(Vec::new());
+    for expr in parts() {
+        scan::any_part(expr, &|part| {
+            if let ExprKind::ScalarSubquery(query)
+            | ExprKind::Exists { query, .. }
+            | ExprKind::InSubquery { query, .. }
+            | ExprKind::QuantifiedSubquery { query, .. } = &part.kind
+                && parts::has_part_outside_derived(query, &is_assigned)
+            {
+                (followers.borrow_mut()).push((part.span.start, part.span.end));
+            }
+            false
+        });
+    }
+    for follower in followers.into_inner() {
+        once.remove(&follower);
+    }
+}
+
 fn collect_uncorrelated_in_expr(
     expr: &Expr<'_>,
     store: &QueryStore<'_>,
@@ -14211,6 +14272,9 @@ fn collect_uncorrelated_subqueries_for_select(
         if expr_has_subquery(&ob.expr) {
             collect_uncorrelated_in_expr(&ob.expr, store, ctes, ctx, params, depth, &mut out);
         }
+    }
+    if !out.is_empty() {
+        drop_followers_of_assigned(stmt, &mut out);
     }
     out
 }

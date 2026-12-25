@@ -82,6 +82,7 @@ macro_rules! answers {
 }
 
 answers! {
+    binary_strings_in_columns
     clipped_generated_values
     dates_behind_aliases
     dates_beside_parameters
@@ -95,6 +96,7 @@ answers! {
     searches_in_views
     tables_from_generated_columns
     times_beside_numbers
+    variables_beside_subqueries
 }
 
 #[test]
