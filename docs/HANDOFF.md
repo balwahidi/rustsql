@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,424 tests in 106 binaries, none ignored, debug build, 2026-12-25.
+The full suite passes on Linux: 1,451 tests in 108 binaries, none ignored, debug build, 2026-12-25.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -124,10 +124,19 @@ report and notes on how the code works are in `docs/audit/`.
 - Warnings and messages: `@@warning_count` and `@@error_count` are unknown (1193); warnings of different
   kinds of one statement come in another order; 1305 and 1356 lack the name of the database.
 
-- Comparisons that differ (`COMPATIBILITY.md` has more): `ts IN (20240101, 'x')`; `n IN (SELECT 0x35 FROM t)`;
-  `COALESCE(date, time) = number`; `time BETWEEN 1.5 AND date`; `GREATEST` and `LEAST` of a date and a number;
-  `>= ALL` and `<= ANY` between numbers and strings; `1 NOT IN (text, LEAST(date, 1))`. 1267, 1525, 1253 and
-  3995 are missing in some mixed comparisons.
+- Comparisons of mixed types that can give other rows (`COMPATIBILITY.md` has more). In many of these MySQL's own
+  answer depends on whether it uses an index:
+  - `NULLIF(t, 23.5)`, `(t, id) IN ((23.5, 2), ...)` and `BETWEEN` a number and a string next to times with fractions;
+    `ts BETWEEN x AND '9999-01-01'`; `ts IN (20240101, 'x')`; dates in `IN` lists with numbers that are none.
+  - `TIME` next to strings that are dates; `YEAR` parameters over 2155 or strings with `:` or `-`; `DOUBLE`
+    parameters in `BETWEEN` or `IN` next to a `BIGINT` beyond 2^53.
+  - `IN` over rows or subqueries of another type, `>= ALL` and `<= ANY` between numbers and strings,
+    `n IN (SELECT 0x35 FROM t)`, `COALESCE` or `IF` of a date and a time, `GREATEST` and `LEAST` of dates, times and
+    fractions, `1 NOT IN (text, LEAST(date, 1))`.
+  - JSON values or strings as a condition, next to dates or hexadecimal literals.
+- Errors not given: 1525, 1267, 1253 and 3995 in some mixed comparisons, 1690 in a few; 1241 for a scalar subquery over
+  rows, which is not supported. A strict `UPDATE` gives 1292 for `s IN (SELECT n ..)`, MySQL does not.
+- `LATERAL` with `LIMIT`, and `MIN` and `MAX` of an `ENUM` through an index.
 - `MAX` of a `BIT` from a derived table, `BIT` in `ROLLUP`, `COALESCE(bit, text)` next to text and
   `MAX(enum) OVER (ORDER BY enum)`. `HAVING` on a grouped expression with `ROLLUP` can give 1054.
 - `UPDATE ... JOIN` with several matches for a row can take another match than MySQL.

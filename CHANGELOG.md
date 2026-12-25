@@ -76,6 +76,8 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - `IF` and `CASE` that give a number next to a date lost rows, and so did `BETWEEN` on a `YEAR` column with a year of two digits.
 - `_latin1 x'..'`, `CONVERT(... USING latin1)` and `UPPER` and `LOWER` of `latin1` texts. A column with `CHARACTER SET utf8mb4` in a `latin1` table refused characters that it should hold.
 - Error 1146 names the database of the table.
+- Constants next to date and time columns are rounded to the digits of the column (`t > 23.5`), whole `DOUBLE` values compare exactly with integers, and parameters next to `YEAR`, date and time columns mean what they mean in MySQL.
+- Dates compare with strings of rows as in MySQL, and `BIT` columns next to strings are binary strings.
 - Settings that are out of range are cut to it with a warning.
 - `STR_TO_DATE` takes a whole word for the name of a month or day (`'4 Maybe'` is no date).
 - `LOAD DATA LOCAL` treats bad values like `IGNORE`, and a failed `LOAD DATA` leaves user variables as they are.
