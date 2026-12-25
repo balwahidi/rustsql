@@ -547,20 +547,6 @@ fn mode_names(modes: u32) -> String {
     names.join(",")
 }
 
-/// `SET sql_mode` for a session that a dump is imported into; `None` is the default.
-pub(crate) fn apply_session_sql_mode(
-    cfg: &mut SessionConfig,
-    mode: Option<&str>,
-    span: Span,
-) -> Result<(), SqlError> {
-    let modes = match mode {
-        Some(text) => parse_sql_modes(text, span)?,
-        None => DEFAULT_SQL_MODES,
-    };
-    cfg.set_sql_modes(modes);
-    Ok(())
-}
-
 fn parse_sql_modes(text: &str, span: Span) -> Result<u32, SqlError> {
     let mut modes = 0u32;
     for raw in text.split(',') {

@@ -1949,6 +1949,16 @@ impl SqlError {
         )
     }
 
+    pub fn result_set_in_trigger(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1415,
+            "0A000",
+            "Not allowed to return a result set from a trigger",
+            span,
+        )
+    }
+
     pub fn trigger_wrong_schema(span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
@@ -1984,7 +1994,7 @@ impl SqlError {
     pub fn referenced_trigger_does_not_exist(other: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::UnknownTable,
-            3045,
+            3011,
             "HY000",
             format!(
                 "Referenced trigger '{other}' for the given action time and event type does not exist."
@@ -1999,6 +2009,16 @@ impl SqlError {
             1407,
             "42000",
             format!("Bad SQLSTATE: '{state}'"),
+            span,
+        )
+    }
+
+    pub fn duplicate_condition_item(item: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1641,
+            "42000",
+            format!("Duplicate condition information item '{item}'"),
             span,
         )
     }

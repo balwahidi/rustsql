@@ -1,110 +1,206 @@
-//! What a trigger body does with the `NEW` and `OLD` rows of its table. MySQL requires the
-//! definer to have `SELECT` on the table to read them and `UPDATE` to assign to `NEW`.
+//! What a trigger may do with its table. MySQL requires the definer to have `TRIGGER` on the table
+//! when the trigger fires, `SELECT` on each column that the body reads through `NEW` or `OLD`, and
+//! `UPDATE` on each column of `NEW` that it assigns.
 
 use super::*;
-use crate::lexer::{Lexer, TokenKind};
 
-/// The first column of `NEW` that the body assigns.
-fn assigned_column<'a>(stmts: &'a [TriggerStmt<'_>]) -> Option<&'a str> {
-    stmts.iter().find_map(|stmt| match stmt {
-        TriggerStmt::Set(items) => items.iter().find_map(|item| match item {
-            TriggerSetTarget::New { column, .. } => Some(column.name.as_ref()),
-            _ => None,
-        }),
-        TriggerStmt::If {
-            branches,
-            else_body,
-            ..
-        } => branches
-            .iter()
-            .find_map(|(_, body)| assigned_column(body))
-            .or_else(|| assigned_column(else_body)),
-        _ => None,
-    })
-}
+/// The columns of `NEW` and `OLD` that a body uses and the privilege that each use needs, in the
+/// order in which MySQL checks them.
+#[derive(Default)]
+struct RowUses(Vec<(Privilege, String)>);
 
-fn assignments(stmts: &[TriggerStmt<'_>]) -> usize {
-    stmts
-        .iter()
-        .map(|stmt| match stmt {
-            TriggerStmt::Set(items) => items
-                .iter()
-                .filter(|item| matches!(item, TriggerSetTarget::New { .. }))
-                .count(),
-            TriggerStmt::If {
-                branches,
-                else_body,
-                ..
-            } => {
-                branches
-                    .iter()
-                    .map(|(_, body)| assignments(body))
-                    .sum::<usize>()
-                    + assignments(else_body)
+impl RowUses {
+    fn body(&mut self, stmts: &mut [TriggerStmt<'_>]) {
+        for stmt in stmts {
+            match stmt {
+                TriggerStmt::Set(items) => items.iter_mut().for_each(|item| match item {
+                    TriggerSetTarget::New { column, value, .. } => {
+                        self.expr(value);
+                        self.0.push((Privilege::UPDATE, column.name.to_string()));
+                    }
+                    TriggerSetTarget::UserVar { value, .. } => self.expr(value),
+                    TriggerSetTarget::Old { .. } => {}
+                }),
+                TriggerStmt::If {
+                    branches,
+                    else_body,
+                    ..
+                } => {
+                    for (condition, body) in branches {
+                        self.expr(condition);
+                        self.body(body);
+                    }
+                    self.body(else_body);
+                }
+                TriggerStmt::Signal {
+                    message_text,
+                    mysql_errno,
+                    ..
+                } => self.exprs(message_text.iter_mut().chain(mysql_errno)),
+                TriggerStmt::Dml(stmt) => self.statement(stmt),
             }
-            _ => 0,
-        })
-        .sum()
-}
-
-/// The columns that `sql` names through `NEW.` or `OLD.`, in order.
-fn pseudo_row_columns(sql: &str, no_backslash_escapes: bool) -> Vec<String> {
-    let mut lexer = Lexer::new(sql, no_backslash_escapes);
-    let mut columns = Vec::new();
-    // 1 after `NEW` or `OLD`, 2 after the dot that follows.
-    let mut state = 0;
-    while let Ok(token) = lexer.next_token() {
-        state = match (&token.kind, state) {
-            (TokenKind::Eof, _) => break,
-            (TokenKind::Dot, 1) => 2,
-            (TokenKind::Word(word), 2) => {
-                columns.push((*word).to_owned());
-                0
-            }
-            (TokenKind::QuotedIdent(word), 2) => {
-                columns.push(word.to_string());
-                0
-            }
-            (TokenKind::Word(word), _)
-                if word.eq_ignore_ascii_case("NEW") || word.eq_ignore_ascii_case("OLD") =>
-            {
-                1
-            }
-            _ => 0,
-        };
+        }
     }
-    columns
+
+    fn statement(&mut self, stmt: &mut Statement<'_>) {
+        match stmt {
+            Statement::Insert(i) => {
+                match &mut i.source {
+                    InsertSource::Values(rows) => self.exprs(rows.iter_mut().flatten()),
+                    InsertSource::Query(query) => self.query(query),
+                }
+                self.exprs(i.on_duplicate.iter_mut().map(|a| &mut a.value));
+            }
+            Statement::Update(u) => {
+                self.exprs(&mut u.where_clause);
+                self.exprs(u.assignments.iter_mut().map(|a| &mut a.value));
+                self.exprs(u.order_by.iter_mut().map(|o| &mut o.expr));
+            }
+            Statement::MultiUpdate(u) => {
+                self.derived_tables(Some(&mut u.from), &mut u.joins);
+                self.exprs(&mut u.where_clause);
+                self.exprs(u.joins.iter_mut().filter_map(|join| join.on.as_mut()));
+                self.exprs(u.assignments.iter_mut().map(|a| &mut a.value));
+            }
+            Statement::Delete(d) => {
+                self.exprs(&mut d.where_clause);
+                self.exprs(d.order_by.iter_mut().map(|o| &mut o.expr));
+            }
+            Statement::MultiDelete(d) => {
+                self.derived_tables(Some(&mut d.from), &mut d.joins);
+                self.exprs(&mut d.where_clause);
+                self.exprs(d.joins.iter_mut().filter_map(|join| join.on.as_mut()));
+            }
+            // A body has no other statements.
+            _ => {}
+        }
+    }
+
+    fn query(&mut self, query: &mut QueryBody<'_>) {
+        match query {
+            QueryBody::Select(s) => {
+                self.with(&mut s.ctes);
+                self.derived_tables(s.from.as_mut(), &mut s.joins);
+                self.exprs(s.projection.iter_mut().filter_map(|item| match item {
+                    SelectProjectionItem::Expr { expr, .. } => Some(expr),
+                    SelectProjectionItem::Wildcard { .. } => None,
+                }));
+                self.exprs(&mut s.where_clause);
+                self.exprs(s.joins.iter_mut().filter_map(|join| join.on.as_mut()));
+                self.exprs(&mut s.group_by);
+                self.exprs(&mut s.having);
+                self.exprs(s.order_by.iter_mut().map(|o| &mut o.expr));
+            }
+            QueryBody::Union(u) => {
+                self.with(&mut u.ctes);
+                self.query(&mut u.first);
+                for branch in &mut u.branches {
+                    self.query(&mut branch.body);
+                }
+                self.exprs(u.order_by.iter_mut().map(|o| &mut o.expr));
+            }
+        }
+    }
+
+    fn with(&mut self, ctes: &mut [CteDef<'_>]) {
+        for cte in ctes {
+            self.query(&mut cte.query);
+        }
+    }
+
+    fn derived_tables<'a>(
+        &mut self,
+        first: Option<&mut TableRef<'a>>,
+        joins: &mut [JoinClause<'a>],
+    ) {
+        for table in (first.into_iter()).chain(joins.iter_mut().map(|join| &mut join.table)) {
+            if let TableSource::Derived(query) = &mut table.source {
+                self.query(query);
+            }
+        }
+    }
+
+    fn exprs<'e, 'a: 'e>(&mut self, exprs: impl IntoIterator<Item = &'e mut Expr<'a>>) {
+        exprs.into_iter().for_each(|expr| self.expr(expr));
+    }
+
+    fn expr(&mut self, expr: &mut Expr<'_>) {
+        match &mut expr.kind {
+            ExprKind::Column {
+                schema: None,
+                table: Some(table),
+                column,
+            } => self.read(table, column),
+            ExprKind::MatchAgainst { columns, .. } => {
+                for c in columns {
+                    if let (None, Some(table)) = (&c.schema, &c.table) {
+                        self.read(table, &c.column);
+                    }
+                }
+            }
+            ExprKind::ScalarSubquery(query)
+            | ExprKind::Exists { query, .. }
+            | ExprKind::InSubquery { query, .. }
+            | ExprKind::QuantifiedSubquery { query, .. } => self.query(query),
+            _ => {}
+        }
+        let Ok(()) = expr.for_each_child_mut(&mut |child| {
+            self.expr(child);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    fn read(&mut self, table: &Ident<'_>, column: &Ident<'_>) {
+        if ["NEW", "OLD"]
+            .iter()
+            .any(|row| table.name.eq_ignore_ascii_case(row))
+        {
+            self.0.push((Privilege::SELECT, column.name.to_string()));
+        }
+    }
 }
 
-/// Checks that `user` may do what the body does with the rows of `db.table`.
+/// Checks that `user`, the definer, still has `TRIGGER` on `table`.
+fn check_trigger_right(
+    store: &AccountStore,
+    (user, host): (&str, &str),
+    (db, table): (&str, &str),
+) -> Result<(), SqlError> {
+    let required = Privilege::TRIGGER;
+    store.check_privilege(user, host, Some(db), Some(table), required, "TRIGGER")
+}
+
+/// Checks that `user`, the definer, may have a trigger with this body on `db.table`.
 pub(super) fn check_row_access(
     store: &AccountStore,
     (user, host): (&str, &str),
     (db, table): (&str, &str),
     body: &[TriggerStmt<'_>],
-    body_sql: &str,
-    no_backslash_escapes: bool,
+    _body_sql: &str,
+    _no_backslash_escapes: bool,
 ) -> Result<(), SqlError> {
-    let columns = pseudo_row_columns(body_sql, no_backslash_escapes);
-    let denied = |privilege, command: &str, column: &str| {
-        store
-            .check_privilege(user, host, Some(db), Some(table), privilege, command)
-            .map_err(|mut err| {
-                err.errno = 1143;
-                err.message = format!(
-                    "{command} command denied to user '{user}'@'{host}' for column '{column}' \
-                     in table '{table}'"
-                );
-                err
-            })
-    };
-    if let Some(column) = assigned_column(body) {
-        denied(Privilege::UPDATE, "UPDATE", column)?;
+    check_trigger_right(store, (user, host), (db, table))?;
+    let on_table = store.privileges_on(user, host, Some(db), Some(table));
+    if on_table.contains(Privilege::SELECT | Privilege::UPDATE) {
+        return Ok(());
     }
-    if columns.len() > assignments(body)
-        && let Some(column) = columns.last()
-    {
-        denied(Privilege::SELECT, "SELECT", column)?;
+    let mut uses = RowUses::default();
+    // The walk over the children of an expression wants them mutable.
+    uses.body(&mut body.to_vec());
+    let on_columns = store.column_privileges(user, host, db, table);
+    for (privilege, column) in uses.0 {
+        let allowed = on_table.contains(privilege)
+            || (on_columns.iter()).any(|(name, privs)| {
+                name.eq_ignore_ascii_case(&column) && privs.contains(privilege)
+            });
+        if !allowed {
+            let host = store.client_host(user, host);
+            let command = match privilege == Privilege::UPDATE {
+                true => "UPDATE",
+                false => "SELECT",
+            };
+            return Err(SqlError::column_denied(command, user, host, &column, table));
+        }
     }
     Ok(())
 }

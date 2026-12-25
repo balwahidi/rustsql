@@ -2080,7 +2080,7 @@ fn handle_com_query(
             sql
         } else if first_stmt {
             first_stmt = false;
-            match crate::lexer::take_next_statement_for_exec(remaining, nbe_before) {
+            match crate::lexer::take_next_statement_for_exec(remaining, session.config()) {
                 Some((s, rest)) => {
                     remaining = rest;
                     s
@@ -2092,7 +2092,7 @@ fn handle_com_query(
                 }
             }
         } else {
-            match crate::lexer::take_next_statement_for_exec(remaining, nbe_before) {
+            match crate::lexer::take_next_statement_for_exec(remaining, session.config()) {
                 Some((s, rest)) => {
                     remaining = rest;
                     s
@@ -2305,10 +2305,9 @@ fn handle_com_query(
             break;
         }
 
-        let nbe_after = session.config().no_backslash_escapes;
         let more_results = exec_res.is_ok()
             && multi_enabled
-            && crate::lexer::take_next_statement_for_exec(remaining, nbe_after).is_some();
+            && crate::lexer::take_next_statement_for_exec(remaining, session.config()).is_some();
 
         let has_sent_rows = sent_rows.is_some();
         if let Some(stream) = sent_rows {

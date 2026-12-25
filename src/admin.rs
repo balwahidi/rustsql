@@ -17,8 +17,8 @@ pub use private_files::write_private_file;
 use private_files::{create_private_dir_all, create_private_file};
 
 use crate::ast::{
-    AlterTableAction, ExprKind, ForeignKeyAst, QualifiedTable, SetAssignmentTarget,
-    SetAssignmentValue, SetScope, SetStmt, Statement,
+    AlterTableAction, ForeignKeyAst, QualifiedTable, SetAssignmentTarget, SetScope, SetStmt,
+    Statement,
 };
 use crate::auth::AccountStore;
 use crate::catalog::{
@@ -28,9 +28,8 @@ use crate::catalog::{
 };
 use crate::error::SqlError;
 use crate::exec::{EvalCtx, change_check, resolve_constraint};
-use crate::lexer::take_next_statement;
+use crate::lexer::{QuoteRules, take_next_statement};
 use crate::parser::parse_statement;
-use crate::session::sysvars::apply_session_sql_mode;
 use crate::session::{
     Reshape, check_dependencies, column_extra, implicit_default, reshape, try_alter,
 };
@@ -7593,7 +7592,7 @@ struct ScanTok {
 fn scan_sql_for_unsupported_clauses(
     sql: &str,
     mut line: usize,
-    no_backslash_escapes: bool,
+    quotes: QuoteRules,
 ) -> Vec<UnsupportedClause> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -7618,13 +7617,15 @@ fn scan_sql_for_unsupported_clauses(
                 i += 1;
             }
             quote @ (b'\'' | b'"') => {
+                let escapes =
+                    !quotes.no_backslash_escapes && !(quote == b'"' && quotes.ansi_quotes);
                 i += 1;
                 while i < len {
                     let c = bytes[i];
                     if c == b'\n' {
                         line += 1;
                         i += 1;
-                    } else if c == b'\\' && !no_backslash_escapes {
+                    } else if c == b'\\' && escapes {
                         i += 1;
                         if i < len {
                             if bytes[i] == b'\n' {
@@ -7896,15 +7897,13 @@ fn lines_before_code(statement: &str) -> usize {
 /// Pre-scans ALL SQL statements BEFORE executing anything, detecting unsupported mysqldump
 /// clauses with exact 1-based line numbers as well as any syntax errors.
 pub fn check_import_sql(sql: &str) -> ImportPrecheck {
-    check_import_sql_with_mode(sql, false)
+    check_import_sql_with_config(sql, SessionConfig::default())
 }
 
-fn check_import_sql_with_mode(sql: &str, no_backslash_escapes: bool) -> ImportPrecheck {
-    let mut parse_cfg = SessionConfig {
-        max_sql_bytes: IMPORT_MAX_SQL_BYTES,
-        no_backslash_escapes,
-        ..SessionConfig::default()
-    };
+fn check_import_sql_with_config(sql: &str, mut config: SessionConfig) -> ImportPrecheck {
+    config.max_sql_bytes = IMPORT_MAX_SQL_BYTES;
+    // Runs nothing of the file but what sets the `sql_mode`.
+    let mut session = Session::with_config(config);
     let mut unsupported_clauses = Vec::new();
     let mut syntax_errors = Vec::new();
     let sql = delimiter::without_delimiter_commands(sql);
@@ -7913,9 +7912,7 @@ fn check_import_sql_with_mode(sql: &str, no_backslash_escapes: bool) -> ImportPr
     let mut total_statements = 0;
     // The pieces of a trigger body after `DELIMITER` are not statements of their own.
     let mut has_delimiter = false;
-    while let Some((stmt_sql, rest)) =
-        take_next_statement(remaining, parse_cfg.no_backslash_escapes)
-    {
+    while let Some((stmt_sql, rest)) = take_next_statement(remaining, session.config()) {
         total_statements += 1;
         // An empty statement is not a part of `remaining`.
         let offset = if stmt_sql.is_empty() {
@@ -7933,8 +7930,7 @@ fn check_import_sql_with_mode(sql: &str, no_backslash_escapes: bool) -> ImportPr
             .filter(|&&b| b == b'\n')
             .count();
         remaining = rest;
-        let clauses =
-            scan_sql_for_unsupported_clauses(stmt_sql, line, parse_cfg.no_backslash_escapes);
+        let clauses = scan_sql_for_unsupported_clauses(stmt_sql, line, session.config().into());
         has_delimiter |= clauses.iter().any(|c| c.clause == "DELIMITER");
         if !clauses.is_empty() {
             unsupported_clauses.extend(clauses);
@@ -7943,9 +7939,9 @@ fn check_import_sql_with_mode(sql: &str, no_backslash_escapes: bool) -> ImportPr
         if has_delimiter {
             continue;
         }
-        match parse_statement(stmt_sql, &parse_cfg) {
+        match parse_statement(stmt_sql, session.config()) {
             Ok(stmt) => {
-                if let Err(err) = advance_import_mode(&stmt, &mut parse_cfg) {
+                if let Err(err) = follow_import_mode(&stmt, &mut session) {
                     syntax_errors.push(format!("statement #{total_statements}: {}", err.message));
                     break;
                 }
@@ -7973,29 +7969,34 @@ fn check_import_sql_with_mode(sql: &str, no_backslash_escapes: bool) -> ImportPr
 const IMPORT_BATCH_STATEMENTS: usize = 1_000;
 const IMPORT_BATCH_SQL_BYTES: usize = 4 * 1024 * 1024;
 
-fn advance_import_mode(stmt: &Statement<'_>, config: &mut SessionConfig) -> Result<(), SqlError> {
-    if let Statement::Set(SetStmt::Assignments(assignments)) = stmt {
-        for assignment in assignments {
-            if !matches!(
-                &assignment.target,
-                SetAssignmentTarget::SysVar { name, scope: SetScope::Session }
-                    if name.eq_ignore_ascii_case("sql_mode")
-            ) {
-                continue;
+/// Runs in `session` what decides the `sql_mode` of the statements that follow. A dump also saves the
+/// mode in a user variable and sets it back from there.
+fn follow_import_mode(stmt: &Statement<'_>, session: &mut Session) -> Result<(), SqlError> {
+    let Statement::Set(SetStmt::Assignments(assignments)) = stmt else {
+        return Ok(());
+    };
+    let (modes, variables): (Vec<_>, Vec<_>) = assignments
+        .iter()
+        .filter(|assignment| match &assignment.target {
+            SetAssignmentTarget::UserVar(_) => true,
+            SetAssignmentTarget::SysVar { name, scope } => {
+                *scope == SetScope::Session && name.eq_ignore_ascii_case("sql_mode")
             }
-            let mode = match &assignment.value {
-                SetAssignmentValue::Default => None,
-                SetAssignmentValue::Ident(s) => Some(s.as_ref()),
-                SetAssignmentValue::Expr(e) if let ExprKind::StrLit(s) = &e.kind => {
-                    Some(s.as_ref())
-                }
-                // A dump restores the mode it saved in a variable; only the import knows it.
-                _ => continue,
-            };
-            apply_session_sql_mode(config, mode, assignment.span)?;
-        }
+        })
+        .cloned()
+        .partition(|a| matches!(a.target, SetAssignmentTarget::SysVar { .. }));
+    let mut run = |assignments| {
+        let set = Statement::Set(SetStmt::Assignments(assignments));
+        session.execute_statement(&set, &[]).map(drop)
+    };
+    if run([&variables[..], &modes[..]].concat()).is_ok() {
+        return Ok(());
     }
-    Ok(())
+    // The value of a variable can need the data, which only the import has.
+    match run(modes) {
+        Err(err) if err.errno == 1231 => Err(err),
+        _ => Ok(()),
+    }
 }
 
 /// Pre-scans and imports a logical SQL dump into `session`.
@@ -8005,7 +8006,9 @@ fn advance_import_mode(stmt: &Statement<'_>, config: &mut SessionConfig) -> Resu
 /// that is not strict: nobody would see the warnings about changed values.
 /// Expects to be the only writer, as the `import` command is: it holds the directory's lock.
 pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportReport, SqlError> {
-    let precheck = check_import_sql_with_mode(sql, session.config().no_backslash_escapes);
+    let mut config = SessionConfig::default();
+    config.restore_sql_modes(session.config().saved_sql_modes());
+    let precheck = check_import_sql_with_config(sql, config);
     if !precheck.ok {
         let mut details = Vec::new();
         for c in &precheck.unsupported_clauses {
@@ -8055,9 +8058,7 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
         let sql = delimiter::without_delimiter_commands(sql);
         let mut remaining = sql.as_ref();
         let mut number = 0usize;
-        while let Some((stmt_sql, rest)) =
-            take_next_statement(remaining, session.config().no_backslash_escapes)
-        {
+        while let Some((stmt_sql, rest)) = take_next_statement(remaining, session.config()) {
             remaining = rest;
             number += 1;
             failed_statement = Some(number);

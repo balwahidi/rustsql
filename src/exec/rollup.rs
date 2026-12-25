@@ -443,11 +443,27 @@ fn qualify_keys<'a, 'b>(
     depth: usize,
 ) -> Cow<'b, SelectStmt<'a>> {
     let is_ambiguous = |key: &Expr<'a>| {
-        matches!(key.kind, ExprKind::Column { .. })
-            && output_index(&stmt, key).is_some_and(|at| {
-                matches!(&stmt.projection[at], SelectProjectionItem::Expr { expr, .. }
-                    if !same_expr(key, expr))
-            })
+        let ExprKind::Column {
+            table: None,
+            column: key,
+            ..
+        } = &key.kind
+        else {
+            return false;
+        };
+        stmt.projection.iter().any(|item| match item {
+            SelectProjectionItem::Expr { expr, alias, .. } => match (&expr.kind, alias) {
+                (ExprKind::Column { table, column, .. }, alias) => {
+                    let name = alias.as_ref().unwrap_or(column);
+                    name.name.eq_ignore_ascii_case(&key.name)
+                        && !(table.is_none() && column.name.eq_ignore_ascii_case(&key.name))
+                }
+                (_, alias) => {
+                    (alias.as_ref()).is_some_and(|a| a.name.eq_ignore_ascii_case(&key.name))
+                }
+            },
+            SelectProjectionItem::Wildcard { .. } => false,
+        })
     };
     let ambiguous: Vec<usize> = (0..stmt.group_by.len())
         .filter(|&i| is_ambiguous(&stmt.group_by[i]))
@@ -475,6 +491,7 @@ fn qualify_keys<'a, 'b>(
         if let (Ok(columns), ExprKind::Column { table, column, .. }) =
             (column, &mut stmt.group_by[i].kind)
             && let [found] = &*columns
+            && !found.meta.table.is_empty()
         {
             *table = Some(ident(found.meta.table.clone(), column.span));
         }
