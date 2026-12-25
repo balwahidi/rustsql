@@ -219,15 +219,29 @@ mod tests {
     use super::*;
     use crate::session::Session;
 
-    /// Replaces the entries of a tree of the table: 0 is the primary key, the others are indexes.
-    fn spoil(dir: &Path, table: &str, tree: usize, change: &dyn Fn(&mut Vec<u8>, &mut Vec<u8>)) {
+    /// Changes the entries of an index of the table, or those of the primary key.
+    fn spoil(
+        dir: &Path,
+        table: &str,
+        index: Option<&str>,
+        change: &dyn Fn(&mut Vec<u8>, &mut Vec<u8>),
+    ) {
         let mut store = PersistentStore::open(dir).unwrap();
         let mut overlay = store.begin_overlay().unwrap();
         let entry = store.entries[table].clone();
+        let position = |name: &str| {
+            (entry
+                .schema
+                .indexes
+                .iter()
+                .position(|index| index.name == name))
+            .unwrap()
+        };
+        let position = index.map(position);
         let mut pager = OverlayPager::new(&mut store.pager, &store.staged_pages, &mut overlay);
-        let old_root = match tree {
-            0 => entry.pk_index_root_page,
-            n => entry.schema.indexes[n - 1].root_page_id,
+        let old_root = match position {
+            None => entry.pk_index_root_page,
+            Some(n) => entry.schema.indexes[n].root_page_id,
         };
         let mut root = BTree::create(&mut pager).unwrap();
         for (mut key, mut value) in BTree::scan_all(&mut pager, old_root).unwrap() {
@@ -239,9 +253,9 @@ mod tests {
         BTree::drop_tree(&mut pager, old_root).unwrap();
         let entries = Arc::make_mut(&mut overlay.staged_entries);
         let entry = entries.get_mut(table).unwrap();
-        match tree {
-            0 => entry.pk_index_root_page = root,
-            n => entry.schema.indexes[n - 1].root_page_id = root,
+        match position {
+            None => entry.pk_index_root_page = root,
+            Some(n) => entry.schema.indexes[n].root_page_id = root,
         }
         overlay.catalog_dirty = true;
         store.persist_catalog_in_tx(&mut overlay).unwrap();
@@ -271,23 +285,26 @@ mod tests {
                 key[2] ^= 0x15;
             }
         };
-        for (table, tree, name) in [
-            ("t", 1, "Index 'v'"),
-            ("t", 2, "Index 'p'"),
-            ("t", 3, "Index 'e'"),
-            ("t", 4, "Index 'w'"),
-            ("t", 5, "Index 'f'"),
-            ("r", 0, "The primary key"),
-            ("r", 1, "Index 'b'"),
+        for (table, index) in [
+            ("t", Some("v")),
+            ("t", Some("p")),
+            ("t", Some("e")),
+            ("t", Some("w")),
+            ("t", Some("f")),
+            ("r", None),
+            ("r", Some("b")),
         ] {
             create();
             assert!(crate::admin::integrity_check(&dir).unwrap().ok);
             let mut store = PersistentStore::open(&dir).unwrap();
             assert_eq!(store.check_table(table).unwrap(), None);
             drop(store);
-            spoil(&dir, table, tree, &bend);
+            spoil(&dir, table, index, &bend);
             let mut store = PersistentStore::open(&dir).unwrap();
-            let problem = format!("{name} does not match the rows");
+            let what = index.map_or("The primary key".to_owned(), |name| {
+                format!("Index '{name}'")
+            });
+            let problem = format!("{what} does not match the rows");
             assert_eq!(store.check_table(table).unwrap(), Some(problem.clone()));
             drop(store);
             let err = crate::admin::integrity_check(&dir).unwrap_err().to_string();
