@@ -179,7 +179,11 @@ impl Session {
             _ => return Ok(()),
         };
         let last = max_auto_inc_for_col(col);
-        if crate::stmt_env::align_auto_inc(u128::from(next.max(1))) > u128::from(last) {
+        let next = self
+            .config
+            .functions
+            .auto_values(|auto| auto.peek(next.max(1)));
+        if crate::stmt_env::align_auto_inc(next) == u128::from(last) {
             row[column] = auto_inc_id_to_value(last, col, row_num)?;
         }
         Ok(())
@@ -215,33 +219,73 @@ impl Session {
         }
         let col = &schema.columns[column];
         let state = self.active_tx.as_mut().map(|tx| &mut tx.state);
+        let config = &self.config;
         let id = match (&mut self.catalog, state) {
             (CatalogBackend::Shared(sc), _) => {
                 let floor = (sc.lock().get_table_next_auto_inc(storage_key)).unwrap_or(1);
-                let id = sc.try_reserve_auto_inc(table_id, floor, 1, max_auto_inc_for_col(col));
-                auto_ids::usable_id(col, id, true)?
+                let reserve = auto_ids::shared_counter(sc, table_id, floor);
+                auto_ids::make_id(config, col, row_num, reserve)?
             }
             (CatalogBackend::Owned(_), Some(ActiveTxState::InMemory { tables, .. })) => {
                 let Some(table) = tables.get_mut(storage_key) else {
                     return Ok(());
                 };
-                let id = next_own_id(col, table.next_auto_inc)?;
-                table.next_auto_inc = id.saturating_add(1);
+                let counter = Cell::new(table.next_auto_inc);
+                let id = auto_ids::make_id(config, col, row_num, auto_ids::own_counter(&counter))?;
+                table.next_auto_inc = counter.get();
                 id
             }
             (CatalogBackend::Owned(cat), Some(ActiveTxState::Persistent { overlay })) => {
                 let Some(entry) = overlay.staged_entries.get(storage_key) else {
                     return Ok(());
                 };
-                let id = next_own_id(col, entry.next_auto_inc)?;
+                let counter = Cell::new(entry.next_auto_inc);
+                let id = auto_ids::make_id(config, col, row_num, auto_ids::own_counter(&counter))?;
                 let store = cat.persistent_store_mut().expect("persistent store");
-                store.set_auto_inc_in_tx(overlay, storage_key, id.saturating_add(1))?;
+                store.set_auto_inc_in_tx(overlay, storage_key, counter.get())?;
                 id
             }
             _ => return Ok(()),
         };
         row[column] = auto_inc_id_to_value(id, col, row_num)?;
         Ok(())
+    }
+
+    /// Makes the counter of the table at least `next`.
+    pub(super) fn raise_auto_inc(
+        &mut self,
+        table_id: u32,
+        storage_key: &str,
+        next: u64,
+    ) -> Result<(), SqlError> {
+        let state = self.active_tx.as_mut().map(|tx| &mut tx.state);
+        match (&mut self.catalog, state) {
+            (CatalogBackend::Shared(sc), _) => sc.raise_auto_inc(table_id, next),
+            (CatalogBackend::Owned(_), Some(ActiveTxState::InMemory { tables, .. })) => {
+                if let Some(table) = tables.get_mut(storage_key) {
+                    table.next_auto_inc = table.next_auto_inc.max(next);
+                }
+            }
+            (CatalogBackend::Owned(cat), Some(ActiveTxState::Persistent { overlay })) => {
+                let entry = overlay.staged_entries.get(storage_key);
+                if entry.is_some_and(|entry| entry.next_auto_inc < next) {
+                    let store = cat.persistent_store_mut().expect("persistent store");
+                    store.set_auto_inc_in_tx(overlay, storage_key, next)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The new `row` of `INSERT IGNORE` was not inserted because of `error`: the next one gets its
+    /// value. `mark` is from before it.
+    pub(super) fn skipped_new_row(&mut self, schema: &TableSchema, row: &[Value], mark: u128) {
+        let id = auto_ids::id_in_row(schema, row);
+        self.config.functions.auto_values(|auto| {
+            auto.put_back(mark);
+            auto.last_value = id;
+        });
     }
 
     /// The row that replaces `old`, which is in the way of the row `new`.
@@ -390,10 +434,4 @@ fn assign(
     // As without triggers, `ON UPDATE` values are set before they run.
     stamp_on_update(schema, old, &mut row, |column| upsert.sets(column), ctx);
     Ok(row)
-}
-
-/// The value after `next` that a session that has the database for itself can use.
-fn next_own_id(col: &ColumnDef, next: u64) -> Result<u64, SqlError> {
-    let next = crate::stmt_env::align_auto_inc(u128::from(next.max(1)));
-    auto_ids::usable_id(col, u64::try_from(next).ok(), true)
 }

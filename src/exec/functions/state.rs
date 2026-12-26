@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::locks::{Owner, UserLocks};
 use crate::auth::CancelRegistry;
+use crate::auto_values;
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::ParamType;
 
@@ -28,8 +29,14 @@ pub(crate) struct StatementEnd {
     pub warning_count: usize,
     /// The argument of the last `LAST_INSERT_ID(x)`.
     pub last_insert_id: Option<u64>,
-    /// `LAST_INSERT_ID()` before the statement.
-    pub previous_insert_id: u64,
+    /// Whether the statement made an `AUTO_INCREMENT` value, which `LAST_INSERT_ID()` then gives.
+    pub made_insert_id: bool,
+}
+
+/// See [`SessionFunctions::set_aside_insert_ids`].
+pub(crate) struct InsertIdsAside {
+    auto_values: auto_values::Statement,
+    last_insert_id: Option<u64>,
 }
 
 /// MySQL's generator for `RAND(seed)`.
@@ -69,8 +76,11 @@ struct Data {
     keep_found_rows: bool,
     is_stopped: bool,
     next_row_error: Option<SqlError>,
-    previous_insert_id: u64,
     last_insert_id: Option<u64>,
+    /// `LAST_INSERT_ID(x)` was evaluated, with no trigger since.
+    shows_argument: bool,
+    /// What the statement has made of `AUTO_INCREMENT`.
+    auto_values: auto_values::Statement,
     warnings: Vec<(u16, String)>,
     /// Warnings beyond the most that are kept.
     lost_warnings: usize,
@@ -264,13 +274,14 @@ impl SessionFunctions {
         self.0.data.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn begin_statement(&self, last_insert_id: u64) {
+    pub(crate) fn begin_statement(&self) {
         let mut data = self.data();
         data.depth += 1;
         if data.depth == 1 {
             data.clock = None;
-            data.previous_insert_id = last_insert_id;
             data.last_insert_id = None;
+            data.shows_argument = false;
+            data.auto_values = auto_values::Statement::default();
             data.warnings.clear();
             data.lost_warnings = 0;
             data.ignores_errors = false;
@@ -322,7 +333,7 @@ impl SessionFunctions {
             warning_count: data.warnings.len() + data.lost_warnings,
             warnings: std::mem::take(&mut data.warnings),
             last_insert_id: data.last_insert_id,
-            previous_insert_id: data.previous_insert_id,
+            made_insert_id: data.auto_values.first_written.is_some(),
         })
     }
 
@@ -674,7 +685,36 @@ impl SessionFunctions {
     }
 
     pub(super) fn set_last_insert_id(&self, id: u64) {
-        self.data().last_insert_id = Some(id);
+        let mut data = self.data();
+        data.last_insert_id = Some(id);
+        data.shows_argument = true;
+    }
+
+    /// The argument of `LAST_INSERT_ID(x)`, if the OK packet shows it.
+    pub(crate) fn shown_argument(&self) -> Option<u64> {
+        let data = self.data();
+        data.last_insert_id.filter(|_| data.shows_argument)
+    }
+
+    pub(crate) fn auto_values<R>(&self, f: impl FnOnce(&mut auto_values::Statement) -> R) -> R {
+        f(&mut self.data().auto_values)
+    }
+
+    /// Sets aside what a statement has made of `AUTO_INCREMENT` and of `LAST_INSERT_ID(x)` while
+    /// a trigger runs its own statements.
+    pub(crate) fn set_aside_insert_ids(&self) -> InsertIdsAside {
+        let mut data = self.data();
+        InsertIdsAside {
+            auto_values: std::mem::take(&mut data.auto_values),
+            last_insert_id: data.last_insert_id,
+        }
+    }
+
+    pub(crate) fn bring_back_insert_ids(&self, aside: InsertIdsAside) {
+        let mut data = self.data();
+        data.auto_values = aside.auto_values;
+        data.last_insert_id = aside.last_insert_id;
+        data.shows_argument = false;
     }
 
     pub(super) fn new_last_insert_id(&self) -> Option<u64> {

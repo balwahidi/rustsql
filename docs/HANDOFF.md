@@ -133,8 +133,10 @@ report and notes on how the code works are in `docs/audit/`.
 
 - Triggers: not supported in a body are labels, loops, the `CASE` statement, `DECLARE`, `CALL` and `SELECT ... INTO`.
   User variables inside a derived table are read before the first trigger runs.
-- `LAST_INSERT_ID()` after a statement that failed can differ, `INSERT ... SELECT LAST_INSERT_ID(n)` into a table with
-  triggers reports `n` as the new id (MySQL: 0), and the warning 1287 for `@a := ...` in a `SELECT` is missing.
+- The warning 1287 for `@a := ...` in a `SELECT` is missing.
+- `AUTO_INCREMENT`: with `auto_increment_offset` above `auto_increment_increment` the values differ. A session with a
+  catalog of its own (not a server) forgets the counter of a statement that fails or is rolled back. An `UPDATE` whose
+  `WHERE` calls `LAST_INSERT_ID(n)` and can match no row reports `n` as the insert id (MySQL: 0).
 - `LOCK TABLES`: a write to a table whose foreign key names a missing table gives 1146 (MySQL: 1100), and an
   ambiguous column in an `UPDATE` of two tables, one of them locked for reading, gives 1099 before 1052.
 - Rounding to the digits of a `DECIMAL` column gives no note 1265.
@@ -162,7 +164,7 @@ report and notes on how the code works are in `docs/audit/`.
   uncommitted version matches. Locking clauses in subqueries, derived tables and `UNION` give 1235.
 - Joins in locking reads and in DML of several tables are nested loops over full tables.
 - DML: the depth limit of cascades (15, error 3008) is not applied; `DELETE` of several tables takes parents
-  and children in any order; a row that a view's check option refuses uses up its `AUTO_INCREMENT` value.
+  and children in any order.
 - Warnings and messages: `@@warning_count` and `@@error_count` are unknown (1193); warnings of different
   kinds of one statement come in another order; 1305 and 1356 lack the name of the database.
 
@@ -223,9 +225,7 @@ Found by the random comparisons (`tools/compare`) and left as they are:
   the subquery finds for the next one.
 - `REPLACE INTO p SELECT .. FROM c` reads all rows of `c` first; in MySQL a row can already show what the cascade of an
   earlier one changed in `c`.
-- Gaps in `AUTO_INCREMENT` values differ after a rollback, so generated ids can differ.
 - `1 IN (1 COLLATE utf8mb4_bin, column with another explicit collation)` is refused with 1267.
-- A `BIGINT UNSIGNED` id can be 18446744073709551615; MySQL stops one before it with error 1467.
 - The number of decimals of `IF`, `CASE`, `UNION` and parameters; the last digit of `VAR_SAMP` and
   `STDDEV_POP` over a frame.
 

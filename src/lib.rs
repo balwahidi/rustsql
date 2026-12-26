@@ -4,6 +4,7 @@ pub mod admin;
 pub mod ast;
 // Stage 7:
 pub mod auth;
+mod auto_values;
 pub mod binary_proto;
 pub mod catalog;
 mod charset;

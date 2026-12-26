@@ -5031,7 +5031,8 @@ impl PersistentStore {
                     && let Some(v) = row.get(c).and_then(Value::as_u64)
                     && v > 0
                 {
-                    next_auto_inc = next_auto_inc.max(v.saturating_add(1));
+                    next_auto_inc =
+                        next_auto_inc.max(crate::auto_values::counter_of(&new_schema, v));
                 }
                 let maybe_pk = encode_raw_pk(&new_schema, row)?;
                 let encoded = encode_row_bytes_for_schema(&new_schema, row);
@@ -5422,7 +5423,8 @@ impl PersistentStore {
                     && let Some(v) = row[ai_idx].as_u64()
                     && v >= 1
                 {
-                    next_auto_inc = next_auto_inc.max(v.saturating_add(1));
+                    next_auto_inc =
+                        next_auto_inc.max(crate::auto_values::counter_of(&entry.schema, v));
                 }
                 let (primary_key, allocated_row_id) = match entry.layout_mode {
                     TableLayoutMode::Clustered => {
@@ -5588,7 +5590,7 @@ impl PersistentStore {
                 && let Some(v) = u.new_row[ai_idx].as_u64()
                 && v >= 1
             {
-                next_auto_inc = next_auto_inc.max(v.saturating_add(1));
+                next_auto_inc = next_auto_inc.max(crate::auto_values::counter_of(&entry.schema, v));
             }
             let row_id = if entry.layout_mode == TableLayoutMode::RowId {
                 Some(decode_u64_key(&u.old_primary_key)?)
