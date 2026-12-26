@@ -166,8 +166,13 @@ report and notes on how the code works are in `docs/audit/`.
   whole table. `UPDATE` and `FOR UPDATE` do not wait for a row of which only another transaction's
   uncommitted version matches. Locking clauses in subqueries, derived tables and `UNION` give 1235.
 - Joins in locking reads and in DML of several tables are nested loops over full tables.
-- DML: the depth limit of cascades (15, error 3008) is not applied; `DELETE` of several tables takes parents
-  and children in any order.
+- Foreign keys and `UPDATE`: a multi-table `UPDATE` checks them after all its rows, so one that changes a
+  referenced key and the children succeeds where MySQL gives 1451 or 1452. An `UPDATE` with two errors can
+  report the other one (1062 where a table refers to itself and MySQL gives 1451, 1451 for 1452, 1062 for
+  3008). A self-join that assigns the primary key is not refused (MySQL: 1706).
+- Where MySQL's answer depends on its estimates, RustSQL does what MySQL does for small tables with fresh
+  statistics: the join order of a `DELETE` of several tables, and whether a subquery of a `DELETE` is read
+  before the first row goes. With other sizes or statistics, 1451 or success, and the affected rows, can differ.
 - Warnings and messages: `@@warning_count` and `@@error_count` are unknown (1193); warnings of different
   kinds of one statement come in another order; 1305 and 1356 lack the name of the database.
 
@@ -212,11 +217,9 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 
 - Writes: a string that is no number, compared with a number in a correlated subquery or a join, is error
   1292 for every row that is read. MySQL raises it depending on its plan and on the order of the rows.
-- `REPLACE` counts 3 rows instead of 2 if a cascade removed the second conflicting row.
 - A `BEFORE UPDATE` trigger that restores what a multi-table `UPDATE` changes: MySQL sets
   `ON UPDATE CURRENT_TIMESTAMP` before the trigger if it updates the table as it reads the join, and
   after it if not (a later table of the plan, a self-join). RustSQL always sets it before.
-- Deleting several parents: 1451 also if a later cascade of the same statement would remove the child.
 - A few refusals are missing: 3823, 1215 for some generated columns, 1235 for `LIMIT` in an `IN` subquery,
   and 1690 where a branch of `IF` or `CASE` with a huge `DOUBLE` is cast to an integer (it saturates).
 - Without a data directory, rows that the transaction changed are read last. If several rows have a bad
@@ -226,10 +229,10 @@ Found by the random comparisons (`tools/compare`) and left as they are:
   1267. `CONVERT(.. USING utf8mb4)` has the collation of the connection, in MySQL that of the character set.
 - Two string parameters in one `IN` beside a number (`? IN (n, ?)`) compare as strings, in MySQL as numbers.
 - If a row has two errors, the other one may be reported (1364 before 1048, 1264, 1265 and 1366).
-- `DELETE ... WHERE x IN (SELECT ..) ORDER BY .. LIMIT` decides on all rows first; in MySQL a row's cascade changes what
-  the subquery finds for the next one.
-- `REPLACE INTO p SELECT .. FROM c` reads all rows of `c` first; in MySQL a row can already show what the cascade of an
-  earlier one changed in `c`.
+- `DELETE` reads in the order of the primary key where MySQL reads a range of a secondary index: with
+  `IGNORE`, or a key of the table on itself, other rows can stay and be counted.
+- An upsert from a query of a table that its cascade changes: MySQL reads a row again that the cascade moves
+  forward in the index it reads.
 - `1 IN (1 COLLATE utf8mb4_bin, column with another explicit collation)` is refused with 1267.
 - The number of decimals of `IF`, `CASE`, `UNION` and parameters; the last digit of `VAR_SAMP` and
   `STDDEV_POP` over a frame.

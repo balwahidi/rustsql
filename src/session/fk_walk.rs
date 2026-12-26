@@ -38,6 +38,9 @@ pub(super) trait FkRows {
 pub(super) enum Order<'r> {
     /// All of them as given.
     AsGiven,
+    /// As given until the statement has deleted this many itself: the ones that the keys have
+    /// taken do not count to its `LIMIT`.
+    Limited(usize),
     /// Those of a statement of several tables, as its join reads them.
     Joined(&'r Reading<'r>),
     /// As given, those that still share a unique key with the row `REPLACE` puts in: the keys
@@ -79,6 +82,10 @@ pub(super) fn plan_deletes<'a>(
         return Ok(plan);
     }
     let mut seen: HashSet<(usize, Vec<u8>)> = HashSet::new();
+    let mut left = match order {
+        Order::Limited(limit) => limit,
+        _ => usize::MAX,
+    };
     for (key, rows) in seeds {
         let Some(table) = walk.position(&key) else {
             plan.deletes.entry(key).or_default().extend(rows);
@@ -94,7 +101,9 @@ pub(super) fn plan_deletes<'a>(
                 }
                 _ => false,
             };
-            if moved || !walk.delete(table, &row_key, &row)? {
+            if left > 0 && !moved && walk.delete(table, &row_key, &row)? {
+                left -= 1;
+            } else {
                 plan.cascaded_matches += 1;
             }
         }
@@ -169,6 +178,8 @@ pub(super) struct FkWalk<'a, 's> {
     /// Rows of the tables that are children, once they are needed.
     stored: Vec<Option<BTreeMap<Vec<u8>, Vec<Value>>>>,
     children: Vec<Option<Children>>,
+    /// The edges whose children have been looked for.
+    looked: Vec<bool>,
     ctx: EvalCtx<'a>,
 }
 
@@ -245,6 +256,7 @@ impl<'a, 's> FkWalk<'a, 's> {
         let changes = tables.iter().map(|_| BTreeMap::new()).collect();
         let stored = tables.iter().map(|_| None).collect();
         let children = edges.iter().map(|_| None).collect();
+        let looked = vec![false; edges.len()];
         Self {
             tables,
             source,
@@ -254,6 +266,7 @@ impl<'a, 's> FkWalk<'a, 's> {
             changes,
             stored,
             children,
+            looked,
             ctx,
         }
     }
@@ -482,19 +495,27 @@ impl<'a, 's> FkWalk<'a, 's> {
                 let rows = self.source.rows(self.tables[child].key)?;
                 self.stored[child] = Some(rows.into_iter().collect());
             }
-            self.children[edge] = Some(Children::new());
+            // One look for the children of one row is not worth an index of them all.
+            let is_first = !std::mem::replace(&mut self.looked[edge], true);
             let changed = &self.changes[child];
-            let current: Vec<(Vec<u8>, Vec<Value>)> = self.stored[child]
-                .iter()
-                .flatten()
-                .filter_map(|(key, row)| match changed.get(key) {
-                    Some(change) => Some((key.clone(), change.new.clone()?)),
-                    None => Some((key.clone(), row.clone())),
-                })
-                .collect();
-            for (key, row) in current {
-                self.index_child(edge, &key, &row)?;
+            let mut children = Children::new();
+            for (key, row) in self.stored[child].iter().flatten() {
+                let row = match changed.get(key) {
+                    Some(change) => change.new.as_ref(),
+                    None => Some(row),
+                };
+                if let Some(row) = row
+                    && let Some((of, place)) =
+                        self.place_of_child(edge, row, is_first.then_some(value))?
+                {
+                    children.entry(of).or_default().insert((place, key.clone()));
+                }
             }
+            if is_first {
+                let found = children.into_values().flatten();
+                return Ok(found.map(|(_, key)| key).collect());
+            }
+            self.children[edge] = Some(children);
         }
         let found = self.children[edge].as_ref().and_then(|of| of.get(value));
         Ok((found.into_iter().flatten())
@@ -514,6 +535,25 @@ impl<'a, 's> FkWalk<'a, 's> {
     }
 
     fn index_child(&mut self, edge: usize, key: &[u8], row: &[Value]) -> Result<(), SqlError> {
+        if let Some((value, place)) = self.place_of_child(edge, row, None)?
+            && let Some(children) = &mut self.children[edge]
+        {
+            children
+                .entry(value)
+                .or_default()
+                .insert((place, key.to_vec()));
+        }
+        Ok(())
+    }
+
+    /// What the row refers to through `edge` and its place among those that do so. `None` for a
+    /// row that refers to nothing, or not to `only`.
+    fn place_of_child(
+        &self,
+        edge: usize,
+        row: &[Value],
+        only: Option<&Key>,
+    ) -> Result<Option<(Key, Vec<u8>)>, SqlError> {
         let Edge {
             child,
             fk,
@@ -522,8 +562,11 @@ impl<'a, 's> FkWalk<'a, 's> {
         } = self.edges[edge];
         let schema = self.tables[child].schema;
         let Some(value) = extract_fk_tuple_key(row, &fk.columns, &schema.columns) else {
-            return Ok(());
+            return Ok(None);
         };
+        if only.is_some_and(|only| *only != value) {
+            return Ok(None);
+        }
         let mut place = match child_order {
             Some(at) => {
                 encode_index_prefix_for_def(schema, &schema.indexes[at], row)
@@ -540,13 +583,7 @@ impl<'a, 's> FkWalk<'a, 's> {
                     .unwrap_or_default(),
             );
         }
-        if let Some(children) = &mut self.children[edge] {
-            children
-                .entry(value)
-                .or_default()
-                .insert((place, key.to_vec()));
-        }
-        Ok(())
+        Ok(Some((value, place)))
     }
 
     /// Adds to `plan` the rows that are deleted and those that are changed. The changed ones have

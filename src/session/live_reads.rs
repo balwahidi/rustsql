@@ -71,8 +71,9 @@ impl Session {
             db,
             schema,
             storage_key,
-            changed: self
-                .tables_changed_by_keys(db, &schema.name, |fk| fk.on_delete.changes_children()),
+            changed: self.with_catalog(|cat| {
+                tables_changed_by_keys(cat, db, &schema.name, |fk| fk.on_delete.changes_children())
+            }),
         };
         // A key sets a column of a row to `NULL` that the condition reads.
         let changes_rows = target.changed.contains(&table_id(db, &schema.name))
@@ -105,31 +106,6 @@ impl Session {
         }))
     }
 
-    /// The tables whose rows the foreign keys change when rows of `db`.`table` are changed.
-    /// `changes` says whether a key does that.
-    fn tables_changed_by_keys(
-        &self,
-        db: &str,
-        table: &str,
-        changes: impl Fn(&ForeignKeyDef) -> bool,
-    ) -> HashSet<(String, String)> {
-        let metas = self.with_catalog(catalog_all_table_metas);
-        let mut changed = HashSet::new();
-        let mut parents = vec![(db.to_owned(), table.to_owned())];
-        while let Some((parent_db, parent)) = parents.pop() {
-            for (_, child_db, _, child, _) in &metas {
-                let cascades = (child.foreign_keys.iter()).any(|fk| {
-                    changes(fk)
-                        && fk_targets_table_in_metas(&metas, child_db, fk, &parent_db, &parent)
-                });
-                if cascades && changed.insert(table_id(child_db, &child.name)) {
-                    parents.push((child_db.clone(), child.name.clone()));
-                }
-            }
-        }
-        changed
-    }
-
     /// Whether what `REPLACE` or an upsert reads can be changed by the keys before it has read it
     /// all, so that it has to store each row before it computes the next one.
     pub(super) fn insert_reads_live(&mut self, stmt: &InsertStmt<'_>) -> Result<bool, SqlError> {
@@ -155,9 +131,11 @@ impl Session {
         if !self.with_catalog(|cat| catalog_has_referencing_fks(cat, &db, &schema.name)) {
             return Ok(false);
         }
-        let changed = self.tables_changed_by_keys(&db, &schema.name, |fk| {
-            is_replace && fk.on_delete.changes_children()
-                || !stmt.on_duplicate.is_empty() && fk.on_update.changes_children()
+        let changed = self.with_catalog(|cat| {
+            tables_changed_by_keys(cat, &db, &schema.name, |fk| {
+                is_replace && fk.on_delete.changes_children()
+                    || !stmt.on_duplicate.is_empty() && fk.on_update.changes_children()
+            })
         });
         let read = self.tables_used(&refs);
         let reads = |(db, name): &(String, String)| changed.contains(&table_id(db, name));
@@ -628,6 +606,52 @@ impl Target<'_> {
         }
         self.schema.find_column(&column.name).map(|(at, _)| at)
     }
+}
+
+/// The tables whose rows the foreign keys change when rows of `db`.`table` are changed.
+/// `changes` says whether a key does that.
+fn tables_changed_by_keys(
+    cat: &Catalog,
+    db: &str,
+    table: &str,
+    changes: impl Fn(&ForeignKeyDef) -> bool,
+) -> HashSet<(String, String)> {
+    let metas = catalog_all_table_metas(cat);
+    let mut changed = HashSet::new();
+    let mut parents = vec![(db.to_owned(), table.to_owned())];
+    while let Some((parent_db, parent)) = parents.pop() {
+        for (_, child_db, _, child, _) in &metas {
+            let cascades = (child.foreign_keys.iter()).any(|fk| {
+                changes(fk) && fk_targets_table_in_metas(&metas, child_db, fk, &parent_db, &parent)
+            });
+            if cascades && changed.insert(table_id(child_db, &child.name)) {
+                parents.push((child_db.clone(), child.name.clone()));
+            }
+        }
+    }
+    changed
+}
+
+/// Whether a delete of a row of the table may take other rows of it: it can only with a
+/// cascading key of its own.
+pub(super) fn may_cascade_to_itself(schema: &TableSchema, ctx: EvalCtx<'_>) -> bool {
+    ctx.config.foreign_key_checks
+        && (schema.foreign_keys.iter()).any(|fk| fk.on_delete == OnDeleteAction::Cascade)
+}
+
+/// Whether it can, directly or through other tables. Such rows do not count to the `LIMIT` of the
+/// statement.
+pub(super) fn cascades_to_itself(
+    cat: &Catalog,
+    db: &str,
+    schema: &TableSchema,
+    ctx: EvalCtx<'_>,
+) -> bool {
+    may_cascade_to_itself(schema, ctx)
+        && tables_changed_by_keys(cat, db, &schema.name, |fk| {
+            fk.on_delete == OnDeleteAction::Cascade
+        })
+        .contains(&table_id(db, &schema.name))
 }
 
 fn table_id(db: &str, table: &str) -> (String, String) {
