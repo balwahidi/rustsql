@@ -4,6 +4,8 @@
 //! a workload and how to run longer.
 #![cfg(unix)]
 
+#[path = "power_loss/accounts.rs"]
+mod accounts;
 #[path = "power_loss/archive.rs"]
 mod archive;
 #[path = "power_loss/backup.rs"]
@@ -103,4 +105,9 @@ fn promote_offline() {
 #[test]
 fn promote_online() {
     assert_no_loss(&replica::PROMOTE_ONLINE);
+}
+
+#[test]
+fn accounts() {
+    assert_no_loss(&accounts::ACCOUNTS);
 }
