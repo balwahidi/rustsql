@@ -162,6 +162,7 @@ pub(crate) use self::checks::{
     add_new_checks, change_check, check_not_read_auto_increment, check_prefix, next_number,
     rename_table, resolve_constraint,
 };
+pub(crate) use self::day_keys::check_unique_day_key;
 pub(crate) use self::default_exprs::{
     check_added_default, check_default_expr, check_default_exprs, check_not_read_by_default,
     default_expr_value, default_reads_columns, fill_added_column, fill_default_exprs,

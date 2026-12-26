@@ -312,6 +312,20 @@ fn indexes_that_read_a_time_as_a_date_are_not_read() {
         client.ok(march_5);
         let again = answer(client, "INSERT INTO u VALUES ('10:00:00')");
         assert!(again[0].starts_with("! 1062"), "{again:?}");
+        for function in ["LEAST", "GREATEST"] {
+            let ddl = format!(
+                "CREATE TABLE unsafe_key (tm TIME, d DATETIME, g DATETIME AS ({function}(CAST(tm AS DATETIME),d)) VIRTUAL"
+            );
+            let result = answer(client, &format!("{ddl}, UNIQUE KEY k(g))"));
+            assert!(result[0].starts_with("! 1235"), "{result:?}");
+            client.ok(&format!("{ddl})"));
+            client.ok(
+                "INSERT INTO unsafe_key(tm,d) VALUES ('10:00','2023-01-01'),('11:00','2023-01-01')",
+            );
+            let result = answer(client, "ALTER TABLE unsafe_key ADD UNIQUE KEY k(g)");
+            assert!(result[0].starts_with("! 1235"), "{result:?}");
+            client.ok("DROP TABLE unsafe_key");
+        }
         // Times alone stay times, and their index is read.
         client.ok("CREATE TABLE h (tm TIME, KEY k ((tm + INTERVAL 1 HOUR)))");
         client.ok("INSERT INTO h VALUES ('10:00:00')");

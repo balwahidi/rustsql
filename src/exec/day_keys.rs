@@ -6,14 +6,59 @@
 //! it would look for the values of today. A unique index still tells the values of two rows apart,
 //! which MySQL 8.4 does only for rows that are written on the same day.
 //!
-//! The answer may be `true` for an expression that does not depend on the day, which only costs the
-//! use of the index.
+//! Unique keys whose equality could change with the day are rejected.
+//! A conservative classification can also disable an otherwise usable index.
 
 use super::stored_exprs::{context, parsed, row_scope};
 use super::*;
 
 /// The `NOW()` that index keys are made with: 2000-01-01, far from the ends of all date types.
 pub(super) const KEY_NOW_US: i64 = 946_684_800_000_000;
+
+/// Changing the day preserves equality for a direct TIME to DATETIME cast,
+/// but can merge or split keys in e.g. LEAST(CAST(tm AS DATETIME), d).
+pub(crate) fn check_unique_day_key(schema: &TableSchema, index: &IndexDef) -> Result<(), SqlError> {
+    if !index.unique {
+        return Ok(());
+    }
+    for part in &index.key_parts {
+        let (sql, ty) = match part {
+            IndexKeyPart::Column { col_idx, .. } => {
+                let col = &schema.columns[*col_idx];
+                let Some(generated) = col.generated.as_ref().filter(|_| col.is_virtual()) else {
+                    continue;
+                };
+                (&generated.expr_sql, col.col_type)
+            }
+            IndexKeyPart::Expr {
+                expr_sql,
+                inferred_type,
+                ..
+            } => (expr_sql, *inferred_type),
+        };
+        if !stored_reads_today(schema, sql, ty) {
+            continue;
+        }
+        if ty == ColumnType::DateTime
+            && let Ok(expr) = parsed(sql)
+            && let ExprKind::Cast {
+                expr,
+                target: CastType::DateTime(_),
+            } = &expr.kind
+            && let ExprKind::Column { column, .. } = &expr.kind
+            && let Some((_, col)) = schema.find_column(&column.name)
+            && col.col_type == ColumnType::Time
+            && !col.is_virtual()
+        {
+            continue;
+        }
+        return Err(SqlError::unsupported(
+            format!("Unique index '{}' depends on the current day", index.name),
+            None,
+        ));
+    }
+    Ok(())
+}
 
 /// Whether the value of the stored expression `sql` can be another one on another day.
 pub(super) fn reads_today(schema: &TableSchema, sql: &str) -> bool {

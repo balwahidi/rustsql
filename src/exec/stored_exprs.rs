@@ -478,6 +478,7 @@ pub(crate) fn check_index_parts(
     config: &SessionConfig,
 ) -> Result<(), SqlError> {
     for index in &schema.indexes {
+        day_keys::check_unique_day_key(schema, index)?;
         if index.is_plain_col_index() || index.is_fulltext() {
             continue;
         }
