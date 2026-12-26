@@ -33602,6 +33602,7 @@ impl DmlRowSource<'_> {
 /// Deletes the locked rows `to_delete` of a referenced table together with everything their
 /// foreign keys cascade to, taking the locks each new plan asks for before it is trusted. Returns
 /// how many rows count as deleted.
+#[allow(clippy::too_many_arguments)]
 fn delete_with_cascades_concurrent(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
@@ -35482,6 +35483,7 @@ fn plan_and_lock_update_fks_concurrent(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_delete_with_fks_concurrent(
     cat: &mut Catalog,
     sc: &SharedCatalog,
