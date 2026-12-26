@@ -86,6 +86,11 @@ impl UserLocks {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// How many sessions wait for a lock.
+    pub(crate) fn waiting(&self) -> usize {
+        self.table().waiting.len()
+    }
+
     /// Takes `name` for `owner`, waiting until `until` (`None` without limit). `false` means the
     /// time ran out.
     fn acquire(

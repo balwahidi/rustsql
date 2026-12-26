@@ -15,10 +15,17 @@ use rustsql::protocol::{
     SERVER_STATUS_IN_TRANS, compute_caching_sha2_scramble, read_lenenc_int, read_packet,
     write_lenenc_int, write_packet,
 };
+use rustsql::storage::format::StorageError;
+use rustsql::storage::pager::FilePageStore;
+use rustsql::storage::wal::{FileWalStore, WAL_HEADER_SIZE, WalStore};
 use rustsql::{
     Catalog, ErrorCategory, FaultDiskBackend, LoopbackServer, PersistentStore,
     PersistentStoreConfig, QueryOutput, ServerConfig, Session, SessionConfig, SharedCatalog, Value,
 };
+
+#[path = "support/waits.rs"]
+mod waits;
+use waits::{HANG, wait_until};
 
 // ============================================================================
 // Shared Stage 6 Test Helpers
@@ -236,15 +243,40 @@ fn read_stock_map(sess: &mut Session) -> BTreeMap<i32, i32> {
     map
 }
 
-fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(2));
+/// The log file on a disk whose syncs take a while. Commits can only share a sync if one lasts
+/// long enough for others to arrive, which on a fast disk or a busy machine it may not.
+struct SlowSyncWal(FileWalStore);
+
+impl SlowSyncWal {
+    fn wait() {
+        thread::sleep(Duration::from_millis(20));
     }
-    pred()
+}
+
+impl WalStore for SlowSyncWal {
+    fn len(&self) -> Result<u64, StorageError> {
+        self.0.len()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.0.read_at(offset, buf)
+    }
+    fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+        self.0.append(bytes)
+    }
+    fn sync_data(&mut self) -> Result<(), StorageError> {
+        Self::wait();
+        self.0.sync_data()
+    }
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        Self::wait();
+        self.0.sync_all()
+    }
+    fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+        self.0.truncate(new_len)
+    }
+    fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.0.reset(header)
+    }
 }
 
 // ============================================================================
@@ -257,8 +289,13 @@ fn concurrent_disjoint_explicit_txs_run_in_parallel_without_blocking_across_rtt(
     let workers = 16usize;
     let initial_qty = 100i32;
 
-    let (elapsed, metrics) = {
-        let shared = SharedCatalog::open(dir.path()).unwrap();
+    let metrics = {
+        let pages = FilePageStore::open(dir.path()).unwrap();
+        let log = SlowSyncWal(FileWalStore::open(dir.path()).unwrap());
+        let config = PersistentStoreConfig::default();
+        let (store, _) =
+            PersistentStore::open_with_stores(Box::new(pages), Box::new(log), config).unwrap();
+        let shared = SharedCatalog::from_catalog(Catalog::from_persistent_store(store));
         {
             let mut setup = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
             setup
@@ -282,65 +319,50 @@ fn concurrent_disjoint_explicit_txs_run_in_parallel_without_blocking_across_rtt(
             setup.execute_one("COMMIT;").unwrap();
         }
 
-        // Phase A: Deterministic overlap barrier proving ALL 16 transactions simultaneously hold
-        // active `BEGIN; UPDATE ...` state BEFORE any of them commits (impossible if any global
-        // write lock were held across RTT!).
+        // In both rounds, ALL 16 transactions hold an uncommitted `UPDATE` at the same time before
+        // any of them commits (impossible if any global write lock were held across RTT!). One
+        // that had to wait for another would never arrive.
         let start_bar = Arc::new(Barrier::new(workers));
-        let mid_tx_bar = Arc::new(Barrier::new(workers));
+        let updated = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         let mut handles = Vec::with_capacity(workers);
 
-        let t0 = Instant::now();
         for w in 0..workers {
             let sc = shared.clone();
             let sb = Arc::clone(&start_bar);
-            let mb = Arc::clone(&mid_tx_bar);
+            let updated = Arc::clone(&updated);
             let row_id = (w as i32) + 1;
             handles.push(thread::spawn(move || {
                 let mut s = Session::with_shared_catalog(SessionConfig::default(), sc);
                 sb.wait();
 
-                // Iteration 1: deterministic simultaneous overlap + 5 ms simulated RTT
-                s.execute_one("BEGIN;").unwrap();
-                s.execute_with_params(
-                    "UPDATE stock SET qty = qty - 1 WHERE id = ?;",
-                    &[Value::Int(row_id)],
-                )
-                .unwrap();
-                mb.wait(); // All 16 threads are inside uncommitted UPDATE simultaneously!
-                thread::sleep(Duration::from_millis(5));
-                s.execute_one("COMMIT;").unwrap();
-
-                // Iteration 2: second concurrent round with 5 ms simulated think-time
-                s.execute_one("BEGIN;").unwrap();
-                s.execute_with_params(
-                    "UPDATE stock SET qty = qty - 1 WHERE id = ?;",
-                    &[Value::Int(row_id)],
-                )
-                .unwrap();
-                thread::sleep(Duration::from_millis(5));
-                s.execute_one("COMMIT;").unwrap();
+                for round in updated.iter() {
+                    s.execute_one("BEGIN;").unwrap();
+                    s.execute_with_params(
+                        "UPDATE stock SET qty = qty - 1 WHERE id = ?;",
+                        &[Value::Int(row_id)],
+                    )
+                    .unwrap();
+                    round.fetch_add(1, Ordering::SeqCst);
+                    wait_until("all transactions hold their update", || {
+                        round.load(Ordering::SeqCst) == workers
+                    });
+                    s.execute_one("COMMIT;").unwrap();
+                }
             }));
         }
 
         for h in handles {
             h.join().unwrap();
         }
-        let elapsed = t0.elapsed();
         let cm = shared.mvcc_metrics();
         assert_eq!(cm.active_locks, 0);
         assert_eq!(cm.active_snapshots, 0);
         assert_eq!(cm.retained_undo_entries, 0);
         assert_eq!(cm.retained_undo_bytes, 0);
-        (elapsed, shared.wal_metrics().unwrap())
+        shared.wal_metrics().unwrap()
         // Drop without flush() -> tests pure WAL durability on reopen!
     };
 
-    // Serialized execution of 16 * 2 * 5ms = 160ms+ minimum (and ~480ms under Windows 64Hz timer);
-    // parallel execution completes in ~20-60ms!
-    assert!(
-        elapsed < Duration::from_millis(150),
-        "expected 16 parallel disjoint explicit txs to finish in < 150ms, took {elapsed:?}"
-    );
     assert!(
         metrics.syncs_per_commit() < 0.5,
         "expected WAL group commit coalescing (syncs/commit < 0.5), got {:.3} ({}/{})",
@@ -625,6 +647,10 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
         // Start Tx1 BEFORE Tx2 so Tx1 is strictly older (smaller tx_id) than Tx2!
         let mut s1 = Session::with_shared_catalog(SessionConfig::default(), sc1);
         let mut s2 = Session::with_shared_catalog(SessionConfig::default(), sc2);
+        for s in [&mut s1, &mut s2] {
+            s.execute_one("SET SESSION innodb_lock_wait_timeout = 600;")
+                .unwrap();
+        }
         s1.execute_one("BEGIN;").unwrap();
         s2.execute_one("BEGIN;").unwrap();
 
@@ -645,9 +671,9 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
                 }
                 (res, s1.in_transaction())
             });
-            assert!(wait_until(Duration::from_secs(2), || {
+            wait_until("the first request waits", || {
                 sc_for_wait.mvcc_metrics().active_waiters == 1
-            }));
+            });
             let res2 = s2.execute_one("UPDATE stock SET qty = qty + 20 WHERE id = 1;");
             let in_tx2 = s2.in_transaction();
             (h1.join().unwrap(), (res2, in_tx2))
@@ -657,9 +683,9 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
                 let res = s2.execute_one("UPDATE stock SET qty = qty + 20 WHERE id = 1;");
                 (res, s2.in_transaction())
             });
-            assert!(wait_until(Duration::from_secs(2), || {
+            wait_until("the first request waits", || {
                 sc_for_wait.mvcc_metrics().active_waiters == 1
-            }));
+            });
             let res1 = s1.execute_one("UPDATE stock SET qty = qty + 10 WHERE id = 2;");
             if res1.is_ok() {
                 s1.execute_one("COMMIT;").unwrap();
@@ -669,8 +695,8 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
         };
 
         assert!(
-            t0.elapsed() < Duration::from_millis(200),
-            "deadlock must be detected immediately (< 200ms), not timeout!"
+            t0.elapsed() < HANG,
+            "a deadlock is found, not left to the lock wait timeout"
         );
         // Survivor = older Tx1; Victim = younger Tx2!
         assert!(r1.0.is_ok(), "older tx1 should survive, got {:?}", r1.0);
@@ -700,9 +726,11 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
     let mut s1 = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
     let mut s2 = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
     let mut s3 = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
-    s1.execute_one("BEGIN;").unwrap();
-    s2.execute_one("BEGIN;").unwrap();
-    s3.execute_one("BEGIN;").unwrap();
+    for s in [&mut s1, &mut s2, &mut s3] {
+        s.execute_one("SET SESSION innodb_lock_wait_timeout = 600;")
+            .unwrap();
+        s.execute_one("BEGIN;").unwrap();
+    }
 
     s1.execute_one("UPDATE stock SET qty = qty + 1 WHERE id = 1;")
         .unwrap();
@@ -723,15 +751,15 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
         s2.execute_one("COMMIT;").unwrap();
     });
 
-    assert!(wait_until(Duration::from_secs(2), || {
+    wait_until("two requests wait", || {
         shared.mvcc_metrics().active_waiters == 2
-    }));
+    });
 
     // s3 is youngest (highest tx_id) -> completing A->B->C->A aborts s3 immediately with 1213/40001!
     let err3 = s3
         .execute_one("UPDATE stock SET qty = qty + 1 WHERE id = 1;")
         .unwrap_err();
-    assert!(t0.elapsed() < Duration::from_millis(200));
+    assert!(t0.elapsed() < HANG);
     assert_eq!(err3.category, ErrorCategory::Deadlock);
     assert_eq!(err3.errno, 1213);
     assert_eq!(err3.sqlstate, "40001");
@@ -820,8 +848,9 @@ fn lock_wait_timeout_returns_1205_hy000() {
     assert_eq!(err.category, ErrorCategory::LockTimeout);
     assert_eq!(err.errno, 1205);
     assert_eq!(err.sqlstate, "HY000");
+    // Less than the default of 5 s: the timeout of the session counts.
     assert!(
-        elapsed >= Duration::from_millis(60) && elapsed < Duration::from_millis(1000),
+        elapsed >= Duration::from_millis(60) && elapsed < Duration::from_millis(4500),
         "expected ~80ms timeout, took {elapsed:?}"
     );
 
@@ -882,13 +911,16 @@ fn disconnect_releases_row_locks_and_unblocks_waiter_over_tcp() {
         // Conn 2 connects and blocks waiting on row 1's lock!
         let h2 = thread::spawn(move || {
             let mut c2 = WireClient::connect(port, "lab", "pw_stage6", "shop");
+            // Only the end of Conn 1 can let the update go on.
+            assert!(matches!(
+                c2.query("SET SESSION innodb_lock_wait_timeout = 60"),
+                WireResponse::Ok { .. }
+            ));
             assert!(matches!(c2.query("BEGIN"), WireResponse::Ok { .. }));
-            let t_wait = Instant::now();
             assert!(matches!(
                 c2.query("UPDATE stock SET qty = qty + 15 WHERE id = 1"),
                 WireResponse::Ok { .. }
             ));
-            let wait_elapsed = t_wait.elapsed();
             assert!(matches!(c2.query("COMMIT"), WireResponse::Ok { .. }));
             let WireResponse::ResultSet { rows, .. } =
                 c2.query("SELECT qty FROM stock WHERE id = 1")
@@ -896,27 +928,18 @@ fn disconnect_releases_row_locks_and_unblocks_waiter_over_tcp() {
                 panic!("expected rows on c2");
             };
             c2.quit();
-            (rows, wait_elapsed)
+            rows
         });
 
         // Wait deterministically until Conn 2 is blocked on row 1 in RowLockManager!
-        assert!(
-            wait_until(Duration::from_secs(3), || {
-                catalog.mvcc_metrics().active_waiters == 1
-            }),
-            "expected Conn 2 to block on row 1"
-        );
+        wait_until("Conn 2 blocks on row 1", || {
+            catalog.mvcc_metrics().active_waiters == 1
+        });
 
-        let t_drop = Instant::now();
         // Abruptly close Conn 1's TCP socket without COMMIT, ROLLBACK, or COM_QUIT!
         c1.drop_abruptly();
 
-        let (rows, _) = h2.join().unwrap();
-        let unblock_elapsed = t_drop.elapsed();
-        assert!(
-            unblock_elapsed < Duration::from_millis(500),
-            "expected prompt unblock after disconnect, took {unblock_elapsed:?}"
-        );
+        let rows = h2.join().unwrap();
         // Conn 2 MUST see committed 100 + 15 = 115 (NEVER uncommitted 999)!
         assert_eq!(rows, vec![vec![Some("115".to_owned())]]);
 
@@ -1062,8 +1085,10 @@ fn ddl_serializes_cleanly_with_active_dml_transactions() {
         ddl_finished_bg.store(true, Ordering::Release);
     });
 
-    // Give DDL thread time to reach SchemaLock::write — it MUST stay blocked while Tx1 is open!
-    thread::sleep(Duration::from_millis(40));
+    // The DDL thread MUST stay blocked while Tx1 is open!
+    wait_until("the DDL statement waits for Tx1", || {
+        shared.metadata_locks().waiting_ddl() > 0 || h_ddl.is_finished()
+    });
     assert!(
         !ddl_finished.load(Ordering::Acquire),
         "DDL must wait for active DML transaction to finish!"

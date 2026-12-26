@@ -1143,12 +1143,24 @@ fn shutdown_statement_ends_the_server_cleanly() {
         .query_bytes(b"INSERT INTO app.t VALUES (2, 2)")
         .unwrap();
     let mut waiter = server.connect();
+    // Only an interruption may end its wait.
+    waiter
+        .query_bytes(b"SET SESSION innodb_lock_wait_timeout = 600")
+        .unwrap();
     let waiting = std::thread::spawn(move || {
         waiter
             .query_bytes(b"UPDATE app.t SET v = 3 WHERE id = 1")
             .unwrap_err()
     });
-    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    while admin
+        .select("SELECT * FROM performance_schema.data_lock_waits")
+        .unwrap()
+        == 0
+    {
+        assert!(started.elapsed() < Duration::from_secs(60), "no lock wait");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     admin
         .query_bytes(b"INSERT INTO app.t VALUES (3, 3)")
         .unwrap();
@@ -1156,15 +1168,14 @@ fn shutdown_statement_ends_the_server_cleanly() {
     admin
         .query_bytes(b"GRANT SHUTDOWN ON *.* TO 'u'@'127.0.0.1'")
         .unwrap();
-    let asked = Instant::now();
     user.query_bytes(b"SHUTDOWN").unwrap();
     assert!(wait_exit(&mut server).success());
-    assert!(
-        asked.elapsed() < Duration::from_secs(5),
-        "the waiting statement was not interrupted: {:?}",
-        asked.elapsed()
+    let ended = waiting.join().unwrap();
+    assert_eq!(
+        ended.0, 1317,
+        "the waiting statement is interrupted: {}",
+        ended.1
     );
-    waiting.join().unwrap();
     assert!(holder.query_bytes(b"COMMIT").is_err());
     assert_checkpointed(&data);
 

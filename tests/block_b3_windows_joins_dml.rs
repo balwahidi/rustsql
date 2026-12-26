@@ -21,6 +21,10 @@ use rustsql::{
     SharedCatalog, Value,
 };
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::wait_until;
+
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDirGuard(PathBuf);
@@ -1595,19 +1599,15 @@ fn block_b3_pr7_devin_review_regressions() {
     });
 
     // Wait until tx2 is blocked waiting on PrimaryRow(1)
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while sc_flip.lock_metrics().active_waiters == 0 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until("tx2 waits for row 1", || {
+        sc_flip.lock_metrics().active_waiters > 0
+    });
     // Flip tid=1 off, then release tx1 so tx2 locks row 1, sees false, and blocks on row 2
     exec_ok(&mut setup, "UPDATE g_flip SET open = 0 WHERE tid = 1");
     exec_ok(&mut tx1, "COMMIT");
-    let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
-    while (sc_flip.lock_metrics().active_waiters == 0 || sc_flip.lock_metrics().active_locks < 2)
-        && std::time::Instant::now() < deadline2
-    {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until("tx2 waits for row 2", || {
+        sc_flip.lock_metrics().active_waiters > 0 && sc_flip.lock_metrics().active_locks >= 2
+    });
     // Now flip tid=1 back ON and tid=2 OFF, then release tx4!
     exec_ok(&mut setup, "UPDATE g_flip SET open = 1 WHERE tid = 1");
     exec_ok(&mut setup, "UPDATE g_flip SET open = 0 WHERE tid = 2");

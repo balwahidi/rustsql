@@ -15,6 +15,10 @@ use rustsql::{
     PersistentStore, QueryOutput, Session, SessionConfig, SharedCatalog, SqlError, Value,
 };
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::{HANG, wait_until};
+
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDirGuard(PathBuf);
@@ -341,16 +345,20 @@ impl Running {
         Self(rx)
     }
 
-    fn assert_blocked(&self, what: &str) {
-        match self.0.recv_timeout(Duration::from_millis(300)) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            other => panic!("{what}: expected to block, got {other:?}"),
-        }
+    /// Waits until the server says that the statement waits for a lock.
+    fn assert_blocked(&self, db: &Db, what: &str) {
+        wait_until(what, || {
+            match self.0.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                other => panic!("{what}: expected to block, got {other:?}"),
+            }
+            db.shared.lock_metrics().active_waiters > 0
+        });
     }
 
     fn finish(self) -> Result<(), u16> {
         self.0
-            .recv_timeout(Duration::from_secs(60))
+            .recv_timeout(HANG)
             .expect("statement finished")
             .map(|_| ())
             .map_err(|e| e.errno)
@@ -367,7 +375,7 @@ fn waits_for(db: &Db, first: &[&str], second: &str, end: &str) -> Result<(), u16
     let mut b = db.session();
     exec_ok(&mut b, "SET innodb_lock_wait_timeout = 50");
     let b = Running::start(b, second);
-    b.assert_blocked(second);
+    b.assert_blocked(db, second);
     exec_ok(&mut a, end);
     b.finish()
 }
@@ -794,7 +802,7 @@ fn isolation_levels_do_not_change_the_outcome() {
         assert_eq!(rows(&mut b, "SELECT COUNT(*) FROM c"), ["1"]);
         exec_ok(&mut a, "INSERT INTO c VALUES (10,1,0)");
         let delete = Running::start(b, "DELETE FROM p WHERE id = 1");
-        delete.assert_blocked(level);
+        delete.assert_blocked(&db, level);
         exec_ok(&mut a, "COMMIT");
         assert_eq!(delete.finish(), Err(1451), "{level}");
         assert_eq!(db.orphans("c", "pid", "p", "id"), Vec::<String>::new());
@@ -822,16 +830,17 @@ fn lock_wait_timeout_and_deadlock() {
     }
     exec_ok(&mut a, "INSERT INTO c VALUES (10,1,0)");
     exec_ok(&mut b, "INSERT INTO c VALUES (11,1,0)");
-    let (tx, rx) = mpsc::channel();
     let first = thread::spawn(move || {
         let out = a.execute_one("UPDATE p SET v = v + 1 WHERE id = 1");
-        tx.send(()).expect("signal");
         if out.is_ok() {
             exec_ok(&mut a, "COMMIT");
         }
         out.map(|_| ()).map_err(|e| e.errno)
     });
-    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    wait_until("the first upgrade waits", || {
+        assert!(!first.is_finished(), "does not wait");
+        db.shared.lock_metrics().active_waiters > 0
+    });
     let second = b
         .execute_one("UPDATE p SET v = v + 1 WHERE id = 1")
         .map(|_| ())

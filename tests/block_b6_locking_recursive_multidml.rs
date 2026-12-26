@@ -27,6 +27,10 @@ use rustsql::{
     ServerConfig, Session, SessionConfig, SharedCatalog, Value,
 };
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::wait_until;
+
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDirGuard(PathBuf);
@@ -1427,8 +1431,10 @@ fn block_b6_live_tcp_processlist_kill_reset_and_prepared() {
         reply
     });
 
-    // Give waiter a moment to block on row 1, then KILL alice's connection from admin!
-    thread::sleep(Duration::from_millis(60));
+    // Once the waiter is blocked on row 1, KILL alice's connection from admin!
+    wait_until("the waiter waits for alice's row", || {
+        shared.lock_metrics().active_waiters > 0
+    });
     assert!(matches!(
         wire_query(&mut admin, &format!("KILL CONNECTION {alice_id}")),
         WireReply::Ok
@@ -2068,8 +2074,10 @@ fn block_b6_pr8_concurrent_locking_join_cte_regressions() {
         });
 
         tx2_started.wait();
-        // Give tx2 a moment to enter lock wait on child_t(10), then insert a new matching child row!
-        thread::sleep(Duration::from_millis(60));
+        // Once tx2 waits for the lock on child_t(10), insert a new matching child row!
+        wait_until("tx2 waits for child_t(10)", || {
+            shared.lock_metrics().active_waiters > 0
+        });
         {
             let mut tx3 = shared_session(&shared);
             exec_ok(&mut tx3, "INSERT INTO child_t VALUES (11, 1, 95)");
@@ -2432,7 +2440,9 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
         });
 
         started.wait();
-        thread::sleep(Duration::from_millis(60));
+        wait_until("tx2 waits for row 1", || {
+            shared.lock_metrics().active_waiters > 0
+        });
         // Update filter_t so row 1 no longer qualifies in CTE `f`, then COMMIT!
         exec_ok(&mut tx1, "UPDATE cte_wait_filter SET keep = 0 WHERE id = 1");
         exec_ok(&mut tx1, "COMMIT");

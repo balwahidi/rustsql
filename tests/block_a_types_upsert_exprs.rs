@@ -29,6 +29,10 @@ use rustsql::{
     compute_table_digests, export_logical_sql, import_logical_sql,
 };
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::wait_until;
+
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDirGuard(PathBuf);
@@ -2499,11 +2503,9 @@ fn block_a_pr4_concurrent_retry_auto_inc_regressions() {
 
     // Wait until tx2 has staged auto_inc=2 and is blocked waiting on PrimaryRow(1).
     let table_id2 = sc2.lock().get_table_id("u_steal").expect("u_steal id");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while sc2.current_auto_inc(table_id2) < 3 && std::time::Instant::now() < deadline {
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
-    thread::sleep(std::time::Duration::from_millis(20));
+    wait_until("tx2 waits with its ids reserved", || {
+        sc2.current_auto_inc(table_id2) >= 3 && sc2.lock_metrics().active_waiters > 0
+    });
 
     // tx1 claims explicit id=2 and commits, unblocking tx2.
     exec_ok(
@@ -2567,11 +2569,9 @@ fn block_a_pr4_concurrent_retry_auto_inc_regressions() {
     });
 
     let table_id3 = sc3.lock().get_table_id("u_max").expect("u_max id");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while sc3.current_auto_inc(table_id3) < 3 && std::time::Instant::now() < deadline {
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
-    thread::sleep(std::time::Duration::from_millis(20));
+    wait_until("tx2 waits with its ids reserved", || {
+        sc3.current_auto_inc(table_id3) >= 3 && sc3.lock_metrics().active_waiters > 0
+    });
 
     // tx1 deletes id=1 (so row 0 passes PK check), inserts id=2 with u=250 (colliding with
     // row 1's generated id=2 AND row 2's UNIQUE u=250), and commits.

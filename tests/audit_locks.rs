@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog, SqlError, Value};
 
-/// Far above what the statements need, far below any lock timeout.
-const PROMPT: Duration = Duration::from_secs(3);
+#[path = "support/waits.rs"]
+mod waits;
+use waits::{HANG, wait_until};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -99,30 +100,27 @@ fn spawn_sql(sc: &SharedCatalog, sql: &str) -> JoinHandle<Result<QueryOutput, Sq
     thread::spawn(move || session(&sc).execute_one(&sql))
 }
 
-/// Runs `sql` in another thread and requires an answer within `PROMPT`.
+/// Runs `sql` in another thread and requires that it ends although what the caller holds stays
+/// held.
 fn promptly(sc: &SharedCatalog, sql: &str) -> QueryOutput {
     let (tx, rx) = mpsc::channel();
     let (sc, text) = (sc.clone(), sql.to_owned());
     thread::spawn(move || {
         let _ = tx.send(session(&sc).execute_one(&text));
     });
-    rx.recv_timeout(PROMPT)
+    rx.recv_timeout(HANG)
         .unwrap_or_else(|_| panic!("blocked: {sql}"))
         .unwrap_or_else(|e| panic!("{sql}: {} {}", e.errno, e.message))
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        assert!(Instant::now() < end, "timed out waiting: {what}");
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Gives a DDL statement in another thread time to start waiting.
-fn assert_still_waiting<T>(handle: &JoinHandle<T>) {
-    thread::sleep(Duration::from_millis(300));
-    assert!(!handle.is_finished(), "should wait for the transaction");
+/// Waits until the DDL statements of all `handles` wait for a transaction at the same time.
+fn until_ddl_waits<T>(sc: &SharedCatalog, handles: &[&JoinHandle<T>]) {
+    wait_until("DDL waits for the transaction", || {
+        for handle in handles {
+            assert!(!handle.is_finished(), "should wait for the transaction");
+        }
+        sc.metadata_locks().waiting_ddl() >= handles.len()
+    });
 }
 
 /// In-memory catalogs keep their single lock during a read, so this holds for persistent ones.
@@ -151,11 +149,13 @@ fn slow_select_does_not_block_other_sessions() {
         thread::spawn(move || {
             session(&sc).with_cancel_flag(cancel).execute_one(
                 "SELECT COUNT(*) FROM big a WHERE \
-                 (SELECT COUNT(*) FROM big b WHERE b.v + a.v <> 3) >= 0",
+                 (SELECT COUNT(*) FROM big b WHERE b.v + a.id <> 3) >= 0",
             )
         })
     };
-    thread::sleep(Duration::from_millis(200));
+    wait_until("the slow query has its table", || {
+        sc.table_lock_mgr().tracked_table_count() > 0
+    });
     promptly(&sc, "SELECT v FROM t1 WHERE id = 3");
     promptly(&sc, "SELECT COUNT(*) FROM big");
     promptly(&sc, "UPDATE t1 SET v = 100 WHERE id = 3");
@@ -189,6 +189,7 @@ fn scans_see_one_moment_while_others_write() {
     );
     let stop = Arc::new(AtomicBool::new(false));
     let commits = Arc::new(AtomicU64::new(0));
+    let scans = Arc::new(AtomicU64::new(0));
     let writers: Vec<_> = (0..3)
         .map(|w: i64| {
             let (sc, stop, commits, pad) = (sc.clone(), stop.clone(), commits.clone(), pad.clone());
@@ -220,10 +221,9 @@ fn scans_see_one_moment_while_others_write() {
         .collect();
     let readers: Vec<_> = (0..3)
         .map(|r| {
-            let (sc, stop) = (sc.clone(), stop.clone());
+            let (sc, stop, scans) = (sc.clone(), stop.clone(), scans.clone());
             thread::spawn(move || {
                 let mut s = session(&sc);
-                let mut scans = 0;
                 while !stop.load(Ordering::Relaxed) {
                     if r == 0 {
                         exec(&mut s, "START TRANSACTION WITH CONSISTENT SNAPSHOT");
@@ -242,20 +242,20 @@ fn scans_see_one_moment_while_others_write() {
                         assert_eq!(int(&mut s, "SELECT COUNT(*) FROM acct"), count);
                         exec(&mut s, "COMMIT");
                     }
-                    scans += 1;
+                    scans.fetch_add(1, Ordering::Relaxed);
                 }
-                scans
             })
         })
         .collect();
     thread::sleep(Duration::from_secs(3));
+    // A busy machine needs longer for enough of both.
+    wait_until("enough scans and commits", || {
+        scans.load(Ordering::Relaxed) > 5 && commits.load(Ordering::Relaxed) > 20
+    });
     stop.store(true, Ordering::Relaxed);
-    for w in writers {
-        w.join().unwrap();
+    for thread in writers.into_iter().chain(readers) {
+        thread.join().unwrap();
     }
-    let scans: i32 = readers.into_iter().map(|r| r.join().unwrap()).sum();
-    assert!(scans > 5, "only {scans} scans");
-    assert!(commits.load(Ordering::Relaxed) > 20);
     let metrics = sc.mvcc_metrics();
     assert_eq!(
         (metrics.active_snapshots, metrics.retained_undo_bytes),
@@ -301,7 +301,7 @@ fn ddl_waits_for_the_transaction_without_freezing_others() {
         exec(&mut idle, "BEGIN");
         assert_eq!(int(&mut idle, "SELECT COUNT(*) FROM t1"), 200);
         let ddl = spawn_sql(sc, "ALTER TABLE t1 ADD COLUMN extra INT DEFAULT 9");
-        assert_still_waiting(&ddl);
+        until_ddl_waits(sc, &[&ddl]);
         // Unrelated tables, and the same table.
         promptly(sc, "SELECT COUNT(*) FROM t2");
         promptly(sc, "UPDATE t2 SET v = 1 WHERE id = 1");
@@ -328,11 +328,13 @@ fn waiting_ddl_times_out_and_can_be_killed() {
         exec(&mut idle, "UPDATE t1 SET v = 1 WHERE id = 1");
         let mut s = session(sc);
         exec(&mut s, "SET SESSION lock_wait_timeout = 1");
+        exec(&mut s, "SET SESSION innodb_lock_wait_timeout = 600");
         assert_eq!(int(&mut s, "SELECT @@lock_wait_timeout"), 1);
         let started = Instant::now();
         let err = s.execute_one("DROP TABLE t1").unwrap_err();
         assert_eq!(err.errno, 1205);
-        assert!(started.elapsed() < Duration::from_secs(3));
+        // The default is a year: the setting counts.
+        assert!(started.elapsed() < HANG);
 
         let cancel = Arc::new(AtomicBool::new(false));
         let killed = {
@@ -343,7 +345,7 @@ fn waiting_ddl_times_out_and_can_be_killed() {
                     .execute_one("TRUNCATE TABLE t1")
             })
         };
-        assert_still_waiting(&killed);
+        until_ddl_waits(sc, &[&killed]);
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(killed.join().unwrap().unwrap_err().errno, 1317);
         exec(&mut idle, "ROLLBACK");
@@ -395,9 +397,7 @@ fn views_and_foreign_keys_carry_the_metadata_lock() {
                 "ALTER TABLE loose ADD FOREIGN KEY (pid) REFERENCES t2 (id)",
             ),
         ];
-        for ddl in &waiting {
-            assert_still_waiting(ddl);
-        }
+        until_ddl_waits(sc, &waiting.each_ref());
         exec(&mut open, "COMMIT");
         let errors: Vec<Option<u16>> = waiting
             .into_iter()
@@ -416,9 +416,10 @@ fn ddl_makes_progress_under_write_load() {
     let sc = SharedCatalog::open(&dir.0).unwrap();
     setup(&sc);
     let stop = Arc::new(AtomicBool::new(false));
+    let so_far = Arc::new(AtomicU64::new(0));
     let writers: Vec<_> = (0..8)
         .map(|w: i64| {
-            let (sc, stop) = (sc.clone(), stop.clone());
+            let (sc, stop, so_far) = (sc.clone(), stop.clone(), so_far.clone());
             thread::spawn(move || {
                 let mut s = session(&sc);
                 let mut n = 0i64;
@@ -426,6 +427,7 @@ fn ddl_makes_progress_under_write_load() {
                     n += 1;
                     let id = 1000 + w * 1_000_000 + n;
                     exec(&mut s, &format!("INSERT INTO t1 VALUES ({id}, 1)"));
+                    so_far.fetch_add(1, Ordering::Relaxed);
                 }
                 n
             })
@@ -436,7 +438,7 @@ fn ddl_makes_progress_under_write_load() {
     let mut ddl = 0;
     // Each statement waits for the disk, so how many fit into a second depends on the machine.
     while started.elapsed() < Duration::from_secs(2)
-        || (ddl < 30 && started.elapsed() < Duration::from_secs(30))
+        || ((ddl < 30 || so_far.load(Ordering::Relaxed) <= 100) && started.elapsed() < 2 * HANG)
     {
         exec(&mut s, "CREATE OR REPLACE VIEW vw AS SELECT v FROM t1");
         exec(&mut s, "CREATE TABLE x (id INT PRIMARY KEY)");
@@ -445,7 +447,7 @@ fn ddl_makes_progress_under_write_load() {
     }
     stop.store(true, Ordering::Relaxed);
     let inserted: i64 = writers.into_iter().map(|w| w.join().unwrap()).sum();
-    assert!(ddl >= 30, "only {ddl} DDL statements in 30 s");
+    assert!(ddl >= 30, "only {ddl} DDL statements in {:?}", 2 * HANG);
     assert!(inserted > 100, "only {inserted} inserts");
     assert_eq!(int(&mut s, "SELECT COUNT(*) FROM t1"), 200 + inserted);
 }

@@ -35,6 +35,10 @@ use rustsql::server::{LoopbackServer, ServerConfig};
 use rustsql::session::{Session, SessionConfig};
 use rustsql::types::{QueryOutput, Value};
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::HANG;
+
 // Ephemeral test PKI generated for Block N2 (valid 2026-12-19 .. 2036-12-16).
 // Issuer:  /C=US/O=RustSQL Test CA/CN=rustsql-test-ca
 // Server:  /C=US/O=RustSQL/CN=localhost  (SAN: DNS:localhost, IP:127.0.0.1, IP:::1)
@@ -1618,7 +1622,7 @@ fn cross_session_lock_tables_all_entry_points_and_cleanup() {
     let flag_setter = Arc::clone(&cancel_flag);
     let mgr_for_wait = Arc::clone(cat.table_lock_mgr());
     let canceller = thread::spawn(move || {
-        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        let wait_deadline = Instant::now() + HANG;
         while mgr_for_wait.active_waiters() == 0 && Instant::now() < wait_deadline {
             thread::sleep(Duration::from_millis(1));
         }

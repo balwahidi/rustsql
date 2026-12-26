@@ -122,12 +122,14 @@ report and notes on how the code works are in `docs/audit/`.
   tables changed. A statement never takes `L0` twice; use `read_schema`.
 - **`KILL QUERY`.** It does nothing between `CancelGuard::end_command` and `begin_command`, and the
   statements in `ignores_kill_query` always run.
+- **Tests of waiting.** Do not decide with a sleep whether a session waits, and set no tight limit on
+  how long something takes. Ask the server (`lock_metrics`, `table_lock_mgr().active_waiters`,
+  `metadata_locks().waiting_ddl`, `user_lock_waiters`) and poll, see `tests/support/waits.rs`.
 
 ## Known problems
 
-- Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
-  `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
-
+- Unit tests in `src/` (`storage/lock_mgr.rs`, `storage/mvcc.rs`, `session.rs`) still sleep to let a
+  thread start to wait.
 - Lost files that are not noticed: an older copy of the log of the same generation; an older database beside
   a later log without commits; a missing log of a database that was never checkpointed, has no
   `rustsql.auth` and no WAL archive, as a crash while it was created leaves the same. A standby without `rustsql.auth` creates a new one, as at its first start.

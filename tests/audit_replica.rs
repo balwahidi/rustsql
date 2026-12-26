@@ -25,6 +25,8 @@ use rustsql::protocol::{
 use rustsql::storage::wal::{WAL_FILE_NAME, WAL_HEADER_SIZE, WalHeader};
 
 const BIN: &str = env!("CARGO_BIN_EXE_rustsql");
+/// Far longer than anything here takes on a machine that works.
+const HANG: Duration = Duration::from_secs(60);
 const PW: &str = "pw";
 const GRANT_SUPER: &str = "GRANT SUPER ON *.* TO 'root'@'127.0.0.1'";
 
@@ -377,8 +379,9 @@ impl Cluster {
     }
 
     /// Writes a marker on the primary and waits for the replica to show it. Replication is
-    /// serial, so everything committed before the marker has then been applied.
-    fn wait_for_sync(&mut self, limit: Duration) {
+    /// serial, so everything committed before the marker has then been applied. How long that
+    /// takes depends on the machine, so only a replica that stands still fails.
+    fn wait_for_sync(&mut self) {
         self.markers += 1;
         let marker = self.markers;
         self.primary()
@@ -386,6 +389,7 @@ impl Cluster {
         let sql = format!("SELECT COUNT(*) FROM sync_marker WHERE id = {marker}");
         let started = Instant::now();
         let mut client = self.replica().client();
+        let (mut applied, mut advanced) = (None, started);
         loop {
             if let Ok((_, rows)) = client.query(&sql)
                 && rows[0][0].as_deref() == Some("1")
@@ -393,8 +397,11 @@ impl Cluster {
                 return;
             }
             let status = self.replica().replica_status();
+            if applied != status["Applied_LSN"] {
+                (applied, advanced) = (status["Applied_LSN"].clone(), Instant::now());
+            }
             assert!(
-                started.elapsed() < limit && status["Replica_Running"].as_deref() != Some("OFF"),
+                advanced.elapsed() < HANG && status["Replica_Running"].as_deref() != Some("OFF"),
                 "replica did not catch up after {:?}: {status:?}\nreplica log:\n{}",
                 started.elapsed(),
                 self.replica().log()
@@ -413,7 +420,7 @@ impl Cluster {
                 return status;
             }
             assert!(
-                started.elapsed() < Duration::from_secs(20),
+                started.elapsed() < HANG,
                 "replica kept running instead of refusing: {status:?}"
             );
             thread::sleep(Duration::from_millis(20));
@@ -575,13 +582,13 @@ fn standby_directory_refuses_a_writable_start() {
     assert_refused(&cluster.replica_dir);
 
     cluster.start_replica();
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
     cluster.kill_replica();
     assert_refused(&cluster.replica_dir);
 
     cluster.start_replica();
     cluster.primary().run("INSERT INTO t VALUES (2, 'after')");
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
     cluster.assert_identical_dumps();
 }
 
@@ -590,7 +597,7 @@ fn standby_directory_refuses_a_writable_start() {
 fn refuses_rewritten_history(tag: &str, rows_before: u64, rows_after: u64) {
     let mut cluster = Cluster::new(tag, &[]);
     cluster.start_replica();
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
     cluster.kill_replica();
     cluster.kill_primary();
     let older = cluster.root.join("older-primary");
@@ -603,7 +610,7 @@ fn refuses_rewritten_history(tag: &str, rows_before: u64, rows_after: u64) {
             .primary()
             .run(&format!("INSERT INTO t VALUES ({}, 'first')", 100 + id));
     }
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
     cluster.kill_replica();
     cluster.kill_primary();
 
@@ -645,7 +652,7 @@ fn replica_refuses_a_primary_behind_its_own_position() {
 fn online_promotion_leaves_an_ordinary_writable_directory() {
     let mut cluster = Cluster::new("promote_online", &[]);
     cluster.start_replica();
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
     cluster.replica().run("PROMOTE REPLICA");
     cluster.kill_replica();
 
@@ -666,7 +673,7 @@ fn online_promotion_leaves_an_ordinary_writable_directory() {
 fn unmarked_replica_of_a_dead_primary_can_still_be_promoted() {
     let mut cluster = Cluster::new("unmarked", &[]);
     cluster.start_replica();
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
     cluster.kill_replica();
     cluster.kill_primary();
     fs::remove_file(cluster.replica_dir.join("rustsql.standby")).unwrap();
@@ -738,7 +745,7 @@ fn offline_backup_leaves_a_standby_and_its_primary_usable() {
             .primary()
             .run(&format!("INSERT INTO t VALUES ({}, 'x')", 10 + id));
     }
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
 
     for (node, name, next_id) in [
         ("replica", "of-replica", 1000),
@@ -781,7 +788,7 @@ fn offline_backup_leaves_a_standby_and_its_primary_usable() {
         cluster
             .primary()
             .run(&format!("INSERT INTO t VALUES ({next_id}, 'y')"));
-        cluster.wait_for_sync(Duration::from_secs(20));
+        cluster.wait_for_sync();
     }
     cluster.assert_identical_dumps();
 }
@@ -815,7 +822,7 @@ fn replica_seeded_from_an_offline_backup_of_a_killed_primary_follows_it() {
     cluster
         .primary()
         .run("INSERT INTO t VALUES (3, 'after the seed')");
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
     cluster.assert_identical_dumps();
 }
 
@@ -827,7 +834,7 @@ fn replica_seeded_from_an_offline_backup_of_a_killed_primary_follows_it() {
 fn replica_that_missed_a_checkpoint_catches_up_after_a_primary_restart() {
     let mut cluster = Cluster::new("behind", &[]);
     cluster.start_replica();
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
     cluster.kill_replica();
 
     cluster.write_past_a_checkpoint();
@@ -837,7 +844,7 @@ fn replica_that_missed_a_checkpoint_catches_up_after_a_primary_restart() {
     cluster.kill_primary();
     cluster.start_primary();
     cluster.start_replica();
-    cluster.wait_for_sync(Duration::from_secs(120));
+    cluster.wait_for_sync();
     cluster.assert_identical_dumps();
 }
 
@@ -845,7 +852,7 @@ fn replica_that_missed_a_checkpoint_catches_up_after_a_primary_restart() {
 fn exceeded_wal_retention_is_reported_not_shown_as_zero_lag() {
     let mut cluster = Cluster::new("retention_limit", &["--wal-keep-bytes", "0"]);
     cluster.start_replica();
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
     cluster.kill_replica();
 
     cluster.write_past_a_checkpoint();
@@ -988,7 +995,7 @@ fn replica_matches_primary_under_concurrent_writes_and_random_restarts() {
     let mut random = Random(seed);
     let mut cluster = Cluster::new("chaos", &[]);
     cluster.start_replica();
-    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.wait_for_sync();
 
     let port = Arc::new(AtomicU16::new(cluster.primary().port));
     let stop = Arc::new(AtomicBool::new(false));
@@ -1022,7 +1029,10 @@ fn replica_matches_primary_under_concurrent_writes_and_random_restarts() {
 
     let started = Instant::now();
     let mut restarts = 0;
-    while started.elapsed() < Duration::from_secs(20) {
+    // At least 20 s of restarts, and longer where a busy machine gets little done in them.
+    while started.elapsed() < Duration::from_secs(20)
+        || (done.load(Ordering::Relaxed) <= 100 && started.elapsed() < 10 * HANG)
+    {
         thread::sleep(Duration::from_millis(500 + random.below(2_500)));
         let which = random.below(3);
         if which != 1 {
@@ -1050,6 +1060,6 @@ fn replica_matches_primary_under_concurrent_writes_and_random_restarts() {
     println!("{committed} units of work, {restarts} restarts");
     assert!(committed > 100, "writers made no progress");
 
-    cluster.wait_for_sync(Duration::from_secs(60));
+    cluster.wait_for_sync();
     cluster.assert_identical_dumps();
 }
