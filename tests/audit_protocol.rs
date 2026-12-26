@@ -536,6 +536,9 @@ fn a_client_can_ask_for_compression() {
 
 /// The type code and the value of a parameter, from the literal that gives the value.
 fn parameter(literal: &str) -> (u8, Vec<u8>) {
+    if literal == "NULL" {
+        return (6, Vec::new());
+    }
     let string = |code: u8, text: &str| (code, [&[text.len() as u8][..], text.as_bytes()].concat());
     let Some((kind, rest)) = literal.split_once('\'') else {
         return match literal {
@@ -571,7 +574,14 @@ fn execute_one(client: &mut Client, id: u32, literal: &str) -> Reply {
 fn execute_params(client: &mut Client, id: u32, literals: &[&str]) {
     let parameters: Vec<_> = literals.iter().map(|text| parameter(text)).collect();
     let mut execute = [&id.to_le_bytes()[..], &[0, 1, 0, 0, 0]].concat();
-    execute.extend(std::iter::repeat_n(0, literals.len().div_ceil(8)));
+    for chunk in parameters.chunks(8) {
+        execute.push(
+            chunk
+                .iter()
+                .enumerate()
+                .fold(0, |bits, (i, (code, _))| bits | (u8::from(*code == 6) << i)),
+        );
+    }
     execute.push(1);
     execute.extend(parameters.iter().flat_map(|(code, _)| [*code, 0]));
     execute.extend(parameters.into_iter().flat_map(|(_, value)| value));
@@ -627,6 +637,57 @@ fn year_filter_in_a_prepared_delete_with_and_without_an_index() {
 }
 
 #[test]
+fn prepared_temporal_predicates_respect_mysql_evaluation_order() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME, ts TIMESTAMP NULL)");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-01','2024-01-02','2024-01-03')");
+    let cases: &[(&str, &[&str], bool)] = &[
+        ("(ts,dt) = (?,?)", &["'10:00'", "100000e0"], false),
+        ("(dt,ts) = (?,?)", &["100000e0", "'10:00'"], true),
+        (
+            "TIMESTAMP(dt) = ? AND d = ?",
+            &["'2024'", "TIME'00:00:00'"],
+            false,
+        ),
+        (
+            "TIMESTAMP(dt) = ? AND d = ?",
+            &["'2024'", "DATE'2024-01-01'"],
+            true,
+        ),
+        (
+            "id < 0 AND ts IN (?,?)",
+            &["1", "DATETIME'2024-02-29 12:30:00'"],
+            true,
+        ),
+        ("id < 0 AND ts = ? AND dt = ?", &["1", "100000e0"], false),
+        (
+            "ts IN (?, '10:00', ?) AND dt BETWEEN TIMESTAMP '2023-12-31 23:59:59' AND ?",
+            &["1", "DATETIME'2024-02-29 12:30:00'", "100000e0"],
+            true,
+        ),
+        (
+            "? >= IFNULL(CASE WHEN ? >= ts THEN dt ELSE dt END, DATE(d))",
+            &["NULL", "-10000"],
+            false,
+        ),
+    ];
+    for &(predicate, params, errors) in cases {
+        let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
+        execute_params(&mut client, id, params);
+        let reply = client.reply().0;
+        assert!(
+            matches!(
+                (&reply, errors),
+                (Reply::Ok { .. }, false) | (Reply::Err(ServerError(1292, ..)), true)
+            ),
+            "{predicate}: {reply:?}"
+        );
+        assert_eq!(client.cell("SELECT COUNT(*) FROM t"), "1", "{predicate}");
+    }
+}
+
+#[test]
 fn strict_prepared_predicates_fail_without_partial_writes() {
     let server = server();
     let mut client = connect(&server);
@@ -638,6 +699,7 @@ fn strict_prepared_predicates_fail_without_partial_writes() {
             "-10000",
         ),
         ("id=1 OR dt >= ?", "99999999"),
+        ("(? >= dt) = NULL", "-10000"),
         ("dt NOT BETWEEN 2024 AND ?", "20240105e0"),
         ("dt NOT BETWEEN ? AND 2024", "20240105e0"),
         ("id=? AND dt BETWEEN 2024 AND dt", "-1"),
@@ -658,6 +720,10 @@ fn strict_prepared_predicates_fail_without_partial_writes() {
     }
     for (predicate, value) in [
         ("id < 0 AND dt > ?", "-10000"),
+        (
+            "NULL >= IFNULL(CASE WHEN ? >= dt THEN dt ELSE dt END, dt)",
+            "-10000",
+        ),
         ("? NOT BETWEEN y AND NULL", "'100000'"),
         ("y BETWEEN ? AND dt", "DATE'2024-01-05'"),
         ("y > ?", "DATE'2023-12-31'"),

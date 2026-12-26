@@ -15070,6 +15070,12 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
+            if *op != BinaryOp::NullSafeEq
+                && is_untyped_null_expr(left, params)
+                && ctx.config.functions.strict_writes()
+            {
+                return Ok(TriBool::Unknown);
+            }
             let (l, r) = row.both(left, right, subq.as_deref_mut())?;
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(

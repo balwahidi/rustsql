@@ -11,6 +11,7 @@ use super::*;
 enum Turn {
     Constant,
     Equality,
+    TemporalEquality,
     Other,
 }
 
@@ -58,7 +59,12 @@ impl Conditions<'_, '_> {
                 op: BinaryOp::And, ..
             } => {
                 let turns = self.turns(expr);
-                for turn in [Turn::Constant, Turn::Equality, Turn::Other] {
+                for turn in [
+                    Turn::Constant,
+                    Turn::Equality,
+                    Turn::TemporalEquality,
+                    Turn::Other,
+                ] {
                     if turns[turn as usize] && !self.terms_are_met(expr, turn, eval)? {
                         return Ok(false);
                     }
@@ -89,14 +95,22 @@ impl Conditions<'_, '_> {
                 op: BinaryOp::And,
                 left,
                 right,
-            } => Ok(self.terms_are_met(left, turn, eval)? && self.terms_are_met(right, turn, eval)?),
+            } => {
+                let (first, second) = if turn == Turn::TemporalEquality {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+                Ok(self.terms_are_met(first, turn, eval)?
+                    && self.terms_are_met(second, turn, eval)?)
+            }
             _ => Ok(self.turn(expr) != turn || self.is_met(expr, eval)?),
         }
     }
 
     /// The turns that occur in an `AND`.
-    fn turns(&self, expr: &Expr<'_>) -> [bool; 3] {
-        let mut turns = [false; 3];
+    fn turns(&self, expr: &Expr<'_>) -> [bool; 4] {
+        let mut turns = [false; 4];
         let mut rest = vec![expr];
         while let Some(term) = rest.pop() {
             match &term.kind {
@@ -114,6 +128,12 @@ impl Conditions<'_, '_> {
     /// Puts the terms of an `AND` into the order that they are evaluated in.
     pub(super) fn sort_terms(&self, terms: &mut [&Expr<'_>]) {
         terms.sort_by_cached_key(|term| self.turn(term));
+        if self.params.is_empty() || !self.ctx.config.functions.strict_writes() {
+            return;
+        }
+        let first = terms.partition_point(|term| self.turn(term) < Turn::TemporalEquality);
+        let last = terms.partition_point(|term| self.turn(term) <= Turn::TemporalEquality);
+        terms[first..last].reverse();
     }
 
     fn turn(&self, term: &Expr<'_>) -> Turn {
@@ -127,6 +147,27 @@ impl Conditions<'_, '_> {
                 right,
             } if self.is_plain_equality(left, right) || self.is_plain_equality(right, left) => {
                 Turn::Equality
+            }
+            // MySQL evaluates column-to-parameter date equalities before
+            // computed predicates, in reverse order within a row equality.
+            ExprKind::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } if [(left, right), (right, left)]
+                .into_iter()
+                .any(|(column, param)| {
+                    matches!(param.kind, ExprKind::Placeholder(_))
+                        && self.ctx.config.functions.strict_writes()
+                        && self.column(column).is_some_and(|(_, c)| {
+                            matches!(
+                                c.col_type,
+                                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                            )
+                        })
+                }) =>
+            {
+                Turn::TemporalEquality
             }
             // `NULL` in a column that cannot hold it.
             ExprKind::IsNull { expr, .. }

@@ -2743,6 +2743,12 @@ impl<'c> Compiler<'c> {
                 left,
                 right,
             } => {
+                if *op != BinaryOp::NullSafeEq
+                    && is_untyped_null_expr(left, self.env.params)
+                    && self.env.ctx.config.functions.strict_writes()
+                {
+                    return Some(Pred::Const(TriBool::Unknown));
+                }
                 let collation = self.collation(&[left, right], expr.span)?;
                 let (mut l, mut r) = (self.node(left)?, self.node(right)?);
                 if self.is_read_beside(left, right)
