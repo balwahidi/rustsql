@@ -244,27 +244,29 @@ pub struct PageFlush {
 impl PageFlush {
     /// Writes the pages in ascending order, then Page 0, and syncs them.
     ///
-    /// [`StorageError::DiskFull`]: there was no room for one of the pages. Page 0 is as before and the
-    /// log still has all of them, so this can be tried again after [`Pager::cancel_flush`].
+    /// [`StorageError::DiskFull`]: there was no room for one of the pages or for Page 0. The log still
+    /// has all of them, so this can be tried again after [`Pager::cancel_flush`].
     pub fn write(&mut self) -> Result<(), StorageError> {
         for (page_id, page) in &self.pages {
-            self.writer
-                .write_page(*page_id, page)
-                .map_err(|err| match err {
-                    StorageError::Io(err) if is_disk_full(&err) => {
-                        StorageError::DiskFull(err.to_string())
-                    }
-                    err => err,
-                })?;
+            (self.writer.write_page(*page_id, page)).map_err(full_disk_can_be_retried)?;
         }
         if let Some(page0) = &self.page0 {
-            self.writer.write_page(0, page0)?;
+            (self.writer.write_page(0, page0)).map_err(full_disk_can_be_retried)?;
         }
         self.writer.sync()
     }
 }
 
-fn is_disk_full(err: &io::Error) -> bool {
+/// A write that found no room has changed nothing that anyone relies on, so it can be tried again.
+/// Not so a sync: after a failed one the system may have dropped what it could not write.
+fn full_disk_can_be_retried(err: StorageError) -> StorageError {
+    match err {
+        StorageError::Io(err) if is_disk_full(&err) => StorageError::DiskFull(err.to_string()),
+        err => err,
+    }
+}
+
+pub(crate) fn is_disk_full(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
@@ -1592,7 +1594,7 @@ impl Pager {
         let had_dirty_pages = !dirty_slots.is_empty();
         for (pid, idx) in dirty_slots {
             let entry = &mut self.frames[idx];
-            self.store.write_page(pid, &entry.data)?;
+            (self.store.write_page(pid, &entry.data)).map_err(full_disk_can_be_retried)?;
             self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
             entry.dirty = false;
             self.dirty_count -= 1;
@@ -1601,8 +1603,12 @@ impl Pager {
                 .store(self.dirty_count as u64, Ordering::Relaxed);
         }
 
+        let before = (self.superblock, self.superblock_dirty);
         if let Some(page0) = self.next_page0(checkpoint_lsn, had_dirty_pages) {
-            self.store.write_page(0, &page0)?;
+            if let Err(err) = self.store.write_page(0, &page0) {
+                (self.superblock, self.superblock_dirty) = before;
+                return Err(full_disk_can_be_retried(err));
+            }
             self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
         }
 

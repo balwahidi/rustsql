@@ -12,7 +12,7 @@ use crate::storage::format::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     format_timeline_id_hex, parse_timeline_id_hex, verify_page,
 };
-use crate::storage::pager::{PageStore, PageWriter, open_private_file};
+use crate::storage::pager::{PageStore, PageWriter, is_disk_full, open_private_file};
 
 /// WAL file name inside a RustSQL data directory.
 pub const WAL_FILE_NAME: &str = "rustsql.wal";
@@ -631,7 +631,15 @@ pub trait WalStore: Send {
     /// Truncates the WAL to exactly `new_len` bytes.
     fn truncate(&mut self, new_len: u64) -> Result<(), StorageError>;
 
+    /// Takes the room that [`Self::reset`] to `header` needs, so that a full disk is found before
+    /// anything depends on it. After [`StorageError::DiskFull`] the log is as it was.
+    fn prepare_reset(&mut self, _header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Recycles the WAL to a fresh 32-byte header and syncs metadata durably.
+    /// [`StorageError::DiskFull`]: the log is as it was, and this can be tried again. After any
+    /// other error nobody knows what the log holds.
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError>;
 
     /// Returns `true` if `reset_with_wal_observer` buffers the completed WAL once and invokes
@@ -671,6 +679,16 @@ pub struct FileWalStore {
     write_pos: u64,
     allocated_len: u64,
     cursor_at_write_pos: bool,
+    /// The next log, made and synced but not yet under the log's name.
+    next: Option<NextLog>,
+}
+
+/// `rustsql.wal.new` with `header`, and the name it is to take.
+struct NextLog {
+    header: [u8; WAL_HEADER_SIZE],
+    file: File,
+    new_path: PathBuf,
+    path: PathBuf,
 }
 
 impl fmt::Debug for FileWalStore {
@@ -694,6 +712,7 @@ impl FileWalStore {
             write_pos: file_len,
             allocated_len: file_len,
             cursor_at_write_pos: false,
+            next: None,
         })
     }
 
@@ -711,11 +730,12 @@ impl FileWalStore {
         Ok(())
     }
 
-    /// Puts a new file holding only `header` in place of the log, so that a crash leaves either the
-    /// completed log or the new one. Cutting the log in place can leave an empty file, and that has
-    /// lost its generation number. `false`: no second file could be made (a full disk, say), and
-    /// the log is as it was.
-    fn replace_file(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<bool, StorageError> {
+    /// Makes the file that is to take the log's place. `None` when no second file can be made
+    /// here, in a directory that takes none, say.
+    fn make_next_log(
+        &self,
+        header: &[u8; WAL_HEADER_SIZE],
+    ) -> Result<Option<NextLog>, StorageError> {
         // The log itself, where the name in the data directory is a link to it.
         let path = fs::canonicalize(&self.path)?;
         let new_path = path.with_extension("wal.new");
@@ -725,19 +745,58 @@ impl FileWalStore {
             file.write_all(header)?;
             Ok(file)
         });
-        let Ok(file) = made else {
+        let failed = |err: io::Error| {
             let _ = fs::remove_file(&new_path);
-            return Ok(false);
+            match is_disk_full(&err) {
+                true => StorageError::DiskFull(err.to_string()),
+                false => StorageError::Io(err),
+            }
         };
-        file.sync_all()?;
-        if fs::rename(&new_path, &path).is_err() {
-            let _ = fs::remove_file(&new_path);
-            return Ok(false);
+        let file = match made {
+            Ok(file) => file,
+            Err(err) => {
+                return match failed(err) {
+                    err @ StorageError::DiskFull(_) => Err(err),
+                    _ => Ok(None),
+                };
+            }
+        };
+        // A failed sync of a file that is thrown away does no harm.
+        file.sync_all().map_err(failed)?;
+        Ok(Some(NextLog {
+            header: *header,
+            file,
+            new_path,
+            path,
+        }))
+    }
+
+    /// Puts a new file holding only `header` in place of the log, so that a crash leaves either the
+    /// completed log or the new one. Cutting the log in place can leave an empty file, and that has
+    /// lost its generation number. `false`: no second file could be made, and the log is as it was.
+    /// With a file from [`WalStore::prepare_reset`], a full disk is an error instead.
+    fn replace_file(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<bool, StorageError> {
+        let prepared = self.next.take().filter(|next| next.header == *header);
+        let was_prepared = prepared.is_some();
+        let next = match prepared {
+            Some(next) => next,
+            None => match self.make_next_log(header) {
+                Ok(Some(next)) => next,
+                Ok(None) | Err(StorageError::DiskFull(_)) => return Ok(false),
+                Err(err) => return Err(err),
+            },
+        };
+        if let Err(err) = fs::rename(&next.new_path, &next.path) {
+            let _ = fs::remove_file(&next.new_path);
+            return match was_prepared && is_disk_full(&err) {
+                true => Err(StorageError::DiskFull(err.to_string())),
+                false => Ok(false),
+            };
         }
-        self.file = file;
+        self.file = next.file;
         self.set_only_header();
         #[cfg(unix)]
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = next.path.parent() {
             File::open(parent)?.sync_all()?;
         }
         Ok(true)
@@ -851,6 +910,14 @@ impl WalStore for FileWalStore {
         self.write_pos = new_len;
         self.allocated_len = new_len;
         self.cursor_at_write_pos = true;
+        Ok(())
+    }
+
+    fn prepare_reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        if self.next.as_ref().is_none_or(|next| next.header != *header) {
+            self.next = None;
+            self.next = self.make_next_log(header)?;
+        }
         Ok(())
     }
 
@@ -4957,6 +5024,10 @@ impl WalStore for ArchivingWalStore {
 
     fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
         self.inner.truncate(new_len)
+    }
+
+    fn prepare_reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.inner.prepare_reset(header)
     }
 
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {

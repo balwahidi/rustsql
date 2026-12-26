@@ -80,9 +80,9 @@ use crate::storage::pager::{
     PageStore, Pager,
 };
 use crate::storage::tx::{
-    DEFAULT_CHECKPOINT_WAL_BYTES, DEFAULT_MAX_TX_DIRTY_PAGES, OverlayPager, ReadOverlayPager,
-    ReadStagedPager, StagedCommitTicket, TxOverlay, WalCoordinator, WalMetrics, WalPublishAction,
-    WriteGate,
+    DEFAULT_CHECKPOINT_WAL_BYTES, DEFAULT_MAX_TX_DIRTY_PAGES, OverlayPager,
+    PreparedCheckpointRecycle, ReadOverlayPager, ReadStagedPager, StagedCommitTicket, TxOverlay,
+    WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
 };
 use crate::storage::wal::{
     ArchivingWalStore, FileWalStore, MemWalStore, RecoveryReport, WAL_HEADER_SIZE,
@@ -1300,6 +1300,7 @@ impl PersistentStore {
 
         let mut wal_generation = report.wal_generation;
         let mut seed_commit_ts_us = report.last_commit_ts_us;
+        let mut unfinished = None;
         if report.needs_wal_init {
             if let Some(ref archived) = existing_archived
                 && pager.superblock().checkpoint_lsn > 0
@@ -1347,15 +1348,27 @@ impl PersistentStore {
             if let Some(dir) = data_dir.filter(|dir| replwal::is_enabled(dir)) {
                 replwal::retain_segment(dir, wal_generation, &wal_store.read_all()?);
             }
-            wal_generation = wal_generation
+            let next = wal_generation
                 .checked_add(1)
                 .ok_or_else(|| StorageError::CorruptWal("WAL generation exhausted".into()))?;
-            // Page 0 first: the LSN of the checkpoint's record would be given out again if the
-            // empty new log and an older Page 0 were all that told how far the database had come.
+            // Page 0 first: the LSN of the checkpoint's frame would be given out again if the
+            // new log were all that told how far the database had come.
             let lsn = report.last_lsn.max(pager.superblock().checkpoint_lsn);
-            pager.superblock_mut().log_generation = wal_generation;
-            pager.checkpoint_flush(lsn)?;
-            wal_store.reset(&WalHeader::new(wal_generation).encode())?;
+            pager.superblock_mut().log_generation = next;
+            let header = WalHeader::new(next).encode();
+            let recycled = pager
+                .checkpoint_flush(lsn)
+                .and_then(|()| wal_store.prepare_reset(&header))
+                .and_then(|()| wal_store.reset(&header));
+            match recycled {
+                Ok(()) => wal_generation = next,
+                // The database opens, and reads; the rest is done once there is room.
+                Err(StorageError::DiskFull(reason)) => {
+                    let prep = PreparedCheckpointRecycle::found_in_log(wal_generation, next, lsn);
+                    unfinished = Some((prep, reason));
+                }
+                Err(err) => return Err(err),
+            }
         }
         if seed_commit_ts_us.is_none()
             && let Some(ref archived) = existing_archived
@@ -1424,6 +1437,10 @@ impl PersistentStore {
             data_dir: None,
             standby_mode: config.standby_mode,
         };
+        if let Some((prep, reason)) = unfinished {
+            store.wal.defer_checkpoint(prep, &reason);
+            store.checkpoint_deferred(prep);
+        }
         if !config.standby_mode
             && store.has_pending_drops()
             && let Err(err) = store.reclaim_all_pending_drops()
@@ -6113,6 +6130,10 @@ impl PersistentStore {
                 self.wal.complete_disk_full_abort(ticket_ids, reason);
                 Ok(false)
             }
+            WalPublishAction::FinishCheckpoint => {
+                self.finish_unfinished_checkpoint()?;
+                Ok(false)
+            }
             WalPublishAction::Halt { ticket_ids, reason } => {
                 self.mark_halted(reason.clone());
                 self.staged.clear();
@@ -6375,14 +6396,15 @@ impl PersistentStore {
 
     /// Performs a complete crash-safe checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint`
     /// frame + sync -> Page 0 `checkpoint_lsn = cp_frame_lsn` + sync -> WAL recycle) on a
-    /// single-owner `&mut PersistentStore`.
+    /// single-owner `&mut PersistentStore`. [`StorageError::DiskFull`] leaves the store usable.
     pub fn checkpoint(&mut self) -> Result<(), StorageError> {
         self.check_halted()?;
+        self.finish_unfinished_checkpoint()?;
         let synced_lsn = self.wal.synced_lsn();
         let did_flush = match self.checkpoint_flush_only(synced_lsn) {
             Ok(flushed) => flushed,
             Err(err) => {
-                if !matches!(err, StorageError::WalHalted(_)) {
+                if !matches!(err, StorageError::WalHalted(_) | StorageError::DiskFull(_)) {
                     let reason = err.to_string();
                     self.mark_halted(reason.clone());
                     self.wal.complete_halt(Vec::new(), reason);
@@ -6396,22 +6418,66 @@ impl PersistentStore {
         let prep = match self.wal.append_checkpoint_frame_and_sync(synced_lsn) {
             Ok(prep) => prep,
             Err(err) => {
-                self.mark_halted(err.to_string());
+                if !matches!(err, StorageError::DiskFull(_)) {
+                    self.mark_halted(err.to_string());
+                }
                 return Err(err);
             }
         };
-        if let Err(err) = self.checkpoint_flush_replicated(prep.cp_frame_lsn, prep.new_gen) {
-            let reason = err.to_string();
-            self.mark_halted(reason.clone());
-            self.wal.complete_halt(Vec::new(), reason);
-            return Err(err);
-        }
-        if let Err(err) = self.wal.finish_checkpoint_recycle(prep) {
-            self.mark_halted(err.to_string());
+        if let Err(err) = self.write_page0_and_recycle(prep) {
+            if matches!(err, StorageError::DiskFull(_)) {
+                self.checkpoint_deferred(prep);
+            }
             return Err(err);
         }
         self.mark_wal_recycled();
         Ok(())
+    }
+
+    /// The last steps of a checkpoint. Without room for them the coordinator keeps the log, and
+    /// this can be called again; any other failure halts it.
+    fn write_page0_and_recycle(
+        &mut self,
+        prep: PreparedCheckpointRecycle,
+    ) -> Result<(), StorageError> {
+        match self.checkpoint_flush_replicated(prep.cp_frame_lsn, prep.new_gen) {
+            Ok(()) => {}
+            Err(StorageError::DiskFull(reason)) => {
+                self.wal.defer_checkpoint(prep, &reason);
+                return Err(StorageError::DiskFull(reason));
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                self.mark_halted(reason.clone());
+                self.wal.complete_halt(Vec::new(), reason);
+                return Err(err);
+            }
+        }
+        self.wal.finish_checkpoint_recycle(prep).inspect_err(|err| {
+            if !matches!(err, StorageError::DiskFull(_)) {
+                self.mark_halted(err.to_string());
+            }
+        })
+    }
+
+    /// Finishes a checkpoint that found no room for Page 0 or for the next log before.
+    fn finish_unfinished_checkpoint(&mut self) -> Result<(), StorageError> {
+        match self.wal.unfinished_checkpoint() {
+            Some(prep) => {
+                self.check_halted()?;
+                self.write_page0_and_recycle(prep)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Notes in memory that the commits from here on go to the log after the checkpoint, which
+    /// is not there yet: see [`WalCoordinator::defer_checkpoint`].
+    pub(crate) fn checkpoint_deferred(&mut self, prep: PreparedCheckpointRecycle) {
+        let superblock = self.pager.superblock_mut();
+        superblock.checkpoint_lsn = prep.cp_frame_lsn;
+        superblock.log_generation = prep.new_gen;
+        self.mark_wal_recycled();
     }
 
     /// Creates a new persistent table with its own B+ tree root page and commits it durably via WAL.
