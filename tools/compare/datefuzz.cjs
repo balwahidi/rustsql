@@ -1,6 +1,9 @@
 // Random statements with dates, times, years, numbers and strings next to each other, against
 // MySQL and two builds of RustSQL: a difference that only the new build has was added by it.
 // node datefuzz.cjs --port 34100 [--old 34102] [--seed 1] [--count 4000] [--out file.jsonl]
+// 'MySQL differs': MySQL gives another answer to the same statement on the table with or without
+// indexes, and that one is ours. 'format': the values are equal but written with other digits.
+// 'day stored': MySQL stores a DATE column in a number with the time 000000 (docs/HANDOFF.md).
 'use strict';
 const mysql = require('./typed.cjs');
 const fs = require('fs');
@@ -172,6 +175,10 @@ async function run(c, st, view) {
     return `E${e.errno}`;
   } finally { if (st.check) await c.query('ROLLBACK').catch(() => {}); if (st.values.length) c.unprepare({ sql: st.sql }); }
 }
+// The same values, whatever the number of their decimals.
+const plain = (r) => { const n = (v) => (typeof v !== 'string' ? v : /^-?\d+(\.\d*)?(e[+-]?\d+)?$/i.test(v) ? String(+(+v).toPrecision(14)) : v.replace(/^((?:\d+-\d+-\d+ )?-?\d+:\d+:\d+)\.(\d*?)0*$/, (m, a, b) => (b ? `${a}.${b}` : a))); return r[0] === 'E' ? r : JSON.stringify(JSON.parse(r).map((x) => JSON.stringify(JSON.parse(x).map(n)))); };
+const day = (r) => r.replace(/\b(\d{8})000000\b/g, '$1');
+const onTable = (sql, t) => sql && sql.replace(/\b(FROM|UPDATE|JOIN) ti?\b/g, `$1 ${t}`);
 (async () => {
   const db = `datefuzz_${PORT}_${FIRST}`;
   const servers = [cfg(+(process.env.MYSQL_PORT || 33984), 'root', ''), cfg(PORT, 'app', 'auditpass')];
@@ -197,7 +204,16 @@ async function run(c, st, view) {
     done++;
     if (got[1] === got[0] && (!OLD || got[2] === got[0])) continue;
     const isError = (r) => r[0] === 'E';
-    const kind = got[1] === got[0] ? 'fixed' : (OLD && got[2] === got[0] ? 'ADDED' : OLD && got[2] !== got[1] ? 'changed' : 'older')
+    let known = '';
+    if (got[1] !== got[0] && plain(got[1]) === plain(got[0])) known = 'format';
+    else if (got[1] !== got[0] && /^UPDATE \S+ SET (bi|dc|db) = /.test(st.sql) && day(plain(got[1])) === day(plain(got[0]))) known = 'day stored';
+    else if (got[1] !== got[0]) {
+      for (const t of ['t', 'ti']) {
+        const r = await run(conns[0], { ...st, sql: onTable(st.sql, t), check: onTable(st.check, t) }, onTable(view, t));
+        if (plain(typeof r === 'string' ? r : JSON.stringify(r)) === plain(got[1])) known = 'MySQL differs';
+      }
+    }
+    const kind = known ? known : got[1] === got[0] ? 'fixed' : (OLD && got[2] === got[0] ? 'ADDED' : OLD && got[2] !== got[1] ? 'changed' : 'older')
       + (isError(got[0]) && isError(got[1]) ? ' errno' : isError(got[0]) ? ' only MySQL fails' : isError(got[1]) ? ' only RustSQL fails' : '');
     stats[kind] = (stats[kind] || 0) + 1;
     out.write(JSON.stringify({ kind, sql: st.sql, values: st.values, view, check: st.check, my: got[0], rs: got[1], old: got[2], rows, k }) + '\n');
