@@ -452,6 +452,15 @@ impl ParamType {
                 read => or_null(read),
             },
             (ParamKind::Year, _) if !again => year(value, place?),
+            // A date and time next to a number is the number that writes it.
+            (
+                ParamKind::Integer { .. } | ParamKind::Decimal | ParamKind::Double,
+                Value::DateTime(micros),
+            ) if place.is_some() => match convert::temporal_number(&EvalValue::DateTime(*micros)) {
+                EvalValue::Int(n) => i64::try_from(n).ok().map(Value::BigInt),
+                EvalValue::Decimal(number) => Some(Value::Decimal(number)),
+                _ => None,
+            },
             (ParamKind::Integer { .. } | ParamKind::Decimal | ParamKind::Double, _) => {
                 if let Value::Float(f) = value
                     && f.fract() == 0.0

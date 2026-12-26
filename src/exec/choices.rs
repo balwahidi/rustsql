@@ -90,10 +90,13 @@ pub(super) fn together<'a>(
 }
 
 /// Whether the `value` of an operand is a number next to a date or time `other`. A parameter is not:
-/// it takes the type of what it is compared with, which a `NULLIF` does not have.
+/// it takes the type of what it is compared with, which a `NULLIF` and another parameter do not
+/// have.
 pub(super) fn is_number_beside(expr: &Expr<'_>, value: &EvalValue<'_>, other: &Expr<'_>) -> bool {
     convert::is_plain_number(value)
-        && (!matches!(expr.kind, ExprKind::Placeholder(_)) || is_nullif(other))
+        && (!matches!(expr.kind, ExprKind::Placeholder(_))
+            || is_nullif(other)
+            || matches!(other.kind, ExprKind::Placeholder(_)))
 }
 
 /// The operand of a comparison that `expr` stands for, behind an alias or a plus sign.
