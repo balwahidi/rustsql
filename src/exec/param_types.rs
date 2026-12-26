@@ -110,6 +110,8 @@ enum Reads {
     Number,
     /// As a value of its type, in the result of `IF`, `CASE`, `COALESCE` and the like.
     Result,
+    /// By `HOUR`, `TIME` and the like, which take a time or a date with one.
+    Clock,
     /// By `NULLIF`, which gives what it cannot read, and a date as a date.
     Nullif,
     /// As a value of its type, in a comparison.
@@ -383,6 +385,20 @@ impl ParamType {
                 return;
             }
             Reads::Result => None,
+            Reads::Clock => {
+                let written_as_time = matches!(value, Value::Text(text)
+                    if text.contains(':') && !text.contains('-'));
+                if !written_as_time && matches!(value, Value::Text(_)) {
+                    match date_of(ParamKind::DateTime, None, value) {
+                        Some(moment) if moment != Value::Null => *value = moment,
+                        _ if time_of(value).is_none() => *value = Value::Null,
+                        _ => {}
+                    }
+                } else if !matches!(value, Value::Null) && time_of(value).is_none() {
+                    *value = date_of(ParamKind::DateTime, None, value).unwrap_or(Value::Null);
+                }
+                return;
+            }
             Reads::Compared(place) => Some(place),
             Reads::Nullif if matches!(self.kind, ParamKind::Date | ParamKind::DateTime) => {
                 if let Some(date) = date_of(ParamKind::Date, None, value) {
@@ -1040,7 +1056,12 @@ impl Context<'_, '_> {
                 for (index, arg) in args.iter().enumerate() {
                     if is_open(arg) {
                         let kind = argument_kind(name, index);
-                        let reads = if rounds(name) {
+                        let reads = if ["HOUR", "MINUTE", "SECOND", "MICROSECOND", "TIME"]
+                            .iter()
+                            .any(|clock| name.eq_ignore_ascii_case(clock))
+                        {
+                            Reads::Clock
+                        } else if rounds(name) {
                             Reads::Number
                         } else if matches!(
                             kind,
