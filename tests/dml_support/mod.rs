@@ -170,9 +170,13 @@ fn run_with(new_session: &mut dyn FnMut() -> Session, sc: Option<&SharedCatalog>
         let waiters = sc.lock_metrics().active_waiters;
         let running = Running::start(session, sql);
         if expected == Some("waits for the table") {
-            // Such a wait is not counted.
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(!running.thread.is_finished(), "{line}\n  does not wait");
+            // The statement changes a definition: the metadata locks count such a wait.
+            let begun = Instant::now();
+            while sc.metadata_locks().waiting_ddl() == 0 {
+                assert!(!running.thread.is_finished(), "{line}\n  does not wait");
+                assert!(begun.elapsed() < Duration::from_secs(20), "{line}\n  hangs");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             waiting.insert(name, running);
             continue;
         }

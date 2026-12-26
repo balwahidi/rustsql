@@ -32,6 +32,10 @@ use rustsql::{
     PersistentStoreConfig, ServerConfig, Session, SharedCatalog, Value,
 };
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::HANG;
+
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDirGuard(PathBuf);
@@ -1663,14 +1667,11 @@ fn test_live_lock_waits_and_data_locks_observability() {
     });
 
     // Poll until Tx2 is actually waiting on the row lock (bounded 2s timeout, no fixed sleep).
-    let waiting = poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+    let waiting = poll_until(HANG, Duration::from_millis(10), || {
         let (_, body) = http_get(metrics_addr, "/metrics");
         metric_value(&body, "rustsql_locks_waiting") >= Some(1.0)
     });
-    assert!(
-        waiting,
-        "Tx2 never appeared in rustsql_locks_waiting within 2s"
-    );
+    assert!(waiting, "Tx2 never appeared in rustsql_locks_waiting");
     assert!(blocked.load(Ordering::Relaxed));
     assert!(!done.load(Ordering::Relaxed), "Tx2 must still be blocked");
 
@@ -1719,7 +1720,7 @@ fn test_live_lock_waits_and_data_locks_observability() {
         c4.quit();
     });
     assert!(
-        poll_until(Duration::from_secs(2), Duration::from_millis(5), || {
+        poll_until(HANG, Duration::from_millis(5), || {
             reader_ready.load(Ordering::Acquire)
         }),
         "concurrent SELECT 1 reader did not start"
@@ -1940,14 +1941,9 @@ fn test_metrics_scrape_does_not_block_behind_l2() {
     let guard = sc.lock();
 
     for target in ["/metrics", "/readyz", "/healthz"] {
-        let start = Instant::now();
+        // An answer while L2 is held: it did not block behind it.
         let (status, _) = http_get(msrv.local_addr(), target);
-        let elapsed = start.elapsed();
         assert_eq!(status, 200, "{target} status");
-        assert!(
-            elapsed < Duration::from_millis(2000),
-            "{target} must not block behind L2 (took {elapsed:?})"
-        );
     }
     drop(guard);
     msrv.shutdown();

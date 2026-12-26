@@ -393,3 +393,98 @@ fn the_lock_of_the_table_behind_a_view_counts() {
         run_all(&mut a, &["UNLOCK TABLES", "DROP VIEW v"]);
     });
 }
+
+/// What a transaction used stays locked until it ends, also what it only read, through a view, a
+/// trigger or a subquery: `LOCK TABLES ... WRITE` waits, `READ` does not. For what it changed, or
+/// could have changed, `READ` waits too.
+#[test]
+fn lock_tables_waits_for_what_a_transaction_used() {
+    const TABLES: &[&str] = &[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "CREATE TABLE t (id INT PRIMARY KEY, pid INT, \
+         FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE)",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO t VALUES (1, 1)",
+        "CREATE VIEW v AS SELECT id FROM t",
+        "CREATE TABLE reads (id INT PRIMARY KEY, n BIGINT)",
+        "CREATE TRIGGER tr BEFORE INSERT ON reads FOR EACH ROW \
+         SET NEW.n = (SELECT COUNT(*) FROM t)",
+        "CREATE TABLE writes (id INT PRIMARY KEY)",
+        "CREATE TRIGGER tw AFTER INSERT ON writes FOR EACH ROW \
+         IF NEW.id > 100 THEN INSERT INTO t VALUES (NEW.id, NULL); END IF",
+        "CREATE TABLE copy (id INT, pid INT)",
+    ];
+    // The statement, and whether `READ` waits for it.
+    const USES: &[(&str, bool)] = &[
+        ("SELECT * FROM t", false),
+        ("SELECT * FROM v", false),
+        ("INSERT INTO reads (id) VALUES (1)", false),
+        ("INSERT INTO copy SELECT * FROM t", false),
+        ("DO (SELECT COUNT(*) FROM t)", false),
+        ("SELECT nothing FROM t", false),
+        ("UPDATE v SET id = 3", true),
+        ("INSERT INTO t VALUES (1, 1)", true),
+        ("INSERT INTO writes VALUES (101)", true),
+        // The branch that uses `t` is not taken.
+        ("INSERT INTO writes VALUES (1)", true),
+        ("DELETE FROM p WHERE id = 1", true),
+        ("DELETE FROM p WHERE id = 2", true),
+    ];
+    on_both_catalogs("used", |sc| {
+        run_all(&mut session(sc), TABLES);
+        // The first round runs each statement as text, the second one a `SELECT` by its cached plan.
+        for (begin, round) in [("BEGIN", 1), ("SET autocommit = 0", 2)] {
+            for &(statement, read_waits) in USES {
+                let mut a = session(sc);
+                run(&mut a, begin);
+                let failed = a.execute_one(statement).is_err();
+                assert_eq!(
+                    failed,
+                    statement.contains("nothing") || statement == "INSERT INTO t VALUES (1, 1)",
+                    "{statement}"
+                );
+                let read = if read_waits {
+                    Some(waits(sc, session(sc), "LOCK TABLES t READ"))
+                } else {
+                    // It completes while the transaction is open.
+                    run(&mut session(sc), "LOCK TABLES t READ");
+                    None
+                };
+                if let Some(read) = read {
+                    run(&mut a, "ROLLBACK");
+                    succeeds(read);
+                    run(&mut a, begin);
+                    let _ = a.execute_one(statement);
+                }
+                let write = waits(sc, session(sc), "LOCK TABLES t WRITE");
+                assert!(!write.0.is_finished(), "{statement}, round {round}");
+                run(&mut a, "ROLLBACK");
+                succeeds(write);
+            }
+        }
+    });
+}
+
+#[test]
+fn a_table_that_was_only_read_can_be_read_again_while_a_lock_waits() {
+    on_both_catalogs("upgrade", |sc| {
+        let mut a = session(sc);
+        run_all(
+            &mut a,
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY)",
+                "BEGIN",
+                "SELECT * FROM t",
+            ],
+        );
+        let lock = waits(sc, session(sc), "LOCK TABLES t WRITE");
+        // The transaction has the table already, another session comes after the lock.
+        run(&mut a, "SELECT * FROM t");
+        let mut c = session(sc);
+        run(&mut c, "SET innodb_lock_wait_timeout = 1");
+        assert_eq!(errno(&mut c, "SELECT * FROM t"), 1205);
+        // To write it now would wait for the lock, which waits for this transaction.
+        assert_eq!(errno(&mut a, "INSERT INTO t VALUES (1)"), 1213);
+        succeeds(lock);
+    });
+}

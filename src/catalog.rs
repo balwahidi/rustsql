@@ -4596,6 +4596,11 @@ impl SharedCatalog {
         Arc::clone(&self.user_locks)
     }
 
+    /// How many sessions wait in `GET_LOCK` right now.
+    pub fn user_lock_waiters(&self) -> usize {
+        self.user_locks.waiting()
+    }
+
     /// Atomically reserves `count` consecutive `AUTO_INCREMENT` IDs for `table_id`, ensuring the
     /// allocated range starts at least at `floor.max(1)`. Returns the first reserved ID.
     pub fn reserve_auto_inc(&self, table_id: u32, floor: u64, count: u64) -> u64 {

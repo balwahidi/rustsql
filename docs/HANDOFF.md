@@ -46,6 +46,9 @@ report and notes on how the code works are in `docs/audit/`.
   does the same. If the schema has changed until it holds them, it is planned again. A transaction that has
   rows locked passes DDL that waits, or the two would wait for each other. A circle of a table lock and a row
   lock is not found and ends with 1205; circles of table locks give 1213.
+  A transaction keeps these table locks, those for reading too, until it ends, so that `LOCK TABLES ...
+  WRITE` waits for it as in MySQL. `LOCK TABLES` waits for `innodb_lock_wait_timeout`, in MySQL for
+  `lock_wait_timeout`.
 - **Rows around triggers.** Each row of `VALUES` or of a plain `SELECT` is computed after the triggers of the row
   before it, as in MySQL. Rows that MySQL keeps in a temporary table (`DISTINCT`, `GROUP BY`, `UNION`) are read first.
 - **Chains of triggers** end only when the stack does (1436), see `enter_trigger` in `src/parser.rs`.
@@ -119,12 +122,14 @@ report and notes on how the code works are in `docs/audit/`.
   tables changed. A statement never takes `L0` twice; use `read_schema`.
 - **`KILL QUERY`.** It does nothing between `CancelGuard::end_command` and `begin_command`, and the
   statements in `ignores_kill_query` always run.
+- **Tests of waiting.** Do not decide with a sleep whether a session waits, and set no tight limit on
+  how long something takes. Ask the server (`lock_metrics`, `table_lock_mgr().active_waiters`,
+  `metadata_locks().waiting_ddl`, `user_lock_waiters`) and poll, see `tests/support/waits.rs`.
 
 ## Known problems
 
-- Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
-  `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
-
+- Unit tests in `src/` (`storage/lock_mgr.rs`, `storage/mvcc.rs`, `session.rs`) still sleep to let a
+  thread start to wait.
 - Lost files that are not noticed: an older copy of the log of the same generation; an older database beside
   a later log without commits; a missing log of a database that was never checkpointed, has no
   `rustsql.auth` and no WAL archive, as a crash while it was created leaves the same. A standby without `rustsql.auth` creates a new one, as at its first start.
@@ -147,7 +152,6 @@ report and notes on how the code works are in `docs/audit/`.
 - `LOAD DATA` reports only the first bad column of a row that fails, counts at most 1,024 warnings in its
   answer, and mixes 1062 with conversion warnings in another order. Some 1292 warnings of comparisons are
   missing.
-- `CHECK TABLE` holds the schema and catalog locks while it reads, so other sessions wait.
 - `--max-transaction-bytes` stays: recovery and replicas read a transaction from the log as a whole. Beyond
   it a statement fails with 1197.
 - The first start of an older database drops an index whose keys got too long, a unique one too, with an
@@ -234,12 +238,13 @@ Found by the random comparisons (`tools/compare`) and left as they are:
   assigns, and `@v` before a subquery whose derived table assigns it (first row only). Variables
   assigned in `WHERE`, `ON` or `HAVING` are not applied row by row.
 - After some `REPLACE` statements with triggers the next `AUTO_INCREMENT` value is one lower than in
-  MySQL. `LOCK TABLES ... WRITE` does not wait for a transaction whose trigger used the table, and
+  MySQL, and
   `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` locks child tables of tables that it only reads.
 
 - `FIELD`, `GREATEST`, `LEAST` and `NULLIF` over a user variable and a column of another collation fail
-  with 1267 where MySQL takes one of the two. `KILL QUERY` does not interrupt an insert that waits for
-  the uncommitted duplicate of another transaction; it ends with 1205.
+  with 1267 where MySQL takes one of the two.
+- `max_execution_time` gives 1317, in MySQL 3024, and does not end the wait of a `SELECT` for a table that
+  is locked by `LOCK TABLES` or changed by DDL.
 
 ## Not a problem
 

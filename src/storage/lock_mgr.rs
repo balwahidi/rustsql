@@ -443,6 +443,11 @@ impl MetadataLocks {
         })
     }
 
+    /// How many DDL statements wait for their locks right now.
+    pub fn waiting_ddl(&self) -> usize {
+        self.lock().waiting_ddl.len()
+    }
+
     /// Number of tables with a metadata lock that is held or waited for.
     pub fn locked_tables(&self) -> usize {
         self.lock()

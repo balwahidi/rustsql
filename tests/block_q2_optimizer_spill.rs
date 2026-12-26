@@ -24,6 +24,10 @@ use rustsql::{
     backup_data_dir_with_wal_archive, restore_backup, restore_backup_pitr,
 };
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::HANG;
+
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 static SPILL_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1718,7 +1722,8 @@ fn prepared_analyze_matches_execution_and_kill_bypasses_catalog_lock() {
             .unwrap_err();
         tx.send(err.errno).unwrap();
     });
-    let result = rx.recv_timeout(Duration::from_secs(3));
+    // An answer while the catalog is locked: `KILL` does not wait for it.
+    let result = rx.recv_timeout(HANG);
     drop(guard);
     worker.join().unwrap();
     assert_eq!(result, Ok(1094));

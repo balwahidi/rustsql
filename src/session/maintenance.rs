@@ -120,12 +120,28 @@ impl Session {
         {
             return Ok(None);
         }
-        let (_, key, _) = self.lookup_table_schema(table, false)?;
         let cancel_flag = self.cancel_flag.clone();
         let is_stopped = || {
             (cancel_flag.as_deref())
                 .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
         };
+        // DDL on the table waits, as in MySQL. It is found only once this is so.
+        let mut _definition = None;
+        if let CatalogBackend::Shared(sc) = &self.catalog {
+            let target = DdlTargets::Tables {
+                tables: vec![(table.schema_name(), table.table_name())],
+                with_children: false,
+            };
+            let names = target.lock_names(&sc.lock(), session_db.as_deref());
+            let mut locks = TxMetadataLocks::new(Arc::clone(sc.metadata_locks()));
+            let interrupted = || match is_stopped() {
+                true => Err(SqlError::query_interrupted()),
+                false => Ok(()),
+            };
+            locks.lock(&names, &interrupted)?;
+            _definition = Some(locks);
+        }
+        let (_, key, _) = self.lookup_table_schema(table, false)?;
         let problem = |cat: &mut Catalog| match cat.persistent_store_mut() {
             Some(store) => match store.check_table_until(&key, &is_stopped) {
                 Err(_) if is_stopped() => Err(SqlError::query_interrupted()),
@@ -137,20 +153,12 @@ impl Session {
         };
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => problem(cat),
-            CatalogBackend::Shared(sc) => {
-                let sc = sc.clone();
-                let _schema_write = lock_for_ddl(
-                    &sc,
-                    &self.config,
-                    self.cancel_flag.as_deref(),
-                    &DdlTargets::Tables {
-                        tables: vec![(table.schema_name(), table.table_name())],
-                        with_children: false,
-                    },
-                )?;
-                let _cp_read = sc.checkpoint_gate().read();
-                problem(&mut sc.lock())
-            }
+            // Others go on reading and writing: the check reads the committed pages of one
+            // moment, as a `SELECT` does.
+            CatalogBackend::Shared(sc) => match sc.open_frozen_pages() {
+                Some(mut pages) => problem(&mut pages),
+                None => Ok(None),
+            },
         }
     }
 

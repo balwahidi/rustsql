@@ -13,7 +13,7 @@ use crate::exec::lock_clauses::{clauses_by_table, has_shared_rows};
 use crate::exec::{CteScope, KeyedJoinRow, read_log};
 
 use super::locked_views::{Narrowed, RowId, Scanned, Source, ViewRows, place_of};
-use super::read_locks::{ReadLocks, StateBefore, read_and_lock};
+use super::read_locks::{ReadLocks, StateBefore, read_and_lock_with, wait_limit};
 
 /// What a statement reads the tables at that it does not lock.
 struct Snapshot {
@@ -155,7 +155,8 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         self.exec_locking_query(query, params, |tx, sc, _, _, env| {
-            read_and_lock(tx, sc, env.ctx, |tx| {
+            let locks = ReadLocks::until(env.ctx.deadline);
+            read_and_lock_with(locks, tx, sc, env.ctx, |tx| {
                 let mut view = sc.open_read_view();
                 let seq = view.visible_seq();
                 with_store_at(env, tx, sc, &mut view, seq, |qs| match query {
@@ -242,7 +243,7 @@ impl Session {
             if waited_us > 0 {
                 self.session_counters.record_lock_wait_us(waited_us);
             }
-            return res;
+            return res.map_err(|err| past_deadline(err, deadline));
         }
 
         if self.active_tx.is_none() {
@@ -288,7 +289,16 @@ impl Session {
         {
             self.active_tx = None;
         }
-        res
+        res.map_err(|err| past_deadline(err, deadline))
+    }
+}
+
+/// A wait that `max_execution_time` ended, see [`read_locks::wait_limit`].
+fn past_deadline(err: SqlError, deadline: Option<Instant>) -> SqlError {
+    if err.errno == 1205 && deadline.is_some_and(|end| Instant::now() >= end) {
+        SqlError::query_interrupted()
+    } else {
+        err
     }
 }
 
@@ -401,7 +411,7 @@ fn select_from_one_table(
     let has_subquery = stmt.where_clause.as_ref().is_some_and(expr_has_subquery);
     let locks_reads = ctx.config.is_serializable() && (has_subquery || projects_subquery(stmt));
     let before = StateBefore::of(ctx.config, ctx.user_vars);
-    let mut read_locks = ReadLocks::default();
+    let mut read_locks = ReadLocks::until(ctx.deadline);
     let mut snapshot = (has_subquery && !locks_reads).then(|| Snapshot::open(tx, sc, ctx.config));
     loop {
         if locks_reads {
@@ -423,7 +433,7 @@ fn select_from_one_table(
                 wait: clause.wait,
                 subqueries_at: snapshot.as_ref().map(|s| s.seq),
             };
-            let timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
+            let timeout = wait_limit(ctx.config, ctx.deadline);
             let (order_by, mode) = (&stmt.order_by, lock_mode(clause));
             let rows = if count == 0 {
                 Vec::new()
@@ -653,10 +663,9 @@ fn select_from_tables(
     };
     let skips = (clauses.iter().flatten()).any(|c| c.wait == SelectLockWait::SkipLocked);
     let locks_reads = ctx.config.is_serializable();
-    let timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
 
     let before = StateBefore::of(ctx.config, ctx.user_vars);
-    let mut read_locks = ReadLocks::default();
+    let mut read_locks = ReadLocks::until(ctx.deadline);
     let mut locked: HashMap<RowId, LockMode> = HashMap::new();
     let mut newly_locked: Vec<RowId> = Vec::new();
     let mut skipped: HashSet<RowId> = HashSet::new();
@@ -841,7 +850,7 @@ fn select_from_tables(
             for (id, clause) in wanted {
                 let mode = lock_mode(clause);
                 if !is_locked(&locked, &id, mode) {
-                    if lock_joined_row(tx, sc, &id, clause, timeout, ctx)? == Some(true) {
+                    if lock_joined_row(tx, sc, &id, clause, ctx)? == Some(true) {
                         newly_locked.push(id.clone());
                     }
                     locked.insert(id, mode);
@@ -865,7 +874,7 @@ fn select_from_tables(
                 if is_locked(&locked, &id, mode) {
                     continue;
                 }
-                match lock_joined_row(tx, sc, &id, clause, timeout, ctx)? {
+                match lock_joined_row(tx, sc, &id, clause, ctx)? {
                     None => {
                         skipped.insert(id);
                         is_free = false;
@@ -890,7 +899,6 @@ fn lock_joined_row(
     sc: &SharedCatalog,
     (table_id, ck): &RowId,
     clause: SelectLockClause,
-    timeout: Duration,
     ctx: EvalCtx<'_>,
 ) -> Result<Option<bool>, SqlError> {
     let key = LockKey::PrimaryRow {
@@ -899,6 +907,7 @@ fn lock_joined_row(
     };
     let mode = lock_mode(clause);
     if clause.wait == SelectLockWait::Wait {
+        let timeout = wait_limit(ctx.config, ctx.deadline);
         let got = acquire_tx_lock_mode(tx, sc, key, mode, timeout, ctx.cancel_flag)?;
         return Ok(Some(got == AcquireResult::NewlyAcquired));
     }

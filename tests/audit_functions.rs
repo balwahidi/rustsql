@@ -7,6 +7,10 @@ use rustsql::session::SessionConfig;
 use rustsql::types::{ColumnMeta, ColumnType};
 use rustsql::{QueryOutput, Session, SharedCatalog, Value};
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::wait_until;
+
 fn exec_ok(session: &mut Session, sql: &str) {
     session
         .execute_one(sql)
@@ -963,7 +967,9 @@ fn a_waiting_get_lock_is_woken_and_detects_deadlocks() {
         (got, run(&mut b, "SELECT RELEASE_ALL_LOCKS()"))
     });
     // Waits for the other session to wait for 'one'.
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    wait_until("the other session waits for 'one'", || {
+        catalog.user_lock_waiters() > 0
+    });
     assert_eq!(run(&mut a, "SELECT GET_LOCK('two',20)"), "E3058");
     assert_eq!(run(&mut a, "SELECT RELEASE_LOCK('one')"), "1");
     assert_eq!(waiter.join().unwrap(), ("1".to_owned(), "2".to_owned()));

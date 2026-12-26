@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog, Value};
 
@@ -253,12 +253,24 @@ fn correlated_subqueries_do_not_scan_the_table_per_outer_row() {
         "SELECT SUM((SELECT MAX(v) FROM i WHERE i.u = o.u)) FROM o",
     ] {
         exec(&mut s, sql);
-        let started = Instant::now();
-        let fast = rows(&mut s, sql);
-        let fast_time = started.elapsed();
-        let started = Instant::now();
-        assert_eq!(fast, rows(&mut full, sql), "{sql}");
-        let slow_time = started.elapsed();
+        // Both do the same work outside the subquery, so the ratio of the times does not depend on
+        // the machine. Of several runs the fastest is the one that was disturbed least.
+        let time = |s: &mut Session| {
+            let started = Instant::now();
+            let found = rows(s, sql);
+            (found, started.elapsed())
+        };
+        let (mut fast_time, mut slow_time) = (Duration::MAX, Duration::MAX);
+        for run in 1..=10 {
+            let (fast, took) = time(&mut s);
+            fast_time = fast_time.min(took);
+            let (slow, took) = time(&mut full);
+            slow_time = slow_time.min(took);
+            assert_eq!(fast, slow, "{sql}");
+            if run > 1 && fast_time * 8 < slow_time {
+                break;
+            }
+        }
         assert!(
             fast_time * 8 < slow_time,
             "{sql}: {fast_time:?} against {slow_time:?}"
