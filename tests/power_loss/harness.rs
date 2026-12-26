@@ -47,7 +47,6 @@ use std::time::{Duration, Instant};
 use crate::disk_model::{
     Event, Forget, Image, PATTERNS, Pattern, RULES, Recorded, Recorder, Replay, Rng, Rule,
 };
-use crate::sql::DATA_DIR;
 
 /// What a database holds, as facts that each have a name.
 pub type State = BTreeMap<String, String>;
@@ -189,9 +188,6 @@ pub struct Counts {
     pub second_cuts: usize,
     pub second_images: usize,
     pub syncs_forgotten: usize,
-    /// The server refused to start on a torn group commit of which nothing was acknowledged,
-    /// as `RECOVERY.md` section 2 says it does.
-    pub refused_torn_batch: usize,
 }
 
 pub struct Report {
@@ -482,10 +478,6 @@ pub fn check(workload: &Workload, settings: &Settings) -> Report {
                 let Err(err) = outcome.and_then(|found| expected.check(&found)) else {
                     continue;
                 };
-                if only_refused_a_torn_batch(&mut run, &replay, &image, &expected, &err) {
-                    run.counts.refused_torn_batch += 1;
-                    continue;
-                }
                 let name = workload.name;
                 let seed = settings.seed;
                 let before = recorded.describe(place, 8);
@@ -599,10 +591,6 @@ fn cut_recovery(
                 let Err(err) = outcome.and_then(|found| expected.check(&found)) else {
                     continue;
                 };
-                if only_refused_a_torn_batch(run, &replay, &image, expected, &err) {
-                    run.counts.refused_torn_batch += 1;
-                    continue;
-                }
                 let name = run.workload.name;
                 run.fail(
                     format!(
@@ -614,59 +602,6 @@ fn cut_recovery(
             }
         }
     }
-}
-
-/// Whether the failure is the refusal to start that `RECOVERY.md` section 2 describes: several
-/// commits written with one sync, torn so that a later one is intact. It is no loss only if
-/// nothing that was acknowledged is in the torn part: with the unsynced writes of the log taken
-/// away, the same disk must recover to what the ledger allows.
-fn only_refused_a_torn_batch(
-    run: &mut Run<'_>,
-    replay: &Replay<'_>,
-    image: &Image,
-    expected: &Expected<'_>,
-    err: &str,
-) -> bool {
-    // How recovery words it depends on what the first torn frame looks like.
-    let refusal = ["interior WAL corruption", "corrupt checksum"];
-    if !refusal.iter().any(|words| err.contains(words)) || run.settings.forget.is_some() {
-        return false;
-    }
-    let durable = replay.image(Pattern::Nothing, Rule::Ordered, 0);
-    let written = replay.image(Pattern::All, Rule::Ordered, 0);
-    let wal = format!("{DATA_DIR}/rustsql.wal");
-    let commits = |image: &Image| image.file(&wal).map_or(0, commit_frames);
-    if commits(&written) < commits(&durable) + 2 {
-        return false;
-    }
-    let mut without = image.clone();
-    let mut replaced = false;
-    for (path, content) in &mut without.entries {
-        if path.ends_with("rustsql.wal")
-            && let Some(synced) = durable.entries.get(path)
-            && synced != content
-        {
-            content.clone_from(synced);
-            replaced = true;
-        }
-    }
-    replaced
-        && run
-            .outcome(&without)
-            .and_then(|found| expected.check(&found))
-            .is_ok()
-}
-
-/// How many commit records the log holds, up to where it was not written.
-fn commit_frames(wal: &[u8]) -> usize {
-    let (mut at, mut commits) = (32, 0);
-    while let Some(header) = wal.get(at..at + 32)
-        && header.starts_with(b"FLAW")
-    {
-        commits += usize::from(header[20] == 2 || header[20] == 6);
-        at += 36 + u32::from_le_bytes(header[28..32].try_into().expect("four bytes")) as usize;
-    }
-    commits
 }
 
 /// Checks a workload as the normal tests do: no failure, and something of each kind was tried.

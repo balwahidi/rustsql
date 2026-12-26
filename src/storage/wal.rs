@@ -511,6 +511,106 @@ pub fn encode_rollback_frame(out: &mut Vec<u8>, wal_generation: u64, lsn: u64, t
     );
 }
 
+/// The log from `first` to `last` (LSNs) was written with one sync, a group commit, and no commit
+/// record in it is newer than `until_us`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Batch {
+    pub(crate) first: u64,
+    pub(crate) last: u64,
+    pub(crate) until_us: i64,
+}
+
+/// A commit that joins others that wait to be written holds one or two batch markers. A marker is
+/// a `PageDelta` of a page that the commit changed, and it changes nothing: its runs are empty,
+/// which [`encode_page_delta`] never writes, and where they start are digits of three numbers,
+/// how many LSNs the batch goes back and ahead from the marker, and `until_us`. So every reader
+/// of the log, also of an older build, applies it without effect.
+const BATCH_MARKER_RUNS: usize = 8;
+const BATCH_MARKER_PAYLOAD_LEN: usize = 2 + BATCH_MARKER_RUNS * 4;
+/// The bits that the start of a run can carry: it is at most `PAGE_SIZE`.
+const BATCH_DIGIT_BITS: u32 = PAGE_SIZE.trailing_zeros();
+/// Digits of the two distances, and of the time.
+const BATCH_NUMBER_DIGITS: [usize; 3] = [2, 2, 4];
+
+fn batch_marker_payload(lsn: u64, batch: Batch) -> [u8; BATCH_MARKER_PAYLOAD_LEN] {
+    let numbers = [
+        lsn.saturating_sub(batch.first),
+        batch.last.saturating_sub(lsn),
+        u64::try_from(batch.until_us).unwrap_or(0),
+    ];
+    let mut payload = [0u8; BATCH_MARKER_PAYLOAD_LEN];
+    payload[0..2].copy_from_slice(&(BATCH_MARKER_RUNS as u16).to_le_bytes());
+    let mut runs = payload[2..].as_chunks_mut::<4>().0.iter_mut();
+    for (number, digits) in numbers.into_iter().zip(BATCH_NUMBER_DIGITS) {
+        // A number that does not fit would say less, which only makes recovery refuse.
+        let number = number.min((1 << (digits as u32 * BATCH_DIGIT_BITS)) - 1);
+        for (at, run) in (0..digits).zip(&mut runs) {
+            let digit = (number >> (at as u32 * BATCH_DIGIT_BITS)) as u16 % PAGE_SIZE as u16;
+            run[0..2].copy_from_slice(&digit.to_le_bytes());
+        }
+    }
+    payload
+}
+
+/// What the `PageDelta` payload of a frame at `lsn` says, if it is a batch marker.
+pub(crate) fn batch_of_marker(payload: &[u8], lsn: u64) -> Option<Batch> {
+    if payload.len() != BATCH_MARKER_PAYLOAD_LEN
+        || payload[0..2] != (BATCH_MARKER_RUNS as u16).to_le_bytes()
+    {
+        return None;
+    }
+    let mut runs = payload[2..].as_chunks::<4>().0.iter();
+    let mut numbers = [0u64; 3];
+    for (number, digits) in numbers.iter_mut().zip(BATCH_NUMBER_DIGITS) {
+        for (at, run) in (0..digits).zip(&mut runs) {
+            let digit = u16::from_le_bytes([run[0], run[1]]);
+            if run[2..4] != [0, 0] || usize::from(digit) >= PAGE_SIZE {
+                return None;
+            }
+            *number |= u64::from(digit) << (at as u32 * BATCH_DIGIT_BITS);
+        }
+    }
+    let [back, ahead, until_us] = numbers;
+    Some(Batch {
+        first: lsn.checked_sub(back)?,
+        last: lsn.checked_add(ahead)?,
+        until_us: until_us as i64,
+    })
+}
+
+/// Appends one batch marker into `out`, on a page that the transaction has a frame of before it.
+pub(crate) fn encode_batch_marker_frame(
+    out: &mut Vec<u8>,
+    wal_generation: u64,
+    lsn: u64,
+    tx_id: u64,
+    page_id: u32,
+    batch: Batch,
+) {
+    let payload = batch_marker_payload(lsn, batch);
+    encode_page_delta_frame(out, wal_generation, lsn, tx_id, page_id, &payload);
+}
+
+/// Sets where and when the batch ends in the marker at the start of `frame`, which was encoded
+/// before that was known.
+pub(crate) fn seal_batch_marker(frame: &mut [u8], wal_generation: u64, last: u64, until_us: i64) {
+    let lsn = u64::from_le_bytes(frame[4..12].try_into().expect("eight bytes"));
+    let payload = WAL_FRAME_HEADER_SIZE..WAL_FRAME_HEADER_SIZE + BATCH_MARKER_PAYLOAD_LEN;
+    let Some(batch) = batch_of_marker(&frame[payload.clone()], lsn) else {
+        debug_assert!(false, "not a batch marker");
+        return;
+    };
+    let batch = Batch {
+        last,
+        until_us,
+        ..batch
+    };
+    let crc_at = payload.end;
+    frame[payload].copy_from_slice(&batch_marker_payload(lsn, batch));
+    let crc = compute_frame_crc32(wal_generation, &frame[..crc_at]);
+    frame[crc_at..crc_at + WAL_FRAME_TRAILER_SIZE].copy_from_slice(&crc.to_le_bytes());
+}
+
 /// Appends one `Checkpoint` WAL frame (`44` bytes) into `out`.
 pub fn encode_checkpoint_frame(
     out: &mut Vec<u8>,
@@ -1308,27 +1408,63 @@ fn has_valid_frame_after(wal: &[u8], after_pos: usize, wal_generation: u64, min_
     false
 }
 
-/// Whether the damage at `pos` is the last transaction of the log, cut by a power failure. One
-/// commit is written with one sync, and until the sync its sectors reach the disk in any order, so
-/// frames of it (its commit too) can follow a sector that still holds the zeros of an unwritten
-/// log. It was never acknowledged. Frames of any other transaction after the damage may be from a
-/// later write, which was only made once everything before it was durable.
+/// What the damage in a log is the end of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TornTail {
+    /// The last transaction.
+    Commit,
+    /// The last transaction and those that were written with it in one group commit.
+    Batch,
+}
+
+/// What is intact before a damaged frame.
+struct BeforeDamage {
+    prev_lsn: u64,
+    /// The first LSN of the first damaged transaction, if the log or the database tells.
+    first_damaged: Option<u64>,
+    /// The transaction with frames but no commit.
+    open_tx: Option<u64>,
+    last_tx_id: u64,
+    /// What the last batch marker says.
+    batch: Option<Batch>,
+}
+
+/// Whether the damage at `pos` is in the last write of the log, cut by a power failure. One
+/// commit, or one batch of commits, is written with one sync, and until the sync its sectors
+/// reach the disk in any order, so frames of it (commits too) can follow a sector that still
+/// holds the zeros of an unwritten log. Nothing in it was acknowledged. Anything else after the
+/// damage may be from a later write, which was only made once everything before it was durable.
 ///
-/// `open_tx` is the transaction with frames but no commit before `pos`.
-fn is_torn_last_transaction(
+/// Frames after the damage are of the same write if they are all of the first damaged
+/// transaction. Or else a batch marker says what was written together: it has to take in the
+/// first damaged transaction, and every frame and commit after the damage. The time of the commits
+/// counts as well as their LSNs: after a recovery that cut a batch short, new commits get the
+/// LSNs that the markers before them claim, but a later time.
+fn torn_tail(
     wal: &[u8],
     pos: usize,
     wal_generation: u64,
-    prev_lsn: u64,
-    open_tx: Option<u64>,
-    last_tx_id: u64,
-) -> bool {
-    // Any damaged frame of it can show the unwritten sector: what one lost may say too little.
+    before: BeforeDamage,
+) -> Option<TornTail> {
+    // Any damaged frame of the write can show the unwritten sector: what one lost may say too
+    // little.
     let mut unwritten = holds_unwritten_sector(wal, pos, wal_generation);
     let magic = WAL_FRAME_MAGIC.to_le_bytes();
-    let mut tx = open_tx.or((last_tx_id > 0).then_some(last_tx_id + 1));
-    let mut lsn = prev_lsn;
+    let damaged_tx = before
+        .open_tx
+        .or((before.last_tx_id > 0).then_some(before.last_tx_id + 1));
+    let mut lsn = before.prev_lsn;
+    // The one transaction, if only one is found.
+    let mut tx = damaged_tx;
     let mut committed = false;
+    let mut one_transaction = true;
+    let takes_in = |batch: &Batch| {
+        (before.first_damaged).is_some_and(|first| batch.first <= first && first <= batch.last)
+    };
+    // The newest marker whose batch has the first damaged transaction.
+    let mut batch = before.batch.filter(takes_in);
+    // The time of the newest commit after the damage, the newest there is if it says none.
+    let mut until_us = 0;
     let mut at = pos + 1;
     while at < wal.len() {
         let starts = wal[at..].starts_with(&magic);
@@ -1339,34 +1475,66 @@ fn is_torn_last_transaction(
         let FrameParse::Valid(frame) = frame else {
             unwritten = unwritten
                 || (starts
-                    && is_header_of(wal, at, tx, lsn)
+                    && is_header_of(wal, at, damaged_tx, lsn, batch.is_some())
                     && holds_unwritten_sector(wal, at, wal_generation));
             at += 1;
             continue;
         };
+        let payload = &wal[frame.payload_start..frame.payload_start + frame.payload_len];
         let is_commit = match frame.kind {
             WalFrameKind::Commit | WalFrameKind::CommitTimed => true,
-            WalFrameKind::FpiPage | WalFrameKind::PageDelta => false,
-            WalFrameKind::Checkpoint | WalFrameKind::Rollback => return false,
+            WalFrameKind::FpiPage => false,
+            WalFrameKind::PageDelta => {
+                if let Some(found) = batch_of_marker(payload, frame.lsn) {
+                    if takes_in(&found) {
+                        batch = Some(found);
+                    } else if (before.first_damaged).is_none_or(|first| found.first > first) {
+                        return None; // of a later batch
+                    }
+                }
+                false
+            }
+            WalFrameKind::Checkpoint | WalFrameKind::Rollback => return None,
         };
-        if committed || frame.lsn <= lsn || *tx.get_or_insert(frame.tx_id) != frame.tx_id {
-            return false;
+        if frame.lsn <= lsn {
+            return None;
         }
+        one_transaction &= !committed && *tx.get_or_insert(frame.tx_id) == frame.tx_id;
         lsn = frame.lsn;
         committed = is_commit;
+        if is_commit {
+            let time = parse_commit_timed_payload(payload, at).map_or(i64::MAX, |(time, _)| time);
+            until_us = time.max(until_us);
+        }
         at += frame.total_len;
     }
-    unwritten
+    if std::env::var_os("DBG_TORN").is_some() {
+        let ok = unwritten && (one_transaction || batch.is_some_and(|batch| lsn <= batch.last && until_us <= batch.until_us));
+        if !ok && lsn > before.prev_lsn {
+            static DUMPS: AtomicU64 = AtomicU64::new(0); let n = DUMPS.fetch_add(1, Ordering::Relaxed); if let Ok(dir) = std::env::var("DBG_DUMP") { if !unwritten && n < 400 { let _ = std::fs::write(format!("{dir}/dbg_{pos}_{n}.wal"), wal); } } eprintln!("DBG pos={pos} unwritten={unwritten} one={one_transaction} batch={} lsnok={} timeok={} marker_before={}", batch.is_some(), batch.is_some_and(|b| lsn <= b.last), batch.is_some_and(|b| until_us <= b.until_us), before.batch.is_some());
+        }
+    }
+    if !unwritten {
+        return None;
+    }
+    if one_transaction {
+        return Some(TornTail::Commit);
+    }
+    batch
+        .is_some_and(|batch| lsn <= batch.last && until_us <= batch.until_us)
+        .then_some(TornTail::Batch)
 }
 
-/// Whether the header at `at`, of a frame that does not check out, names transaction `tx` and
-/// comes after `lsn`. Data of a row can look like the start of a frame.
-fn is_header_of(wal: &[u8], at: usize, tx: Option<u64>, lsn: u64) -> bool {
+/// Whether the header at `at`, of a frame that does not check out, comes after `lsn` and names
+/// transaction `tx`, or a later one of its batch. Data of a row can look like the start of a
+/// frame.
+fn is_header_of(wal: &[u8], at: usize, tx: Option<u64>, lsn: u64, in_batch: bool) -> bool {
     let number = |from: usize| {
         wal.get(at + from..at + from + 8)
             .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
     };
-    number(4).is_some_and(|found| found > lsn) && tx.is_some() && number(12) == tx
+    let of_tx = |tx| number(12).is_some_and(|found| found == tx || in_batch && found > tx);
+    number(4).is_some_and(|found| found > lsn) && tx.is_some_and(of_tx)
 }
 
 /// Whether a disk sector of the damaged frame at `pos` was never written: it is all zero, and the
@@ -1395,7 +1563,7 @@ fn holds_unwritten_sector(wal: &[u8], pos: usize, wal_generation: u64) -> bool {
         WalFrameKind::FpiPage => page_bytes_in_use(&wal[payload..crc]),
         _ => [0..crc - payload, 0..0],
     };
-    (next_sector..crc + 1)
+    (next_sector..crc + WAL_FRAME_TRAILER_SIZE)
         .step_by(SECTOR)
         .filter(|&sector| is_zero(sector))
         .any(|sector| {
@@ -1611,6 +1779,7 @@ pub fn recover_with_expected_timeline(
     let mut pending_ops: BTreeMap<u64, Vec<CommittedPageOp>> = BTreeMap::new();
     let mut committed_ops: Vec<CommittedPageOp> = Vec::new();
     let mut replayed_txs = 0u64;
+    let mut last_batch = None;
 
     while pos < wal_bytes.len() {
         match try_parse_frame(&wal_bytes, pos, wal_gen) {
@@ -1660,18 +1829,20 @@ pub fn recover_with_expected_timeline(
                                 "PageDelta frame has tx_id=0 at offset {pos}"
                             )));
                         }
-                        let payload = wal_bytes
-                            [frame.payload_start..frame.payload_start + frame.payload_len]
-                            .to_vec();
+                        let payload = &wal_bytes
+                            [frame.payload_start..frame.payload_start + frame.payload_len];
                         max_tx_id = max_tx_id.max(frame.tx_id);
-                        pending_ops
-                            .entry(frame.tx_id)
-                            .or_default()
-                            .push(CommittedPageOp::Delta {
-                                lsn: frame.lsn,
-                                page_id: frame.page_id,
-                                payload,
-                            });
+                        if let Some(batch) = batch_of_marker(payload, frame.lsn) {
+                            last_batch = Some(batch);
+                        } else {
+                            pending_ops.entry(frame.tx_id).or_default().push(
+                                CommittedPageOp::Delta {
+                                    lsn: frame.lsn,
+                                    page_id: frame.page_id,
+                                    payload: payload.to_vec(),
+                                },
+                            );
+                        }
                     }
                     WalFrameKind::Commit | WalFrameKind::CommitTimed => {
                         if frame.tx_id == 0 || frame.page_id != 0 {
@@ -1768,18 +1939,26 @@ pub fn recover_with_expected_timeline(
                 pos += frame.total_len;
             }
             failure => {
-                let torn_last = !matches!(failure, FrameParse::ZeroTail)
-                    && is_torn_last_transaction(
-                        &wal_bytes,
-                        pos,
-                        wal_gen,
-                        prev_lsn,
-                        pending_ops.keys().next().copied(),
-                        max_tx_id,
-                    );
+                let torn = (!matches!(failure, FrameParse::ZeroTail))
+                    .then(|| {
+                        let before = BeforeDamage {
+                            prev_lsn,
+                            // A new log starts behind the checkpoint of the database.
+                            first_damaged: match last_committed_lsn {
+                                0 => first_frame_lsn
+                                    .or(db_checkpoint_lsn.map(|lsn| lsn.saturating_add(1))),
+                                lsn => Some(lsn + 1),
+                            },
+                            open_tx: pending_ops.keys().next().copied(),
+                            last_tx_id: max_tx_id,
+                            batch: last_batch,
+                        };
+                        torn_tail(&wal_bytes, pos, wal_gen, before)
+                    })
+                    .flatten();
                 // Check A: Lookahead for any subsequent valid frame -> INTERIOR corruption!
                 // Skip the scan when the entire remainder is already verified all-zero prealloc tail.
-                if !torn_last
+                if torn.is_none()
                     && !matches!(failure, FrameParse::ZeroTail)
                     && has_valid_frame_after(&wal_bytes, pos, wal_gen, prev_lsn)
                 {
@@ -1833,10 +2012,17 @@ pub fn recover_with_expected_timeline(
                 }
 
                 // Check C: Distinguish clean torn tail from unexpected corrupt full frame.
-                if torn_last {
+                if let Some(torn) = torn {
                     crate::log::write(
                         crate::log::LogLevel::Warn,
-                        "recovery: the last commit in the log is incomplete, as a power failure leaves it, and is dropped",
+                        match torn {
+                            TornTail::Commit => {
+                                "recovery: the last commit in the log is incomplete, as a power failure leaves it, and is dropped"
+                            }
+                            TornTail::Batch => {
+                                "recovery: the last group commit in the log is incomplete, as a power failure leaves it; its commits from the damage on are dropped"
+                            }
+                        },
                     );
                     break;
                 }
@@ -3645,6 +3831,10 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
         Ok(())
     };
 
+    // Where the last intact transaction ends, and the last batch marker.
+    let mut last_end_lsn = 0u64;
+    let mut last_batch = None;
+
     while pos < wal_bytes.len() {
         match try_parse_frame(wal_bytes, pos, wal_gen) {
             FrameParse::Valid(frame) => {
@@ -3697,6 +3887,9 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                                 "PageDelta frame has tx_id=0 at offset {pos}"
                             )));
                         }
+                        let payload = &wal_bytes
+                            [frame.payload_start..frame.payload_start + frame.payload_len];
+                        last_batch = batch_of_marker(payload, frame.lsn).or(last_batch);
                         pending_txs.entry(frame.tx_id).or_insert((0, None)).0 += 1;
                     }
                     WalFrameKind::Commit | WalFrameKind::CommitTimed => {
@@ -3739,6 +3932,7 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                         ended_with_checkpoint = false;
                         last_valid_end = pos + frame.total_len;
                         valid_last_lsn = frame.lsn;
+                        last_end_lsn = frame.lsn;
                     }
                     WalFrameKind::Rollback => {
                         if frame.tx_id == 0 || frame.page_id != 0 {
@@ -3752,6 +3946,7 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                         ended_with_checkpoint = false;
                         last_valid_end = pos + frame.total_len;
                         valid_last_lsn = frame.lsn;
+                        last_end_lsn = frame.lsn;
                     }
                     WalFrameKind::Checkpoint => {
                         if frame.tx_id != 0 || frame.page_id != 0 {
@@ -3769,20 +3964,25 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                         ended_with_checkpoint = true;
                         last_valid_end = pos + frame.total_len;
                         valid_last_lsn = frame.lsn;
+                        last_end_lsn = frame.lsn;
                     }
                 }
                 pos += frame.total_len;
             }
             failure => {
+                let before = BeforeDamage {
+                    prev_lsn,
+                    // Where the database was checkpointed is not known here.
+                    first_damaged: match last_end_lsn {
+                        0 => (first_lsn > 0).then_some(first_lsn),
+                        lsn => Some(lsn + 1),
+                    },
+                    open_tx: pending_txs.keys().next().copied(),
+                    last_tx_id,
+                    batch: last_batch,
+                };
                 if !matches!(failure, FrameParse::ZeroTail)
-                    && is_torn_last_transaction(
-                        wal_bytes,
-                        pos,
-                        wal_gen,
-                        prev_lsn,
-                        pending_txs.keys().next().copied(),
-                        last_tx_id,
-                    )
+                    && torn_tail(wal_bytes, pos, wal_gen, before).is_some()
                 {
                     break;
                 }
@@ -4217,18 +4417,19 @@ impl PitrReplayer {
                     }
                 }
                 WalFrameKind::PageDelta => {
-                    if self.stopped_by_target || page_store.is_none() {
+                    let payload =
+                        &wal_bytes[frame.payload_start..frame.payload_start + frame.payload_len];
+                    if batch_of_marker(payload, frame.lsn).is_some() {
+                        // Changes nothing.
+                    } else if self.stopped_by_target || page_store.is_none() {
                         pending_txs_with_ops.insert(frame.tx_id);
                     } else {
-                        let payload = wal_bytes
-                            [frame.payload_start..frame.payload_start + frame.payload_len]
-                            .to_vec();
                         pending_ops
                             .entry(frame.tx_id)
                             .or_default()
                             .push(ReplayOp::Delta {
                                 page_id: frame.page_id,
-                                payload,
+                                payload: payload.to_vec(),
                             });
                     }
                 }

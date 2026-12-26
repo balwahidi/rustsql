@@ -18,10 +18,11 @@ use crate::storage::format::{
 use crate::storage::pager::{PageAccess, PageMap, PageRef, Pager, is_disk_full};
 use crate::storage::replwal;
 use crate::storage::wal::{
-    WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
-    encode_checkpoint_with_timeline_frame, encode_commit_timed_with_timeline_frame,
-    encode_fpi_frame, encode_page_delta, encode_page_delta_frame, inspect_wal_bytes,
-    parse_commit_timed_payload, scan_wal_frame,
+    Batch, WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
+    encode_batch_marker_frame, encode_checkpoint_with_timeline_frame,
+    encode_commit_timed_with_timeline_frame, encode_fpi_frame, encode_page_delta,
+    encode_page_delta_frame, inspect_wal_bytes, parse_commit_timed_payload, scan_wal_frame,
+    seal_batch_marker,
 };
 
 /// Default per-transaction dirty page limit (`1024 * 8 KiB = 8 MiB`).
@@ -872,6 +873,22 @@ fn is_full_disk(err: &StorageError) -> bool {
     }
 }
 
+/// Tells the batch markers where and when the batch ends, which is known only now.
+fn seal_batch(batch: &mut [PendingCommit]) {
+    let Some(end) = batch.last() else {
+        return;
+    };
+    let (last, until_us) = (end.commit_lsn, end.commit_ts_us);
+    for commit in batch {
+        for &(piece, at) in &commit.markers {
+            if let LogPiece::Frames(frames) = &mut commit.log[piece] {
+                let marker = &mut frames[at..];
+                seal_batch_marker(marker, commit.wal_generation, last, until_us);
+            }
+        }
+    }
+}
+
 /// Appends the commits, which have `total` bytes, and returns the new length of the log.
 fn append_commits(
     wal: &mut dyn WalStore,
@@ -914,8 +931,12 @@ struct PendingCommit {
     tx_id: u64,
     wal_generation: u64,
     ticket_id: u64,
+    first_lsn: u64,
     commit_lsn: u64,
+    commit_ts_us: i64,
     log: Vec<LogPiece>,
+    /// Where the batch markers are in `log`: piece and offset.
+    markers: Vec<(usize, usize)>,
     log_bytes: usize,
     fpi_frames: u64,
     delta_frames: u64,
@@ -2512,7 +2533,17 @@ impl WalCoordinator {
 
         let page_frame_count = dirty_pages.len() + usize::from(superblock_to_log.is_some());
         let first_lsn = st.next_lsn;
-        let commit_lsn = first_lsn + page_frame_count as u64;
+        // All that waits is written as one batch, with one sync. A commit that joins one says so
+        // in the log, after its first changed page and before its commit record, so that
+        // recovery can drop a batch that a power failure tore (see `wal::torn_tail`).
+        let batch_first_lsn = st.pending.first().map(|commit| commit.first_lsn);
+        let batch_first_lsn = match std::env::var_os("DBG_FIRST") {
+            Some(_) => batch_first_lsn.or((st.flushing || st.is_publishing()).then_some(first_lsn)),
+            None => batch_first_lsn,
+        };
+        let every = std::env::var_os("DBG_EVERY").is_some();
+        let marker_count = batch_first_lsn.map_or(0, |_| if every { dirty_pages.len() } else { dirty_pages.len().min(2) });
+        let commit_lsn = first_lsn + (page_frame_count + marker_count) as u64;
         st.next_lsn = commit_lsn + 1;
         // An unfinished checkpoint is finished before this is written.
         let wal_gen = st.unfinished.map_or(st.wal_generation, |cp| cp.new_gen);
@@ -2548,8 +2579,10 @@ impl WalCoordinator {
             None
         };
 
+        let mut markers = Vec::new();
+        let last_page = dirty_pages.len().saturating_sub(1);
         // Stamp commit_lsn + CRC32 FIRST on every dirty page, then diff against prior WAL image!
-        for (pid, page) in &mut dirty_pages {
+        for (number, (pid, page)) in dirty_pages.iter_mut().enumerate() {
             stamp_page_lsn_and_checksum(Arc::make_mut(page), commit_lsn);
             let delta = prev_image_for(*pid)
                 .map(|prev| encode_page_delta(prev, page.as_ref()))
@@ -2575,6 +2608,19 @@ impl WalCoordinator {
                 }
             }
             cur_lsn += 1;
+            if let Some(first) = batch_first_lsn
+                && (every || number == 0 || number == last_page)
+            {
+                markers.push((log.len(), wal_bytes.len()));
+                // The leader of the batch says where and when it ends.
+                let batch = Batch {
+                    first,
+                    last: commit_lsn,
+                    until_us: 0,
+                };
+                encode_batch_marker_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, batch);
+                cur_lsn += 1;
+            }
         }
 
         debug_assert_eq!(cur_lsn, commit_lsn);
@@ -2597,8 +2643,11 @@ impl WalCoordinator {
             tx_id,
             wal_generation: wal_gen,
             ticket_id,
+            first_lsn,
             commit_lsn,
+            commit_ts_us,
             log,
+            markers,
             log_bytes,
             fpi_frames,
             delta_frames,
@@ -2933,7 +2982,7 @@ impl WalCoordinator {
             self.wake_all(&st);
             return;
         }
-        let batch = std::mem::take(&mut st.pending);
+        let mut batch = std::mem::take(&mut st.pending);
         st.pending_bytes = 0;
         self.pending_len.store(0, Ordering::Release);
         self.pending_bytes_atomic.store(0, Ordering::Release);
@@ -2949,6 +2998,7 @@ impl WalCoordinator {
             .filter(|(at, _)| at.elapsed() < FINISH_CHECKPOINT_RETRY_AFTER)
             .map(|(_, reason)| reason.clone());
         drop(st); // Release L3 BEFORE WAL I/O (L4).
+        seal_batch(&mut batch);
 
         // The batch goes to the log after the unfinished one, if there is room for that now.
         let finished = match failed_just_now {

@@ -48,9 +48,10 @@ use crate::storage::tx::{
     MAX_REPL_CHUNK_BYTES, RetainedWalSegment, WalCoordinator, WalReplicaRead,
 };
 use crate::storage::wal::{
-    WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, apply_page_delta, encode_commit_frame,
-    encode_commit_timed_with_timeline_frame, encode_fpi_frame, encode_page_delta_frame,
-    parse_checkpoint_payload, parse_commit_timed_payload, scan_wal_frame,
+    Batch, WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, apply_page_delta, batch_of_marker,
+    encode_batch_marker_frame, encode_commit_frame, encode_commit_timed_with_timeline_frame,
+    encode_fpi_frame, encode_page_delta_frame, parse_checkpoint_payload,
+    parse_commit_timed_payload, scan_wal_frame,
 };
 use crate::types::current_utc_datetime_us_precise;
 
@@ -3309,6 +3310,16 @@ impl ReplicaController {
         // 1. Collect page IDs that need base images from Pager (only if any PageDelta is present).
         let mut need_base: HashSet<u32> = HashSet::new();
         let mut saw_fpi: HashSet<u32> = HashSet::new();
+        // They are written here with one sync, however the primary wrote them.
+        let batch_first = txs
+            .first()
+            .map(|tx| tx.frames.first().map_or(tx.commit_lsn, |f| f.lsn));
+        let batch = Batch {
+            first: batch_first.unwrap_or(commit_lsn),
+            last: commit_lsn,
+            until_us: commit_ts_us.unwrap_or(0),
+        };
+        let is_marker = |f: &RawTxFrame| !f.is_fpi && batch_of_marker(&f.data, f.lsn).is_some();
         for tx in &txs {
             for f in &tx.frames {
                 if f.tx_id != tx.commit_tx_id {
@@ -3353,6 +3364,17 @@ impl ReplicaController {
         let mut next_tx_id_floor = 0u64;
         for tx in txs {
             for f in tx.frames {
+                if is_marker(&f) {
+                    encode_batch_marker_frame(
+                        &mut reencoded,
+                        wal_gen,
+                        f.lsn,
+                        f.tx_id,
+                        f.page_id,
+                        batch,
+                    );
+                    continue;
+                }
                 let full_page = if f.is_fpi {
                     if f.data.len() != PAGE_SIZE {
                         return Err(StorageError::CorruptWal(format!(
