@@ -6138,6 +6138,10 @@ impl<'a> Parser<'a> {
     /// Continues parsing a full expression when the initial primary `lhs` (e.g. `t.col`) was
     /// already consumed during `SELECT` wildcard disambiguation.
     fn parse_expr_with_lhs(&mut self, primary: Expr<'a>) -> Result<Expr<'a>, SqlError> {
+        // Nothing continues an expression before `,` or `)`, as after most values of an `INSERT`.
+        if matches!(self.current.kind, TokenKind::Comma | TokenKind::RParen) {
+            return Ok(primary);
+        }
         let post = self.parse_postfix_tail(primary)?;
         let concat = self.parse_concat_tail(post)?;
         let power = self.parse_bit_xor_tail(concat)?;
