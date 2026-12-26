@@ -15224,7 +15224,40 @@ fn is_between<'a>(
     }
     let is_date =
         |value: &EvalValue<'_>| matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_));
-    if compares_each_bound([(target, &mut v), (low, &mut lo), (high, &mut hi)]) {
+    // A literal that reads as a date makes the other bound a date parameter
+    // for a stored date column. An unreadable number then gives UNKNOWN.
+    if is_date(&v) && matches!(target.kind, ExprKind::Column { .. }) {
+        let date_bound = |expr: &Expr<'_>, value: &EvalValue<'_>| {
+            matches!(expr.kind, ExprKind::Placeholder(_))
+                && convert::is_plain_number(value)
+                && convert::is_nowhere_among_dates(value)
+        };
+        if date_bound(low, &lo)
+            && constants::is_constant(high)
+            && let Some(micros) = convert::stored_moment(&hi)
+        {
+            lo = EvalValue::Null;
+            hi = EvalValue::DateTime(micros);
+        } else if date_bound(high, &hi)
+            && constants::is_constant(low)
+            && let Some(micros) = convert::stored_moment(&lo)
+        {
+            hi = EvalValue::Null;
+            lo = EvalValue::DateTime(micros);
+        }
+    }
+    let has_date_type = |expr: &Expr<'_>| {
+        type_of(expr).is_ok_and(|(ty, _)| {
+            matches!(
+                ty,
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        })
+    };
+    if compares_each_bound(
+        [(target, &mut v), (low, &mut lo), (high, &mut hi)],
+        has_date_type,
+    ) {
         let compare = |bound, value, op| {
             compare_operands(
                 (target, v.clone()),
@@ -15472,6 +15505,16 @@ fn conform<'a>(
             EvalValue::Time(_) | EvalValue::Date(_) | EvalValue::DateTime(_)
         )
     };
+    // Two untyped placeholders have no TIME column to coerce a string.
+    if matches!(left.0.kind, ExprKind::Placeholder(_))
+        && matches!(right.0.kind, ExprKind::Placeholder(_))
+    {
+        if matches!(right.1, EvalValue::Text(_)) {
+            convert::time_as_text(left.1);
+        } else if matches!(left.1, EvalValue::Text(_)) {
+            convert::time_as_text(right.1);
+        }
+    }
     if temporal(left.1) != temporal(right.1) {
         if is_of_row(right.0)
             || is_time_beside_text(left.0, left.1, right.0)
@@ -15569,7 +15612,10 @@ fn is_constant_of_no_time(expr: &Expr<'_>, value: &EvalValue<'_>) -> bool {
 /// a value that was not converted when it was bound, see [`param_types`], compares with the target
 /// as in `>=` or `<=`. But a number that is no date, which only such a value can be, makes MySQL
 /// compare all three as numbers: then the values are those numbers, and `false` is returned.
-fn compares_each_bound(mut operands: [(&Expr<'_>, &mut EvalValue<'_>); 3]) -> bool {
+fn compares_each_bound(
+    mut operands: [(&Expr<'_>, &mut EvalValue<'_>); 3],
+    has_date_type: impl Fn(&Expr<'_>) -> bool,
+) -> bool {
     let is_parameter = |expr: &Expr<'_>| matches!(expr.kind, ExprKind::Placeholder(_));
     let is_date =
         |value: &EvalValue<'_>| matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_));
@@ -15578,12 +15624,14 @@ fn compares_each_bound(mut operands: [(&Expr<'_>, &mut EvalValue<'_>); 3]) -> bo
     if count == 0 || count == operands.len() {
         return false;
     }
-    // A function can give a date as its text.
+    // Do not reinterpret a string result (e.g. IF(..., dt, '2024'))
+    // just because this row happens to look like a date.
     let [(target, value), ..] = &mut operands;
     if matches!(
         target.kind,
         ExprKind::FuncCall { .. } | ExprKind::UnaryPos(_)
     ) && let EvalValue::Text(text) = &**value
+        && has_date_type(target)
         && let Some(moment) = convert::compared_moment(text).filter(|m| m.has_time)
     {
         **value = EvalValue::DateTime(moment.micros);
@@ -15591,7 +15639,10 @@ fn compares_each_bound(mut operands: [(&Expr<'_>, &mut EvalValue<'_>); 3]) -> bo
     if !is_date(operands[0].1) && !is_parameter(operands[0].0)
         || !(operands.iter())
             .filter(|o| !is_bound(o))
-            .all(|(expr, value)| is_date(value) && !choices::is_nullif(expr))
+            .all(|(expr, value)| {
+                (is_date(value) || matches!(value, EvalValue::Null) && has_date_type(expr))
+                    && !choices::is_nullif(expr)
+            })
     {
         return false;
     }
