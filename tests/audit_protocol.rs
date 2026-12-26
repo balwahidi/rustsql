@@ -573,6 +573,31 @@ fn execute_one(client: &mut Client, id: u32, literal: &str) -> Reply {
 }
 
 #[test]
+fn year_filter_in_a_prepared_delete_with_and_without_an_index() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, y YEAR)");
+    client.ok("INSERT INTO t VALUES (1,2024),(2,2023),(3,1970),(4,NULL)");
+    for indexed in [false, true] {
+        if indexed {
+            client.ok("CREATE INDEX iy ON t(y)");
+        }
+        for predicate in ["? > y", "IF(? > y,1,0)", "IF(id > 0,? > y,0)"] {
+            client.ok("BEGIN");
+            let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
+            let reply = execute_one(&mut client, id, "DATETIME'2023-12-31 10:00:00'");
+            assert!(matches!(reply, Reply::Ok { .. }), "{predicate}: {reply:?}");
+            assert_eq!(
+                client.cell("SELECT GROUP_CONCAT(id ORDER BY id) FROM t"),
+                "4",
+                "{predicate}, indexed={indexed}"
+            );
+            client.ok("ROLLBACK");
+        }
+    }
+}
+
+#[test]
 fn strict_prepared_predicates_fail_without_partial_writes() {
     let server = server();
     let mut client = connect(&server);
