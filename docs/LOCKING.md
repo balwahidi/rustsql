@@ -4,6 +4,35 @@ How `src/storage/lock_mgr.rs` and the statements that use it lock rows and range
 in MySQL 8.4.10; what is stated about it was read from `performance_schema.data_locks` and from scripted
 sessions. Table locks (`LOCK TABLES`), metadata locks and `L0` are outside of this: see `docs/HANDOFF.md`.
 
+## State of the work
+
+Work stopped on 2026-12-26 before it was complete. The rest of this document describes the goal; this section says
+how much of it is code.
+
+| Statement | Locks |
+|---|---|
+| `INSERT`, `REPLACE`, `ON DUPLICATE KEY UPDATE`, changes by `UPDATE` and `DELETE`, cascades, trigger statements | *write* request (`src/session/row_writes.rs`). Several paths in `src/session.rs` also take point locks as before, among them DML of several tables; not every path was checked |
+| Failed statements, `ROLLBACK TO SAVEPOINT` | give back entries, keep gaps |
+| Bulk load | claim of the table |
+| `SELECT ... FOR UPDATE` / `FOR SHARE`, finding the rows of `UPDATE` and `DELETE` | as before: locks on single rows, or on the whole table (`locking_reads.rs`, `read_locks.rs`) |
+| `INSERT ... SELECT`, subqueries of DML, reads under `SERIALIZABLE`, joins | as before |
+
+No statement calls the *scan* request yet (`src/storage/lock_mgr/scan.rs`); only its tests do. So a range that was read is not protected
+against inserts by a gap lock, and gaps come only from duplicates, failed statements and savepoints.
+
+Not started: scans in SQL statements, ranges in the read log, locking clauses in subqueries, derived tables and
+`UNION` (1235), joins and DML of several tables through indexes, gaps for foreign keys, `ORDER BY ... LIMIT` along an index.
+
+To do first, because it was written but not reviewed:
+
+1. The second version of the lock manager. The review of the first found two ways to get two exclusive holders
+   of one row; the second version is meant to fix them. Its speed was not measured.
+2. The conversion of the row writes, and its speed.
+3. The limits and circles of table locks (`src/session/waits.rs`).
+
+Then the *scan* request in reads of one table, the read log, joins, and `tools/compare/lockfuzz.cjs` against MySQL after each step.
+Before the new locks 93 of its 170 scripted runs differed from MySQL; it was not run again since.
+
 ## What there is to lock
 
 A row has a **canonical key** (encoded primary key, or the row id of a table without one) and one **entry**
