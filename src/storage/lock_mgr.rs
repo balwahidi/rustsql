@@ -795,6 +795,15 @@ impl RowLockManager {
         st.txs.get(&tx_id).map_or(0, state::TxLocks::locks)
     }
 
+    /// Whether a transaction other than `tx_id` has a range in the table, which the write of a new
+    /// row may have to wait for.
+    pub fn has_ranges_of_others(&self, tx_id: u64, table_id: u32) -> bool {
+        let st = self.lock_state();
+        st.indexes.iter().any(|(&(table, _), users)| {
+            table == table_id && users.ranges.iter().any(|&owner| owner != tx_id)
+        })
+    }
+
     /// Whether a transaction other than `tx_id` holds `key` exclusively, or has touched it.
     pub fn write_locked_by_other(&self, tx_id: u64, key: &LockKey) -> bool {
         let st = self.lock_state();

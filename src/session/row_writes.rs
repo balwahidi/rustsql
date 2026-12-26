@@ -1036,6 +1036,14 @@ pub(super) fn place_new_row(
     }
 }
 
+/// Gives up what rows have added.
+fn give_back_rows(tx: &mut ConcurrentTx, sc: &SharedCatalog, rows: &mut [RowLocks<'_>]) {
+    // Newest first, as the added keys are forgotten from their end.
+    for locks in rows.iter_mut().rev() {
+        locks.give_back(tx, sc);
+    }
+}
+
 /// Inserts the rows of a statement that inserts all of them or none, in their order. Their new keys
 /// are locked first and they are looked at together.
 pub(super) fn insert_all(
@@ -1099,10 +1107,20 @@ pub(super) fn insert_all(
         passed
     };
     let mut writes = writes.into_iter();
+    // The rows before this position still have their new keys locked, and have been looked at.
+    let mut held = staged.len();
     let ai_column = schema.auto_increment_index();
     let mut first_auto_id = None;
     let mut last_explicit = None;
     for at in 0..staged.len() {
+        // A row that may have to wait does so without the keys of the rows after it: those are
+        // locked and looked at again, each when its turn comes.
+        if at + 1 < held
+            && (at == passed || sc.lock_mgr().has_ranges_of_others(tx.tx_id, table.table_id))
+        {
+            give_back_rows(tx, sc, &mut locks[at + 1..]);
+            held = at + 1;
+        }
         let (first, remaining) = staged.split_at_mut(at + 1);
         let entry = &mut first[at];
         let ids = NewRowIds {
@@ -1120,7 +1138,7 @@ pub(super) fn insert_all(
             entry,
             &ids,
             LockMode::Shared,
-            at < passed,
+            at < passed.min(held),
             writes.next(),
         );
         let error = match placed {
@@ -1134,9 +1152,7 @@ pub(super) fn insert_all(
             }
             Ok(Placed::Duplicate { error, .. } | Placed::Refused(error)) | Err(error) => error,
         };
-        for later in &mut locks[at + 1..] {
-            later.give_back(tx, sc);
-        }
+        give_back_rows(tx, sc, &mut locks[at + 1..]);
         return Err(error);
     }
     Ok(InsertIds {
