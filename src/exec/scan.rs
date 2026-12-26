@@ -3051,7 +3051,13 @@ impl<'c> Compiler<'c> {
     }
 
     /// See [`constants::rounded`].
-    fn round_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+    fn round_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, mut other: &Node<'_>) {
+        // A plus sign leaves a column what it is.
+        while let Node::Unary(outer, _, inner) = other
+            && matches!(outer.kind, ExprKind::UnaryPos(_))
+        {
+            other = inner;
+        }
         if let (Node::Const(value), Node::Column(idx)) = (constant, other)
             && let Some((_, column)) = find_col_def_by_global(self.env.scope, *idx)
             && let Some(rounded) =

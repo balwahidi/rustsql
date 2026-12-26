@@ -15254,6 +15254,10 @@ fn round_beside(
         EvalValue::Date(_) => ColumnType::Date,
         _ => return,
     };
+    let mut column = column;
+    while let ExprKind::UnaryPos(operand) = &column.kind {
+        column = operand;
+    }
     if matches!(column.kind, ExprKind::Column { .. })
         && let Some(rounded) = constants::rounded(col_type, digits, constant, value)
     {

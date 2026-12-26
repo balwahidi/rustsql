@@ -725,6 +725,8 @@ pub(super) fn has_digits_to_round(column: ColumnType, value: &EvalValue<'_>) -> 
     );
     match value {
         EvalValue::Text(text) => is_time && text.contains('.'),
+        // Next to a `TIME` column a constant date is its time of day.
+        EvalValue::Date(_) | EvalValue::DateTime(_) => is_time,
         EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
             (is_time || is_date) && double(value).is_some_and(|n| n.fract() != 0.0)
         }
@@ -741,9 +743,13 @@ pub(super) fn rounded(
 ) -> Option<EvalValue<'static>> {
     use super::functions::datetime::round_to;
     if column == ColumnType::Time {
-        let micros = match string_of(value) {
-            Some(text) => time_of_text(&text)?,
-            None => time_of_number(double(value)?)?,
+        let micros = match value {
+            EvalValue::Date(_) => 0,
+            EvalValue::DateTime(micros) => micros.rem_euclid(MICROS_PER_DAY),
+            value => match string_of(value) {
+                Some(text) => time_of_text(&text)?,
+                None => time_of_number(double(value)?)?,
+            },
         };
         return Some(EvalValue::Time(round_to(micros, fsp)));
     }
