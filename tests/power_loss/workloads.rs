@@ -8,7 +8,7 @@ use rustsql::catalog::SharedCatalog;
 use rustsql::{Session, SessionConfig};
 
 use crate::disk_model::Rng;
-use crate::harness::{Ledger, Workload};
+use crate::harness::{Ledger, Normal, Workload};
 use crate::sql::{self, DATA_DIR, Steps, row_fact, row_key, run};
 
 /// A workload of SQL on the data directory `root/db`.
@@ -24,6 +24,11 @@ const fn sql_workload(
         recover: sql::recover,
         go_on: sql::go_on,
         in_place: false,
+        normal: Normal {
+            images: 4,
+            random: 10,
+            second: 3,
+        },
     }
 }
 

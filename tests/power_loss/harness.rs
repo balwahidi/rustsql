@@ -25,7 +25,12 @@
 //! not at all. Recovery and `go_on` are recorded and cut as well, for some of the disks.
 //!
 //! If files of the workload name other files by absolute path (a WAL archive setting does), set
-//! `in_place`: the images are then built at `root` itself.
+//! `in_place`: the images are then built at `root` itself. What `recover` has to make besides the
+//! image (a restore of a backup in it, say) goes beside `root`, in its parent.
+//!
+//! The normal run cannot afford all patterns at all cuts: [`Normal`] says how much of a workload
+//! it checks. Nothing unsynced survives at each cut; the other patterns take turns, so that
+//! neighbouring cuts have all of them between them.
 //!
 //! # Running
 //!
@@ -34,6 +39,7 @@
 //! `RUSTSQL_POWER_LOSS_SEED` for other random choices. A failure says how to run that one cut
 //! again, and keeps the disk that it failed on. A workload with threads does not record the
 //! same twice, so there the kept disk is what to look at.
+//! With `RUSTSQL_POWER_LOSS_COUNTS` a run prints what it checked.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -130,6 +136,51 @@ pub struct Workload {
     pub go_on: fn(&Path, &Ledger, &State) -> Result<(), String>,
     /// Build the images at the path where the workload ran.
     pub in_place: bool,
+    /// What the normal run checks of it.
+    pub normal: Normal,
+}
+
+/// How much of a workload the normal run checks. A long run, and a test that expects a loss,
+/// check all patterns at each cut.
+#[derive(Debug, Clone, Copy)]
+pub struct Normal {
+    /// Images per cut: the one with nothing unsynced, and others in turn.
+    pub images: usize,
+    /// Cuts at random places, besides those around each barrier.
+    pub random: usize,
+    /// Images of which the recovery is cut too.
+    pub second: usize,
+}
+
+/// The images that differ besides `Ordered` `Nothing`: under the other rule, `Nothing`, `All`,
+/// `Metadata`, `Data` and `Torn` are the same ones.
+fn others() -> impl Iterator<Item = (Rule, Pattern)> {
+    RULES.into_iter().flat_map(|rule| {
+        PATTERNS.into_iter().filter_map(move |pattern| {
+            let by_rule = matches!(
+                pattern,
+                Pattern::Newest | Pattern::AllButOldest | Pattern::Random512 | Pattern::Random4096
+            );
+            let first = rule == Rule::Ordered && pattern != Pattern::Nothing;
+            (by_rule || first).then_some((rule, pattern))
+        })
+    })
+}
+
+/// The images of cut number `cut`: all of them, or `some` of them.
+fn combos(cut: usize, some: Option<usize>) -> Vec<(Rule, Pattern)> {
+    let Some(some) = some else {
+        return RULES
+            .into_iter()
+            .flat_map(|rule| PATTERNS.into_iter().map(move |pattern| (rule, pattern)))
+            .collect();
+    };
+    let others: Vec<_> = others().collect();
+    let turns = some.saturating_sub(1).min(others.len());
+    let next = (0..turns).map(|i| others[(cut * turns + i) % others.len()]);
+    std::iter::once((Rule::Ordered, Pattern::Nothing))
+        .chain(next)
+        .collect()
 }
 
 /// How much to check. [`Settings::from_env`] is what the normal tests use.
@@ -452,16 +503,23 @@ pub fn check(workload: &Workload, settings: &Settings) -> Report {
     if let Some(forget) = &settings.forget {
         replay.forget_syncs(forget.clone());
     }
+    let normal = (settings.cuts == 0 && settings.forget.is_none() && settings.only.is_none())
+        .then_some(workload.normal);
     // Images to cut the recovery of, with the place where each was made.
     let mut again: Vec<(Image, usize)> = Vec::new();
     let mut seen = HashSet::new();
-    let cuts = cuts(&recorded, settings, 40, &mut rng);
-    'cuts: for &(place, variant) in &cuts {
+    let cuts = cuts(
+        &recorded,
+        settings,
+        normal.map_or(40, |n| n.random),
+        &mut rng,
+    );
+    'cuts: for (number, &(place, variant)) in cuts.iter().enumerate() {
         replay.advance_to(place);
         run.counts.cuts += 1;
         let expected = Expected::at(&initial, &recorded.events, 0, place, &changes);
-        for rule in RULES {
-            for pattern in PATTERNS {
+        {
+            for (rule, pattern) in combos(number, normal.map(|n| n.images)) {
                 if let Some((.., only_rule, only_pattern)) = settings.only
                     && (only_rule.is_some_and(|r| r != rule)
                         || only_pattern.is_some_and(|p| p != pattern))
@@ -506,18 +564,19 @@ pub fn check(workload: &Workload, settings: &Settings) -> Report {
     if !(settings.first_only && run.failures > 0) {
         // All of them when one cut is looked at.
         let wanted = match settings.only {
-            None => settings.second_cuts.min(again.len()),
+            None => (normal.map_or(settings.second_cuts, |n| n.second)).min(again.len()),
             Some(_) => again.len(),
         };
         for k in 0..wanted {
             // Spread over the recording.
             let (image, place) = &again[k * again.len() / wanted];
             let expected = Expected::at(&initial, &recorded.events, 0, *place, &changes);
-            cut_recovery(&mut run, image, &expected, *place, &mut rng);
+            let some = normal.map(|n| n.images);
+            cut_recovery(&mut run, image, &expected, *place, some, &mut rng);
         }
     }
 
-    if settings.cuts > 0 {
+    if settings.cuts > 0 || std::env::var_os("RUSTSQL_POWER_LOSS_COUNTS").is_some() {
         let line = format!(
             "{}: {:?}, {} failures, {:.1} s\n",
             workload.name,
@@ -542,6 +601,7 @@ fn cut_recovery(
     image: &Image,
     first: &Expected<'_>,
     first_place: usize,
+    some: Option<usize>,
     rng: &mut Rng,
 ) {
     let dir = run.image_dir.clone();
@@ -578,9 +638,10 @@ fn cut_recovery(
         second_cuts: 0,
         first_only: false,
     };
-    let mut places = cuts(&recorded, &settings, 4, rng);
+    let random = if some.is_some() { 1 } else { 4 };
+    let mut places = cuts(&recorded, &settings, random, rng);
     places.dedup_by_key(|cut| cut.0);
-    for (place, _) in places {
+    for (number, (place, _)) in places.into_iter().enumerate() {
         replay.advance_to(place);
         run.counts.second_cuts += 1;
         // Once a client has seen the recovered database, that is what it holds.
@@ -591,8 +652,8 @@ fn cut_recovery(
             later = Expected::at(&shown, &recorded.events, opened + 1, place, &changes);
             &later
         };
-        for rule in RULES {
-            for pattern in PATTERNS {
+        {
+            for (rule, pattern) in combos(number + first_place, some) {
                 let image = replay.image(pattern, rule, run.settings.seed);
                 run.counts.second_images += 1;
                 let outcome = run.outcome(&image);
