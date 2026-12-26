@@ -492,3 +492,40 @@ fn a_replica_notices_that_its_primary_gave_commits_up() {
     let mut client = Login::new("root", "root").connect(copy.port()).unwrap();
     assert_eq!(client.cell("SELECT GROUP_CONCAT(id) FROM app.t"), "1,2");
 }
+
+/// A database that was never checkpointed has all its commits in the log, so that it must not open
+/// without one, with no accounts and no archive either. So must one that an older build made.
+#[test]
+fn a_missing_log_is_refused_before_the_first_checkpoint() {
+    let tmp = TempDir::new("no_log_new");
+    let [new, older] = ["new", "older"].map(|name| tmp.0.join(name));
+    insert(&new, None, 1);
+    insert(&older, None, 1);
+    // Its creation left no mark; the next start does.
+    forget_marks(&older);
+    assert_eq!(rows(&older, None), 1);
+    for dir in [&new, &older] {
+        let log = fs::read(dir.join(LOG)).unwrap();
+        fs::remove_file(dir.join(LOG)).unwrap();
+        refused(dir, None, "rustsql.wal is missing");
+        fs::write(dir.join(LOG), log).unwrap();
+        assert_eq!(rows(dir, None), 1);
+    }
+}
+
+/// What a crash while a database is created leaves has lost nothing.
+#[test]
+fn a_database_whose_creation_was_cut_short_opens() {
+    let tmp = TempDir::new("cut_creation");
+    let page = rustsql::storage::format::Superblock::new_empty().encode_page();
+    for log in [None, Some(Vec::new())] {
+        let dir = tmp.0.join(format!("{}", log.is_some()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(DB), page).unwrap();
+        if let Some(log) = log {
+            fs::write(dir.join(LOG), log).unwrap();
+        }
+        insert(&dir, None, 1);
+        assert_eq!(rows(&dir, None), 1);
+    }
+}

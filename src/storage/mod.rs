@@ -1373,6 +1373,17 @@ impl PersistentStore {
                 Err(err) => return Err(err),
             }
         }
+        // Page 0 notes that the database has a log, once that is durably there. From then on a
+        // start without one is refused, also before the first checkpoint.
+        let sb = pager.superblock();
+        if !config.standby_mode && sb.checkpoint_lsn == 0 && sb.log_generation == 0 {
+            wal_store.sync_all()?;
+            pager.superblock_mut().log_generation = wal_generation;
+            match pager.checkpoint_flush(0) {
+                Ok(()) | Err(StorageError::DiskFull(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
         if seed_commit_ts_us.is_none()
             && let Some(ref archived) = existing_archived
             && let Some(arch_ts) = archived.iter().rev().find_map(|m| m.last_commit_ts_us)

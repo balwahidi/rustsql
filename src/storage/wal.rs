@@ -1096,7 +1096,9 @@ pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
     let Some((superblock, _)) = superblock else {
         return Ok(()); // no database yet, or a damaged one, which its own checks report
     };
-    if superblock.checkpoint_lsn == 0 && !is_archived && !dir.join("rustsql.auth").exists() {
+    // `log_generation` says that the log was there, from the time the database was created.
+    let may_have_had_none = superblock.checkpoint_lsn == 0 && superblock.log_generation == 0;
+    if may_have_had_none && !is_archived && !dir.join("rustsql.auth").exists() {
         return Ok(());
     }
     let remedy = if super::standby::read_standby_marker(dir).is_ok_and(|marker| marker.is_some()) {
