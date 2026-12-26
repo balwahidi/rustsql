@@ -542,7 +542,13 @@ impl Planner<'_> {
                     false => 0.26 + 0.35 * found,
                 };
                 let all_rows = if covered { 0.25 } else { 2.35 } + 0.1 * count;
-                let cost = finding + 0.1 * found;
+                // Between tables MySQL takes one range of more than a few rows to cost the same
+                // in such an index as in the rows themselves.
+                let as_rows = !clustered
+                    && covers(&columns)
+                    && found >= 3.0
+                    && self.listed((table, columns[0])).is_none();
+                let cost = finding + 0.1 * found + if as_rows { 0.25 } else { 0.0 };
                 if finding < all_rows && range.is_none_or(|(rows, ..)| found < rows) {
                     range = Some((found, cost, columns[0]));
                 }
