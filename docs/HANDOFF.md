@@ -57,7 +57,10 @@ report and notes on how the code works are in `docs/audit/`.
   waits for it with `wait_published` before it reads. Never call that with the catalog lock held.
 - Statements that write read the latest rows under REPEATABLE READ, triggers included, as in MySQL; only
   a plain `SELECT` reads the snapshot.
-- The log is replaced through `rustsql.wal.new` and a rename. A database without its log is refused,
+- The log is replaced through `rustsql.wal.new` and a rename. A checkpoint makes that file before it writes
+  its record, so that a full disk is found while the log still takes commits. Once the record ends the log,
+  nothing is appended to it: Page 0 and the new log come first, at a restart too.
+- A database without its log is refused,
   with a WAL archive too: no file says that the lost log had no commits. An empty `rustsql.wal` gives them up.
 - **`utf8mb4_bin`**, the default collation, is `NO PAD` on purpose (`COMPATIBILITY.md`). In MySQL it is
   `PAD SPACE`, so `WHERE s = 'a '` also finds `'a'` there.
@@ -152,9 +155,12 @@ report and notes on how the code works are in `docs/audit/`.
   it a statement fails with 1197.
 - The first start of an older database drops an index whose keys got too long, a unique one too, with an
   error in the log. Primary keys are kept (`src/storage/repeated_keys.rs`).
-- If the disk gets full while a checkpoint writes the pages, the log goes on, and the checkpoint is tried
-  again after 5 seconds. Writes still stop until the restart if there is no room for the checkpoint's own
-  record in the log or for the next log file, or if a sync fails. No commit is lost then either.
+- Full disk: writes come back without a restart. While the log ends in a checkpoint and there is no room
+  for Page 0, the next log or the archived segment, commits are refused; the next one, at most once a
+  second, or a checkpoint tries again. Left as they were: a restart fails while recovery needs new pages in
+  `rustsql.db`; a standby's checkpoint and a promotion halt writes; a failed sync halts, with `ENOSPC` too.
+  A disk that only the log fills no longer frees itself at a checkpoint: a few KiB must be free for the next
+  log.
 - `ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id), MODIFY id INT AUTO_INCREMENT` gives 1075; MySQL accepts it.
 
 - Locks: no gap locks for ranges. Full scans, tables without a primary key and more than 10,000 rows lock the

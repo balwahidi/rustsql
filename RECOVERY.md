@@ -33,7 +33,7 @@ Stop `serve` in one of these ways. Each stops accepting connections, interrupts 
 
 | Level | Events |
 |---|---|
-| `ERROR` | `storage: writes are stopped until the server is restarted: ...` (the server is now read-only), `storage: commit failed, the disk is full`, page read and checksum failures, `checkpoint failed`, shutdown that could not checkpoint |
+| `ERROR` | `storage: writes are stopped until the server is restarted: ...` (the server is now read-only), `storage: commit failed, the disk is full`, `storage: the checkpoint cannot be finished`, page read and checksum failures, `checkpoint failed`, shutdown that could not checkpoint |
 | `WARN` | failed sign-ins (at most 5 lines in 10 seconds; the next line says how many were left out), connections that did not end at shutdown |
 | `INFO` | start, recovery result, listening addresses, replication state changes, shutdown |
 
@@ -97,7 +97,7 @@ A server does not start on a database that had accounts if `rustsql.auth` is mis
 | `CorruptWal` | `1030` | Interior WAL corruption, non-monotonic LSN, corrupt WAL header, or missing pre-checkpoint LSNs. | Preserve directory; restore from last verified backup. |
 | `TruncatedFile` | `1030` | `rustsql.db` byte length is not a multiple of `8,192` or is smaller than `Superblock.total_pages`. | Preserve directory; check disk/filesystem health and restore from backup. |
 | `WalHalted` | `1030` | `wal.sync_data()` returned an OS error, leaving durability of the in-flight commit batch **uncertain**. RustSQL immediately halts all further writes so unconfirmed commits are never published. | Stop the process, inspect OS/disk logs, preserve a copy of `--data-dir`, restart on the directory to run recovery, and **reconcile uncertain client transactions** before retrying writes. |
-| `DiskFull` | `1030` | `ENOSPC` during WAL append or checkpoint. A checkpoint that finds no room for its pages is tried again later, and writes go on meanwhile. If pre-sync WAL truncation succeeds, prior commits remain intact and only the failing batch aborts; if truncation fails, RustSQL escalates to `WalHalted`. | Free disk space immediately, verify with `rustsql check` / `rustsql status`, then resume. |
+| `DiskFull` | `1030` | No space or quota (`ENOSPC`, `EDQUOT`) for a WAL append or a checkpoint, on the data or the archive disk. Only the failing batch aborts, earlier commits remain, and reads go on. A checkpoint that finds no room is tried again later. If its record already ends the log, commits fail until Page 0, the next log and the archived segment are written. A failed append that cannot be cut off, or a failed sync, gives `WalHalted` instead. | Free space. Writes come back without a restart. A restart on a full disk can fail while recovery needs new pages in `rustsql.db`; nothing is lost, start again with free space. |
 | `DirectoryLocked` | `1030` | Another `rustsql` process holds `rustsql.lock`. | Confirm whether another instance is running; never delete `rustsql.lock` while another `rustsql` process is alive. |
 | `UnsupportedVersion` / `UnsupportedWalVersion` / `UnsupportedPageSize` | `1030` | On-disk format version or page size does not match this binary (`FORMAT_VERSION = 1`, `WAL_VERSION = 1`, `8,192 B`). | Stop and check binary version; do not downgrade a data directory without a backup. |
 
