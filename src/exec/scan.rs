@@ -1611,7 +1611,7 @@ impl Pred<'_> {
                         let [l, r] = operands.exprs;
                         let digits = |i: usize| operands.digits[i];
                         let (l, r) = ((l, left), (r, right));
-                        compare_operands(l, r, *op, *collation, env.ctx, *span, digits)?
+                        compare_operands([l, r], *op, *collation, env.ctx, *span, digits, None)?
                     }
                     _ => compare_eval_values_collated(
                         &left, &right, *op, *collation, env.ctx, *span,
@@ -1670,7 +1670,7 @@ impl Pred<'_> {
                     };
                     let is_stored = || false;
                     return is_between(
-                        values, *collation, env.ctx, env.params, *span, type_of, is_stored,
+                        values, *collation, env.ctx, env.params, *span, type_of, is_stored, None,
                     );
                 }
                 convert::between_operands(
@@ -2831,7 +2831,18 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
-                if !expr_has_any_column(low_expr) && !expr_has_any_column(high_expr) {
+                // A date bound on a derived TIME retains its day. Rounding
+                // each bound to TIME can even reverse the range.
+                let dated_time = self.declared_type(&value) == Some(ColumnType::Time)
+                    && self.column_type(&value).is_none()
+                    && [&low, &high].into_iter().any(|node| {
+                        matches!(
+                            node,
+                            Node::Const(EvalValue::Date(_) | EvalValue::DateTime(_))
+                        )
+                    });
+                if !dated_time && !expr_has_any_column(low_expr) && !expr_has_any_column(high_expr)
+                {
                     self.round_constant(low_expr, &mut low, &value);
                     self.round_constant(high_expr, &mut high, &value);
                 }

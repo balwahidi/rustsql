@@ -64,6 +64,10 @@ fn a_temporal_alias_inside_nullif_is_not_a_constant_in_having() {
         ("CREATE TABLE t (ts TIMESTAMP NULL, tm TIME(3))", "OK 0"),
         ("INSERT INTO t VALUES ('2024-01-05','12:30:00.250')", "OK 1"),
         (
+            "SELECT '' AS a FROM t HAVING (IFNULL(a,a),a) IN ((DATE '2024-01-05',DATE '1970-01-02'))",
+            "E1525",
+        ),
+        (
             "SELECT ts + INTERVAL 1 DAY AS a1, tm AS a2 FROM t HAVING NULLIF(a2,a1) <=> a1",
             "",
         ),
@@ -173,6 +177,14 @@ fn between_with_times_and_equal_bounds() {
         (
             "INSERT INTO t VALUES (1,'2024-01-01','2024-01-01 00:00:00','00:00:05'), (2,'2005-05-05','2024-01-01 12:30:00','12:30:00'), (3,'1999-12-31','1999-12-31 23:59:59','-01:00:00')",
             "OK 3",
+        ),
+        (
+            "SELECT id FROM (SELECT id, tm FROM t) q WHERE tm BETWEEN DATE '2024-01-05' AND TIMESTAMP '2023-12-31 23:59:59'",
+            "",
+        ),
+        (
+            "SELECT id FROM (SELECT id, TIME '00:00:00' AS a FROM t) q WHERE a NOT BETWEEN TIMESTAMP '2024-01-06 00:00:00' AND TIMESTAMP '2024-01-05 00:00:00' ORDER BY id",
+            "1;2;3",
         ),
         (
             "SELECT id FROM t WHERE tm BETWEEN d AND 10 ORDER BY id",

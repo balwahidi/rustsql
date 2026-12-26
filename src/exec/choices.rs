@@ -268,7 +268,7 @@ pub(super) fn nullif<'a>(
     }
     let digits = |i: usize| call.arg_types().map_or(0, |types| types[i].fsp);
     conform((first, &mut x), (second, &mut y), ctx, digits);
-    reject_invalid_temporal((first, &x), (second, &y), ctx)?;
+    reject_invalid_temporal((first, &x), (second, &y), ctx, call.aliases)?;
     let is_equal = compare_eval_values_collated(&x, &y, BinaryOp::Eq, collation, ctx, span)?;
     Ok(match is_equal.is_true() {
         true => EvalValue::Null.into(),

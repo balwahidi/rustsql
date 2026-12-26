@@ -14625,6 +14625,7 @@ fn eval_bool_with_upsert(
                     choices::is_stored_column(selected, scope, aliases)
                         && !(ctx.config.functions.strict_writes() && is_timestamp())
                 },
+                aliases,
             )?;
             Ok(if *negated { res.not() } else { res })
         }
@@ -14727,7 +14728,15 @@ fn eval_bool_with_upsert(
                         exact_time::fraction_digits(item, scope, aliases, ctx, params, subq)
                     });
                 }
-                let eq = equals_item((compared, v), (item, iv), &listed, coll, ctx, expr.span)?;
+                let eq = equals_item(
+                    (compared, v),
+                    (item, iv),
+                    &listed,
+                    coll,
+                    ctx,
+                    expr.span,
+                    aliases,
+                )?;
                 acc = acc.or(eq);
                 if acc == TriBool::True {
                     // As in MySQL, the items after it are not evaluated.
@@ -15104,7 +15113,15 @@ fn eval_bool_with_upsert(
             round_beside((left, &l), (right, &mut r), || digits(selected[0]));
             round_beside((right, &r), (left, &mut l), || digits(selected[1]));
             let digits = |i: usize| digits(selected[i]);
-            compare_operands((left, l), (right, r), *op, coll, ctx, expr.span, digits)
+            compare_operands(
+                [(left, l), (right, r)],
+                *op,
+                coll,
+                ctx,
+                expr.span,
+                digits,
+                aliases,
+            )
         }
         _ => eval_truth(&row.number(expr, subq)?, ctx, expr.span),
     }
@@ -15142,13 +15159,13 @@ fn literal_beside<'a>(
 
 /// Compares the values of two operands. What the operands are decides how some values compare.
 fn compare_operands<'a>(
-    (left, mut l): (&Expr<'_>, EvalValue<'a>),
-    (right, mut r): (&Expr<'_>, EvalValue<'a>),
+    [(left, mut l), (right, mut r)]: [(&Expr<'_>, EvalValue<'a>); 2],
     op: BinaryOp,
     collation: Collation,
     ctx: EvalCtx<'_>,
     span: Span,
     digits: impl Fn(usize) -> u8,
+    aliases: Option<&AliasMap<'_>>,
 ) -> Result<TriBool, SqlError> {
     // A strict write must reject a truncated parameter before comparison
     // converts it to a valid time or year and selects the wrong rows.
@@ -15202,13 +15219,14 @@ fn compare_operands<'a>(
     }
     dates::cut_times((left, &mut l), (right, &mut r), ctx, span)?;
     conform((left, &mut l), (right, &mut r), ctx, digits);
-    reject_invalid_temporal((left, &l), (right, &r), ctx)?;
+    reject_invalid_temporal((left, &l), (right, &r), ctx, aliases)?;
     compare_eval_values_collated(&l, &r, op, collation, ctx, span)
 }
 
 /// `BETWEEN` for the values of a target, a low and a high bound. `type_of` finds the type of an
 /// operand, which says how the others compare also if its value is `NULL`. `is_stored` tells whether
 /// a target that is a column is one of a table.
+#[allow(clippy::too_many_arguments)]
 fn is_between<'a>(
     [(target, mut v), (low, mut lo), (high, mut hi)]: [(&Expr<'_>, EvalValue<'a>); 3],
     collation: Collation,
@@ -15217,6 +15235,7 @@ fn is_between<'a>(
     span: Span,
     type_of: impl Fn(&Expr<'_>) -> Result<(ColumnType, bool), SqlError>,
     is_stored: impl FnOnce() -> bool,
+    aliases: Option<&AliasMap<'_>>,
 ) -> Result<TriBool, SqlError> {
     if matches!(v, EvalValue::Null) {
         return Ok(TriBool::Unknown);
@@ -15315,13 +15334,13 @@ fn is_between<'a>(
     ) {
         let compare = |bound, value, op| {
             compare_operands(
-                (target, v.clone()),
-                (bound, value),
+                [(target, v.clone()), (bound, value)],
                 op,
                 collation,
                 ctx,
                 span,
                 |_| 0,
+                aliases,
             )
         };
         let ge = compare(low, lo, BinaryOp::GtEq)?;
@@ -15413,10 +15432,11 @@ fn equals_item<'a>(
     collation: Collation,
     ctx: EvalCtx<'_>,
     span: Span,
+    aliases: Option<&AliasMap<'_>>,
 ) -> Result<TriBool, SqlError> {
     if listed.items.len() == 1 {
         let (op, pair) = (BinaryOp::Eq, ((target, v), (item, iv)));
-        return compare_operands(pair.0, pair.1, op, collation, ctx, span, |_| 0);
+        return compare_operands([pair.0, pair.1], op, collation, ctx, span, |_| 0, aliases);
     }
     if listed.as_moments {
         return listed::moments_equal(&v, &iv, ctx, span);
@@ -15762,13 +15782,20 @@ fn reject_invalid_temporal(
     left: (&Expr<'_>, &EvalValue<'_>),
     right: (&Expr<'_>, &EvalValue<'_>),
     ctx: EvalCtx<'_>,
+    aliases: Option<&AliasMap<'_>>,
 ) -> Result<(), SqlError> {
     for ((temporal_expr, temporal), (expr, constant)) in [(left, right), (right, left)] {
         if matches!(temporal, EvalValue::Date(_) | EvalValue::DateTime(_))
             && (matches!(constant, EvalValue::Text(_))
                 || matches!(constant, EvalValue::Bytes(_)) && !choices::is_nullif(temporal_expr))
             && !expr_has_any_column(expr)
-            && !scan::expr_any(expr, &|kind| matches!(kind, ExprKind::SelectRef(_)))
+            && !scan::expr_any(expr, &|kind| {
+                let ExprKind::SelectRef(i) = kind else {
+                    return false;
+                };
+                !matches!(aliases.map(|a| &a.items[*i].kind),
+                    Some(ExpandedSelectKind::Expr(selected)) if constants::is_constant(selected))
+            })
             && !ctx.config.functions.strict_writes()
         {
             convert::invalid_temporal(temporal, constant, expr.span)?;
@@ -20755,6 +20782,29 @@ pub fn plan_dml_row_ranges(
     let bt = &scope.tables[0];
     // Reading the whole table reports an error in the clause for the right row, if at all.
     let plan = plan_base_table(bt, Some(where_expr), &scope, &every_col, ctx, params).ok()?;
+    // An empty range from a later BETWEEN must not suppress an earlier
+    // conversion error. Let the row evaluator decide, including on empty tables.
+    if matches!(plan.method, AccessMethod::Impossible)
+        && ctx.config.functions.strict_writes()
+        && !params.is_empty()
+        && matches!(
+            where_expr.kind,
+            ExprKind::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        )
+        && (conditions::Conditions {
+            scope: Some(&scope),
+            aliases: None,
+            ctx,
+            params,
+            context: "where clause",
+        })
+        .has_temporal_equality(where_expr)
+    {
+        return None;
+    }
     access_ranges(plan.method)
 }
 

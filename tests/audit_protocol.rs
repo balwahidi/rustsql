@@ -653,6 +653,17 @@ fn prepared_temporal_predicates_respect_mysql_evaluation_order() {
             &["1", "DATETIME'2024-02-29 12:30:00'"],
             true,
         ),
+        (
+            "ts = ? AND dt BETWEEN TIMESTAMP '2023-12-31 23:59:59' AND ?",
+            &["1", "100000e0"],
+            true,
+        ),
+        (
+            "dt BETWEEN TIMESTAMP '2023-12-31 23:59:59' AND ? AND ts = ?",
+            &["100000e0", "1"],
+            true,
+        ),
+        ("ts = ? AND dt BETWEEN NULL AND ?", &["1", "100000e0"], true),
         ("ts = ? AND dt = ?", &["1", "100000e0"], false),
         ("dt = ? AND ts = ?", &["100000e0", "1"], true),
         ("(ts,dt) = (?,?)", &["'10:00'", "100000e0"], false),

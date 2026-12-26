@@ -108,6 +108,10 @@ impl Conditions<'_, '_> {
         }
     }
 
+    pub(super) fn has_temporal_equality(&self, expr: &Expr<'_>) -> bool {
+        self.turns(expr)[Turn::TemporalEquality as usize]
+    }
+
     /// The turns that occur in an `AND`.
     fn turns(&self, expr: &Expr<'_>) -> [bool; 4] {
         let mut turns = [false; 4];

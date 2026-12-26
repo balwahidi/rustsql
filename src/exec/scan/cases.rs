@@ -163,6 +163,7 @@ impl<'e> InList<'e> {
                     self.collation,
                     ctx,
                     self.span,
+                    None,
                 )?,
             });
             if found == TriBool::True {
