@@ -18,7 +18,7 @@ const port = Number(arg('--port'));
 const mysqlPort = Number(arg('--mysql-port', 33984));
 const show = Number(arg('--show', 3));
 const only = arg('--only') ? arg('--only').split(',') : null;
-const db = `matrix_${port}`;
+const db = `matrix_${port}_${process.pid}`;
 
 const SETUP = [
   `DROP DATABASE IF EXISTS ${db}`,
