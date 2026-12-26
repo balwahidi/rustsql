@@ -637,6 +637,92 @@ fn prepared_date_ranges_and_nullif_beside_year_choose_the_right_rows() {
 }
 
 #[test]
+fn datetime_writes_require_an_unambiguous_lower_bound() {
+    let server = server();
+    let mut client = connect(&server);
+    for key in ["", ", KEY(dt)"] {
+        client.ok(&format!(
+            "CREATE TABLE t(id INT PRIMARY KEY, dt DATETIME, dt3 DATETIME(3){key})"
+        ));
+        client.ok("INSERT INTO t VALUES (1,'2024-01-05','2024-01-06')");
+        for mode in ["STRICT_TRANS_TABLES", ""] {
+            client.ok(&format!("SET sql_mode='{mode}'"));
+            for sql in [
+                "DELETE FROM t WHERE dt BETWEEN ? AND dt",
+                "UPDATE t SET id=2 WHERE dt BETWEEN ? AND dt3",
+            ] {
+                let (id, _) = prepare(&mut client, sql);
+                client.ok("BEGIN");
+                let reply = execute_one(&mut client, id, "TIME'10:00:00'");
+                assert!(
+                    matches!(reply, Reply::Err(ServerError(1235, ..))),
+                    "{mode} {sql}: {reply:?}"
+                );
+                assert_eq!(client.cell("SELECT id FROM t"), "1");
+                let reply = execute_one(&mut client, id, "DATETIME'2024-01-04 10:00:00'");
+                assert!(matches!(reply, Reply::Ok { .. }), "{reply:?}");
+                assert_eq!(client.cell("SELECT COUNT(*) FROM t WHERE id=1"), "0");
+                client.ok("ROLLBACK");
+            }
+        }
+        client.ok("DROP TABLE t");
+    }
+}
+
+#[test]
+fn strict_ranges_and_lists_reject_invalid_conversions_before_deleting() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("SET sql_mode='STRICT_TRANS_TABLES'");
+    client
+        .ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME, y YEAR, bi BIGINT, tm TIME)");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-06','2024-01-05',2024,-10000,'12:30:00'),(2,'2024-01-05','2024-01-06',2023,1,NULL)");
+    let cases: &[(&str, &[&str])] = &[
+        ("+dt NOT BETWEEN 20240105e0 AND 7", &[]),
+        (
+            "d = ? AND y BETWEEN ? AND ?",
+            &[
+                "DATE'2024-01-06'",
+                "'2024-01-05'",
+                "DATETIME'2024-01-05 00:00:00'",
+            ],
+        ),
+        ("bi BETWEEN IF(? <= tm,y,bi) AND ?", &["240105.0", "''"]),
+        ("dt NOT IN (20240105100000,'10:00')", &[]),
+        (
+            "IF(dt > ?, tm, ?) = TIME '12:30:00'",
+            &["DATETIME'2024-01-05 00:00:00'", "99999999"],
+        ),
+        ("IF(id=1, dt, d) IN ('2024',dt)", &[]),
+        ("IF(id=0,DATE(d),bi) < DATE '1970-01-02'", &[]),
+        (
+            "(IFNULL(dt,d), ?) < (IF(dt <> ?, ?, dt), ?)",
+            &[
+                "'2024-01-05 00:00:00'",
+                "DATE'2024-01-05'",
+                "1e0",
+                "DATETIME'2024-01-05 10:00:00'",
+            ],
+        ),
+    ];
+    for &(predicate, params) in cases {
+        let sql = format!("DELETE FROM t WHERE {predicate}");
+        if params.is_empty() {
+            client.command(COM_QUERY, sql.as_bytes());
+        } else {
+            let (id, _) = prepare(&mut client, &sql);
+            execute_params(&mut client, id, params);
+        }
+        let reply = client.reply().0;
+        assert!(
+            matches!(reply, Reply::Err(ServerError(1292, ..))),
+            "{predicate}: {reply:?}"
+        );
+        assert_eq!(client.cell("SELECT COUNT(*) FROM t"), "2");
+    }
+}
+
+#[test]
 fn a_time_bound_does_not_extend_a_datetime_range_to_today() {
     let server = server();
     let mut client = connect(&server);

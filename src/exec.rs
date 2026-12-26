@@ -15256,6 +15256,26 @@ fn is_between<'a>(
     if matches!(v, EvalValue::Null) {
         return Ok(TriBool::Unknown);
     }
+    if ctx.config.functions.strict_writes()
+        && matches!(target.kind, ExprKind::Column { .. })
+        && (matches!(v, EvalValue::Year(_)) || convert::is_plain_number(&v))
+    {
+        for (bound, value) in [(low, &lo), (high, &hi)] {
+            if matches!(bound.kind, ExprKind::Placeholder(_))
+                && let EvalValue::Text(text) = value
+            {
+                if convert::number_prefix(text).digits.is_empty() {
+                    convert::truncated(
+                        ctx,
+                        format!("Truncated incorrect INTEGER value: '{text}'"),
+                        span,
+                    )?;
+                } else {
+                    convert::double_of_text(text, ctx, span)?;
+                }
+            }
+        }
+    }
     // NULLIF returns a date as text in a string range. Treating the
     // column as a date instead can reject ordinary text in strict writes.
     let text_range = matches!(v, EvalValue::Text(_))

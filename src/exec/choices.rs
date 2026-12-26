@@ -790,7 +790,26 @@ impl<'a> Row<'_, 'a, '_> {
             return self.number_for(Use::Read, expr, subq);
         }
         if !matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_)) {
-            return self.value(expr, subq);
+            let value = self.value(expr, subq.as_deref_mut())?;
+            if self.ctx.config.functions.strict_writes()
+                && matches!(other, EvalValue::Time(_))
+                && let EvalValue::Text(text) = &value
+                && convert::time_of_text(text).is_none()
+                && branches(expr)
+                    .iter()
+                    .any(|branch| matches!(branch.kind, ExprKind::Placeholder(_)))
+                && branches(expr).iter().any(|branch| {
+                    operand_type(branch, self.scope, self.ctx, self.params, subq.as_deref())
+                        == Some(ColumnType::Time)
+                })
+            {
+                convert::truncated(
+                    self.ctx,
+                    format!("Truncated incorrect time value: '{text}'"),
+                    expr.span,
+                )?;
+            }
+            return Ok(value);
         }
         let own_type = self.common_type(expr, &mut subq)?;
         if matches!(
@@ -823,8 +842,8 @@ impl<'a> Row<'_, 'a, '_> {
         {
             return Ok(value);
         }
-        // TIME and numeric branches give text. Strict writes must check that
-        // text as a date, not silently turn an invalid number into NULL.
+        // Validate the selected numeric branch as text before a failed date
+        // conversion can silently turn it into NULL.
         let mixes_time_and_number = || {
             let mut time = false;
             let mut number = false;
@@ -839,8 +858,11 @@ impl<'a> Row<'_, 'a, '_> {
         };
         let value = if self.ctx.config.functions.strict_writes()
             && matches!(own_type, CommonType::Text(_))
-            && (convert::is_plain_number(&value) || matches!(value, EvalValue::Time(_)))
-            && mixes_time_and_number()
+            && (convert::is_plain_number(&value) && matches!(chosen.kind, ExprKind::Placeholder(_))
+                || matches!(value, EvalValue::Int(_) | EvalValue::UInt(_))
+                    && matches!(chosen.kind, ExprKind::Column { .. })
+                || (convert::is_plain_number(&value) || matches!(value, EvalValue::Time(_)))
+                    && mixes_time_and_number())
         {
             EvalValue::Text(Cow::Owned(eval_value_to_string(&value)))
         } else {

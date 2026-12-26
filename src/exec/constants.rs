@@ -72,6 +72,25 @@ impl Constants<'_> {
             }
             ExprKind::InList { expr: x, list, .. } => {
                 let items: Vec<&Expr<'_>> = list.iter().collect();
+                // A constant list beside a date, or a text choice compared
+                // with a date in its list, reads string literals as dates.
+                if self.ctx.config.functions.strict_writes()
+                    && (choices::is_choice(x) || list.iter().all(is_constant))
+                    && let Some(column) = std::iter::once(x.as_ref()).chain(list.iter()).find(|e| {
+                        self.column(e).is_some_and(|(ty, _)| {
+                            matches!(
+                                ty,
+                                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                            )
+                        })
+                    })
+                {
+                    for item in &items {
+                        if matches!(item.kind, ExprKind::StrLit(_)) {
+                            self.beside(column, &[item], expr.span, false)?;
+                        }
+                    }
+                }
                 if !matches!(x.kind, ExprKind::Column { .. }) || !are_of_one_kind(&items) {
                     return Ok(());
                 }
@@ -185,9 +204,25 @@ impl Constants<'_> {
 
     /// `x BETWEEN low AND high`: strings next to a date are compared one by one.
     fn bounds(&self, x: &Expr<'_>, bounds: [&Expr<'_>; 2], span: Span) -> Result<(), SqlError> {
-        let Some((col_type, _)) = self.column(x) else {
+        let Some((col_type, _)) = self.column(passed_on(x)) else {
             return Ok(());
         };
+        // A TIME parameter supplies no calendar date. MySQL's range scan and
+        // row comparison disagree on this lower bound, even for the same rows.
+        if self.ctx.dml_target_db.is_some()
+            && self.is_condition()
+            && col_type == ColumnType::DateTime
+            && let ExprKind::Placeholder(i) = bounds[0].kind
+            && matches!(self.params.get(i), Some(Value::Time(_)))
+            && self
+                .column(bounds[1])
+                .is_some_and(|(ty, _)| ty == ColumnType::DateTime)
+        {
+            return Err(SqlError::unsupported(
+                "Ambiguous TIME lower bound in DATETIME write range; bind a complete DATETIME",
+                Some(span),
+            ));
+        }
         let is_text = |e: &Expr<'_>| matches!(e.kind, ExprKind::StrLit(_));
         let converts = match col_type {
             ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
