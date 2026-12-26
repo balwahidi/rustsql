@@ -887,6 +887,8 @@ fn a_date_and_a_time_have_datetime_in_common() {
 #[test]
 fn a_time_column_compares_with_a_string_that_is_no_time_as_text() {
     check(&[
+        // The order of punctuation is that of the collation.
+        ("SET NAMES utf8mb4", "OK 0"),
         (
             "CREATE TABLE t (id INT, tm TIME(6), a VARCHAR(30), KEY (id))",
             "OK 0",
