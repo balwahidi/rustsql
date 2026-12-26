@@ -329,6 +329,17 @@ impl Charge {
         self.bytes as usize
     }
 
+    /// Hands `bytes` of this charge to one of their own, which gives them back when it is dropped.
+    pub(crate) fn split_off(&mut self, bytes: usize) -> Charge {
+        let bytes = (bytes as u64).min(self.bytes);
+        self.bytes -= bytes;
+        Charge {
+            memory: self.memory.clone(),
+            limit: self.limit,
+            bytes,
+        }
+    }
+
     pub(crate) fn sub(&mut self, bytes: usize) {
         let bytes = (bytes as u64).min(self.bytes);
         self.memory.give_back(bytes);

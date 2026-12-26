@@ -206,10 +206,15 @@ impl PreparedStmtStore {
 
     /// Long data of `bytes` does not wait any more.
     fn release_long_data(&mut self, bytes: usize) {
+        self.take_long_data(bytes);
+    }
+
+    /// Long data of `bytes` does not wait any more, but whoever takes it may still hold it: it
+    /// counts until the charge that comes back is dropped.
+    fn take_long_data(&mut self, bytes: usize) -> Option<Charge> {
         self.pending_long_data -= bytes;
-        if let Some(memory) = &mut self.long_data_memory {
-            memory.sub(2 * bytes);
-        }
+        let memory = self.long_data_memory.as_mut()?;
+        Some(memory.split_off(2 * bytes))
     }
 
     /// The server had no memory for a part of a long value, so the execution fails.
@@ -503,6 +508,8 @@ pub struct DecodedStmtExecute {
     pub params: Vec<Value>,
     pub string_wire_raw: Vec<bool>,
     pub param_types: ParamTypes,
+    /// Never read: it counts the long data among the parameters for as long as they are held.
+    pub(crate) _long_data_charge: Option<Arc<Charge>>,
 }
 
 /// Parses a `COM_STMT_EXECUTE` payload, updates cached parameter types when
@@ -560,7 +567,10 @@ pub fn decode_stmt_execute_full(
         return Err(err.clone());
     }
     let mut long_data = std::mem::take(&mut stmt.long_data.params);
-    store.release_long_data(long_data.values().map(Vec::len).sum());
+    let long_data_charge = store
+        .take_long_data(long_data.values().map(Vec::len).sum())
+        .filter(|charge| charge.bytes() > 0)
+        .map(Arc::new);
     let stmt = store
         .get_mut(stmt_id)
         .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
@@ -577,6 +587,7 @@ pub fn decode_stmt_execute_full(
             params: Vec::new(),
             string_wire_raw: Vec::new(),
             param_types: types_of_places,
+            _long_data_charge: long_data_charge,
         });
     }
 
@@ -672,6 +683,7 @@ pub fn decode_stmt_execute_full(
         params,
         string_wire_raw,
         param_types: types_of_places,
+        _long_data_charge: long_data_charge,
     })
 }
 
@@ -1524,6 +1536,26 @@ impl TlsServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parameters are held while the statement runs.
+    #[test]
+    fn long_data_counts_until_the_parameters_are_dropped() {
+        let pool = Arc::new(crate::memory::MemoryPool::new(1 << 20));
+        let memory = SessionMemory::new(u64::MAX, Some(Arc::clone(&pool)));
+        let mut store = PreparedStmtStore::new(8).with_long_data_memory(&memory);
+        let id = store.insert("SELECT LENGTH(?)".to_owned(), 1, 1).unwrap();
+        let mut body = [id.to_le_bytes().as_slice(), &0u16.to_le_bytes()].concat();
+        body.resize(body.len() + 1000, b'a');
+        store.send_long_data(&body, 1 << 20);
+        assert_eq!(pool.used(), 2000);
+        let mut execute = [id.to_le_bytes().as_slice(), &[0, 1, 0, 0, 0, 0, 1]].concat();
+        execute.extend([MYSQL_TYPE_BLOB, 0]);
+        let decoded = decode_stmt_execute_full(&execute, &mut store).unwrap();
+        assert!(matches!(&decoded.params[..], [Value::Bytes(b)] if b.len() == 1000));
+        assert_eq!(pool.used(), 2000);
+        drop(decoded);
+        assert_eq!(pool.used(), 0);
+    }
 
     #[test]
     fn binary_row_null_bitmap_uses_offset_plus_two() {
