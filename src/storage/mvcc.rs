@@ -991,6 +991,9 @@ fn buffered_index_key(
     build_secondary_index_key_for_def(layout_mode, schema, idx, row, row_id).map(|(key, _, _)| key)
 }
 
+/// A key and the prefix of its row in an index.
+pub type KeyAndPrefix = (Vec<u8>, Vec<u8>);
+
 /// Private per-transaction logical row overlay enabling concurrent multi-statement transactions
 /// without holding global storage locks or 8 KiB page buffers across TCP round-trips.
 #[derive(Debug)]
@@ -1230,7 +1233,7 @@ impl TxWriteBuffer {
         prefix: &[u8],
         key: &[u8],
         above: bool,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, StorageError> {
+    ) -> Result<Option<KeyAndPrefix>, StorageError> {
         let Some(rows) = self.tables.get(&table_id) else {
             return Ok(None);
         };

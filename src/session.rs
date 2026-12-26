@@ -33014,7 +33014,7 @@ fn exec_insert_concurrent(
         let (first, remaining) = staged.split_at_mut(row_num);
         let entry = &mut first[at];
         let mut locks = RowLocks::new(&ctx);
-        loop {
+        'row: {
             let ids = NewRowIds {
                 row_num,
                 floor: local_ai_floor,
@@ -33036,7 +33036,7 @@ fn exec_insert_concurrent(
             match placed {
                 Placed::Refused(err) => {
                     skip_new_row(is_ignore, ctx.config, err, &mut warnings)?;
-                    break;
+                    break 'row;
                 }
                 Placed::Insert => {
                     let explicit_ai = ai_col
@@ -33059,7 +33059,7 @@ fn exec_insert_concurrent(
                     }
                     inserted += 1;
                     affected_rows += 1;
-                    break;
+                    break 'row;
                 }
                 Placed::Duplicate {
                     row: existing_ck, ..
@@ -33113,19 +33113,19 @@ fn exec_insert_concurrent(
                         if ctx.config.found_rows {
                             affected_rows += 1;
                         }
-                        break;
+                        break 'row;
                     }
                     if let Some(ref vc) = vc_env
                         && let Err(err) = vc.eval(sc, tx, &schema, &updated_row, ctx)
                     {
                         affected_rows += skip_update(is_ignore, ctx.config, err, &mut warnings)?;
-                        break;
+                        break 'row;
                     }
                     if !schema.check_constraints.is_empty()
                         && let Err(err) = eval_check_constraints(&schema, &updated_row, ctx, None)
                     {
                         affected_rows += skip_update(is_ignore, ctx.config, err, &mut warnings)?;
-                        break;
+                        break 'row;
                     }
 
                     let new_ck = if schema.has_pk() {
@@ -33172,7 +33172,7 @@ fn exec_insert_concurrent(
                             .map(|_| ())
                         });
                         affected_rows += skip_update(is_ignore, ctx.config, err, &mut warnings)?;
-                        break;
+                        break 'row;
                     }
 
                     let mut fk_plan = ConcurrentUpdateFkPlan::default();
@@ -33193,7 +33193,7 @@ fn exec_insert_concurrent(
                                 update_locks.give_back(tx, sc);
                                 affected_rows +=
                                     skip_update(is_ignore, ctx.config, err, &mut warnings)?;
-                                break;
+                                break 'row;
                             }
                         }
                     }
@@ -33234,7 +33234,7 @@ fn exec_insert_concurrent(
                     matched += 1;
                     changed += 1;
                     affected_rows += 2;
-                    break;
+                    break 'row;
                 }
             }
         }
@@ -41924,103 +41924,8 @@ impl Session {
         Ok((row, omitted_no_default))
     }
 
-    fn lock_trigger_insert_candidate(
-        &mut self,
-        table_id: u32,
-        schema: &TableSchema,
-        candidate: &[Value],
-        pk: Option<&[u8]>,
-    ) -> Result<(), SqlError> {
-        let CatalogBackend::Shared(sc) = &self.catalog else {
-            return Ok(());
-        };
-        let ActiveTxState::Concurrent(tx) =
-            &mut self.active_tx.as_mut().expect("trigger transaction").state
-        else {
-            unreachable!("shared trigger transaction");
-        };
-        let timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
-        let mut keys = Vec::new();
-        if let Some(pk) = pk {
-            keys.push(LockKey::PrimaryRow {
-                table_id,
-                key: pk.into(),
-            });
-        }
-        for (pos, idx) in schema
-            .indexes
-            .iter()
-            .enumerate()
-            .filter(|(_, idx)| idx.unique)
-        {
-            let (key, is_null) =
-                encode_index_prefix_for_def(schema, idx, candidate).map_err(SqlError::from)?;
-            if !is_null {
-                keys.push(LockKey::UniqueKey {
-                    table_id,
-                    index_id: pos as u32,
-                    key: key.into(),
-                });
-            }
-        }
-        keys.sort_unstable_by(lock_key_cmp);
-        for key in keys {
-            acquire_tx_lock_mode(
-                tx,
-                sc,
-                key,
-                LockMode::Exclusive,
-                timeout,
-                self.cancel_flag.as_deref(),
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Locks the rows that `REPLACE` and `ON DUPLICATE KEY UPDATE` have met.
-    fn lock_trigger_conflicting_rows(
-        &mut self,
-        storage_key: &str,
-        table_id: u32,
-        schema: &TableSchema,
-        candidate: &[Value],
-        pk: Option<&[u8]>,
-        rows: &[KeyedRow],
-    ) -> Result<(), SqlError> {
-        let CatalogBackend::Shared(sc) = &self.catalog else {
-            return Ok(());
-        };
-        let ActiveTxState::Concurrent(tx) =
-            &mut self.active_tx.as_mut().expect("trigger transaction").state
-        else {
-            unreachable!("shared trigger transaction");
-        };
-        let timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
-        let table = WriteTable {
-            table_id,
-            storage_key,
-            schema,
-            layout_mode: row_writes::layout_of(sc, storage_key, schema),
-        };
-        let mut rows: Vec<&KeyedRow> = rows.iter().collect();
-        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (ck, row) in rows {
-            let key = if pk == Some(ck.as_slice()) {
-                None
-            } else {
-                row_writes::shared_unique_key(schema, candidate, row)?
-            };
-            let mut locks = RowLocks::with(
-                timeout,
-                self.cancel_flag.as_deref(),
-                self.config.isolation_level,
-            );
-            let met = Met { key, row: ck };
-            locks.met(tx, sc, &table, &met, LockMode::Exclusive)?;
-        }
-        Ok(())
-    }
-
+    /// Locks the keys of a new row before `REPLACE` or `ON DUPLICATE KEY UPDATE` looks for the
+    /// rows in its way, and those rows. The keys are given up while it may wait for one of them.
     fn probe_insert_conflicts_in_active_tx(
         &mut self,
         storage_key: &str,
@@ -42038,7 +41943,36 @@ impl Session {
         } else {
             encode_raw_pk(schema, candidate_row).map_err(SqlError::from)?
         };
-        self.lock_trigger_insert_candidate(table_id, schema, candidate_row, maybe_pk.as_deref())?;
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return self.read_trigger_insert_conflicts(
+                storage_key,
+                table_id,
+                schema,
+                candidate_row,
+                &maybe_pk,
+            );
+        };
+        let sc = sc.clone();
+        let table = WriteTable {
+            table_id,
+            storage_key,
+            schema,
+            layout_mode: row_writes::layout_of(&sc, storage_key, schema),
+        };
+        let tx = self.trigger_tx();
+        let own_key = tx.write_buf.next_synthetic_key();
+        let key = maybe_pk.as_deref().unwrap_or(&own_key);
+        let new = Some((key, candidate_row));
+        let mut candidate = row_writes::row_write(&table, tx.tx_id, None, new)?;
+        candidate.added.clear();
+        if maybe_pk.is_none() {
+            candidate.new_row = None;
+        }
+        let cancel = self.cancel_flag.clone();
+        let timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
+        let level = self.config.isolation_level;
+        let mut locks = RowLocks::with(timeout, cancel.as_deref(), level);
+        locks.write(self.trigger_tx(), &sc, &candidate, WriteStage::NewKeys)?;
         let conflicts = self.read_trigger_insert_conflicts(
             storage_key,
             table_id,
@@ -42046,20 +41980,33 @@ impl Session {
             candidate_row,
             &maybe_pk,
         )?;
-        if conflicts.is_empty() || !matches!(self.catalog, CatalogBackend::Shared(_)) {
+        if conflicts.is_empty() {
             return Ok(conflicts);
         }
-        self.lock_trigger_conflicting_rows(
-            storage_key,
-            table_id,
-            schema,
-            candidate_row,
-            maybe_pk.as_deref(),
-            &conflicts,
-        )?;
+        let tx = self.trigger_tx();
+        locks.give_back(tx, &sc);
+        let mut rows: Vec<&KeyedRow> = conflicts.iter().collect();
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (ck, row) in rows {
+            let key = if maybe_pk.as_deref() == Some(ck.as_slice()) {
+                None
+            } else {
+                row_writes::shared_unique_key(schema, candidate_row, row)?
+            };
+            let met = Met { key, row: ck };
+            locks.met(tx, &sc, &table, &met, LockMode::Exclusive)?;
+        }
+        locks.write(tx, &sc, &candidate, WriteStage::NewKeys)?;
         // Resolve again after any row-lock wait so UPDATE expressions and
         // trigger OLD values observe the latest version.
         self.read_trigger_insert_conflicts(storage_key, table_id, schema, candidate_row, &maybe_pk)
+    }
+
+    fn trigger_tx(&mut self) -> &mut ConcurrentTx {
+        match &mut self.active_tx.as_mut().expect("trigger transaction").state {
+            ActiveTxState::Concurrent(tx) => tx,
+            _ => unreachable!("shared trigger transaction"),
+        }
     }
 
     /// Checks the foreign keys of `row` that InnoDB checks before it finds `in_the_way`: those of
