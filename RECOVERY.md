@@ -33,7 +33,7 @@ Stop `serve` in one of these ways. Each stops accepting connections, interrupts 
 
 | Level | Events |
 |---|---|
-| `ERROR` | `storage: writes are stopped until the server is restarted: ...` (the server is now read-only), `storage: commit failed, the disk is full`, page read and checksum failures, `checkpoint failed`, shutdown that could not checkpoint |
+| `ERROR` | `storage: writes are stopped until the server is restarted: ...` (the server is now read-only), `storage: commit failed, the disk is full`, `storage: the checkpoint cannot be finished`, page read and checksum failures, `checkpoint failed`, shutdown that could not checkpoint |
 | `WARN` | failed sign-ins (at most 5 lines in 10 seconds; the next line says how many were left out), connections that did not end at shutdown |
 | `INFO` | start, recovery result, listening addresses, replication state changes, shutdown |
 
@@ -75,18 +75,20 @@ RustSQL **intentionally refuses destructive automatic repair**. Silently discard
 
 A data directory whose `rustsql.db` is missing or empty while its log, accounts or archive settings remain is refused as well, and left as it is: restore it from a backup. So is a directory that an interrupted `restore` left without a database. The exception is a log that was never recycled and still holds every commit; the database is then rebuilt from it.
 
-A database that was in use but whose `rustsql.wal` is missing is refused too, also after a clean stop, with a WAL archive, and on a replica (`serve`, `replica-promote`, `dump`, `check` and `backup`). The commits since the last checkpoint were in that file, and nothing else says whether there were any: the archive gets a log only when a checkpoint has completed it. What to do:
+A database whose `rustsql.wal` is missing is refused too, from its creation on, also after a clean stop, with a WAL archive, and on a replica (`serve`, `replica-promote`, `dump`, `check` and `backup`). The commits since the last checkpoint were in that file, and nothing else says whether there were any: the archive gets a log only when a checkpoint has completed it. What to do:
 
 1. Put the file back if you still have it.
 2. With a WAL archive, restore a backup and replay the archive into a new directory: `rustsql restore --backup-dir <DIR> --target-dir <DIR> --wal-archive <DIR>`. That brings back every commit up to the last checkpoint. Without an archive, restore a backup.
 3. Set a replica up again with `rustsql replica-init`.
-4. To give the commits since the last checkpoint up, create an empty `rustsql.wal`. The database opens as of that checkpoint, and with an archive the log's numbering goes on from there. A replica gets the commits again from its primary. Replicas of a primary that gave commits up may hold them: set those up again if they report `HistoryDiverged`.
+4. To give the commits since the last checkpoint up, create an empty `rustsql.wal`. The database opens as of that checkpoint, and with an archive the log's numbering goes on from there. A replica gets the commits again from its primary, or reports `WalGap` and has to be set up again. Replicas of a primary that gave commits up may hold them: set those up again if they report `HistoryDiverged`.
 
 A `rustsql.wal` that starts later than `rustsql.db` ends, such as an old copy of the database beside a newer log, is refused with `CorruptWal`: `commits are missing`.
 
 A `rustsql.wal` that is older than `rustsql.db` is refused as well (`rustsql.wal is older than rustsql.db`), and so are files that are older than the WAL archive: the commits in between would be lost, and new commits would get their numbers. Put back the files that belong together, or restore a backup. A database last checkpointed by an older build does not say which log belongs to it; an older log without commits is noticed only after its next checkpoint.
 
-A server does not start on a database that had accounts if `rustsql.auth` is missing. Put the file back, or restore a backup. To start with the account of the command line alone, pass `--new-accounts` to `serve` once; all other accounts and their privileges are gone then. A database last used by an older build gets this protection with its first start.
+An older `rustsql.db` beside a log without commits is noticed only by what was written after it: the WAL archive, the log kept for replicas (`older than rustsql.replwal`) or a replica's marker (`older than rustsql.standby`). Put the files back that belong together, or restore a backup. To give the commits up on a primary, also remove `rustsql.replwal` and set the replicas up again; set a replica up again with `rustsql replica-init`.
+
+A server does not start on a database that had accounts if `rustsql.auth` is missing. Put the file back, or restore a backup. To start with the account of the command line alone, pass `--new-accounts` to `serve` once; all other accounts and their privileges are gone then. A database last used by an older build gets this protection with its first start. The same holds for a replica and the accounts of its own.
 
 ### Storage Error Reference
 
@@ -97,7 +99,7 @@ A server does not start on a database that had accounts if `rustsql.auth` is mis
 | `CorruptWal` | `1030` | Interior WAL corruption, non-monotonic LSN, corrupt WAL header, or missing pre-checkpoint LSNs. | Preserve directory; restore from last verified backup. |
 | `TruncatedFile` | `1030` | `rustsql.db` byte length is not a multiple of `8,192` or is smaller than `Superblock.total_pages`. | Preserve directory; check disk/filesystem health and restore from backup. |
 | `WalHalted` | `1030` | `wal.sync_data()` returned an OS error, leaving durability of the in-flight commit batch **uncertain**. RustSQL immediately halts all further writes so unconfirmed commits are never published. | Stop the process, inspect OS/disk logs, preserve a copy of `--data-dir`, restart on the directory to run recovery, and **reconcile uncertain client transactions** before retrying writes. |
-| `DiskFull` | `1030` | `ENOSPC` during WAL append or checkpoint. A checkpoint that finds no room for its pages is tried again later, and writes go on meanwhile. If pre-sync WAL truncation succeeds, prior commits remain intact and only the failing batch aborts; if truncation fails, RustSQL escalates to `WalHalted`. | Free disk space immediately, verify with `rustsql check` / `rustsql status`, then resume. |
+| `DiskFull` | `1030` | No space or quota (`ENOSPC`, `EDQUOT`) for a WAL append or a checkpoint, on the data or the archive disk. Only the failing batch aborts, earlier commits remain, and reads go on. A checkpoint that finds no room is tried again later. If its record already ends the log, commits fail until Page 0, the next log and the archived segment are written. A failed append that cannot be cut off, or a failed sync, gives `WalHalted` instead. | Free space. Writes come back without a restart. A restart on a full disk can fail while recovery needs new pages in `rustsql.db`; nothing is lost, start again with free space. |
 | `DirectoryLocked` | `1030` | Another `rustsql` process holds `rustsql.lock`. | Confirm whether another instance is running; never delete `rustsql.lock` while another `rustsql` process is alive. |
 | `UnsupportedVersion` / `UnsupportedWalVersion` / `UnsupportedPageSize` | `1030` | On-disk format version or page size does not match this binary (`FORMAT_VERSION = 1`, `WAL_VERSION = 1`, `8,192 B`). | Stop and check binary version; do not downgrade a data directory without a backup. |
 

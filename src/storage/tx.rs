@@ -15,7 +15,7 @@ use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     stamp_page_lsn_and_checksum,
 };
-use crate::storage::pager::{PageAccess, PageMap, PageRef, Pager};
+use crate::storage::pager::{PageAccess, PageMap, PageRef, Pager, is_disk_full};
 use crate::storage::replwal;
 use crate::storage::wal::{
     WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
@@ -838,6 +838,9 @@ pub enum WalPublishAction {
         ticket_ids: Vec<u64>,
         reason: String,
     },
+    /// The last checkpoint has to be finished before the next batch can be written: see
+    /// [`WalCoordinator::unfinished_checkpoint`].
+    FinishCheckpoint,
     /// WAL `sync_data()` had uncertain outcome: halt store permanently until reopen + recovery.
     Halt {
         ticket_ids: Vec<u64>,
@@ -859,6 +862,15 @@ enum LogPiece {
 /// More than this goes to the log in several writes.
 const APPEND_BYTES: usize = 4 << 20;
 const FPI_FRAME_BYTES: usize = WAL_FRAME_OVERHEAD + PAGE_SIZE;
+
+/// Whether a write of the log failed for want of room.
+fn is_full_disk(err: &StorageError) -> bool {
+    match err {
+        StorageError::DiskFull(_) => true,
+        StorageError::Io(err) => is_disk_full(err),
+        _ => false,
+    }
+}
 
 /// Appends the commits, which have `total` bytes, and returns the new length of the log.
 fn append_commits(
@@ -922,6 +934,11 @@ struct GroupState {
     /// Target `new_gen` while `record_checkpoint_and_recycle` is between L3 release and L3
     /// re-acquire so a concurrent `backup_end_fence()` reports the post-checkpoint generation.
     pending_checkpoint_new_gen: Option<u64>,
+    /// A checkpoint whose frame ends the log, so that nothing more may be appended to it, and
+    /// for whose Page 0 or next log there was no room. The next commit or checkpoint finishes it.
+    unfinished: Option<PreparedCheckpointRecycle>,
+    /// When that was tried last, and why it failed.
+    finish_failed: Option<(Instant, String)>,
     wal_len: u64,
     uncheckpointed_page_frames: u64,
     /// A leader gathers, writes or syncs a batch.
@@ -1081,6 +1098,9 @@ pub struct RetainedWalSegment {
 /// holds whole transactions, so it must be above [`MAX_TRANSACTION_BYTES`].
 pub const MAX_ARCHIVED_WAL_SEGMENT_BYTES: u64 = 16 << 30;
 
+/// How long a commit leaves a checkpoint that found no room before it tries to finish it again.
+const FINISH_CHECKPOINT_RETRY_AFTER: Duration = Duration::from_secs(1);
+
 /// Token returned by [`WalCoordinator::append_checkpoint_frame_and_sync`] so callers can persist
 /// `Superblock.checkpoint_lsn = cp_frame_lsn` onto Page 0 before recycling `rustsql.wal`.
 #[derive(Debug, Clone, Copy)]
@@ -1090,6 +1110,20 @@ pub struct PreparedCheckpointRecycle {
     pub cp_frame_lsn: u64,
     cp_bytes_len: u64,
     append_io_us: u64,
+}
+
+impl PreparedCheckpointRecycle {
+    /// What is left of a checkpoint whose frame is the last one of log `wal_gen`, as a crash
+    /// leaves it.
+    pub(crate) fn found_in_log(wal_gen: u64, new_gen: u64, cp_frame_lsn: u64) -> Self {
+        Self {
+            wal_gen,
+            new_gen,
+            cp_frame_lsn,
+            cp_bytes_len: 0,
+            append_io_us: 0,
+        }
+    }
 }
 
 /// Outcome of reading active WAL bytes or a completed retained/archived segment for replication.
@@ -1605,6 +1639,8 @@ impl WalCoordinator {
                 synced_lsn,
                 abort_epoch: 0,
                 pending_checkpoint_new_gen: None,
+                unfinished: None,
+                finish_failed: None,
                 wal_len,
                 uncheckpointed_page_frames: 0,
                 flushing: false,
@@ -2139,6 +2175,12 @@ impl WalCoordinator {
             };
             let new_len = match io.store.append(bytes) {
                 Ok(len) => len,
+                Err(StorageError::WalHalted(reason)) => {
+                    self.halted.store(true, Ordering::Release);
+                    drop(io);
+                    self.complete_halt(Vec::new(), reason.clone());
+                    return Err(StorageError::WalHalted(reason));
+                }
                 Err(err) => {
                     let trunc_res = io.store.truncate(pre_len);
                     let sync_res = io.store.sync_data();
@@ -2478,7 +2520,8 @@ impl WalCoordinator {
         let first_lsn = st.next_lsn;
         let commit_lsn = first_lsn + page_frame_count as u64;
         st.next_lsn = commit_lsn + 1;
-        let wal_gen = st.wal_generation;
+        // An unfinished checkpoint is finished before this is written.
+        let wal_gen = st.unfinished.map_or(st.wal_generation, |cp| cp.new_gen);
 
         // The whole pages of a large commit are not copied before they are written.
         let copies_pages = page_frame_count * PAGE_SIZE <= APPEND_BYTES;
@@ -2592,7 +2635,7 @@ impl WalCoordinator {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.next_lsn = st.synced_lsn + 1;
         st.abort_epoch = st.abort_epoch.wrapping_add(1);
-        st.pending_checkpoint_new_gen = None;
+        st.pending_checkpoint_new_gen = st.unfinished.map(|cp| cp.new_gen);
         for tid in ticket_ids {
             st.settle(tid, Err(StorageError::DiskFull(reason.clone())));
         }
@@ -2907,16 +2950,34 @@ impl WalCoordinator {
         let batch_fpi_frames: u64 = batch.iter().map(|c| c.fpi_frames).sum();
         let batch_delta_frames: u64 = batch.iter().map(|c| c.delta_frames).sum();
         let total_wal_bytes: usize = batch.iter().map(|c| c.log_bytes).sum();
+        let unfinished = st.unfinished.is_some();
+        let failed_just_now = (st.finish_failed.as_ref())
+            .filter(|(at, _)| at.elapsed() < FINISH_CHECKPOINT_RETRY_AFTER)
+            .map(|(_, reason)| reason.clone());
         drop(st); // Release L3 BEFORE WAL I/O (L4).
+
+        // The batch goes to the log after the unfinished one, if there is room for that now.
+        let finished = match failed_just_now {
+            _ if !unfinished => Ok(()),
+            Some(reason) => Err(StorageError::DiskFull(reason)),
+            None => apply_action(WalPublishAction::FinishCheckpoint).map(drop),
+        };
 
         // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
         let io_start = Instant::now();
-        let io_outcome = {
+        let io_outcome = if let Err(err) = finished {
+            match err {
+                StorageError::DiskFull(reason) => WalIoOutcome::CleanAppendFailure(reason),
+                err => WalIoOutcome::Uncertain(err.to_string()),
+            }
+        } else {
             let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
             let wal = io.store.as_mut();
             match wal.len() {
                 Err(e) => WalIoOutcome::Uncertain(e.to_string()),
                 Ok(pre_len) => match append_commits(wal, &batch, total_wal_bytes) {
+                    // A sync failed: nothing may be written or synced after it.
+                    Err(StorageError::WalHalted(reason)) => WalIoOutcome::Uncertain(reason),
                     Err(append_err) => {
                         let rollback_ok = wal.truncate(pre_len).is_ok() && wal.sync_data().is_ok();
                         if rollback_ok {
@@ -3029,12 +3090,17 @@ impl WalCoordinator {
         &self,
         checkpoint_lsn: u64,
     ) -> Result<PreparedCheckpointRecycle, StorageError> {
-        let (wal_gen, new_gen, cp_frame_lsn, timeline_id) = {
+        let (wal_gen, new_gen, timeline_id) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(ref halted) = st.halted_error {
                 return Err(StorageError::WalHalted(halted.clone()));
             }
             debug_assert!(!st.flushing && !st.is_publishing() && st.pending.is_empty());
+            if st.unfinished.is_some() {
+                return Err(StorageError::DiskFull(
+                    "the last checkpoint is not finished".to_owned(),
+                ));
+            }
             let new_gen = match st.wal_generation.checked_add(1) {
                 Some(g) => g,
                 None => {
@@ -3047,10 +3113,31 @@ impl WalCoordinator {
                     return Err(StorageError::CorruptWal(msg));
                 }
             };
+            (st.wal_generation, new_gen, st.timeline_id)
+        };
+
+        // Room for the next log first: once this one ends in its checkpoint it takes no more
+        // commits, and here they still go on.
+        let new_header = WalHeader::new(new_gen).encode();
+        let prepared = (self.io.lock().unwrap_or_else(PoisonError::into_inner))
+            .store
+            .prepare_reset(&new_header);
+        match prepared {
+            Ok(()) => {}
+            Err(err @ StorageError::DiskFull(_)) => return Err(err),
+            Err(err) => {
+                self.halted.store(true, Ordering::Release);
+                self.complete_halt(Vec::new(), err.to_string());
+                return Err(err);
+            }
+        }
+
+        let cp_frame_lsn = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let lsn = st.next_lsn;
             st.next_lsn += 1;
             st.pending_checkpoint_new_gen = Some(new_gen);
-            (st.wal_generation, new_gen, lsn, st.timeline_id)
+            lsn
         };
 
         let mut cp_bytes = Vec::with_capacity(60);
@@ -3063,26 +3150,42 @@ impl WalCoordinator {
         );
 
         let io_start = Instant::now();
-        let append_err = {
+        // `Ok(Err(..))`: the append found no room, and the log is as it was before.
+        let appended = {
             let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-            match io
+            let appended = io
                 .store
-                .append(&cp_bytes)
-                .and_then(|new_len| io.store.sync_data().map(|()| new_len))
-            {
-                Ok(cp_synced_len) => {
-                    io.synced_wal_len = cp_synced_len;
-                    None
-                }
-                Err(err) => {
-                    self.halted.store(true, Ordering::Release);
-                    Some(err)
-                }
+                .len()
+                .and_then(|pre_len| match io.store.append(&cp_bytes) {
+                    Ok(new_len) => io.store.sync_data().map(|()| Ok(new_len)),
+                    Err(err) if is_full_disk(&err) => {
+                        io.store.truncate(pre_len)?;
+                        io.store.sync_data().map(|()| Err(err.to_string()))
+                    }
+                    Err(err) => Err(err),
+                });
+            match &appended {
+                Ok(Ok(cp_synced_len)) => io.synced_wal_len = *cp_synced_len,
+                Ok(Err(_)) => {}
+                Err(_) => self.halted.store(true, Ordering::Release),
             }
+            appended
         };
-        if let Some(err) = append_err {
-            self.complete_halt(Vec::new(), err.to_string());
-            return Err(err);
+        match appended {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => {
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.next_lsn = cp_frame_lsn;
+                st.pending_checkpoint_new_gen = None;
+                // A hot backup that waits for this LSN has to give up.
+                st.abort_epoch = st.abort_epoch.wrapping_add(1);
+                self.wake_all(&st);
+                return Err(StorageError::DiskFull(reason));
+            }
+            Err(err) => {
+                self.complete_halt(Vec::new(), err.to_string());
+                return Err(err);
+            }
         }
         let append_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         Ok(PreparedCheckpointRecycle {
@@ -3094,8 +3197,38 @@ impl WalCoordinator {
         })
     }
 
+    /// The checkpoint that [`Self::defer_checkpoint`] left to be finished.
+    pub fn unfinished_checkpoint(&self) -> Option<PreparedCheckpointRecycle> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unfinished
+    }
+
+    /// Keeps the log, which ends in the frame of `prep`, after there was no room for Page 0 or for
+    /// the next log. Commits are staged for the next log from here on, and written only once that
+    /// is there. Nothing was published since the pages were written and synced.
+    pub fn defer_checkpoint(&self, prep: PreparedCheckpointRecycle, reason: &str) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.unfinished.is_none() {
+            crate::log::storage_error(&format!(
+                "the checkpoint cannot be finished, commits are refused until there is room: {reason}"
+            ));
+        }
+        st.unfinished = Some(prep);
+        st.finish_failed = Some((Instant::now(), reason.to_owned()));
+        st.pending_checkpoint_new_gen = Some(prep.new_gen);
+        st.synced_lsn = prep.cp_frame_lsn;
+        st.next_lsn = st.next_lsn.max(prep.cp_frame_lsn.saturating_add(1));
+        st.wal_len = WAL_HEADER_SIZE as u64;
+        st.uncheckpointed_page_frames = 0;
+        st.first_uncheckpointed_at = None;
+        self.wake_all(&st);
+    }
+
     /// Retains/spools the completed WAL segment and resets `rustsql.wal` to a fresh 32-byte header
-    /// at `prep.new_gen` + `sync_all()`, then updates `GroupState` under `L3`.
+    /// at `prep.new_gen` + `sync_all()`, then updates `GroupState` under `L3`. Without room for
+    /// that, the log stays and the checkpoint is left to be finished ([`Self::defer_checkpoint`]).
     pub fn finish_checkpoint_recycle(
         &self,
         prep: PreparedCheckpointRecycle,
@@ -3130,7 +3263,10 @@ impl WalCoordinator {
                 backup_taps,
                 ..
             } = &mut *io;
-            let reset_res = if backup_taps.is_empty() && !retain {
+            // Nothing is retained or archived before the next log has its room.
+            let reset_res = if let Err(err) = store.prepare_reset(&new_header) {
+                Err(err)
+            } else if backup_taps.is_empty() && !retain {
                 store.reset(&new_header)
             } else {
                 let seg_name = format!("wal-{wal_gen:020}.wal");
@@ -3181,7 +3317,7 @@ impl WalCoordinator {
             if reset_res.is_ok() {
                 *active_wal_gen = new_gen;
                 *synced_wal_len = WAL_HEADER_SIZE as u64;
-            } else {
+            } else if !matches!(reset_res, Err(StorageError::DiskFull(_))) {
                 // Publish halt lock-free BEFORE releasing L4 so concurrent readers never observe a
                 // partially-reset active WAL prior to `complete_halt`.
                 self.halted.store(true, Ordering::Release);
@@ -3189,6 +3325,10 @@ impl WalCoordinator {
             reset_res
         };
         if let Err(err) = recycle {
+            if let StorageError::DiskFull(reason) = &err {
+                self.defer_checkpoint(prep, reason);
+                return Err(err);
+            }
             // Release L4 before halting. The checkpoint may be durable or partially archived.
             self.complete_halt(Vec::new(), err.to_string());
             return Err(err);
@@ -3200,6 +3340,8 @@ impl WalCoordinator {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.wal_generation = new_gen;
             st.pending_checkpoint_new_gen = None;
+            st.unfinished = None;
+            st.finish_failed = None;
             st.synced_lsn = cp_frame_lsn;
             st.wal_len = WAL_HEADER_SIZE as u64;
             st.uncheckpointed_page_frames = 0;
@@ -3266,7 +3408,11 @@ impl WalCoordinator {
         // If `record_checkpoint_and_recycle` is between releasing L3 and updating wal_generation,
         // `end_lsn` is its in-flight checkpoint frame; wait_for_synced_lsn(end_lsn) will wait
         // until the recycle finishes and `wal_generation == new_gen`.
-        let end_wal_gen = st.pending_checkpoint_new_gen.unwrap_or(st.wal_generation);
+        let end_wal_gen = match st.unfinished {
+            // With nothing staged, the log that could not be recycled has all up to `end_lsn`.
+            Some(_) if end_lsn <= st.synced_lsn => st.wal_generation,
+            _ => st.pending_checkpoint_new_gen.unwrap_or(st.wal_generation),
+        };
         let backup_ts_us = crate::types::current_utc_datetime_us_precise()
             .max(st.last_commit_ts_us.unwrap_or(i64::MIN));
         // Advance monotonic floor by +1 us so every post-backup commit (`lsn > end_lsn`) has
@@ -3601,7 +3747,9 @@ mod tests {
                         actions.push(0);
                         wal.complete_halt(ticket_ids, reason);
                     }
-                    WalPublishAction::AbortDiskFull { .. } => unreachable!(),
+                    WalPublishAction::AbortDiskFull { .. } | WalPublishAction::FinishCheckpoint => {
+                        unreachable!()
+                    }
                 }
                 Ok(false)
             };

@@ -25,8 +25,8 @@ use crate::storage::mvcc::{
 };
 use crate::storage::pager::{PageFlush, PageRef, PageStore, PageVersions};
 use crate::storage::tx::{
-    BackupEndFence, StagedCommitTicket, WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
-    panic_text,
+    BackupEndFence, PreparedCheckpointRecycle, StagedCommitTicket, WalCoordinator, WalMetrics,
+    WalPublishAction, WriteGate, panic_text,
 };
 use crate::storage::{
     CatalogEntry, CheckpointFlush, KeyedRow, PersistentStore, PersistentStoreConfig, StoreStats,
@@ -5101,6 +5101,7 @@ impl SharedCatalog {
                     }
                     Ok(dirty)
                 }
+                WalPublishAction::FinishCheckpoint => store.apply_wal_action(action),
                 WalPublishAction::AbortDiskFull { .. } | WalPublishAction::Halt { .. } => {
                     let r = store.apply_wal_action(action)?;
                     shared.mvcc.rollback_all_staged();
@@ -5238,6 +5239,10 @@ impl SharedCatalog {
         let _cp_write = self.checkpoint_gate.write();
         let _write_guard = self.write_gate.acquire();
         wal.wait_until_quiescent(|action| self.apply_wal_action(action))?;
+        // One that found no room for its last steps is finished first.
+        if let Some(prep) = wal.unfinished_checkpoint() {
+            self.finish_checkpoint(wal, prep)?;
+        }
 
         let synced_lsn = wal.synced_lsn();
         let flush = match self.lock().persistent_store_mut() {
@@ -5251,24 +5256,47 @@ impl SharedCatalog {
         }
 
         let prep = wal.append_checkpoint_frame_and_sync(synced_lsn)?;
+        self.finish_checkpoint(wal, prep)
+    }
+
+    /// The last steps of a checkpoint, whose frame ends the log: Page 0 and the next log. Without
+    /// room for them the log stays and they are done later.
+    fn finish_checkpoint(
+        &self,
+        wal: &Arc<WalCoordinator>,
+        prep: PreparedCheckpointRecycle,
+    ) -> Result<(), StorageError> {
         // Persist `cp_frame_lsn` onto Page 0 BEFORE recycling `rustsql.wal` so restarts while the
         // new WAL generation is empty never reuse `cp_frame_lsn`.
+        let done = self
+            .write_page0(prep)
+            .and_then(|()| wal.finish_checkpoint_recycle(prep));
+        match &done {
+            Ok(()) => {
+                if let Some(store) = self.lock().persistent_store_mut() {
+                    store.mark_wal_recycled();
+                }
+            }
+            Err(StorageError::DiskFull(reason)) => {
+                wal.defer_checkpoint(prep, reason);
+                if let Some(store) = self.lock().persistent_store_mut() {
+                    store.checkpoint_deferred(prep);
+                }
+            }
+            Err(_) => {}
+        }
+        done
+    }
+
+    fn write_page0(&self, prep: PreparedCheckpointRecycle) -> Result<(), StorageError> {
         let flush = match self.lock().persistent_store_mut() {
             Some(store) => store.start_page0_flush(prep.cp_frame_lsn, prep.new_gen)?,
             None => CheckpointFlush::Clean,
         };
-        if let CheckpointFlush::Write(flush) = flush {
-            self.write_flush(flush).map_err(|err| match err {
-                // The log already says that there was a checkpoint.
-                StorageError::DiskFull(reason) => StorageError::Io(std::io::Error::other(reason)),
-                err => err,
-            })?;
+        match flush {
+            CheckpointFlush::Write(flush) => self.write_flush(flush),
+            _ => Ok(()),
         }
-        wal.finish_checkpoint_recycle(prep)?;
-        if let Some(store) = self.lock().persistent_store_mut() {
-            store.mark_wal_recycled();
-        }
-        Ok(())
     }
 
     /// Writes and syncs pages while other sessions read, and commit if they may.

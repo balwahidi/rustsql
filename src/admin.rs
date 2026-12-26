@@ -5477,7 +5477,10 @@ pub(crate) fn hot_backup_with_deadline(
         )));
     }
     check_backup_cancelled(cancel)?;
-    write_fresh_wal_header(work, fence.end_wal_gen)?;
+    // Not older than the log that Page 0 names, which is the next one when the source wrote Page 0
+    // and could not start that log yet.
+    let log_gen = fence.end_wal_gen.max(start_sb.log_generation);
+    write_fresh_wal_header(work, log_gen)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -5531,7 +5534,7 @@ pub(crate) fn hot_backup_with_deadline(
         total_rows,
         verified: false,
         backup_lsn: Some(final_backup_lsn),
-        wal_generation: Some(fence.end_wal_gen),
+        wal_generation: Some(log_gen),
         backup_ts_us: Some(fence.backup_ts_us),
         timeline_id: format_timeline_id_hex(start_sb.timeline_id),
     };

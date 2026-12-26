@@ -12,7 +12,7 @@ use crate::storage::format::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     format_timeline_id_hex, parse_timeline_id_hex, verify_page,
 };
-use crate::storage::pager::{PageStore, PageWriter, open_private_file};
+use crate::storage::pager::{PageStore, PageWriter, is_disk_full, open_private_file};
 
 /// WAL file name inside a RustSQL data directory.
 pub const WAL_FILE_NAME: &str = "rustsql.wal";
@@ -631,7 +631,15 @@ pub trait WalStore: Send {
     /// Truncates the WAL to exactly `new_len` bytes.
     fn truncate(&mut self, new_len: u64) -> Result<(), StorageError>;
 
+    /// Takes the room that [`Self::reset`] to `header` needs, so that a full disk is found before
+    /// anything depends on it. After [`StorageError::DiskFull`] the log is as it was.
+    fn prepare_reset(&mut self, _header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Recycles the WAL to a fresh 32-byte header and syncs metadata durably.
+    /// [`StorageError::DiskFull`]: the log is as it was, and this can be tried again. After any
+    /// other error nobody knows what the log holds.
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError>;
 
     /// Returns `true` if `reset_with_wal_observer` buffers the completed WAL once and invokes
@@ -671,6 +679,16 @@ pub struct FileWalStore {
     write_pos: u64,
     allocated_len: u64,
     cursor_at_write_pos: bool,
+    /// The next log, made and synced but not yet under the log's name.
+    next: Option<NextLog>,
+}
+
+/// `rustsql.wal.new` with `header`, and the name it is to take.
+struct NextLog {
+    header: [u8; WAL_HEADER_SIZE],
+    file: File,
+    new_path: PathBuf,
+    path: PathBuf,
 }
 
 impl fmt::Debug for FileWalStore {
@@ -694,6 +712,7 @@ impl FileWalStore {
             write_pos: file_len,
             allocated_len: file_len,
             cursor_at_write_pos: false,
+            next: None,
         })
     }
 
@@ -711,11 +730,12 @@ impl FileWalStore {
         Ok(())
     }
 
-    /// Puts a new file holding only `header` in place of the log, so that a crash leaves either the
-    /// completed log or the new one. Cutting the log in place can leave an empty file, and that has
-    /// lost its generation number. `false`: no second file could be made (a full disk, say), and
-    /// the log is as it was.
-    fn replace_file(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<bool, StorageError> {
+    /// Makes the file that is to take the log's place. `None` when no second file can be made
+    /// here, in a directory that takes none, say.
+    fn make_next_log(
+        &self,
+        header: &[u8; WAL_HEADER_SIZE],
+    ) -> Result<Option<NextLog>, StorageError> {
         // The log itself, where the name in the data directory is a link to it.
         let path = fs::canonicalize(&self.path)?;
         let new_path = path.with_extension("wal.new");
@@ -725,19 +745,58 @@ impl FileWalStore {
             file.write_all(header)?;
             Ok(file)
         });
-        let Ok(file) = made else {
+        let failed = |err: io::Error| {
             let _ = fs::remove_file(&new_path);
-            return Ok(false);
+            match is_disk_full(&err) {
+                true => StorageError::DiskFull(err.to_string()),
+                false => StorageError::Io(err),
+            }
         };
-        file.sync_all()?;
-        if fs::rename(&new_path, &path).is_err() {
-            let _ = fs::remove_file(&new_path);
-            return Ok(false);
+        let file = match made {
+            Ok(file) => file,
+            Err(err) => {
+                return match failed(err) {
+                    err @ StorageError::DiskFull(_) => Err(err),
+                    _ => Ok(None),
+                };
+            }
+        };
+        // A failed sync of a file that is thrown away does no harm.
+        file.sync_all().map_err(failed)?;
+        Ok(Some(NextLog {
+            header: *header,
+            file,
+            new_path,
+            path,
+        }))
+    }
+
+    /// Puts a new file holding only `header` in place of the log, so that a crash leaves either the
+    /// completed log or the new one. Cutting the log in place can leave an empty file, and that has
+    /// lost its generation number. `false`: no second file could be made, and the log is as it was.
+    /// With a file from [`WalStore::prepare_reset`], a full disk is an error instead.
+    fn replace_file(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<bool, StorageError> {
+        let prepared = self.next.take().filter(|next| next.header == *header);
+        let was_prepared = prepared.is_some();
+        let next = match prepared {
+            Some(next) => next,
+            None => match self.make_next_log(header) {
+                Ok(Some(next)) => next,
+                Ok(None) | Err(StorageError::DiskFull(_)) => return Ok(false),
+                Err(err) => return Err(err),
+            },
+        };
+        if let Err(err) = fs::rename(&next.new_path, &next.path) {
+            let _ = fs::remove_file(&next.new_path);
+            return match was_prepared && is_disk_full(&err) {
+                true => Err(StorageError::DiskFull(err.to_string())),
+                false => Ok(false),
+            };
         }
-        self.file = file;
+        self.file = next.file;
         self.set_only_header();
         #[cfg(unix)]
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = next.path.parent() {
             File::open(parent)?.sync_all()?;
         }
         Ok(true)
@@ -754,6 +813,8 @@ impl FileWalStore {
     ///
     /// Disabled on macOS APFS (Copy-on-Write), where zero-filling extents adds extra
     /// `F_FULLFSYNC`s and zero-writes without avoiding block allocation.
+    ///
+    /// Fails only if a sync failed. Without room for the zeros the log just grows as it is written.
     #[cfg(not(target_os = "macos"))]
     fn preallocate_for(&mut self, needed_end: u64) -> Result<(), StorageError> {
         let mut target = WAL_PREALLOC_INITIAL_BYTES;
@@ -775,15 +836,19 @@ impl FileWalStore {
         let mut remaining = target - self.allocated_len;
         while remaining > 0 {
             let chunk = (remaining as usize).min(ZERO_BUF.len());
-            if let Err(err) = self.file.write_all(&ZERO_BUF[..chunk]) {
+            if self.file.write_all(&ZERO_BUF[..chunk]).is_err() {
                 let _ = self.file.set_len(self.allocated_len);
-                return Err(StorageError::Io(err));
+                return Ok(());
             }
             remaining -= chunk as u64;
         }
+        // The system reports a failed write-back only once: the next sync would succeed without
+        // what was lost.
         if let Err(err) = self.file.sync_all() {
             let _ = self.file.set_len(self.allocated_len);
-            return Err(StorageError::Io(err));
+            return Err(StorageError::WalHalted(format!(
+                "{WAL_FILE_NAME} could not be synced: {err}"
+            )));
         }
         self.allocated_len = target;
         Ok(())
@@ -813,7 +878,7 @@ impl WalStore for FileWalStore {
         // If speculative preallocation hits ENOSPC, fall back cleanly to writing just `bytes`.
         #[cfg(not(target_os = "macos"))]
         if self.write_pos >= WAL_HEADER_SIZE as u64 && needed_end > self.allocated_len {
-            let _ = self.preallocate_for(needed_end);
+            self.preallocate_for(needed_end)?;
         }
         if !self.cursor_at_write_pos {
             self.file.seek(SeekFrom::Start(self.write_pos))?;
@@ -845,6 +910,14 @@ impl WalStore for FileWalStore {
         self.write_pos = new_len;
         self.allocated_len = new_len;
         self.cursor_at_write_pos = true;
+        Ok(())
+    }
+
+    fn prepare_reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        if self.next.as_ref().is_none_or(|next| next.header != *header) {
+            self.next = None;
+            self.next = self.make_next_log(header)?;
+        }
         Ok(())
     }
 
@@ -1023,7 +1096,9 @@ pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
     let Some((superblock, _)) = superblock else {
         return Ok(()); // no database yet, or a damaged one, which its own checks report
     };
-    if superblock.checkpoint_lsn == 0 && !is_archived && !dir.join("rustsql.auth").exists() {
+    // `log_generation` says that the log was there, from the time the database was created.
+    let may_have_had_none = superblock.checkpoint_lsn == 0 && superblock.log_generation == 0;
+    if may_have_had_none && !is_archived && !dir.join("rustsql.auth").exists() {
         return Ok(());
     }
     let remedy = if super::standby::read_standby_marker(dir).is_ok_and(|marker| marker.is_some()) {
@@ -4527,7 +4602,7 @@ fn archive_wal_bytes_with_summary(
         }
         if !meta_path.exists() {
             let meta_json = serialize_segment_meta_json(&meta);
-            write_file_atomic_replace(archive_dir, &meta_name, meta_json.as_bytes())?;
+            write_archive_file(archive_dir, &meta_name, meta_json.as_bytes())?;
         } else if parse_segment_meta_json(&fs::read_to_string(&meta_path)?)? != meta {
             return Err(StorageError::CorruptWal(format!(
                 "archived WAL metadata differs for generation {}",
@@ -4545,10 +4620,32 @@ fn archive_wal_bytes_with_summary(
         )));
     }
 
-    write_file_atomic_replace(archive_dir, &file_name, clean_bytes)?;
+    write_archive_file(archive_dir, &file_name, clean_bytes)?;
     let meta_json = serialize_segment_meta_json(&meta);
-    write_file_atomic_replace(archive_dir, &meta_name, meta_json.as_bytes())?;
+    write_archive_file(archive_dir, &meta_name, meta_json.as_bytes())?;
     Ok(meta)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands for a full disk under the archive.
+    static ARCHIVE_DISK_IS_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`write_file_atomic_replace`], with [`StorageError::DiskFull`] when there was no room: nothing
+/// is in the archive then, and the log can be kept and archived later.
+fn write_archive_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
+    let written = replace_file_before_dir_sync(dir, name, bytes);
+    #[cfg(test)]
+    let written = match ARCHIVE_DISK_IS_FULL.get() {
+        true => Err(io::Error::from(io::ErrorKind::StorageFull).into()),
+        false => written,
+    };
+    written.map_err(|err| match err {
+        StorageError::Io(err) if is_disk_full(&err) => StorageError::DiskFull(err.to_string()),
+        err => err,
+    })?;
+    sync_dir_best_effort(dir)
 }
 
 /// Tells an archive that holds no segment yet from any empty directory. It names the timeline of
@@ -4568,7 +4665,7 @@ pub fn mark_wal_archive(
     }
     create_dir_all_durable(archive_dir)?;
     let marker = format!("{timeline}\n{generation}\n");
-    write_file_atomic_replace(archive_dir, WAL_ARCHIVE_MARKER_FILE, marker.as_bytes())
+    write_archive_file(archive_dir, WAL_ARCHIVE_MARKER_FILE, marker.as_bytes())
 }
 
 /// The `(timeline, generation)` of the marker, `None` if there is none that can be read.
@@ -4953,6 +5050,10 @@ impl WalStore for ArchivingWalStore {
         self.inner.truncate(new_len)
     }
 
+    fn prepare_reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.inner.prepare_reset(header)
+    }
+
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
         self.reset_with_wal_observer(header, &mut |_| {})
     }
@@ -5260,6 +5361,119 @@ mod tests {
         let mut flipped = wal.clone();
         flipped[first_end + WAL_FRAME_HEADER_SIZE + 40] ^= 1;
         open(&flipped).expect_err("a commit is damaged");
+    }
+
+    #[test]
+    fn a_full_archive_disk_keeps_the_log_to_be_archived_later() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_full_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let archive = dir.join("archive");
+        let mut log = MemWalStore::new();
+        log.reset(&WalHeader::new(1).encode()).unwrap();
+        let config = WalArchiveConfig::new(&archive);
+        let mut store = ArchivingWalStore::new(Box::new(log), config).unwrap();
+        let mut frames = Vec::new();
+        encode_checkpoint_frame(&mut frames, 1, 1, 0);
+        store.append(&frames).unwrap();
+        let before = store.read_all().unwrap();
+
+        ARCHIVE_DISK_IS_FULL.set(true);
+        let next = WalHeader::new(2).encode();
+        let err = store.reset(&next).expect_err("the archive is full");
+        assert!(matches!(err, StorageError::DiskFull(_)), "{err}");
+        assert_eq!(store.read_all().unwrap(), before);
+
+        ARCHIVE_DISK_IS_FULL.set(false);
+        store.reset(&next).unwrap();
+        assert_eq!(store.len().unwrap(), WAL_HEADER_SIZE as u64);
+        assert!(archive.join(wal_archive_file_name(1)).exists());
+        assert!(archive.join(wal_archive_meta_name(1)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_opens_while_its_wal_archive_is_full() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_open_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::storage::PersistentStoreConfig {
+            wal_archive_dir: Some(dir.join("archive")),
+            ..Default::default()
+        };
+        let open =
+            || crate::storage::PersistentStore::open_with_config(dir.join("data"), config.clone());
+        drop(open().unwrap());
+        // The second start marks the archive, which has no segment yet.
+        ARCHIVE_DISK_IS_FULL.set(true);
+        let opened = open().map(drop);
+        ARCHIVE_DISK_IS_FULL.set(false);
+        opened.expect("the marker can wait");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A log that ends in its checkpoint and waits for the archive has every commit, and so does
+    /// a backup taken then.
+    #[test]
+    fn a_backup_while_the_log_waits_for_the_archive_has_every_commit() {
+        use crate::{Catalog, Session, SessionConfig, catalog::SharedCatalog};
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_held_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::storage::PersistentStoreConfig {
+            wal_archive_dir: Some(dir.join("archive")),
+            ..Default::default()
+        };
+        let catalog = Catalog::open_with_config(dir.join("data"), config).unwrap();
+        let catalog = SharedCatalog::from_catalog(catalog);
+        let mut session = Session::with_shared_catalog(SessionConfig::default(), catalog.clone());
+        session.execute_one("CREATE TABLE t (id INT)").unwrap();
+        session.execute_one("INSERT INTO t VALUES (1)").unwrap();
+
+        ARCHIVE_DISK_IS_FULL.set(true);
+        let err = catalog.checkpoint().expect_err("the archive is full");
+        assert!(matches!(err, StorageError::DiskFull(_)), "{err}");
+        session
+            .execute_one("INSERT INTO t VALUES (2)")
+            .expect_err("nothing can be written");
+        let backup = dir.join("backup");
+        crate::admin::hot_backup_shared_catalog(&catalog, None, &backup, None, None).unwrap();
+        ARCHIVE_DISK_IS_FULL.set(false);
+        let restored = crate::admin::restore_backup(&backup, dir.join("restored")).unwrap();
+        assert_eq!(restored.total_rows, 1);
+        crate::admin::seed_replica_from_backup(&backup, dir.join("replica")).unwrap();
+
+        catalog.checkpoint().unwrap();
+        session.execute_one("INSERT INTO t VALUES (3)").unwrap();
+        // And the archive goes on from it.
+        catalog.checkpoint().unwrap();
+        let latest = crate::admin::restore_backup_pitr(
+            &backup,
+            dir.join("archive"),
+            dir.join("latest"),
+            &crate::admin::PitrRestoreOptions::latest(),
+        )
+        .unwrap();
+        assert_eq!(latest.total_rows, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sync can only fail for real on something that is not a file: here the log is
+    /// `/dev/null`, which takes all writes and no sync.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_sync_while_making_room_in_the_log_is_reported() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = FileWalStore::open(&dir).unwrap();
+        store.reset(&WalHeader::new(1).encode()).unwrap();
+        store.file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        store.cursor_at_write_pos = false;
+        let err = store.append(&[1; 100]).expect_err("the sync failed");
+        assert!(matches!(err, StorageError::WalHalted(_)), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A crash inside the recycle must leave the completed log or the new one, never an empty file:
