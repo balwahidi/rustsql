@@ -2114,8 +2114,7 @@ impl BTree {
 
     /// Finds the leaf and slot where `key` is (`Ok`) or belongs (`Err`). `leaf_hint` is the leaf of the
     /// previous key of a run: neighbouring keys mostly share it, which saves the way from the root.
-    /// The leaf of `key` and its slot there. `guess` is a slot of the hinted leaf that is looked
-    /// at before the leaf is searched.
+    /// `guess` is a slot of that leaf that is looked at before the leaf is searched.
     fn find_slot<P: PageAccess + ?Sized>(
         pager: &mut P,
         root_page_id: u32,
