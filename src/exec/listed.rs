@@ -47,15 +47,42 @@ fn string_operand(expr: &Expr<'_>, type_of: &TypeOf<'_>) -> Option<bool> {
     }
 }
 
+/// Whether any of the operands has a parameter in it.
+pub(super) fn has_parameter<'a, 'e: 'a>(mut operands: impl Iterator<Item = &'a Expr<'e>>) -> bool {
+    operands.any(|e| expr_any(e, &|kind| matches!(kind, ExprKind::Placeholder(_))))
+}
+
 /// Whether an `IN` list compares everything as dates and times: all operands are strings, dates or
 /// times, and one of them is a date. Then `'b' IN (date_column, 'c')` is true, as neither is a date.
+/// A list of constants that are all dates compares no other way, so it is left as it is.
 pub(super) fn compares_as_moments(
     target: &Expr<'_>,
     list: &[Expr<'_>],
     type_of: &TypeOf<'_>,
 ) -> bool {
+    // What a number or a parameter is beside is found without the types of the others.
+    let is_number = |e: &Expr<'_>| {
+        matches!(
+            e.kind,
+            ExprKind::IntLit(_)
+                | ExprKind::DecLit(_)
+                | ExprKind::BoolLit(_)
+                | ExprKind::UnaryNeg(_)
+                | ExprKind::Placeholder(_)
+        )
+    };
+    let operands = || std::iter::once(target).chain(list);
+    if operands().any(is_number) || list.iter().all(is_date_in_text) {
+        return false;
+    }
+    if list.iter().all(is_date_constant)
+        && type_of(target).is_some_and(is_date_type)
+        && !matches!(target.kind, ExprKind::Placeholder(_))
+    {
+        return false;
+    }
     let mut has_date = false;
-    for expr in std::iter::once(target).chain(list) {
+    for expr in operands() {
         if matches!(expr.kind, ExprKind::NullLit) {
             continue;
         }
@@ -65,6 +92,25 @@ pub(super) fn compares_as_moments(
         }
     }
     has_date
+}
+
+/// Whether an item is `NULL` or a string that is a whole date.
+fn is_date_in_text(item: &Expr<'_>) -> bool {
+    match &item.kind {
+        ExprKind::NullLit => true,
+        ExprKind::StrLit(text) => convert::parse_moment(text).is_some_and(|m| !m.truncated),
+        _ => false,
+    }
+}
+
+/// [`is_date_in_text`], or `DATE '..'` and `TIMESTAMP '..'`.
+fn is_date_constant(item: &Expr<'_>) -> bool {
+    match &item.kind {
+        ExprKind::FuncCall { name, .. } => ["DATE LITERAL", "TIMESTAMP LITERAL"]
+            .iter()
+            .any(|literal| name.eq_ignore_ascii_case(literal)),
+        _ => is_date_in_text(item),
+    }
 }
 
 /// Whether two values that a list compares as dates and times are equal. What is no date is the
@@ -87,7 +133,29 @@ pub(super) fn moments_equal(
             place
         })
     };
-    Ok(TriBool::from_bool(place(left)? == place(right)?))
+    let (left_place, right_place) = (place(left)?, place(right)?);
+    // Strings with a zero month or day are dates only to those that spell the same.
+    let is_partial = |place| place != zero && !convert::is_moment(place);
+    if is_partial(left_place) || is_partial(right_place) {
+        let text = |value| convert::numeric_text(value).map(Cow::into_owned);
+        return Ok(TriBool::from_bool(text(left) == text(right)));
+    }
+    Ok(TriBool::from_bool(left_place == right_place))
+}
+
+/// Whether a type is one of strings.
+pub(super) fn is_string_type(col: Option<ColumnType>) -> bool {
+    col.is_some_and(|col| {
+        col.is_text_like()
+            || matches!(
+                col,
+                ColumnType::Enum
+                    | ColumnType::Set
+                    | ColumnType::Binary(_)
+                    | ColumnType::VarBinary(_)
+                    | ColumnType::Blob
+            )
+    })
 }
 
 /// A date or time as its text, which is what it is next to a string in a list or a `CASE`.
@@ -128,10 +196,11 @@ fn year_as_date<'a>(year: u16) -> EvalValue<'a> {
 pub(super) fn result_beside_date(
     expr: &Expr<'_>,
     value: &mut EvalValue<'_>,
-    other: &EvalValue<'_>,
+    (other_expr, other): (&Expr<'_>, &EvalValue<'_>),
 ) {
     if !matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_))
         || !matches!(&expr.kind, ExprKind::ScalarSubquery(query) if constants::selected(query).is_none())
+        || choices::is_nullif(other_expr)
     {
         return;
     }
@@ -187,6 +256,7 @@ pub(super) fn reject_no_date(
     ctx: EvalCtx<'_>,
     params: &[Value],
     subq: Option<&mut SubqueryExecCtx<'_, '_>>,
+    span: Span,
 ) -> Result<(), SqlError> {
     let Some(selected) = selected_of_rows(query) else {
         return Ok(());
@@ -195,21 +265,33 @@ pub(super) fn reject_no_date(
         return Ok(());
     }
     let is_no_date = |text: &str| convert::compared_moment(text).is_none();
-    let (col_type, text, span) = if constants::is_constant(selected) {
+    // What a function such as `USER()` gives is not refused.
+    let is_literal = |e: &Expr<'_>| {
+        matches!(
+            e.kind,
+            ExprKind::StrLit(_) | ExprKind::HexLit(_) | ExprKind::BitLit(_)
+        )
+    };
+    let (col_type, text, span) = if is_literal(selected) {
         let constant = eval_expr_inner(selected, None, EvalSource::None, None, ctx, params, "")?;
         match convert::numeric_text(&constant) {
             Some(text) if !convert::is_plain_number(&constant) && is_no_date(&text) => {
-                let col_type = operand_type(target, scope, ctx, params, subq.as_deref());
+                let col_type = operand_type(target, scope, ctx, params, subq.as_deref())
+                    .filter(|_| !choices::is_nullif(target));
                 (col_type, text.into_owned(), selected.span)
             }
             _ => return Ok(()),
         }
     } else {
-        let is_text = matches!(value, EvalValue::Text(_) | EvalValue::Bytes(_));
-        let text = convert::numeric_text(value).filter(|text| is_text && is_no_date(text));
-        let (Some(text), Some(sq)) = (text.filter(|_| constants::is_constant(target)), subq) else {
+        let text =
+            convert::numeric_text(value).filter(|text| is_literal(target) && is_no_date(text));
+        let (Some(text), Some(sq)) = (text, subq) else {
             return Ok(());
         };
+        // The types of a correlated subquery would be found again for each outer row.
+        if !sq.uncorrelated.contains(&(span.start, span.end)) || choices::is_nullif(selected) {
+            return Ok(());
+        }
         let parent = sq.outer.map(OuterScope::Ctx);
         let child = scope.map(|scope| OuterScope::Scope {
             scope,
@@ -234,15 +316,16 @@ pub(super) fn reject_no_date(
 }
 
 /// A hexadecimal literal that a subquery selects from a table is a number next to a number, as one
-/// that it selects without a table.
+/// that it selects without a table. `is_number` tells the type of the operand beside it: the set is
+/// the same for every row.
 pub(super) fn numbers_of_literal(
     query: &QueryBody<'_>,
-    beside: &EvalValue<'_>,
+    is_number: impl FnOnce() -> bool,
     rows: &mut [Vec<Value>],
 ) {
     let literal = selected_of_rows(query)
         .filter(|e| matches!(e.kind, ExprKind::HexLit(_) | ExprKind::BitLit(_)));
-    let Some(literal) = literal.filter(|_| convert::is_plain_number(beside)) else {
+    let Some(literal) = literal.filter(|_| is_number()) else {
         return;
     };
     for value in rows.iter_mut().flatten() {
@@ -255,6 +338,11 @@ pub(super) fn numbers_of_literal(
             }
         }
     }
+}
+
+/// Whether a subquery selects a column of a table as it is, whose years a constant reads.
+pub(super) fn selects_column(query: &QueryBody<'_>) -> bool {
+    selected_of_rows(query).is_some_and(|e| matches!(e.kind, ExprKind::Column { .. }))
 }
 
 /// Whether the value of a column and one that a subquery selects can need [`conform_columns`], or

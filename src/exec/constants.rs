@@ -59,31 +59,10 @@ impl Constants<'_> {
                 self.beside(x, &items, expr.span, false)
             }
             ExprKind::Between {
-                expr: x,
-                low,
-                high,
-                negated,
-            } => {
-                // MySQL takes equal bounds of a date for `=`.
-                if !negated && self.is_date(x) && is_constant(low) && rollup::same_expr(low, high) {
-                    return self.beside(x, &[low], expr.span, true);
-                }
-                self.bounds(x, [low, high], expr.span)
-            }
+                expr: x, low, high, ..
+            } => self.bounds(x, [low, high], expr.span),
             _ => Ok(()),
         }
-    }
-
-    fn is_date(&self, expr: &Expr<'_>) -> bool {
-        let (ctx, params) = (self.ctx, self.params);
-        let inferred = infer_expr_type(expr, self.scope, None, self.outer, None, ctx, params, 0);
-        matches!(
-            inferred,
-            Ok((
-                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
-                _
-            ))
-        )
     }
 
     fn is_condition(&self) -> bool {
@@ -469,6 +448,9 @@ pub(super) struct InItems<'e> {
     are_alike: OnceCell<bool>,
     has_column: OnceCell<bool>,
     are_constant_numbers: OnceCell<bool>,
+    /// Whether strings and times compare as in a list of two or more that is only read and has no
+    /// parameter.
+    pub(super) as_texts: bool,
     /// Whether everything is compared as dates and times, see [`listed::compares_as_moments`].
     pub(super) as_moments: bool,
 }
@@ -483,6 +465,7 @@ impl<'e> InItems<'e> {
             are_alike: OnceCell::new(),
             has_column: OnceCell::new(),
             are_constant_numbers: OnceCell::new(),
+            as_texts: false,
             as_moments: false,
         }
     }
@@ -545,6 +528,10 @@ impl<'e> InItems<'e> {
             _ => ColumnType::DateTime,
         };
         convert::is_literal_of(column, item)
+    }
+
+    pub(super) fn has_parameter(&self) -> bool {
+        (self.items.iter()).any(|item| matches!(item.kind, ExprKind::Placeholder(_)))
     }
 
     pub(super) fn has_number(&self) -> bool {

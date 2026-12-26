@@ -13790,7 +13790,7 @@ fn values_beside(
 #[allow(clippy::too_many_arguments)]
 fn eval_in_subquery(
     lhs: &EvalValue<'_>,
-    of_row: bool,
+    operand: &Expr<'_>,
     lhs_coll: DerivedCollation,
     query: &QueryBody<'_>,
     negated: bool,
@@ -13866,12 +13866,15 @@ fn eval_in_subquery(
         Some(found) => (found.rows, found.collation),
         None => values_beside(lhs, query, expr_span, ctx, params, eff_outer, sq)?,
     };
-    listed::numbers_of_literal(query, lhs, &mut rows);
+    let is_number =
+        || operand_type(operand, scope, ctx, params, Some(sq)).is_some_and(ColumnType::is_number);
+    listed::numbers_of_literal(query, is_number, &mut rows);
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
+    let of_row = expr_has_any_column(operand);
     in_set.of_columns = of_row && in_set.are_of_rows;
-    in_set.reads_years = !of_row && in_set.are_of_rows;
+    in_set.reads_years = !of_row && listed::selects_column(query);
     in_set.is_looked_up =
         is_uncorrelated && in_set.can_look_up() && !ctx.config.functions.is_semijoin(expr_span);
     in_set.drops_times = dates::is_joined(expr_span, sq.uncorrelated);
@@ -13958,7 +13961,7 @@ fn eval_quantified_set(
 #[allow(clippy::too_many_arguments)]
 fn eval_quantified_subquery(
     lhs: &EvalValue<'_>,
-    of_row: bool,
+    operand: &Expr<'_>,
     lhs_coll: DerivedCollation,
     op: BinaryOp,
     quantifier: SubqueryQuantifier,
@@ -14036,14 +14039,18 @@ fn eval_quantified_subquery(
     };
     // MySQL rewrites `ALL` and `ANY` that order to a `MIN` or `MAX`, which of a constant is a
     // string.
+    let of_row = expr_has_any_column(operand);
     if of_row || matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
-        listed::numbers_of_literal(query, lhs, &mut rows);
+        let is_number = || {
+            operand_type(operand, scope, ctx, params, Some(sq)).is_some_and(ColumnType::is_number)
+        };
+        listed::numbers_of_literal(query, is_number, &mut rows);
     }
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
     in_set.of_columns = of_row && in_set.are_of_rows;
-    in_set.reads_years = !of_row && in_set.are_of_rows;
+    in_set.reads_years = !of_row && listed::selects_column(query);
     in_set.is_looked_up =
         is_uncorrelated && in_set.can_look_up() && !ctx.config.functions.is_semijoin(expr_span);
     in_set.drops_times = dates::is_joined(expr_span, sq.uncorrelated);
@@ -14495,8 +14502,14 @@ fn eval_bool_with_upsert(
             {
                 let digits =
                     || exact_time::fraction_digits(selected, scope, aliases, ctx, params, sq);
-                round_beside((target, &v), (low, &mut lo), digits);
-                round_beside((target, &v), (high, &mut hi), digits);
+                for (bound, value) in [(low, &mut lo), (high, &mut hi)] {
+                    if !(convert::is_unread_by_timestamp(bound)
+                        && operand_type(selected, scope, ctx, params, sq)
+                            == Some(ColumnType::Timestamp))
+                    {
+                        round_beside((target, &v), (bound, value), digits);
+                    }
+                }
             }
             let operands = [(target, v), (low, lo), (high, hi)];
             let outer = sq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
@@ -14518,7 +14531,15 @@ fn eval_bool_with_upsert(
                         sq.map_or(0, |sq| sq.depth),
                     )
                 },
-                || choices::is_stored_column(selected, scope, aliases),
+                || {
+                    // A write fails for what a `TIMESTAMP` does not read.
+                    let is_timestamp = || {
+                        let col = operand_type(selected, scope, ctx, params, sq);
+                        col == Some(ColumnType::Timestamp)
+                    };
+                    choices::is_stored_column(selected, scope, aliases)
+                        && !(ctx.config.functions.strict_writes() && is_timestamp())
+                },
             )?;
             Ok(if *negated { res.not() } else { res })
         }
@@ -14551,7 +14572,12 @@ fn eval_bool_with_upsert(
             };
             let mut acc = TriBool::False;
             let mut listed = constants::InItems::new(list);
-            listed.as_moments = list.len() > 1
+            // What a list does to strings and times applies to a list of two or more that is only read
+            // and has no parameter.
+            listed.as_texts = list.len() > 1
+                && !ctx.config.functions.strict_writes()
+                && !listed::has_parameter(std::iter::once(compared).chain(list));
+            listed.as_moments = listed.as_texts
                 && listed::compares_as_moments(compared, list, &|e| {
                     operand_type(e, scope, ctx, params, subq.as_deref())
                 });
@@ -14592,7 +14618,19 @@ fn eval_bool_with_upsert(
                         )
                     });
                 }
-                if list.len() > 1 && !listed.as_moments && convert::is_string(&v) {
+                // Only an operand whose type is a string compares so: a date can come as its text.
+                if listed.as_texts
+                    && !listed.as_moments
+                    && convert::is_string(&v)
+                    && scan::is_temporal(&iv)
+                    && listed::is_string_type(operand_type(
+                        compared,
+                        scope,
+                        ctx,
+                        params,
+                        subq.as_deref(),
+                    ))
+                {
                     listed::as_column_text(&mut iv, || {
                         let item = choices::named(item, aliases);
                         let subq = subq.as_deref();
@@ -14684,10 +14722,10 @@ fn eval_bool_with_upsert(
                 ctx,
                 params,
                 subq.as_deref_mut(),
+                expr.span,
             )?;
-            let of_row = expr_has_any_column(target);
             eval_in_subquery(
-                &lhs, of_row, lhs_coll, query, *negated, expr.span, scope, src, ctx, params, subq,
+                &lhs, target, lhs_coll, query, *negated, expr.span, scope, src, ctx, params, subq,
             )
         }
         ExprKind::QuantifiedSubquery {
@@ -14732,8 +14770,9 @@ fn eval_bool_with_upsert(
                 operand_collation(target, scope, aliases, ctx, params, &mut subq)?
             };
             let lhs = literal_beside(target, lhs, query, scope, ctx, params, &mut subq);
+            // MySQL rewrites them in every condition, and not in the list of what is selected.
             let is_rewritten =
-                context == "where clause" && !matches!(op, BinaryOp::Eq | BinaryOp::Neq);
+                context != "field list" && !matches!(op, BinaryOp::Eq | BinaryOp::Neq);
             listed::reject_no_date(
                 (target, &lhs),
                 query,
@@ -14742,11 +14781,11 @@ fn eval_bool_with_upsert(
                 ctx,
                 params,
                 subq.as_deref_mut(),
+                expr.span,
             )?;
-            let of_row = expr_has_any_column(target);
             eval_quantified_subquery(
                 &lhs,
-                of_row,
+                target,
                 lhs_coll,
                 *op,
                 *quantifier,
@@ -15056,7 +15095,13 @@ fn is_between<'a>(
         };
         let bounds = [(low, &lo), (high, &hi)];
         let is_timestamp = type_of(target).is_ok_and(|(col, _)| col == ColumnType::Timestamp);
-        match convert::bounds_of_column(&v, bounds, of_moments, is_timestamp, ctx, span)? {
+        // A `NULLIF` of a date is none to MySQL, and `NULL` written so has no type.
+        let null_type = |expr: &Expr<'_>| {
+            let col = type_of(expr).ok().map(|(col, _)| col);
+            col.filter(|_| !choices::is_nullif(expr) && !is_null_of_no_type(expr, params))
+        };
+        match convert::bounds_of_column(&v, bounds, of_moments, null_type, is_timestamp, ctx, span)?
+        {
             convert::Bounds::Unread => {}
             convert::Bounds::Read([low, high]) => (lo, hi) = (low, high),
             convert::Bounds::Apart([low, high]) => return Ok(low.and(high)),
@@ -15166,25 +15211,44 @@ fn equals_item<'a>(
     }
     // Next to a number a date or time in a list is the number that its digits spell, unless it is
     // that of a column and MySQL converts the whole list to the type of the column. If it cannot
-    // convert all numbers, those that it can never match.
-    if scan::is_temporal(&v)
-        && choices::is_number_beside(item, &iv, target)
-        && !(is_column && is_converted && listed.are_constant_numbers())
-    {
-        if is_column && listed.are_constant_numbers() && listed.is_of_type_of(&v, item) {
-            return Ok(TriBool::False);
+    // convert all numbers, those that it can never match, but the zero time.
+    if listed.as_texts {
+        if scan::is_temporal(&v)
+            && choices::is_number_beside(item, &iv, target)
+            && !(is_column && is_converted && listed.are_constant_numbers())
+        {
+            let is_zero = |value: &EvalValue<'_>| convert::double(value) == Some(0.0);
+            if is_column && listed.are_constant_numbers() && listed.is_of_type_of(&v, item) {
+                let both = is_zero(&iv) && is_zero(&convert::temporal_number(&v));
+                return Ok(TriBool::from_bool(both));
+            }
+            v = convert::temporal_number(&v);
         }
-        v = convert::temporal_number(&v);
+        if scan::is_temporal(&iv) && choices::is_number_beside(target, &v, item) {
+            iv = convert::temporal_number(&iv);
+        }
+    } else {
+        if scan::is_temporal(&v)
+            && is_column
+            && choices::is_number_beside(item, &iv, target)
+            && listed.has_parameter()
+        {
+            // A column only reads the numbers of a list without parameters as dates.
+            v = convert::temporal_number(&v);
+        }
+        constants::result_as_number((target, &mut v), (item, &iv));
     }
-    if scan::is_temporal(&iv) && choices::is_number_beside(target, &v, item) {
-        iv = convert::temporal_number(&iv);
-    }
-    // In a list a string compares with a date or time as with its text.
-    if convert::is_string(&v) && !matches!(target.kind, ExprKind::Placeholder(_)) {
-        listed::as_text(&mut iv);
+    // In a list that is only read, a string compares with a date or time as with its text, which
+    // is then what the item is here.
+    if !listed.as_texts
+        && convert::is_string(&v)
+        && (expr_has_any_column(target) || is_time_beside_text(item, &iv, target))
+    {
+        convert::time_as_text(&mut iv);
     }
     // Next to a `TIME` a hexadecimal literal in a list is the string of its bytes.
-    if matches!(v, EvalValue::Time(_))
+    if listed.as_texts
+        && matches!(v, EvalValue::Time(_))
         && let EvalValue::Bytes(bytes) = &iv
     {
         iv = EvalValue::Text(Cow::Owned(String::from_utf8_lossy(bytes).into_owned()));
@@ -15196,11 +15260,14 @@ fn equals_item<'a>(
     convert::beside(item, year, &mut iv, &v);
     // A `TIME` compares with a string as with its text, unless its column converts the whole list
     // of constants, or the list also has numbers or columns and the string is only a time.
-    if matches!(v, EvalValue::Time(_))
-        && convert::is_string(&iv)
-        && !(is_column && is_converted && !listed.has_column())
-        && !((listed.has_number() || listed.has_column()) && listed::is_only_a_time(&iv))
-    {
+    let is_time = || listed::is_only_a_time(&iv);
+    let is_read_as_time = if listed.as_texts {
+        is_column && is_converted && !listed.has_column()
+            || (listed.has_number() || listed.has_column()) && is_time()
+    } else {
+        is_column && (is_converted || listed.has_number() && is_time()) || listed.has_column()
+    };
+    if convert::is_string(&iv) && !is_read_as_time {
         convert::time_as_text(&mut v);
     }
     compare_eval_values_collated(&v, &iv, BinaryOp::Eq, collation, ctx, span)
@@ -15242,8 +15309,8 @@ fn round_beside(
 
 /// [`convert::beside`] for both operands of a comparison.
 fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut EvalValue<'a>)) {
-    listed::result_beside_date(left.0, left.1, right.1);
-    listed::result_beside_date(right.0, right.1, left.1);
+    listed::result_beside_date(left.0, left.1, (right.0, right.1));
+    listed::result_beside_date(right.0, right.1, (left.0, left.1));
     // Next to a column a constant is not read as a `DOUBLE`.
     let is_exact = |constant: &Expr<'_>, other: &Expr<'_>| {
         expr_is_deterministic_const(constant) && matches!(other.kind, ExprKind::Column { .. })
@@ -15441,9 +15508,10 @@ fn reject_invalid_temporal(
     right: (&Expr<'_>, &EvalValue<'_>),
     ctx: EvalCtx<'_>,
 ) -> Result<(), SqlError> {
-    for ((_, temporal), (expr, constant)) in [(left, right), (right, left)] {
+    for ((temporal_expr, temporal), (expr, constant)) in [(left, right), (right, left)] {
         if matches!(temporal, EvalValue::Date(_) | EvalValue::DateTime(_))
-            && matches!(constant, EvalValue::Text(_) | EvalValue::Bytes(_))
+            && (matches!(constant, EvalValue::Text(_))
+                || matches!(constant, EvalValue::Bytes(_)) && !choices::is_nullif(temporal_expr))
             && !expr_has_any_column(expr)
             && !ctx.config.functions.strict_writes()
         {

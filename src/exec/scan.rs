@@ -2077,6 +2077,16 @@ impl<'c> Compiler<'c> {
         }
     }
 
+    /// The type of a column, also of a derived table, which [`Self::column_type`] leaves out.
+    fn declared_type(&self, node: &Node<'_>) -> Option<ColumnType> {
+        match node {
+            Node::Column(idx) => {
+                find_col_def_by_global(self.env.scope, *idx).map(|(_, column)| column.col_type)
+            }
+            _ => None,
+        }
+    }
+
     fn static_type(&self, expr: &Expr<'_>) -> Option<ColumnType> {
         let outer = self.env.outer.map(OuterScope::Ctx);
         let (scope, ctx) = (Some(self.env.scope), self.env.ctx);
@@ -2904,6 +2914,15 @@ impl<'c> Compiler<'c> {
                     };
                     items.push(constant);
                 }
+                // Next to what is no date or time, a date in a list is a text or a number.
+                if list.len() > 1
+                    && items.iter().any(is_temporal)
+                    && !(self.declared_type(&node)).is_some_and(is_temporal_type)
+                {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted_pred(expr));
+                }
                 let pred = self.int_in(&node, &items).unwrap_or_else(|| {
                     let mut in_list = InList::new(items, collation, expr.span);
                     if self.compares_by_row([&node]) {
@@ -3098,7 +3117,7 @@ impl<'c> Compiler<'c> {
         };
         matches!(expr.kind, ExprKind::ScalarSubquery(_))
             && matches!(
-                (value, self.column_type(other)),
+                (value, self.declared_type(other)),
                 (Node::Const(v), Some(col)) if !matches!(v, EvalValue::Null)
                     && (temporal(v) != is_temporal_type(col)
                         && !(matches!(v, EvalValue::Time(_)) && is_string_type(col))
