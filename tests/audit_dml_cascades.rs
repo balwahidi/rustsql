@@ -291,6 +291,14 @@ fn a_limit_counts_the_rows_that_are_deleted() {
         A: ROLLBACK
         A: DELETE FROM t WHERE id > 1 ORDER BY id LIMIT 2 -> 2
         A: SELECT * FROM t -> 1,1; 5,5
+        0: CREATE TABLE a (id INT PRIMARY KEY, b INT, k INT)
+        0: CREATE TABLE b (id INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES a (id) ON DELETE CASCADE)
+        0: ALTER TABLE a ADD FOREIGN KEY (b) REFERENCES b (id) ON DELETE CASCADE
+        0: INSERT INTO a (id) VALUES (1),(2),(3),(4)
+        0: INSERT INTO b VALUES (10,1),(30,3)
+        0: UPDATE a SET b = 10 WHERE id = 2
+        A: DELETE FROM a ORDER BY id LIMIT 2 -> 2
+        A: SELECT id FROM a -> 4
         "#,
     );
 }

@@ -69,6 +69,7 @@ mod maintenance;
 mod metadata_access;
 pub(crate) use column_extra::{column_extra, stored_default};
 use column_extra::{stamp_on_update, without_default};
+use live_reads::{cascades_to_itself, may_cascade_to_itself};
 mod auto_ids;
 mod buffered_rows;
 mod comments;
@@ -26107,16 +26108,6 @@ fn validate_set_null_unique_and_keys(
     Ok(())
 }
 
-/// Whether a delete of a row of the table can take other rows of it, which then do not count to
-/// the `LIMIT` of the statement.
-fn cascades_to_itself(schema: &TableSchema, ctx: EvalCtx<'_>) -> bool {
-    ctx.config.foreign_key_checks
-        && schema.foreign_keys.iter().any(|fk| {
-            fk.on_delete == OnDeleteAction::Cascade
-                && fk.ref_table.eq_ignore_ascii_case(&schema.name)
-        })
-}
-
 fn plan_delete_with_fks_in_memory(
     tables: &BTreeMap<String, Table>,
     target_key: &str,
@@ -30710,7 +30701,7 @@ fn exec_delete_in_memory(
         params,
         user_filter,
     )?;
-    let cascades = cascades_to_itself(&schema, ctx);
+    let cascades = may_cascade_to_itself(&schema, ctx);
     let order = match resolved_limit {
         Some(limit) if cascades => Order::Limited(limit),
         _ => Order::AsGiven,
@@ -30881,7 +30872,7 @@ fn exec_delete_persistent(
         params,
         user_filter,
     )?;
-    let cascades = cascades_to_itself(&schema, ctx);
+    let cascades = may_cascade_to_itself(&schema, ctx);
     let order = match resolved_limit {
         Some(limit) if cascades => Order::Limited(limit),
         _ => Order::AsGiven,
@@ -34302,7 +34293,9 @@ fn exec_delete_concurrent(
     }
 
     let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
-    let cascades = cascades_to_itself(&schema, ctx);
+    // Without the limit more rows are locked, so it is only left out when it has to be.
+    let cascades =
+        resolved_limit.is_some() && cascades_to_itself(&sc.lock(), &target_db, &schema, ctx);
     let order = match resolved_limit {
         Some(limit) if cascades => Order::Limited(limit),
         _ => Order::AsGiven,
@@ -43316,7 +43309,9 @@ impl Session {
                     affected_rows: 0,
                 });
             }
-            let cascades = cascades_to_itself(&schema, sess.make_eval_ctx());
+            let eval_ctx = sess.make_eval_ctx();
+            let cascades = resolved_limit.is_some()
+                && sess.with_catalog(|cat| cascades_to_itself(cat, &target_db, &schema, eval_ctx));
             let matched = sess.read_and_lock(|sess| {
                 sess.collect_single_table_matches_in_active_tx(
                     &storage_key,
