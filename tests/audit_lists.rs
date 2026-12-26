@@ -325,3 +325,45 @@ fn what_is_no_date_next_to_a_subquery_is_refused() {
         ),
     ]);
 }
+
+#[test]
+fn a_time_in_a_list_is_its_text_next_to_a_string_that_is_more_than_a_time() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, tm3 TIME(3), s VARCHAR(30), c DECIMAL(10,1))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'10:00:00','10:00:00','10:00',7), (2,'10:00:00','10:00:00.5','2024-01-05 10:00:00',100000), (3,'10:00:00','10:00:00','10:00:00.000',NULL)",
+            "OK 3",
+        ),
+        (
+            "SELECT id, tm IN ('10:00', 7), tm IN ('10:00', '7'), tm IN (s, 7), tm IN (s, 'q'), tm IN ('10:00', NULL), tm IN ('10:00', TIME'01:00:00'), tm IN ('10:00', c), tm IN (0x35, '10:00'), tm IN (NULL, 0x35) FROM t ORDER BY id",
+            "1|1|1|1|1|NULL|0|1|1|NULL;2|1|1|0|0|NULL|0|1|1|NULL;3|1|1|1|1|NULL|0|1|1|NULL",
+        ),
+        (
+            "SELECT id, CASE tm WHEN s THEN 1 ELSE 0 END, CASE tm WHEN '10:00' THEN 1 ELSE 0 END, CASE tm WHEN '2024-01-05 10:00:00' THEN 1 ELSE 0 END, CASE TIME'10:00:00' WHEN s THEN 1 ELSE 0 END, CASE s WHEN tm3 THEN 1 ELSE 0 END, CASE '10:00:00' WHEN tm3 THEN 1 ELSE 0 END, s IN (tm3, 'q') FROM t ORDER BY id",
+            "1|1|1|0|1|0|0|0;2|0|1|0|0|0|0|0;3|1|1|0|1|1|0|1",
+        ),
+        ("SELECT id FROM t WHERE s IN (tm3, 'q') ORDER BY id", "3"),
+    ]);
+}
+
+#[test]
+fn numbers_with_a_zero_month_or_day_are_dates_in_a_list() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, KEY(d))",
+            "OK 0",
+        ),
+        ("INSERT INTO t VALUES (1,'2024-01-05')", "OK 1"),
+        (
+            "SELECT d IN (20240105, 100000), d IN (20240105, 100000.5), d IN (20240105, 101), d IN (20240105, 7), d IN (20240105, 1000101), d IN (20240105, 99999999), d IN (20240105, -10000), d IN (20240105, 20240105e0), d IN (20240105, 2024) FROM t",
+            "1|1|1|0|1|0|0|1|0",
+        ),
+        (
+            "SELECT id FROM t WHERE d IN (20240105, 100000) ORDER BY id",
+            "1",
+        ),
+    ]);
+}

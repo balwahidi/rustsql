@@ -14592,6 +14592,13 @@ fn eval_bool_with_upsert(
                         )
                     });
                 }
+                if list.len() > 1 && !listed.as_moments && convert::is_string(&v) {
+                    listed::as_column_text(&mut iv, || {
+                        let item = choices::named(item, aliases);
+                        let subq = subq.as_deref();
+                        exact_time::fraction_digits(item, scope, aliases, ctx, params, subq)
+                    });
+                }
                 let eq = equals_item((compared, v), (item, iv), &listed, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
                 if acc == TriBool::True {

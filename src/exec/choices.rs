@@ -936,7 +936,17 @@ impl<'a> Row<'_, 'a, '_> {
             let resolved = resolve_binary_collation(of_operand, of_item, Some(when.span))?;
             // A string compares with a date or time as with its text.
             if convert::is_string(&value) && !matches!(operand.kind, ExprKind::Placeholder(_)) {
-                listed::as_text(&mut item);
+                listed::as_column_text(&mut item, || {
+                    let subq = subq.as_deref();
+                    exact_time::fraction_digits(
+                        when,
+                        self.scope,
+                        self.aliases,
+                        self.ctx,
+                        self.params,
+                        subq,
+                    )
+                });
             }
             // And only a string that is just a time is read as one.
             if matches!(value, EvalValue::Time(_))

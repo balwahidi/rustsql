@@ -101,6 +101,21 @@ pub(super) fn as_text(value: &mut EvalValue<'_>) {
     *value = EvalValue::Text(Cow::Owned(text));
 }
 
+/// [`as_text`] for the value of a column, which has the `digits` of its type after the point.
+pub(super) fn as_column_text(value: &mut EvalValue<'_>, digits: impl FnOnce() -> u8) {
+    let is_timed = matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_));
+    as_text(value);
+    if let EvalValue::Text(text) = value
+        && is_timed
+    {
+        let fsp = usize::from(digits().min(6));
+        if fsp > 0 {
+            let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+            *text = Cow::Owned(format!("{whole}.{:0<fsp$.fsp$}", fraction));
+        }
+    }
+}
+
 /// A `YEAR` next to a date of a subquery: the year without a month and a day.
 fn year_as_date<'a>(year: u16) -> EvalValue<'a> {
     let place = convert::compared_moment(&format!("{year:04}-00-00"));
