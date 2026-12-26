@@ -171,8 +171,9 @@ report and notes on how the code works are in `docs/audit/`.
   report the other one (1062 where a table refers to itself and MySQL gives 1451, 1451 for 1452, 1062 for
   3008). A self-join that assigns the primary key is not refused (MySQL: 1706).
 - Where MySQL's answer depends on its estimates, RustSQL does what MySQL does for small tables with fresh
-  statistics: the join order of a `DELETE` of several tables, and whether a subquery of a `DELETE` is read
-  before the first row goes. With other sizes or statistics, 1451 or success, and the affected rows, can differ.
+  statistics: the join order of a `DELETE` of several tables, and whether a `DELETE` finds all its rows before
+  the first one goes (a subquery read first, or rows sorted). With other sizes or statistics, 1451 or success,
+  and the affected rows, can differ.
 - Warnings and messages: `@@warning_count` and `@@error_count` are unknown (1193); warnings of different
   kinds of one statement come in another order; 1305 and 1356 lack the name of the database.
 
