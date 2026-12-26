@@ -4,9 +4,9 @@
 //! numbered in every row. A column that was there before keeps its values, except `NULL` and,
 //! without `NO_AUTO_VALUE_ON_ZERO`, `0`. Each number is above every value written before it.
 
-use super::auto_ids::usable_id;
 use super::*;
 use crate::ast::AlterOption;
+use crate::auto_values::{Exhausted, Statement, counter_after_row, largest, reserve};
 
 /// What a statement gives the numbering to start with.
 #[derive(Clone, Copy)]
@@ -81,38 +81,40 @@ pub(super) fn number_rows(
     }
     crate::exec::check_not_read_auto_increment(&changed)?;
     let column = changed.columns[index].clone();
-    let count = rows.len() as u64;
+    let last = largest(column.col_type);
+    // MySQL takes the numbers as for one statement that inserts the rows.
+    let mut statement = Statement::begin(rows.len() as u64);
     let mut next = numbering.start;
-    // InnoDB reserves a number for each row from the first that it makes one for.
-    let mut first = None;
-    let mut reserved = 0;
     for (at, row) in rows.iter_mut().enumerate() {
         let value = &row[index];
         let makes = !numbering.keeps_values
             || *value == Value::Null
             || !no_auto_value_on_zero && value.as_u64() == Some(0);
         if makes {
-            let number = usable_id(&column, Some(next), true)?;
-            if number >= reserved {
-                let from = *first.get_or_insert(at as u64);
-                reserved = number.saturating_add(count - (at as u64 - from));
-            }
+            let number = statement.take(|cursor, need| {
+                let block = reserve(next, cursor, need, last)?;
+                next = block.counter;
+                Ok::<_, Exhausted>(block)
+            });
+            // A column that has run out gets its last value again.
+            let number = number.map_or(last, |n| u64::try_from(n).map_or(last, |n| n.min(last)));
             row[index] = coerce_for_column(
                 sql_value_to_eval_value(Value::UInt(number)),
                 &column,
                 at + 1,
                 true,
             )?;
+        } else if let Some(given) = row[index].as_u64().filter(|&id| id > 0) {
+            statement.given(given, last);
+            next = next.max(counter_after_row(given, statement.has_reserved(), last));
         }
-        if let Some(written) = row[index].as_u64() {
-            next = next.max(written.saturating_add(1));
-        }
+        statement.row_done();
     }
     // A column that was there can now repeat a value in a key.
     if numbering.keeps_values {
         check_unique_rows(&changed, index, &rows)?;
     }
-    Ok((changed, rows, next.max(reserved)))
+    Ok((changed, rows, next))
 }
 
 /// Error 1062 for two rows with one value of a key of the column `index`.

@@ -859,13 +859,14 @@ fn block_b3_insert_ignore_auto_inc_and_overflow_safety() {
             ],
             "{label}: Case 1 rows"
         );
+        // As MySQL, the statement with two rows reserved 2 and 3.
         exec_ok(s, "INSERT INTO ai_ign1 (email) VALUES ('c@x')");
         assert_eq!(
             query_rows(s, "SELECT id, email FROM ai_ign1 ORDER BY id"),
             vec![
                 vec![Value::Int(1), Value::Text("a@x".into())],
                 vec![Value::Int(2), Value::Text("b@x".into())],
-                vec![Value::Int(3), Value::Text("c@x".into())],
+                vec![Value::Int(4), Value::Text("c@x".into())],
             ],
             "{label}: Case 1 follow-up insert must not be poisoned"
         );
@@ -927,13 +928,14 @@ fn block_b3_insert_ignore_auto_inc_and_overflow_safety() {
             "INSERT IGNORE INTO ai_ign4 (id, email) VALUES (2147483647, 'a@x'), (NULL, 'b@x') \
              ON DUPLICATE KEY UPDATE email = email",
         );
+        // As MySQL, the statement with two rows reserved 2 and 3.
         exec_ok(s, "INSERT INTO ai_ign4 (email) VALUES ('c@x')");
         assert_eq!(
             query_rows(s, "SELECT id, email FROM ai_ign4 ORDER BY id"),
             vec![
                 vec![Value::Int(1), Value::Text("a@x".into())],
                 vec![Value::Int(2), Value::Text("b@x".into())],
-                vec![Value::Int(3), Value::Text("c@x".into())],
+                vec![Value::Int(4), Value::Text("c@x".into())],
             ],
             "{label}: Case 4 INSERT IGNORE upsert must not overflow or poison"
         );
@@ -949,12 +951,16 @@ fn block_b3_insert_ignore_auto_inc_and_overflow_safety() {
             "INSERT INTO ai_norm (id, email) VALUES (2147483647, 'x@x'), (NULL, 'b@x')",
             1062,
         );
+        // MySQL keeps the counter past the row that was written before the duplicate, which leaves
+        // only the largest value. A session with a catalog of its own forgets that with the
+        // failed statement.
+        let next = if label == "concurrent" { 2147483647 } else { 2 };
         exec_ok(s, "INSERT INTO ai_norm (email) VALUES ('c@x')");
         assert_eq!(
             query_rows(s, "SELECT id, email FROM ai_norm ORDER BY id"),
             vec![
                 vec![Value::Int(1), Value::Text("a@x".into())],
-                vec![Value::Int(2), Value::Text("c@x".into())],
+                vec![Value::Int(next), Value::Text("c@x".into())],
             ],
             "{label}: Case 5 failed normal insert must not poison next auto_inc"
         );
@@ -1001,7 +1007,7 @@ fn block_b3_insert_ignore_auto_inc_and_overflow_safety() {
         exec_ok(&mut p, "INSERT INTO ai_ign1 (email) VALUES ('d@x')");
         assert_eq!(
             query_rows(&mut p, "SELECT MAX(id) FROM ai_ign1"),
-            vec![vec![Value::Int(4)]]
+            vec![vec![Value::Int(5)]]
         );
     }
 
@@ -1012,14 +1018,14 @@ fn block_b3_insert_ignore_auto_inc_and_overflow_safety() {
     run_suite(&mut c1, "concurrent");
     let mut c2 = Session::with_shared_catalog(SessionConfig::default(), sc);
     exec_ok(&mut c2, "INSERT INTO ai_ign1 (email) VALUES ('d@x')");
-    exec_ok(&mut c2, "INSERT INTO ai_norm (email) VALUES ('d@x')");
+    assert_err_code(&mut c2, "INSERT INTO ai_norm (email) VALUES ('d@x')", 1062);
     assert_eq!(
         query_rows(&mut c2, "SELECT MAX(id) FROM ai_ign1"),
-        vec![vec![Value::Int(4)]]
+        vec![vec![Value::Int(5)]]
     );
     assert_eq!(
         query_rows(&mut c2, "SELECT MAX(id) FROM ai_norm"),
-        vec![vec![Value::Int(3)]]
+        vec![vec![Value::Int(2147483647)]]
     );
 }
 
@@ -1148,7 +1154,7 @@ fn block_b3_pr7_devin_review_regressions() {
             node_rows[1][0]
         );
 
-        // Finding #5: Skipped INSERT IGNORE ... ON DUPLICATE KEY UPDATE must not waste generated IDs.
+        // A skipped INSERT IGNORE ... ON DUPLICATE KEY UPDATE keeps the value it reserved, as MySQL.
         exec_ok(
             s,
             "CREATE TABLE upsert_ign_ai (id INT PRIMARY KEY AUTO_INCREMENT, email VARCHAR(32) UNIQUE)",
@@ -1170,14 +1176,14 @@ fn block_b3_pr7_devin_review_regressions() {
         );
         assert_eq!(s.last_warnings().len(), 1);
         assert_eq!(s.last_warnings()[0].code, 1062);
-        // Next insert MUST receive id=3 (zero wasted IDs!).
+        // The next insert gets 4: MySQL does not give 3 back.
         exec_ok(s, "INSERT INTO upsert_ign_ai (email) VALUES ('c@x')");
         assert_eq!(
             query_rows(s, "SELECT id, email FROM upsert_ign_ai ORDER BY id"),
             vec![
                 vec![Value::Int(1), Value::Text("a@x".into())],
                 vec![Value::Int(2), Value::Text("b@x".into())],
-                vec![Value::Int(3), Value::Text("c@x".into())],
+                vec![Value::Int(4), Value::Text("c@x".into())],
             ],
             "{label}: skipped INSERT IGNORE upsert must not consume auto_inc id 3"
         );

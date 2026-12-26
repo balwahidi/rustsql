@@ -148,6 +148,7 @@ fn run_insert_select_suite(s: &mut Session) {
     );
 
     // Self-insert MUST materialize source snapshot first (no infinite loop!)
+    // As MySQL, the statement before reserved 1 and then 2 and 3 for its two rows.
     let (_, _, aff) = exec_ok(
         s,
         "INSERT INTO dst (pid, tag, val) \
@@ -170,13 +171,13 @@ fn run_insert_select_suite(s: &mut Session) {
                 Value::Int(7)
             ],
             vec![
-                Value::Int(3),
+                Value::Int(4),
                 Value::Int(1),
                 Value::Text("Alice_copy".into()),
                 Value::Int(17)
             ],
             vec![
-                Value::Int(4),
+                Value::Int(5),
                 Value::Int(3),
                 Value::Text("Carol_copy".into()),
                 Value::Int(17)

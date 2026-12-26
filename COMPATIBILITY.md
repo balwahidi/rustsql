@@ -138,7 +138,7 @@ Comparisons and conversions between strings, numbers, dates, times, `YEAR`, `ENU
 
 | Feature | Status | Notes |
 |---|---|---|
-| `INSERT [IGNORE] [INTO] <table> [(cols)] VALUES (...), (...)` | **Passing** | Statement-atomic multi-row inserts; supports `VALUES (DEFAULT)`, `VALUES ()`, subqueries in `VALUES` (all read before the first row is written; MySQL lets a later row see an earlier one), columns of the new row in values, and `AUTO_INCREMENT` generation; `INSERT IGNORE` converts key/constraint errors into warnings and skips conflicting rows. The first fault of the first bad row is reported, in MySQL's order: values, the view's check option, `CHECK`, then key by key the foreign keys of the key (`1452`) and its duplicates (`1062`). A row that the check option of a view refuses still uses up its `AUTO_INCREMENT` value. |
+| `INSERT [IGNORE] [INTO] <table> [(cols)] VALUES (...), (...)` | **Passing** | Statement-atomic multi-row inserts; supports `VALUES (DEFAULT)`, `VALUES ()`, subqueries in `VALUES` (all read before the first row is written; MySQL lets a later row see an earlier one), columns of the new row in values, and `AUTO_INCREMENT` generation; `INSERT IGNORE` converts key/constraint errors into warnings and skips conflicting rows. The first fault of the first bad row is reported, in MySQL's order: values, the view's check option, `CHECK`, then key by key the foreign keys of the key (`1452`) and its duplicates (`1062`). `AUTO_INCREMENT` values are reserved as InnoDB reserves them (at once for the rows of `VALUES`, in blocks of 1, 2, 4 .. for a query), so the rows of one `VALUES` are consecutive and the gaps are those of MySQL; the check option of a view sees 0 in the column, as there. |
 | `INSERT [IGNORE] [INTO] <table> SET col = expr, ...` and `REPLACE [INTO] <table> SET ...` | **Passing** | One row; a column reads as what was assigned before it, or else as its default. `DEFAULT(col)` is not supported. |
 | `INSERT [IGNORE] [INTO] <table> [(cols)] SELECT ...` | **Passing** | Supports `SELECT`, `WITH` (including recursive CTEs), and `UNION` sources. |
 | DML modifiers | **Partial** | `LOW_PRIORITY`, `HIGH_PRIORITY`, `QUICK` and `DELAYED` (warning `3005`) are accepted. `IGNORE` turns duplicate, foreign-key, `CHECK` and bad-value errors into warnings in `INSERT`, `LOAD DATA`, `UPDATE` and `DELETE`, of one table or several. As in MySQL, the statement ends without an error at a row for which a `BEFORE` trigger sets a `NOT NULL` column to `NULL`. An invalid date stays an error (there is no zero date), and decimal rounding gives no Note `1265`. |
@@ -356,7 +356,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1451` | `23000` | Cannot delete or update a parent row (`FOREIGN KEY` constraint) |
 | `1452` | `23000` | Cannot add or update a child row (`FOREIGN KEY` constraint) |
 | `1461` | `42000` | `max_prepared_stmt_count` exceeded (all connections together) |
-| `1467` | `HY000` | Failed to read auto-increment value from storage engine (`BIGINT UNSIGNED AUTO_INCREMENT` exhausted at `u64::MAX`, or a statement that needs more values than its column has left; the last value is used again, which mostly gives `1062`) |
+| `1467` | `HY000` | Failed to read auto-increment value from storage engine (a statement that needs more `AUTO_INCREMENT` values than its column has left, or a `BIGINT UNSIGNED` column at one before its largest value; a later statement gets the last value again, which mostly gives `1062`) |
 | `1470` | `HY000` | User name longer than 32 characters or host longer than 255 |
 | `1473` | `HY000` | `Too high level of nesting for select` (more than 63 query blocks or views) |
 | `1471` | `HY000` | `The target table <v> of the INSERT is not insertable-into` |
@@ -379,6 +379,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1830` | `HY000` | Column cannot be `NOT NULL` when needed in a `SET NULL` foreign key |
 | `1832` / `1833` | `HY000` | Cannot change the values of a column that a foreign key of its own table / of another table uses |
 | `1862` | `HY000` | The password has expired and the client cannot change it |
+| `1869` | `HY000` | An upsert assigns the `AUTO_INCREMENT` column a value that the statement has reserved |
 | `3011` | `HY000` | Referenced trigger for `FOLLOWS`/`PRECEDES` does not exist |
 | `3104` / `3106` | `HY000` | A foreign key action that would write to a generated column / something else that generated columns cannot have |
 | `3118` | `HY000` | The account is locked |

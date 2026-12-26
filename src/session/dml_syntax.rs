@@ -72,7 +72,7 @@ pub(super) fn reads_before_insert(stmt: &InsertStmt<'_>) -> bool {
 }
 
 /// The literal that stores the same as `value`, the result of `expr`.
-fn literal(value: Value, expr: &Expr<'_>) -> Expr<'static> {
+pub(super) fn literal(value: Value, expr: &Expr<'_>) -> Expr<'static> {
     let span = expr.span;
     let kind = match value {
         Value::Null => ExprKind::NullLit,
@@ -116,7 +116,8 @@ impl Session {
         let InsertSource::Values(rows) = &stmt.source else {
             return Ok(None);
         };
-        if !rows.iter().flatten().any(expr_has_subquery) {
+        // What the keys change while the rows go in is read for each row when it is its turn.
+        if !rows.iter().flatten().any(expr_has_subquery) || self.insert_reads_live(stmt)? {
             return Ok(None);
         }
         if let Some(at) = (rows.iter()).position(|row| row.len() != rows[0].len()) {
@@ -505,19 +506,20 @@ impl Session {
             return;
         };
         let records = self.config.functions.records();
+        // Rows that an upsert wrote without changing them count as affected once more.
+        let rewritten = (self.config.functions).auto_values(|auto| auto.rewritten);
         let duplicates = if stmt.mode == InsertMode::Replace {
             affected_rows.saturating_sub(records)
         } else if stmt.mode == InsertMode::Ignore {
-            records.saturating_sub(changed_rows)
+            records.saturating_sub(changed_rows + rewritten)
         } else if stmt.on_duplicate.is_empty() {
             0
+        } else if self.config.found_rows && !matches!(stmt.source, InsertSource::Values(_)) {
+            // `INSERT ... SELECT` counts the changed rows also for a client that counts found ones.
+            affected_rows.saturating_sub(matched_rows + rewritten)
         } else {
-            let unchanged = if self.config.found_rows {
-                matched_rows.saturating_sub(changed_rows)
-            } else {
-                0
-            };
-            affected_rows.saturating_sub(changed_rows + unchanged)
+            // The rows changed, or those found by a client that counts found rows.
+            affected_rows.saturating_sub(changed_rows + rewritten)
         };
         self.last_info = Some(format!(
             "Records: {records}  Duplicates: {duplicates}  Warnings: {}",

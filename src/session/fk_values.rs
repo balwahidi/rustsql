@@ -403,13 +403,21 @@ pub(super) fn child_key(
 ) -> Option<Vec<FkTupleKey>> {
     let tuple = extract_fk_tuple(row, own)?;
     let terms = parent_terms(&tuple, (columns, own), (parents, theirs))?;
+    Some(key_of(&terms, (parents, theirs)))
+}
+
+/// The values of `tuple` as a key, strings compared as the parent columns `theirs` compare them.
+pub(super) fn key_of(
+    tuple: &[Value],
+    (parents, theirs): (&[ColumnDef], &[usize]),
+) -> Vec<FkTupleKey> {
     let part = |(value, &column): (&Value, &usize)| match value {
         Value::Text(text) => {
             FkTupleKey::Text(parents[column].collation.sort_key(text).into_owned())
         }
         other => FkTupleKey::Val(other.clone()),
     };
-    Some(terms.iter().zip(theirs).map(part).collect())
+    tuple.iter().zip(theirs).map(part).collect()
 }
 
 /// The values that the child columns `own` hold if they refer to `tuple`, the values of the parent
