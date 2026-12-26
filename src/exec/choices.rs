@@ -1062,13 +1062,13 @@ pub(super) fn depends_on_use(
     if let ExprKind::FuncCall { name, args } = &expr.kind
         && is_extremum(name)
     {
-        let types = arg_types(args, scope, None, outer, None, ctx, params, 0);
+        let types = arg_types(args, scope, None, None, outer, None, ctx, params, 0);
         return types.map_or(true, |types| functions::compare::is_of_dates(name, &types));
     }
     if let ExprKind::FuncCall { args, .. } = &expr.kind
         && passes_a_date_on(expr)
     {
-        let types = arg_types(args, scope, None, outer, None, ctx, params, 0);
+        let types = arg_types(args, scope, None, None, outer, None, ctx, params, 0);
         return types.map_or(true, |types| {
             let has = |is: fn(ColumnType) -> bool| types.iter().any(|t| is(t.col));
             let is_other = |t| is_temporal_type(t) && t != ColumnType::Date;

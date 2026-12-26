@@ -544,6 +544,7 @@ impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
         arg_types(
             self.args,
             self.scope,
+            self.aliases,
             subq.map(|sq| &*sq.store),
             outer.map(OuterScope::Ctx).as_ref(),
             subq.and_then(|sq| sq.ctes),

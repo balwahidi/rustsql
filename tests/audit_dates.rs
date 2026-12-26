@@ -921,3 +921,34 @@ fn a_time_column_compares_with_a_string_that_is_no_time_as_text() {
         ("SELECT id FROM t WHERE tm = a", "1"),
     ]);
 }
+
+#[test]
+fn greatest_and_least_take_aliases_of_the_select_list() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, d DATE, ts DATETIME, i INT)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, '2024-01-05', '2024-01-05 10:00:00', 3)",
+            "OK 1",
+        ),
+        (
+            "SELECT id, ts AS a1, d AS a2 FROM t HAVING GREATEST(a1, a2) <= a1",
+            "1|2024-01-05 10:00:00|2024-01-05",
+        ),
+        (
+            "SELECT id, i AS a1 FROM t ORDER BY GREATEST(a1 + 1, 2), LEAST(a1, 2)",
+            "1|3",
+        ),
+        (
+            "SELECT id, d AS a1 FROM t ORDER BY IF(1, GREATEST(a1, ts), a1) + 0",
+            "1|2024-01-05",
+        ),
+        (
+            "SELECT GREATEST(i, 2) g FROM t GROUP BY g HAVING GREATEST(g, 1) > 0",
+            "3",
+        ),
+        ("SELECT MAX(i) AS m FROM t HAVING GREATEST(m, 1) > 0", "3"),
+    ]);
+}

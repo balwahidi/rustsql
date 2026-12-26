@@ -11189,7 +11189,7 @@ fn registry_result_type(
     params: &[Value],
     depth: usize,
 ) -> Result<functions::ResultType, SqlError> {
-    let mut types = arg_types(args, scope, store, outer, ctes, ctx, params, depth)?;
+    let mut types = arg_types(args, scope, None, store, outer, ctes, ctx, params, depth)?;
     if f.names == ["STR_TO_DATE"] {
         types[1].format = functions::datetime::constant_format(&args[1], ctx, params);
     }
@@ -11200,6 +11200,7 @@ fn registry_result_type(
 fn arg_types<'e, 'a>(
     args: &'e [Expr<'a>],
     scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'a>>,
     store: Option<&QueryStore<'_>>,
     outer: Option<&OuterScope<'_>>,
     ctes: Option<&CteScope>,
@@ -11209,14 +11210,26 @@ fn arg_types<'e, 'a>(
 ) -> Result<Vec<functions::ArgType<'e, 'a>>, SqlError> {
     let mut types = Vec::with_capacity(args.len());
     for expr in args {
-        let (col, not_null) = infer_expr_type(expr, scope, store, outer, ctes, ctx, params, depth)?;
+        // The type of an alias is that of what it names.
+        let named;
+        let typed = match aliases {
+            Some(aliases) if expr_any(expr, &|kind| matches!(kind, ExprKind::SelectRef(_))) => {
+                let mut copy = expr.clone();
+                inline_aliases(&mut copy, aliases, scope);
+                named = copy;
+                &named
+            }
+            _ => expr,
+        };
+        let (col, not_null) =
+            infer_expr_type(typed, scope, store, outer, ctes, ctx, params, depth)?;
         types.push(functions::ArgType {
             expr,
             col,
             not_null,
-            collation: correlated_collation(expr, scope, None, outer, ctx)?,
+            collation: correlated_collation(typed, scope, None, outer, ctx)?,
             fsp: infer_expr_temporal_fsp(
-                expr,
+                typed,
                 scope,
                 None,
                 store,
@@ -11230,6 +11243,38 @@ fn arg_types<'e, 'a>(
         });
     }
     Ok(types)
+}
+
+/// Puts in place of each alias of the select list what it names.
+fn inline_aliases<'a>(expr: &mut Expr<'a>, aliases: &AliasMap<'a>, scope: Option<&QueryScope>) {
+    let ExprKind::SelectRef(item) = expr.kind else {
+        let _ = expr.for_each_child_mut::<()>(&mut |child| {
+            inline_aliases(child, aliases, scope);
+            Ok(())
+        });
+        return;
+    };
+    let ident = |name: &str| Ident {
+        name: Cow::Owned(name.to_owned()),
+        quoted: false,
+        span: expr.span,
+    };
+    let named = match aliases.items[item].kind {
+        ExpandedSelectKind::Expr(selected) => return *expr = selected.clone(),
+        ExpandedSelectKind::ColumnGlobal(global) => scope
+            .and_then(|scope| find_col_def_by_global(scope, global))
+            .map(|(table, column)| (Some(ident(&table.alias)), ident(&column.name))),
+        ExpandedSelectKind::Coalesced(at) => {
+            scope.map(|scope| (None, ident(&scope.coalesced_cols[at].name)))
+        }
+    };
+    if let Some((table, column)) = named {
+        expr.kind = ExprKind::Column {
+            schema: None,
+            table,
+            column,
+        };
+    }
 }
 
 /// Adds to the metadata of a result column what only a registry function knows.
