@@ -202,24 +202,68 @@ impl Constants<'_> {
         Ok(truth)
     }
 
-    /// `x BETWEEN low AND high`: strings next to a date are compared one by one.
-    fn bounds(&self, x: &Expr<'_>, bounds: [&Expr<'_>; 2], span: Span) -> Result<(), SqlError> {
+    /// Check predicates eligible for an index range, not a range used
+    /// as a value inside a CASE or another function.
+    pub(super) fn write_ranges(&self, predicate: &Expr<'_>) -> Result<(), SqlError> {
+        match &passed_on(predicate).kind {
+            ExprKind::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                left,
+                right,
+            } => {
+                self.write_ranges(left)?;
+                self.write_ranges(right)
+            }
+            ExprKind::Not(inner) => self.write_ranges(inner),
+            ExprKind::Between {
+                expr, low, high, ..
+            } => self.check_range(expr, [low, high], predicate.span, true),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_range(
+        &self,
+        x: &Expr<'_>,
+        bounds: [&Expr<'_>; 2],
+        span: Span,
+        direct: bool,
+    ) -> Result<(), SqlError> {
+        let calendar = |e: &Expr<'_>| {
+            self.column(e).is_some_and(|(ty, _)| {
+                ty == ColumnType::DateTime || direct && ty == ColumnType::Date
+            })
+        };
+        let bound = |e: &Expr<'_>| match e.kind {
+            ExprKind::Placeholder(i) => self.params.get(i),
+            _ => None,
+        };
+        let [low, high] = bounds.map(passed_on);
+        let clock = |e| matches!(bound(e), Some(Value::Time(_)));
+        let dated = |e: &Expr<'_>| {
+            calendar(e)
+                || direct
+                    && (bound(e).is_some_and(|v| !matches!(v, Value::Null))
+                        || listed::is_date_constant(e) && !matches!(e.kind, ExprKind::NullLit))
+        };
         // A TIME parameter supplies no calendar date. MySQL's range scan and
-        // row comparison disagree on this lower bound, even for the same rows.
+        // row comparison disagree on either bound, even for the same rows.
         if self.ctx.dml_target_db.is_some()
             && self.is_condition()
-            && let ExprKind::Placeholder(i) = passed_on(bounds[0]).kind
-            && matches!(self.params.get(i), Some(Value::Time(_)))
-            && [x, bounds[1]].into_iter().all(|e| {
-                self.column(passed_on(e))
-                    .is_some_and(|(ty, _)| ty == ColumnType::DateTime)
-            })
+            && calendar(passed_on(x))
+            && (clock(low) && dated(high) || direct && clock(high) && dated(low))
         {
             return Err(SqlError::unsupported(
-                "Ambiguous TIME lower bound in DATETIME write range; bind a complete DATETIME",
+                "Ambiguous TIME bound in date write range; bind a complete DATETIME",
                 Some(span),
             ));
         }
+        Ok(())
+    }
+
+    /// `x BETWEEN low AND high`: strings next to a date are compared one by one.
+    fn bounds(&self, x: &Expr<'_>, bounds: [&Expr<'_>; 2], span: Span) -> Result<(), SqlError> {
+        self.check_range(x, bounds, span, false)?;
         let target = if self.ctx.config.functions.strict_writes() {
             passed_on(x)
         } else {

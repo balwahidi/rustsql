@@ -124,6 +124,8 @@ enum Reads {
     DatedTimeItem,
     /// A parameter in a constant TIME list, not a singleton equality.
     ConstantTimeItem,
+    /// A DATE range filter reads a bound clock's digits as YY:MM:DD.
+    DateRange,
 }
 
 /// Where a parameter is in a comparison.
@@ -455,6 +457,14 @@ impl ParamType {
                 return;
             }
             Reads::Compared(place) => Some(place),
+            Reads::DateRange => {
+                if let Value::Time(us) = value {
+                    let clock = Value::Text(format_time(*us));
+                    *value = date_of(self.kind, Some(Place::Order), &clock).unwrap_or(Value::Null);
+                    return;
+                }
+                Some(Place::Order)
+            }
             Reads::DatedTimeItem => Some(Place::Item),
             Reads::ConstantTimeItem => {
                 // MySQL's constant list matches a TIME sent as TIME, not
@@ -1155,6 +1165,13 @@ impl Context<'_, '_> {
                 {
                     Reads::Compared(Place::YearRange)
                 }
+                Some(_)
+                    if place == Place::Order
+                        && column == Some(ColumnType::Date)
+                        && self.clause == "where clause" =>
+                {
+                    Reads::DateRange
+                }
                 Some(_) if !is_mixed => Reads::Compared(place),
                 _ => Reads::Sent,
             };
@@ -1195,7 +1212,7 @@ impl Context<'_, '_> {
     /// Notes the types that `expr` gives to parameters directly below it. Expressions come before
     /// what they consist of.
     pub(super) fn note(&self, expr: &Expr<'_>) {
-        use ParamKind::{Binary, Date, DateTime, Decimal, Double, Json, Text, Year};
+        use ParamKind::{Binary, Date, DateTime, Decimal, Double, Json, Text, Time, Year};
         match &expr.kind {
             // Nothing around it has given it a type.
             ExprKind::Placeholder(_)
@@ -1236,6 +1253,28 @@ impl Context<'_, '_> {
                     (low, Place::Low),
                     (high, Place::High),
                 ]);
+                // A datetime string chosen in a TIME branch still supplies
+                // its date when the range is evaluated as calendar values.
+                if matches!(self.kind_of(expr), Some(Date | DateTime)) {
+                    for bound in [low, high] {
+                        if choices::is_choice(bound) && self.kind_of(bound) == Some(Time) {
+                            for branch in choices::branches(bound) {
+                                if matches!(branch.kind, ExprKind::Placeholder(_)) {
+                                    give(
+                                        &self.ctx.config.functions,
+                                        branch,
+                                        ParamType {
+                                            kind: Time,
+                                            reads: Reads::Clock,
+                                            column: None,
+                                        },
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
             ExprKind::InList { expr, list, .. } => {
                 let place = match list.len() {

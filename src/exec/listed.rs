@@ -104,7 +104,7 @@ fn is_date_in_text(item: &Expr<'_>) -> bool {
 }
 
 /// [`is_date_in_text`], or `DATE '..'` and `TIMESTAMP '..'`.
-fn is_date_constant(item: &Expr<'_>) -> bool {
+pub(super) fn is_date_constant(item: &Expr<'_>) -> bool {
     match &item.kind {
         ExprKind::FuncCall { name, .. } => ["DATE LITERAL", "TIMESTAMP LITERAL"]
             .iter()

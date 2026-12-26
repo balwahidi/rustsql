@@ -673,14 +673,14 @@ fn a_previous_insert_does_not_make_prepare_a_strict_write() {
 }
 
 #[test]
-fn datetime_writes_require_an_unambiguous_lower_bound() {
+fn date_writes_require_unambiguous_bounds() {
     let server = server();
     let mut client = connect(&server);
     for key in ["", ", KEY(dt)"] {
         client.ok(&format!(
-            "CREATE TABLE t(id INT PRIMARY KEY, dt DATETIME, dt3 DATETIME(3){key})"
+            "CREATE TABLE t(id INT PRIMARY KEY, dt DATETIME, dt3 DATETIME(3), d DATE{key})"
         ));
-        client.ok("INSERT INTO t VALUES (1,'2024-01-05','2024-01-06')");
+        client.ok("INSERT INTO t VALUES (1,'2024-01-05','2024-01-06','2024-01-05')");
         for mode in ["STRICT_TRANS_TABLES", ""] {
             client.ok(&format!("SET sql_mode='{mode}'"));
             for sql in [
@@ -690,6 +690,7 @@ fn datetime_writes_require_an_unambiguous_lower_bound() {
                 "UPDATE t SET id=2 WHERE (SELECT dt) BETWEEN ? AND +dt3",
                 "DELETE FROM t WHERE dt BETWEEN +? AND +dt",
                 "UPDATE t SET id=2 WHERE dt BETWEEN (SELECT ?) AND dt3",
+                "DELETE FROM t WHERE d BETWEEN ? AND DATE '2024-02-29'",
             ] {
                 let (id, _) = prepare(&mut client, sql);
                 client.ok("BEGIN");
@@ -704,8 +705,56 @@ fn datetime_writes_require_an_unambiguous_lower_bound() {
                 assert_eq!(client.cell("SELECT COUNT(*) FROM t WHERE id=1"), "0");
                 client.ok("ROLLBACK");
             }
+            for (predicate, values) in [
+                ("dt NOT BETWEEN ? AND ?", ["'2024-01-06'", "TIME'10:00:00'"]),
+                (
+                    "+dt BETWEEN +? AND ?",
+                    ["TIME'10:00:00'", "DATETIME'2024-02-29 00:00:00'"],
+                ),
+            ] {
+                let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
+                execute_params(&mut client, id, &values);
+                let reply = client.reply().0;
+                assert!(
+                    matches!(reply, Reply::Err(ServerError(1235, ..))),
+                    "{reply:?}"
+                );
+                assert_eq!(client.cell("SELECT id FROM t"), "1");
+            }
         }
         client.ok("DROP TABLE t");
+    }
+}
+
+#[test]
+fn prepared_date_filters_compare_the_calendar_in_mixed_ranges() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("SET timestamp=1709294400");
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME, tm TIME)");
+    client.ok("INSERT INTO t VALUES (1,'1970-01-02','1970-01-02','10:00:00'),(2,'2024-01-06','2024-01-06','00:00:00')");
+    for (predicate, values) in [
+        ("d > ?", &["TIME'10:00:00'"][..]),
+        (
+            "d + INTERVAL 1 DAY BETWEEN ? AND TIME(dt)",
+            &["20240105.5e0"],
+        ),
+        (
+            "IF(id>0,d,dt) NOT BETWEEN ? AND CASE d WHEN dt THEN ? ELSE tm END AND id=2",
+            &["'2024-01-05'", "'2024-01-05 10:00:00'"],
+        ),
+    ] {
+        client.ok("BEGIN");
+        let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
+        execute_params(&mut client, id, values);
+        let reply = client.reply().0;
+        assert!(matches!(reply, Reply::Ok { .. }), "{predicate}: {reply:?}");
+        assert_eq!(
+            client.cell("SELECT GROUP_CONCAT(id) FROM t"),
+            "1",
+            "{predicate}"
+        );
+        client.ok("ROLLBACK");
     }
 }
 

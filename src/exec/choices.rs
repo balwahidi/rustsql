@@ -270,6 +270,7 @@ pub(super) fn nullif<'a>(
         && convert::is_plain_number(&y)
         && let EvalValue::Text(text) = &x
         && let Some(moment) = convert::parse_moment(text).filter(|m| !m.truncated)
+        && (moment.has_time || has_nullif_branch(first))
     {
         let date = if moment.has_time {
             EvalValue::DateTime(moment.micros)

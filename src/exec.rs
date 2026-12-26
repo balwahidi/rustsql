@@ -6460,6 +6460,16 @@ pub fn validate_single_table_where_with_store_and_alias(
         TableLayoutMode::Clustered,
         false,
     );
+    if ctx.dml_target_db.is_some() {
+        constants::Constants {
+            scope: Some(&scope),
+            outer: None,
+            ctx,
+            params,
+            context: "where clause",
+        }
+        .write_ranges(expr)?;
+    }
     validate_expr_full(
         expr,
         Some(&scope),
@@ -9752,6 +9762,16 @@ fn validate_expr(
     context: &str,
     allow_aggregates: bool,
 ) -> Result<(), SqlError> {
+    if ctx.dml_target_db.is_some() && context == "where clause" {
+        constants::Constants {
+            scope,
+            outer: None,
+            ctx,
+            params,
+            context,
+        }
+        .write_ranges(expr)?;
+    }
     validate_expr_full(
         expr,
         scope,
@@ -15500,6 +15520,20 @@ fn is_between<'a>(
             )
         })
     };
+    if is_date(&v) && !matches!(target.kind, ExprKind::Column { .. }) && !choices::is_nullif(target)
+    {
+        let read = |bound: &Expr<'_>, value: &mut EvalValue<'a>, other: &EvalValue<'_>| {
+            if matches!(bound.kind, ExprKind::Placeholder(_))
+                && convert::is_plain_number(value)
+                && matches!(other, EvalValue::Time(_))
+                && let Some(micros) = convert::stored_moment(value)
+            {
+                *value = EvalValue::DateTime(micros);
+            }
+        };
+        read(low, &mut lo, &hi);
+        read(high, &mut hi, &lo);
+    }
     if compares_each_bound(
         [(target, &mut v), (low, &mut lo), (high, &mut hi)],
         has_date_type,
