@@ -52,37 +52,6 @@ impl Constants<'_> {
                 self.beside(&list[0], &[x], expr.span, true)
             }
             ExprKind::InList { expr: x, list, .. } => {
-                // A constant DATETIME list is converted before any row is
-                // scanned, unlike a single-item equality.
-                if self.ctx.config.functions.strict_writes()
-                    && self.is_condition()
-                    && !self.ctx.config.functions.is_folded_away(expr.span)
-                    && list
-                        .iter()
-                        .all(|e| matches!(e.kind, ExprKind::Placeholder(_)) || is_constant(e))
-                    && let Some((col @ (ColumnType::DateTime | ColumnType::Timestamp), name)) =
-                        self.column(x)
-                {
-                    let ty = if col == ColumnType::Timestamp {
-                        "TIMESTAMP"
-                    } else {
-                        "DATETIME"
-                    };
-                    for item in list {
-                        if let ExprKind::Placeholder(i) = item.kind
-                            && matches!(self.params.get(i), Some(Value::Text(_)))
-                        {
-                            self.convert_one(
-                                Kind::Moment("datetime", ty),
-                                &name,
-                                item,
-                                expr.span,
-                                false,
-                                true,
-                            )?;
-                        }
-                    }
-                }
                 let items: Vec<&Expr<'_>> = list.iter().collect();
                 if !matches!(x.kind, ExprKind::Column { .. }) || !are_of_one_kind(&items) {
                     return Ok(());
@@ -104,6 +73,48 @@ impl Constants<'_> {
             } => self.bounds(x, [low, high], expr.span),
             _ => Ok(()),
         }
+    }
+
+    /// A constant DATETIME list in a conjunction is converted even when another
+    /// filter rejects every row. Do not descend into unevaluated IF branches.
+    fn check_list(&self, expr: &Expr<'_>) -> Result<(), SqlError> {
+        let ExprKind::InList {
+            expr: target, list, ..
+        } = &expr.kind
+        else {
+            return Ok(());
+        };
+        if list.len() <= 1
+            || self.ctx.config.functions.is_folded_away(expr.span)
+            || !list
+                .iter()
+                .all(|e| matches!(e.kind, ExprKind::Placeholder(_)) || is_constant(e))
+        {
+            return Ok(());
+        }
+        let Some((col, name)) = self.column(target) else {
+            return Ok(());
+        };
+        let ty = match col {
+            ColumnType::Timestamp => "TIMESTAMP",
+            ColumnType::DateTime => "DATETIME",
+            _ => return Ok(()),
+        };
+        for item in list {
+            if let ExprKind::Placeholder(i) = item.kind
+                && matches!(self.params.get(i), Some(Value::Text(_)))
+            {
+                self.convert_one(
+                    Kind::Moment("datetime", ty),
+                    &name,
+                    item,
+                    expr.span,
+                    false,
+                    true,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn is_condition(&self) -> bool {
@@ -131,6 +142,13 @@ impl Constants<'_> {
                 self.ctx.config.functions.fold_away(other.span);
                 break;
             }
+        }
+        if *op == BinaryOp::And
+            && self.ctx.config.functions.strict_writes()
+            && !self.params.is_empty()
+        {
+            self.check_list(left)?;
+            self.check_list(right)?;
         }
         Ok(())
     }

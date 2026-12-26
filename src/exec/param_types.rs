@@ -33,7 +33,9 @@
 //! and time next to a `DATE` keeps its time of day, a `TIME` next to a date is the zero date, a
 //! date next to a number is the number of its digits, and a whole `DOUBLE` next to an integer
 //! column is that integer. Where the other operands of a comparison are of different kinds (a
-//! date and a number, a date and a time), the values are read as they are. Results of `CASE`, `IF` and the like still read whole dates as dates.
+//! date and a number), the values are read as they are. A time bound does not prevent a date
+//! target from typing the opposite bound. Results of `CASE`, `IF` and the like still read whole
+//! dates as dates.
 //! For a `BETWEEN` of dates see `compares_each_bound`.
 //!
 //! In a strict session a statement that stores rows fails for a string that is not wholly a value
@@ -834,7 +836,9 @@ impl Context<'_, '_> {
         let expr = choices::selected(expr, self.aliases);
         match &expr.kind {
             ExprKind::NullLit => return Some(ParamKind::Binary),
-            _ if self.gives_nullif_of_datetime(expr) => {
+            _ if self.gives_nullif_of_datetime(expr)
+                || choices::is_nullif(expr) && self.column_type(expr) == Some(ColumnType::Date) =>
+            {
                 return Some(ParamKind::Text);
             }
             ExprKind::FuncCall { name, args }
@@ -968,6 +972,10 @@ impl Context<'_, '_> {
                     || !is_open(e)
                         && !matches!(e.kind, ExprKind::NullLit)
                         && class(self.kind_of(e).unwrap_or_default()) != class(kind)
+                        && !(matches!(kind, ParamKind::Date | ParamKind::DateTime)
+                            && self.kind_of(e) == Some(ParamKind::Time)
+                            && (matches!(e.kind, ExprKind::Column { .. })
+                                || constants::is_constant(e)))
             });
         for &(operand, place) in operands {
             let reads = match typed {

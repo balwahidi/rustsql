@@ -643,6 +643,18 @@ fn prepared_temporal_predicates_respect_mysql_evaluation_order() {
     client.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME, ts TIMESTAMP NULL)");
     client.ok("INSERT INTO t VALUES (1,'2024-01-01','2024-01-02','2024-01-03')");
     let cases: &[(&str, &[&str], bool)] = &[
+        (
+            "IF(id < 0,dt IN (?,?),0)",
+            &["1", "DATETIME'2024-02-29 12:30:00'"],
+            false,
+        ),
+        (
+            "IF(id > 0,dt IN (?,?),0)",
+            &["1", "DATETIME'2024-02-29 12:30:00'"],
+            true,
+        ),
+        ("ts = ? AND dt = ?", &["1", "100000e0"], false),
+        ("dt = ? AND ts = ?", &["100000e0", "1"], true),
         ("(ts,dt) = (?,?)", &["'10:00'", "100000e0"], false),
         ("(dt,ts) = (?,?)", &["100000e0", "'10:00'"], true),
         (
@@ -830,6 +842,31 @@ fn parameters_next_to_dates_and_times() {
          (4,NULL,NULL,NULL,NULL,NULL,NULL)");
     // Each statement gives one string.
     let cases: &[(&str, &[&str], &str)] = &[
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE NULLIF(d,tm)>=?",
+            &["20240105.5"],
+            "3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE NULLIF(d,0)>=?",
+            &["7.0"],
+            "1,2,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(IFNULL(d BETWEEN ? AND TIME '10:00:00','N') ORDER BY id) FROM t",
+            &["1e0"],
+            "N,N,N,N",
+        ),
+        (
+            "SELECT GROUP_CONCAT(IFNULL(dt BETWEEN ? AND tm,'N') ORDER BY id) FROM t",
+            &["20240105.5"],
+            "1,0,1,N",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y BETWEEN ? AND CAST(i AS CHAR)",
+            &["TIME'00:00:00'"],
+            "1,2,3",
+        ),
         (
             "SELECT GROUP_CONCAT(IFNULL(d BETWEEN ? AND 20240105,'N') ORDER BY id) FROM t",
             &["2024"],

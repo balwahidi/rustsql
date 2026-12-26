@@ -15259,6 +15259,12 @@ fn is_between<'a>(
     // A numeric bound makes a YEAR range numeric. A supplied date
     // then contributes all its digits, not just its calendar year.
     if matches!(v, EvalValue::Year(_)) {
+        for (bound, value) in [(low, &mut lo), (high, &mut hi)] {
+            if matches!(bound.kind, ExprKind::Placeholder(_)) && matches!(value, EvalValue::Time(_))
+            {
+                *value = convert::temporal_number(value);
+            }
+        }
         if matches!(low.kind, ExprKind::Placeholder(_))
             && is_date(&lo)
             && convert::is_plain_number(&hi)

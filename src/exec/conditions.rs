@@ -149,7 +149,7 @@ impl Conditions<'_, '_> {
                 Turn::Equality
             }
             // MySQL evaluates column-to-parameter date equalities before
-            // computed predicates, in reverse order within a row equality.
+            // computed predicates, in reverse order for both AND and row equality.
             ExprKind::Binary {
                 op: BinaryOp::Eq,
                 left,
