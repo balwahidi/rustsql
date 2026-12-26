@@ -2338,6 +2338,16 @@ pub fn assigned_value<'a>(
     if column.col_type == ColumnType::Year {
         return year_source::Source::of(expr).convert(value);
     }
+    // A choice supplies the text of its TIME, not a time on today's date.
+    // For example, '12:01:02' is read by a date column as 2012-01-02.
+    if matches!(
+        column.col_type,
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+    ) && matches!(value, EvalValue::Time(_))
+        && (choices::is_read_by_use(expr) || choices::passes_a_date_on(expr))
+    {
+        return EvalValue::Text(Cow::Owned(eval_value_to_string(&value)));
+    }
     // A number column takes a date or time that a function chose as its text.
     if column.col_type.is_number()
         && scan::is_temporal(&value)

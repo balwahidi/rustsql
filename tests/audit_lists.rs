@@ -564,3 +564,31 @@ fn nullif_date_bounds_in_text_ranges_stay_text_even_when_null() {
         ("SELECT id FROM t", "1"),
     ]);
 }
+
+#[test]
+fn a_date_column_reads_a_chosen_time_as_text() {
+    check(&[
+        (
+            "SET sql_mode='STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE'",
+            "OK 0",
+        ),
+        (
+            "CREATE TABLE t(id INT PRIMARY KEY,tm TIME,d DATE,dt DATETIME,ts TIMESTAMP)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES(1,'12:01:02',NULL,NULL,NULL),(2,'10:00:00',NULL,NULL,NULL)",
+            "OK 2",
+        ),
+        ("UPDATE t SET dt=CASE WHEN id>0 THEN tm END", "E1292"),
+        ("SELECT id,dt FROM t ORDER BY id", "1|NULL;2|NULL"),
+        (
+            "UPDATE t SET dt=IF(id=1,tm,NULL),d=COALESCE(tm,tm),ts=IFNULL(tm,tm) WHERE id=1",
+            "OK 1",
+        ),
+        (
+            "SELECT d,dt,ts FROM t WHERE id=1",
+            "2012-01-02|2012-01-02 00:00:00|2012-01-02 00:00:00",
+        ),
+    ]);
+}
