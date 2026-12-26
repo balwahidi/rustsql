@@ -15768,6 +15768,7 @@ fn reject_invalid_temporal(
             && (matches!(constant, EvalValue::Text(_))
                 || matches!(constant, EvalValue::Bytes(_)) && !choices::is_nullif(temporal_expr))
             && !expr_has_any_column(expr)
+            && !scan::expr_any(expr, &|kind| matches!(kind, ExprKind::SelectRef(_)))
             && !ctx.config.functions.strict_writes()
         {
             convert::invalid_temporal(temporal, constant, expr.span)?;

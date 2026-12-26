@@ -59,6 +59,18 @@ fn check(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn a_temporal_alias_inside_nullif_is_not_a_constant_in_having() {
+    check(&[
+        ("CREATE TABLE t (ts TIMESTAMP NULL, tm TIME(3))", "OK 0"),
+        ("INSERT INTO t VALUES ('2024-01-05','12:30:00.250')", "OK 1"),
+        (
+            "SELECT ts + INTERVAL 1 DAY AS a1, tm AS a2 FROM t HAVING NULLIF(a2,a1) <=> a1",
+            "",
+        ),
+    ]);
+}
+
+#[test]
 fn a_list_of_numbers_is_read_by_a_date_column_only_as_a_whole() {
     check(&[
         (
