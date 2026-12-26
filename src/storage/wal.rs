@@ -4600,7 +4600,7 @@ fn archive_wal_bytes_with_summary(
         }
         if !meta_path.exists() {
             let meta_json = serialize_segment_meta_json(&meta);
-            write_file_atomic_replace(archive_dir, &meta_name, meta_json.as_bytes())?;
+            write_archive_file(archive_dir, &meta_name, meta_json.as_bytes())?;
         } else if parse_segment_meta_json(&fs::read_to_string(&meta_path)?)? != meta {
             return Err(StorageError::CorruptWal(format!(
                 "archived WAL metadata differs for generation {}",
@@ -4618,10 +4618,32 @@ fn archive_wal_bytes_with_summary(
         )));
     }
 
-    write_file_atomic_replace(archive_dir, &file_name, clean_bytes)?;
+    write_archive_file(archive_dir, &file_name, clean_bytes)?;
     let meta_json = serialize_segment_meta_json(&meta);
-    write_file_atomic_replace(archive_dir, &meta_name, meta_json.as_bytes())?;
+    write_archive_file(archive_dir, &meta_name, meta_json.as_bytes())?;
     Ok(meta)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands for a full disk under the archive.
+    static ARCHIVE_DISK_IS_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`write_file_atomic_replace`], with [`StorageError::DiskFull`] when there was no room: nothing
+/// is in the archive then, and the log can be kept and archived later.
+fn write_archive_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
+    let written = replace_file_before_dir_sync(dir, name, bytes);
+    #[cfg(test)]
+    let written = match ARCHIVE_DISK_IS_FULL.get() {
+        true => Err(io::Error::from(io::ErrorKind::StorageFull).into()),
+        false => written,
+    };
+    written.map_err(|err| match err {
+        StorageError::Io(err) if is_disk_full(&err) => StorageError::DiskFull(err.to_string()),
+        err => err,
+    })?;
+    sync_dir_best_effort(dir)
 }
 
 /// Tells an archive that holds no segment yet from any empty directory. It names the timeline of
@@ -5337,6 +5359,34 @@ mod tests {
         let mut flipped = wal.clone();
         flipped[first_end + WAL_FRAME_HEADER_SIZE + 40] ^= 1;
         open(&flipped).expect_err("a commit is damaged");
+    }
+
+    #[test]
+    fn a_full_archive_disk_keeps_the_log_to_be_archived_later() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_full_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let archive = dir.join("archive");
+        let mut log = MemWalStore::new();
+        log.reset(&WalHeader::new(1).encode()).unwrap();
+        let config = WalArchiveConfig::new(&archive);
+        let mut store = ArchivingWalStore::new(Box::new(log), config).unwrap();
+        let mut frames = Vec::new();
+        encode_checkpoint_frame(&mut frames, 1, 1, 0);
+        store.append(&frames).unwrap();
+        let before = store.read_all().unwrap();
+
+        ARCHIVE_DISK_IS_FULL.set(true);
+        let next = WalHeader::new(2).encode();
+        let err = store.reset(&next).expect_err("the archive is full");
+        assert!(matches!(err, StorageError::DiskFull(_)), "{err}");
+        assert_eq!(store.read_all().unwrap(), before);
+
+        ARCHIVE_DISK_IS_FULL.set(false);
+        store.reset(&next).unwrap();
+        assert_eq!(store.len().unwrap(), WAL_HEADER_SIZE as u64);
+        assert!(archive.join(wal_archive_file_name(1)).exists());
+        assert!(archive.join(wal_archive_meta_name(1)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A sync can only fail for real on something that is not a file: here the log is
