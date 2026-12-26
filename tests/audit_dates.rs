@@ -1117,3 +1117,22 @@ fn a_change_refuses_a_number_that_is_no_date() {
         ("DELETE FROM t WHERE dt = 20240105.5", "OK 0"),
     ]);
 }
+
+/// What is no date, compared with a date that an expression gives, is an error also without rows.
+#[test]
+fn a_string_that_is_no_date_beside_a_date_expression_is_an_error_without_rows() {
+    check(&[
+        ("CREATE TABLE e (id INT, d DATE, dt DATETIME)", "OK 0"),
+        ("SELECT id FROM e WHERE +d >= ''", "E1525"),
+        ("SELECT id FROM e WHERE +DATE '2024-01-05' >= ''", "E1525"),
+        ("SELECT id FROM e GROUP BY id HAVING MAX(d) >= ''", "E1525"),
+        (
+            "SELECT id FROM e WHERE (CAST(d AS DATETIME), +d) <=> (NULL, '')",
+            "E1525",
+        ),
+        (
+            "SELECT id FROM e WHERE (NULLIF(dt,1) + INTERVAL 1 DAY) = ''",
+            "",
+        ),
+    ]);
+}
