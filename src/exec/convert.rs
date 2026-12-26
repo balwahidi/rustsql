@@ -1220,6 +1220,7 @@ pub(super) fn is_literal_of(col: ColumnType, item: &Expr<'_>) -> bool {
             EvalValue::Text(Cow::Owned(String::from_utf8_lossy(bytes).into_owned()))
         }
         ExprKind::IntLit(number) => EvalValue::Int(*number),
+        ExprKind::BoolLit(truth) => EvalValue::Int(i128::from(*truth)),
         ExprKind::DecLit(number) => EvalValue::Text(Cow::Borrowed(number)),
         // A negative number is a time but no date.
         ExprKind::UnaryNeg(_) => return col == ColumnType::Time,
@@ -1233,7 +1234,9 @@ pub(super) fn is_literal_of(col: ColumnType, item: &Expr<'_>) -> bool {
         (ExprKind::DecLit(_), EvalValue::Text(digits)) if is_date => {
             digits.parse().is_ok_and(is_date_number)
         }
-        (ExprKind::IntLit(_), value) if is_date => double(&value).is_some_and(is_date_number),
+        (ExprKind::IntLit(_) | ExprKind::BoolLit(_), value) if is_date => {
+            double(&value).is_some_and(is_date_number)
+        }
         (ExprKind::DecLit(_), EvalValue::Text(digits)) => {
             let whole = digits.split('.').next().unwrap_or_default();
             whole
@@ -1545,6 +1548,7 @@ pub(super) fn bounds_of_column(
     stored: &EvalValue<'_>,
     bounds: [(&Expr<'_>, &EvalValue<'_>); 2],
     is_of_moments: impl Fn(&Expr<'_>) -> bool,
+    null_type: impl Fn(&Expr<'_>) -> Option<ColumnType>,
     is_timestamp: bool,
     ctx: EvalCtx<'_>,
     span: Span,
@@ -1570,7 +1574,19 @@ pub(super) fn bounds_of_column(
     {
         return Ok(Bounds::Unread);
     }
-    let has_number = bounds.into_iter().any(is_number);
+    // A `NULL` of a date or time leaves the other end as it is next to others. Next to a `NULL` of
+    // a number the ends are numbers.
+    let type_of_null = |(expr, value): (&Expr<'_>, &EvalValue<'_>)| {
+        matches!(value, EvalValue::Null)
+            .then(|| null_type(expr))
+            .flatten()
+    };
+    if (bounds.into_iter().filter_map(type_of_null)).any(super::scan::is_temporal_type) {
+        return Ok(Bounds::Unread);
+    }
+    let has_number = bounds.into_iter().any(is_number)
+        || (bounds.into_iter().filter_map(type_of_null))
+            .any(|col| col.is_number() || col == ColumnType::Year);
     if bounds
         .into_iter()
         .any(|bound| !is_operand(bound) && matches!(bound.1, EvalValue::Float(_)))
@@ -1687,11 +1703,30 @@ fn constant_of_column(
     Some(EvalValue::DateTime(micros - time))
 }
 
-/// A constant as a date of a `TIMESTAMP`, which has none with a zero month or day.
+/// Whether a number written in the statement has a fraction and too few digits for a time of day,
+/// which a `TIMESTAMP` does not read and so does not round.
+pub(super) fn is_unread_by_timestamp(expr: &Expr<'_>) -> bool {
+    matches!(&expr.kind, ExprKind::DecLit(digits)
+        if digits.parse().is_ok_and(|n: f64| n < 1e8 && n.fract() != 0.0))
+}
+
+/// A constant as a date of a `TIMESTAMP`, which has none with a zero month or day but the zero
+/// date. One that is read in part only is none, and a number with a fraction and no time of day.
 fn timestamp_of(constant: &EvalValue<'_>) -> Option<i64> {
     match string_of(constant) {
-        Some(text) => Some(parse_moment(&text)?.micros),
-        None => exact_moment(constant),
+        Some(text) => {
+            let is_zero = |m: &Moment| m.micros == NO_MOMENT && !m.truncated;
+            let zero = compared_moment(&text).filter(is_zero);
+            zero.or_else(|| parse_moment(&text).filter(|m| !m.truncated))
+                .map(|m| m.micros)
+        }
+        None => {
+            let number = double(constant)?;
+            if number < 1e8 && number.fract() != 0.0 {
+                return None;
+            }
+            exact_moment(constant)
+        }
     }
 }
 

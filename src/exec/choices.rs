@@ -931,8 +931,19 @@ impl<'a> Row<'_, 'a, '_> {
                 item = convert::temporal_number(&item);
             }
             let resolved = resolve_binary_collation(of_operand, of_item, Some(when.span))?;
-            // A string compares with a date or time as with its text.
-            if convert::is_string(&value) && !matches!(operand.kind, ExprKind::Placeholder(_)) {
+            // As in a list, this is for a statement that only reads and has no parameter here.
+            let as_texts = || {
+                !self.ctx.config.functions.strict_writes()
+                    && !listed::has_parameter([operand, when].into_iter())
+            };
+            // A string compares with a date or time as with its text, if its type is one of
+            // strings: a date can come as its text.
+            let is_of_strings = || {
+                let subq = subq.as_deref();
+                let col = operand_type(operand, self.scope, self.ctx, self.params, subq);
+                listed::is_string_type(col)
+            };
+            if convert::is_string(&value) && is_temporal(&item) && as_texts() && is_of_strings() {
                 listed::as_column_text(&mut item, || {
                     let subq = subq.as_deref();
                     exact_time::fraction_digits(
@@ -948,8 +959,8 @@ impl<'a> Row<'_, 'a, '_> {
             // And only a string that is just a time is read as one.
             if matches!(value, EvalValue::Time(_))
                 && convert::is_string(&item)
-                && !matches!(when.kind, ExprKind::Placeholder(_))
                 && !listed::is_only_a_time(&item)
+                && as_texts()
             {
                 listed::as_text(&mut value);
             }
