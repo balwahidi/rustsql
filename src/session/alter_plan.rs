@@ -55,7 +55,9 @@ fn phase(schema: &TableSchema, action: &AlterTableAction<'_>) -> u8 {
         | AlterTableAction::SetColumnVisibility { .. } => 9,
         AlterTableAction::RenameIndex { .. } | AlterTableAction::SetIndexVisibility { .. } => 10,
         AlterTableAction::AddPrimaryKey { .. } | AlterTableAction::AddIndex { .. } => 11,
-        AlterTableAction::AddForeignKey(_) | AlterTableAction::AddCheck(_) => 12,
+        // MySQL checks the rows against a new check before it looks up their parents.
+        AlterTableAction::AddCheck(_) => 12,
+        AlterTableAction::AddForeignKey(_) => 13,
         AlterTableAction::RenameTable(_) => 14,
         AlterTableAction::CheckTable => 15,
         _ => 13,

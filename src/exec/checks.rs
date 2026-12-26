@@ -176,6 +176,7 @@ pub(crate) fn change_check(
                 |name| name.name.to_string(),
             );
             let check = new_check(schema, name, check, true, ctx)?;
+            crate::session::new_check_over_keys(schema, &check)?;
             changed.check_constraints.push(check.clone());
             changed.sort_checks();
             check

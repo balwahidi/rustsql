@@ -193,7 +193,9 @@ report and notes on how the code works are in `docs/audit/`.
 - `CREATE TABLE ... SELECT` of a long `GROUP_CONCAT` or XML gives `text` or `blob`, not the longer types.
 - `REGEXP` has no `\X`, `\N{}` or `(?w)`. `DECIMAL` results above 67 digits and literals of 68 to 81 digits.
 
-- A foreign key with `CASCADE` or `SET NULL` on the base column of a `STORED` column is accepted (MySQL: 1215).
+- `MODIFY` that makes the column of a foreign key a `STORED` generated one gives 3106 when the key would write
+  to it. MySQL accepts it, and its cascades then store values that differ from the expression.
+- One `ALTER TABLE` that renames a column of a foreign key and adds a `CHECK` over it gives 1846, not 3823.
 - Messages and warnings of DDL: 3144 for 3140 or 3156, 1264 for 1292, 1146 for 1049 or 1109 in a few places;
   warnings 124, 1356 and 1831 are missing; `COLUMN_DEFAULT` of view columns is `NULL`.
 - 18 of 743 strict conversions of `ALTER TABLE` differ, such as `DOUBLE` to `TIME` or text to `BIT`.
@@ -211,7 +213,7 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 - `REPLACE` counts 3 rows instead of 2 if a cascade removed the second conflicting row. An upsert that
   assigns `NULL` to a `NULL`, or whose trigger restores the old value, may count as no change.
 - Deleting several parents: 1451 also if a later cascade of the same statement would remove the child.
-- A few refusals are missing: 3823, 1215 for some generated columns, 1235 for `LIMIT` in an `IN` subquery,
+- A few refusals are missing: 1235 for `LIMIT` in an `IN` subquery,
   and 1690 where a branch of `IF` or `CASE` with a huge `DOUBLE` is cast to an integer (it saturates).
 - Without a data directory, rows that the transaction changed are read last. If several rows have a bad
   value, error 1292 may name another one than MySQL does.

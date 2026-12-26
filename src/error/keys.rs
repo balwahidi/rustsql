@@ -122,6 +122,19 @@ impl SqlError {
         constraint(3104, "HY000", message, span)
     }
 
+    /// A referential action of `key` would change a column that the check `check` reads.
+    pub fn foreign_key_column_in_check(
+        column: &str,
+        check: &str,
+        key: &str,
+        span: Option<Span>,
+    ) -> Self {
+        let message = format!(
+            "Column '{column}' cannot be used in a check constraint '{check}': needed in a foreign key constraint '{key}' referential action."
+        );
+        constraint(3823, "HY000", message, span)
+    }
+
     pub fn foreign_key_on_virtual_column(key: &str, column: &str, span: Option<Span>) -> Self {
         let message =
             format!("Foreign key '{key}' uses virtual column '{column}' which is not supported.");

@@ -60,8 +60,10 @@ mod constraint_names;
 mod create_like;
 mod ctas;
 mod ctas_types;
+mod fk_column_rules;
 mod fk_values;
 mod foreign_key_rules;
+pub(crate) use fk_column_rules::new_check_over_keys;
 pub(crate) use fk_values::{
     compatible as fk_columns_compatible, parent_terms as fk_parent_terms,
     same_format as fk_same_format,
@@ -21619,40 +21621,6 @@ pub(crate) fn validate_generated_col_ast(col: &ColumnDefAst<'_>) -> Result<(), S
     Ok(())
 }
 
-fn stored_gen_pk_depending_on_cols(
-    columns: &[ColumnDef],
-    pk_cols: &[usize],
-    deps: &[Vec<usize>],
-    fk_cols: &[usize],
-) -> Option<usize> {
-    if fk_cols.is_empty() {
-        return None;
-    }
-    let mut visited = vec![false; columns.len()];
-    let mut stack = Vec::new();
-    for (pk_idx, col) in columns.iter().enumerate() {
-        if !(col.primary_key || pk_cols.contains(&pk_idx)) || !col.is_stored() {
-            continue;
-        }
-        visited.fill(false);
-        stack.clear();
-        stack.push(pk_idx);
-        visited[pk_idx] = true;
-        while let Some(u) = stack.pop() {
-            for &v in &deps[u] {
-                if fk_cols.contains(&v) {
-                    return Some(pk_idx);
-                }
-                if !visited[v] && columns[v].is_generated() {
-                    visited[v] = true;
-                    stack.push(v);
-                }
-            }
-        }
-    }
-    None
-}
-
 pub(crate) fn validate_all_generated_columns(
     schema: &TableSchema,
     span: Option<Span>,
@@ -21708,20 +21676,6 @@ pub(crate) fn validate_all_generated_columns(
     for i in 0..schema.columns.len() {
         if state[i] == 0 && schema.columns[i].is_generated() {
             dfs(i, &deps, &mut state, span)?;
-        }
-    }
-    let pk_cols = schema.pk_cols();
-    for fk in &schema.foreign_keys {
-        if (fk.on_delete == OnDeleteAction::SetNull
-            || fk.on_update == OnDeleteAction::Cascade
-            || fk.on_update == OnDeleteAction::SetNull)
-            && stored_gen_pk_depending_on_cols(&schema.columns, pk_cols, &deps, &fk.columns)
-                .is_some()
-        {
-            return Err(SqlError::generated_col_unsupported(
-                "FOREIGN KEY referential action modifying STORED generated PRIMARY KEY",
-                span,
-            ));
         }
     }
     Ok(())
@@ -21835,24 +21789,24 @@ fn validate_fk_against_schemas(
                 Some(c_ident.span),
             ));
         }
-        if columns[col_idx].is_virtual() {
-            return Err(SqlError::foreign_key_on_virtual_column(
-                &fk_name,
-                &columns[col_idx].name,
-                Some(c_ident.span),
-            ));
-        }
         let changing_clause = match (fk_ast.on_delete, fk_ast.on_update) {
             (OnDeleteAction::SetNull, _) => Some("ON DELETE SET NULL"),
             (_, OnDeleteAction::SetNull) => Some("ON UPDATE SET NULL"),
             (_, OnDeleteAction::Cascade) => Some("ON UPDATE CASCADE"),
             _ => None,
         };
-        if columns[col_idx].is_stored()
+        if columns[col_idx].is_generated()
             && let Some(clause) = changing_clause
         {
             return Err(SqlError::foreign_key_clause_on_generated_column(
                 clause,
+                Some(c_ident.span),
+            ));
+        }
+        if columns[col_idx].is_virtual() {
+            return Err(SqlError::foreign_key_on_virtual_column(
+                &fk_name,
+                &columns[col_idx].name,
                 Some(c_ident.span),
             ));
         }
@@ -21869,22 +21823,20 @@ fn validate_fk_against_schemas(
         col_indices.push(col_idx);
     }
 
-    if (fk_ast.on_delete == OnDeleteAction::SetNull
-        || fk_ast.on_update == OnDeleteAction::Cascade
-        || fk_ast.on_update == OnDeleteAction::SetNull)
-        && columns.iter().any(|c| c.primary_key && c.is_stored())
-    {
-        let deps = crate::exec::gen_col_deps_from_defs(columns);
-        if stored_gen_pk_depending_on_cols(columns, &[], &deps, &col_indices).is_some() {
-            return Err(SqlError::generated_col_unsupported(
-                "FOREIGN KEY referential action modifying STORED generated PRIMARY KEY",
-                Some(fk_ast.span),
-            ));
-        }
-    }
+    let ref_name = fk_ast.ref_table.table_name();
+    let ref_columns = fk_ast.ref_columns.iter();
+    let key = ForeignKeyDef {
+        name: fk_name,
+        columns: col_indices,
+        ref_db: None,
+        ref_table: ref_name.to_owned(),
+        ref_columns: ref_columns.map(|c| c.name.as_ref().to_owned()).collect(),
+        on_delete: fk_ast.on_delete,
+        on_update: fk_ast.on_update,
+    };
+    fk_column_rules::new_key_over_checks(schema, &key, Some(fk_ast.span))?;
 
     let raw_parent_db = fk_ast.ref_table.schema_name().unwrap_or(child_db);
-    let ref_name = fk_ast.ref_table.table_name();
     let check_refs_priv = |db: &str, tbl: &str| -> Result<(), SqlError> {
         if let Some(uf) = user_filter
             && let (Some(acct), Some(user)) = (uf.account_store, uf.user)
@@ -21912,19 +21864,7 @@ fn validate_fk_against_schemas(
             } else {
                 Some(raw_parent_db.to_owned())
             };
-            return Ok(ForeignKeyDef {
-                name: fk_name,
-                columns: col_indices,
-                ref_db,
-                ref_table: ref_name.to_owned(),
-                ref_columns: fk_ast
-                    .ref_columns
-                    .iter()
-                    .map(|c| c.name.as_ref().to_owned())
-                    .collect(),
-                on_delete: fk_ast.on_delete,
-                on_update: fk_ast.on_update,
-            });
+            return Ok(ForeignKeyDef { ref_db, ..key });
         }
         return Err(SqlError::foreign_key_parent_missing(
             ref_name,
@@ -21963,19 +21903,7 @@ fn validate_fk_against_schemas(
                     } else {
                         Some(canonical_parent_db)
                     };
-                    return Ok(ForeignKeyDef {
-                        name: fk_name,
-                        columns: col_indices,
-                        ref_db,
-                        ref_table: ref_name.to_owned(),
-                        ref_columns: fk_ast
-                            .ref_columns
-                            .iter()
-                            .map(|c| c.name.as_ref().to_owned())
-                            .collect(),
-                        on_delete: fk_ast.on_delete,
-                        on_update: fk_ast.on_update,
-                    });
+                    return Ok(ForeignKeyDef { ref_db, ..key });
                 }
                 return Err(SqlError::foreign_key_parent_missing(
                     ref_name,
@@ -21986,18 +21914,10 @@ fn validate_fk_against_schemas(
     };
     let parent = parent_schema_opt.as_ref().unwrap_or(schema);
     let mut fk = ForeignKeyDef {
-        name: fk_name,
-        columns: col_indices,
         ref_db: (!canonical_parent_db.eq_ignore_ascii_case(child_db))
             .then_some(canonical_parent_db),
         ref_table: parent.name.clone(),
-        ref_columns: fk_ast
-            .ref_columns
-            .iter()
-            .map(|c| c.name.as_ref().to_owned())
-            .collect(),
-        on_delete: fk_ast.on_delete,
-        on_update: fk_ast.on_update,
+        ..key
     };
     fk.ref_columns = check_parent(columns, &fk, parent, config, Some(fk_ast.span))?;
     Ok(fk)
@@ -22370,6 +22290,7 @@ fn finalize_create_table_fks(
         )?;
         schema.foreign_keys.push(fk);
     }
+    fk_column_rules::new_key_over_stored_bases(&schema, schema.foreign_keys.iter(), true)?;
     Ok(schema)
 }
 
@@ -23430,6 +23351,7 @@ fn exec_alter_table_persistent(
         .table_entry_count_in_tx(Some(&*overlay), &storage_key)
         .map_err(SqlError::from)?;
     let plan = plan_alter(&schema, &stmt.actions, ctx.config)?;
+    fk_column_rules::added_together(&plan.actions)?;
     let tables = overlay.staged_entries.iter();
     let tables = tables.map(|(key, e)| (key, e.schema.as_ref()));
     let changed = changed_columns(&schema, &stmt.actions, plan.copies);
@@ -23481,6 +23403,7 @@ fn exec_alter_table_persistent(
             &eff_default,
         )?;
         check_waiting(&waiting, &entry.schema, ctx.config)?;
+        fk_column_rules::altered_stored_bases(&schema, &entry.schema, plan.copies)?;
         let altered = Altered {
             storage_key: &storage_key,
             before: &schema,
@@ -23864,6 +23787,8 @@ fn exec_alter_table_action_persistent(
                     user_filter,
                     ctx.config,
                 )?;
+                let new = std::iter::once(&fk);
+                fk_column_rules::new_key_over_stored_bases(&schema, new, copies)?;
                 if ctx.config.foreign_key_checks {
                     let existing = store
                         .scan_rows_in_tx(Some(&*overlay), &storage_key)
@@ -24309,6 +24234,7 @@ fn exec_alter_table_in_memory(
     };
     let row_count = table.row_count() as u64;
     let plan = plan_alter(&table.schema, &stmt.actions, ctx.config)?;
+    fk_column_rules::added_together(&plan.actions)?;
     let before = table.schema.clone();
     let first_db = target_db.clone();
     let concerns_others = |action: &AlterTableAction<'_>| {
@@ -24377,9 +24303,12 @@ fn exec_alter_table_in_memory(
             after: &table.schema,
             actions: &stmt.actions,
         };
-        let before = (target_db == first_db).then_some(&before);
         result = check_waiting(&waiting, &table.schema, ctx.config)
+            .and_then(|()| {
+                fk_column_rules::altered_stored_bases(&before, &table.schema, plan.copies)
+            })
             .and_then(|()| altered.check_keys(others.clone(), eff_default, ctx.config));
+        let before = (target_db == first_db).then_some(&before);
         if result.is_ok() && unique_names {
             let schema = &table.schema;
             result = check_constraint_names(&storage_key, schema, before, others, eff_default);
@@ -24795,6 +24724,8 @@ fn exec_alter_table_action_in_memory(
                     user_filter,
                     ctx.config,
                 )?;
+                let new = std::iter::once(&fk);
+                fk_column_rules::new_key_over_stored_bases(&schema, new, copies)?;
                 if ctx.config.foreign_key_checks {
                     let existing: Vec<Vec<Value>> = tables
                         .get(&storage_key)
