@@ -43,6 +43,9 @@ pub const fn pow10_i128(exp: u8) -> i128 {
     POW10_I128[exp as usize]
 }
 
+/// What [`DecimalVal::parse_str`] says of a number with more digits than any `DECIMAL`.
+pub(crate) const OVERFLOW: &str = "decimal literal overflow";
+
 /// A fixed-point number, `unscaled / 10^scale`, in bytes so that a [`Value`](crate::types::Value)
 /// stays small.
 ///
@@ -495,7 +498,6 @@ impl DecimalVal {
     }
 
     fn parse_long(negative: bool, digits: &str, scale: i64) -> Result<Self, &'static str> {
-        const OVERFLOW: &str = "decimal literal overflow";
         let digits = digits
             .bytes()
             .filter(|&b| b != b'.')

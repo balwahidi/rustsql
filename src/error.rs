@@ -1644,6 +1644,16 @@ impl SqlError {
         )
     }
 
+    pub fn datetime_overflow() -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1441,
+            "22008",
+            "Datetime function: datetime field overflow".to_owned(),
+            None,
+        )
+    }
+
     pub fn data_truncated(column: &str, row_num: usize) -> Self {
         Self::new(
             ErrorCategory::TypeError,

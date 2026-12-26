@@ -5,8 +5,8 @@
 // Every type is converted to every other one. Each table holds one value, so that an error belongs
 // to that value. Each conversion runs in strict and in non-strict mode, and compares the error
 // number, the number of warnings and the stored value. MySQL converts temporary tables, which is
-// much faster; `--mysql-base` uses base tables there too. `--temp` converts temporary tables on
-// RustSQL, which have their own code. `--only` takes parts of type names, `--all` prints every
+// much faster; for `NULL`, and everywhere with `--mysql-base`, it gets base tables. `--temp`
+// converts temporary tables on RustSQL, which have their own code. `--only` takes parts of type names, `--all` prints every
 // difference. Zero dates, which RustSQL does not support, are counted apart. About a minute.
 'use strict';
 const mysql = require('mysql2/promise');
@@ -94,7 +94,8 @@ async function connect(name, database) {
     rowsAsArray: true,
   });
   await c.query(`DROP DATABASE IF EXISTS ${database}`);
-  await c.query(`CREATE DATABASE ${database}`);
+  // MySQL's default collation on both, as RustSQL's own default is `utf8mb4_bin`.
+  await c.query(`CREATE DATABASE ${database} COLLATE utf8mb4_0900_ai_ci`);
   await c.query(`USE ${database}`);
   await c.query("SET time_zone = '+00:00'");
   return c;
@@ -108,19 +109,21 @@ const shown = (buffer) => {
 
 async function run(c, temp, from, value, to, strict) {
   const table = temp ? 'TEMPORARY TABLE' : 'TABLE';
-  await c.query(`DROP ${table} IF EXISTS t`);
+  // A temporary table would hide a base table of the same name.
+  const t = temp ? 'temp' : 'base';
+  await c.query(`DROP ${table} IF EXISTS ${t}`);
   await c.query("SET sql_mode = ''");
-  await c.query(`CREATE ${table} t (x ${from})`);
+  await c.query(`CREATE ${table} ${t} (x ${from})`);
   try {
-    await c.query(`INSERT INTO t VALUES (${value})`);
-    const [stored] = await c.query('SELECT x FROM t');
+    await c.query(`INSERT INTO ${t} VALUES (${value})`);
+    const [stored] = await c.query(`SELECT x FROM ${t}`);
     const source = shown(stored[0][0]);
     await c.query(`SET sql_mode = '${strict ? 'STRICT_ALL_TABLES' : ''}'`);
     let outcome;
     try {
-      const [ok] = await c.query(`ALTER TABLE t MODIFY x ${to}`);
+      const [ok] = await c.query(`ALTER TABLE ${t} MODIFY x ${to}`);
       const number = /^(ENUM|SET)/.test(to) ? ', x + 0' : '';
-      const [rows] = await c.query(`SELECT x${number} FROM t`);
+      const [rows] = await c.query(`SELECT x${number} FROM ${t}`);
       outcome = `ok, ${ok.warningStatus} warnings, ${rows.map((row) => row.map(shown).join(' #')).join()}`;
     } catch (error) {
       if (error.fatal) throw error;
@@ -157,7 +160,8 @@ async function run(c, temp, from, value, to, strict) {
       const at = next++;
       const { from, value, to, strict } = cases[at];
       const [mysqlResult, rustsqlResult] = await Promise.all([
-        run(m, mysqlTemp, from, value, to, strict),
+        // A temporary table of MySQL reports a `NULL` of an unchanged type another way.
+        run(m, mysqlTemp && value !== 'NULL', from, value, to, strict),
         run(r, rustsqlTemp, from, value, to, strict),
       ]);
       results[at] = [mysqlResult, rustsqlResult];
@@ -179,7 +183,7 @@ async function run(c, temp, from, value, to, strict) {
     if (m.source !== r.source) {
       // Not a matter of `ALTER TABLE`, but it must not go unnoticed.
       inserts++;
-    } else if (/0000-00-00|'[0-9]{4}-00|-00 /.test(m.outcome)) {
+    } else if (/0000-00-00|'[0-9]{4}-00|-00[ ']/.test(m.outcome)) {
       zeroDates++;
       return;
     }
