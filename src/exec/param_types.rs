@@ -279,7 +279,7 @@ fn year(value: &Value, place: Place) -> Option<Value> {
     let is_year = |n: i64| n == 0 || (1901..=2155).contains(&n);
     let year = match place {
         Place::Low | Place::High if n < 0 && !matches!(value, Value::Text(_)) => i64::MAX,
-        Place::Low | Place::High if n < 0 || n > 2155 || is_year(n) => n,
+        Place::Low | Place::High if !(0..=2155).contains(&n) || is_year(n) => n,
         Place::Low | Place::High => NO_YEAR,
         Place::Item if is_year(n) => n,
         Place::Item => -1,
