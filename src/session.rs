@@ -1748,7 +1748,7 @@ struct ConcurrentTx {
     /// `Session::session_counters` at the end of each concurrent statement.
     lock_wait_us: u64,
     // Declared after the schema guard so L0 drops before these leases.
-    table_write_leases: Option<TxTableWriteLeases>,
+    table_leases: Option<TxTableLeases>,
 }
 
 impl ConcurrentTx {
@@ -1778,7 +1778,7 @@ impl ConcurrentTx {
             is_autocommit,
             wal: sc.wal_coordinator().cloned(),
             lock_wait_us: 0,
-            table_write_leases: None,
+            table_leases: None,
         }
     }
 
@@ -2034,14 +2034,17 @@ impl Drop for ExplicitTableLockGuard {
     }
 }
 
+/// The table locks of the statements of a transaction. It holds them until it ends, so that
+/// `LOCK TABLES` of another session waits for it, as for the metadata locks of MySQL: `READ` for
+/// what it changed, `WRITE` also for what it read.
 #[derive(Debug)]
-struct TxTableWriteLeases {
+struct TxTableLeases {
     mgr: Arc<TableLockManager>,
     owner_id: u64,
     keys: Vec<TableLockKey>,
 }
 
-impl Drop for TxTableWriteLeases {
+impl Drop for TxTableLeases {
     fn drop(&mut self) {
         self.mgr.release_keys(self.owner_id, &self.keys);
     }
@@ -2053,7 +2056,8 @@ struct StmtTableLockGuard {
     mgr: Option<Arc<TableLockManager>>,
     owner_id: u64,
     held_keys: Vec<TableLockKey>,
-    write_keys: Vec<TableLockKey>,
+    /// Those of `held_keys` that the transaction keeps.
+    lease_keys: Vec<TableLockKey>,
 }
 
 impl Drop for StmtTableLockGuard {
@@ -2070,11 +2074,16 @@ impl StmtTableLockGuard {
             mgr: None,
             owner_id,
             held_keys: Vec::new(),
-            write_keys: Vec::new(),
+            lease_keys: Vec::new(),
         }
     }
 
-    fn retain_writes(&mut self, active: Option<&mut ActiveTx>) {
+    /// Leaves the locks to the open transaction after a statement that ended with `result`. A
+    /// statement that failed keeps them too, unless it did not find a table, as in MySQL.
+    fn retain<T>(&mut self, active: Option<&mut ActiveTx>, result: &Result<T, SqlError>) {
+        if result.as_ref().is_err_and(|err| err.errno == 1146) {
+            return;
+        }
         let Some(ActiveTx {
             state: ActiveTxState::Concurrent(tx),
             ..
@@ -2083,19 +2092,17 @@ impl StmtTableLockGuard {
             return;
         };
         let Some(mgr) = &self.mgr else { return };
-        if self.write_keys.is_empty() {
+        if self.lease_keys.is_empty() {
             return;
         }
         self.held_keys
-            .retain(|key| self.write_keys.binary_search(key).is_err());
-        let leases = tx
-            .table_write_leases
-            .get_or_insert_with(|| TxTableWriteLeases {
-                mgr: Arc::clone(mgr),
-                owner_id: self.owner_id,
-                keys: Vec::new(),
-            });
-        leases.keys.append(&mut self.write_keys);
+            .retain(|key| self.lease_keys.binary_search(key).is_err());
+        let leases = tx.table_leases.get_or_insert_with(|| TxTableLeases {
+            mgr: Arc::clone(mgr),
+            owner_id: self.owner_id,
+            keys: Vec::new(),
+        });
+        leases.keys.append(&mut self.lease_keys);
     }
 }
 
@@ -3555,16 +3562,18 @@ impl Session {
                 this.check_cancelled_no_lock()?;
                 reject_unsupported_nested_locks(&cached.stmt)?;
                 this.check_stmt_privileges(&cached.stmt)?;
-                let _stmt_table_locks = (this.acquire_stmt_table_locks(&cached.stmt))
+                let mut table_locks = (this.acquire_stmt_table_locks(&cached.stmt))
                     .inspect_err(|err| this.table_locks_failed(err))?;
                 let Statement::Select(ref s) = *cached.stmt else {
                     return Err(SqlError::unsupported("unexpected cached statement", None));
                 };
-                this.with_stmt_env(client_rules::flags(&cached.stmt), |this| {
+                let result = this.with_stmt_env(client_rules::flags(&cached.stmt), |this| {
                     this.apply_tx_rules(&cached.stmt)?;
                     this.exec_query_stmt_inner(QueryRef::Select(s), params, false)
                         .map(|(out, _)| out)
-                })
+                });
+                table_locks.retain(this.active_tx.as_mut(), &result);
+                result
             };
             let res = if self.config.database.as_deref() == prepare_db {
                 run_cached(self)
@@ -3639,9 +3648,11 @@ impl Session {
                         .and_then(|()| this.check_stmt_privileges(&stmt))?;
                     this.with_stmt_env(client_rules::flags(&stmt), |this| {
                         this.apply_tx_rules(&stmt)?;
-                        let _stmt_table_locks = (this.acquire_stmt_table_locks(&stmt))
+                        let mut table_locks = (this.acquire_stmt_table_locks(&stmt))
                             .inspect_err(|err| this.table_locks_failed(err))?;
-                        this.exec_query_stmt_inner(QueryRef::Select(s), params, true)
+                        let result = this.exec_query_stmt_inner(QueryRef::Select(s), params, true);
+                        table_locks.retain(this.active_tx.as_mut(), &result);
+                        result
                     })
                 } else {
                     this.execute_statement(&stmt, params).map(|o| (o, None))
@@ -6644,8 +6655,8 @@ impl Session {
             crate::exec::found_rows::note_written(stmt, output, functions, found_rows);
         }
 
+        _stmt_table_locks.retain(self.active_tx.as_mut(), &result);
         if result.is_ok() {
-            _stmt_table_locks.retain_writes(self.active_tx.as_mut());
             self.follow_renames(stmt, &mut _stmt_table_locks);
         }
         drop(_stmt_table_locks);
@@ -10404,20 +10415,24 @@ impl Session {
             timeout,
             self.cancel_flag.as_deref(),
         )?;
-        let mut write_keys: Vec<_> = held_keys
+        let mut lease_keys: Vec<_> = held_keys
             .iter()
             .filter(|key| {
-                reqs.binary_search_by(|(k, _)| k.cmp(key))
-                    .is_ok_and(|i| reqs[i].1.is_write())
+                reqs.binary_search_by(|(k, _)| k.cmp(key)).is_ok_and(|i| {
+                    matches!(
+                        reqs[i].1,
+                        TableLockMode::StmtRead | TableLockMode::StmtWrite
+                    )
+                })
             })
             .cloned()
             .collect();
-        write_keys.sort_unstable();
+        lease_keys.sort_unstable();
         Ok(StmtTableLockGuard {
             mgr: Some(mgr),
             owner_id: self.table_lock_owner_id,
             held_keys,
-            write_keys,
+            lease_keys,
         })
     }
 
@@ -10475,7 +10490,7 @@ impl Session {
                 mgr: Some(mgr),
                 owner_id: self.table_lock_owner_id,
                 held_keys,
-                write_keys: Vec::new(),
+                lease_keys: Vec::new(),
             });
         }
     }
@@ -10926,7 +10941,7 @@ impl Session {
                     mgr: Some(Arc::clone(&mgr)),
                     owner_id: owner,
                     held_keys: Vec::new(),
-                    write_keys: Vec::new(),
+                    lease_keys: Vec::new(),
                 };
                 let schema_write = loop {
                     let locks = lock_for_ddl(
@@ -13855,9 +13870,7 @@ impl Session {
                 .inspect_err(|err| this.table_locks_failed(err))?;
             let plan = this.validate_load_data_plan(stmt)?;
             let result = this.with_load_deadline(deadline, |s| s.execute_load(stmt, file, &plan));
-            if result.is_ok() {
-                table_lock.retain_writes(this.active_tx.as_mut());
-            }
+            table_lock.retain(this.active_tx.as_mut(), &result);
             result
         });
         self.end_function_statement(Self::outcome_of(res.as_ref()));
@@ -42210,8 +42223,8 @@ impl Session {
                         _ => Err(SqlError::commit_not_allowed_in_trigger(None)),
                     };
                     self.config.functions.set_null_rule(outer_rule);
+                    table_locks.retain(self.active_tx.as_mut(), &done);
                     done?;
-                    table_locks.retain_writes(self.active_tx.as_mut());
                 }
             }
         }

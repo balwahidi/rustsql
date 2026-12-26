@@ -46,6 +46,9 @@ report and notes on how the code works are in `docs/audit/`.
   does the same. If the schema has changed until it holds them, it is planned again. A transaction that has
   rows locked passes DDL that waits, or the two would wait for each other. A circle of a table lock and a row
   lock is not found and ends with 1205; circles of table locks give 1213.
+  A transaction keeps these table locks, those for reading too, until it ends, so that `LOCK TABLES ...
+  WRITE` waits for it as in MySQL. `LOCK TABLES` waits for `innodb_lock_wait_timeout`, in MySQL for
+  `lock_wait_timeout`.
 - **Rows around triggers.** Each row of `VALUES` or of a plain `SELECT` is computed after the triggers of the row
   before it, as in MySQL. Rows that MySQL keeps in a temporary table (`DISTINCT`, `GROUP BY`, `UNION`) are read first.
 - **Chains of triggers** end only when the stack does (1436), see `enter_trigger` in `src/parser.rs`.
@@ -234,7 +237,7 @@ Found by the random comparisons (`tools/compare`) and left as they are:
   assigns, and `@v` before a subquery whose derived table assigns it (first row only). Variables
   assigned in `WHERE`, `ON` or `HAVING` are not applied row by row.
 - After some `REPLACE` statements with triggers the next `AUTO_INCREMENT` value is one lower than in
-  MySQL. `LOCK TABLES ... WRITE` does not wait for a transaction whose trigger used the table, and
+  MySQL, and
   `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` locks child tables of tables that it only reads.
 
 - `FIELD`, `GREATEST`, `LEAST` and `NULLIF` over a user variable and a column of another collation fail
