@@ -63,6 +63,7 @@ use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     generate_timeline_id, stamp_page_checksum, verify_page,
 };
+use crate::storage::wal::{create_dir_all_durable, sync_dir_best_effort};
 
 /// Default bounded page cache size (`4096 * 8 KiB = 32 MiB`, allocated lazily on touch).
 pub const DEFAULT_MAX_CACHED_PAGES: usize = 4096;
@@ -148,7 +149,7 @@ fn check_restore_marker_with_sync(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::Io(e)),
         }
-        crate::storage::wal::sync_dir_best_effort(dir)?;
+        sync_dir_best_effort(dir)?;
         return Ok(());
     }
 
@@ -479,15 +480,6 @@ pub trait PageAccess {
     fn free_page(&mut self, page_id: u32) -> Result<(), StorageError>;
 }
 
-/// Creates `dir` and what is missing above it, for the server's own account only.
-fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    let mut builder = disk::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(dir)
-}
-
 /// Opens or creates a file that holds table data. Only the server's account may open a new one,
 /// and one from before that rule loses the rights of all other accounts.
 pub(super) fn open_private_file(path: &Path) -> io::Result<File> {
@@ -530,7 +522,11 @@ impl FilePageStore {
     /// already holds the lock.
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let dir = data_dir.as_ref().to_path_buf();
-        create_private_dir_all(&dir)?;
+        // Its name too: what is committed goes with the directory if a power failure loses that.
+        // (An empty path is the current directory, which is there.)
+        if !dir.as_os_str().is_empty() {
+            create_dir_all_durable(&dir)?;
+        }
 
         let lock_path = dir.join(LOCK_FILE_NAME);
         let mut lock_file = open_private_file(&lock_path)?;
@@ -559,12 +555,16 @@ impl FilePageStore {
         let db_path = dir.join(DB_FILE_NAME);
         let db_existed = db_path.exists();
         let db_file = open_private_file(&db_path)?;
-        #[cfg(unix)]
         if !db_existed {
-            disk::sync_dir(&dir)?;
+            sync_dir_best_effort(&dir)?;
+            // The directory may have been made just before, by hand or by a start that was cut,
+            // with nobody syncing its name. A parent that may not be opened is left alone.
+            if let Ok(real) = dir.canonicalize()
+                && let Some(parent) = real.parent()
+            {
+                let _ = sync_dir_best_effort(parent);
+            }
         }
-        #[cfg(not(unix))]
-        let _ = db_existed;
 
         Ok(Self {
             data_dir: dir,
