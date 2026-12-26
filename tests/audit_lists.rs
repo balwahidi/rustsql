@@ -139,6 +139,14 @@ fn row_order_and_membership_keep_the_date_beside_time() {
             ),
             ("SELECT id FROM t WHERE (tm,1) = (DATE '2023-12-31',1)", "1"),
             (
+                "SELECT id FROM t WHERE (DATE(DATE '2024-02-28') + INTERVAL 1 DAY,2) < (tm,1) ORDER BY id",
+                "1;2",
+            ),
+            (
+                "SELECT id FROM t WHERE (DATE(DATE '2024-02-28') + INTERVAL 1 DAY) < tm",
+                "",
+            ),
+            (
                 "SELECT id FROM t WHERE (tm,1) IN ((TIMESTAMP '2024-01-05 00:00:00',1))",
                 "",
             ),

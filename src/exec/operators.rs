@@ -30,10 +30,11 @@ pub(super) enum Operator {
     DateLiteral,
     TimeLiteral,
     TimestampLiteral,
+    RowTemporal,
 }
 
 impl Operator {
-    const ALL: [(&'static str, Self); 17] = [
+    const ALL: [(&'static str, Self); 18] = [
         ("&", Self::BitAnd),
         ("|", Self::BitOr),
         ("^", Self::BitXor),
@@ -49,6 +50,7 @@ impl Operator {
         ("DATE LITERAL", Self::DateLiteral),
         ("TIME LITERAL", Self::TimeLiteral),
         ("TIMESTAMP LITERAL", Self::TimestampLiteral),
+        ("ROW TEMPORAL", Self::RowTemporal),
         ("ROW DATE LITERAL", Self::DateLiteral),
         ("ROW TIMESTAMP LITERAL", Self::TimestampLiteral),
     ];
@@ -67,6 +69,7 @@ impl Operator {
             Self::BitNot
             | Self::IsTrue
             | Self::IsFalse
+            | Self::RowTemporal
             | Self::DateLiteral
             | Self::TimeLiteral
             | Self::TimestampLiteral => argc == 1,
@@ -190,6 +193,7 @@ impl Operator {
             Self::Xor => (ColumnType::BigInt, not_null),
             Self::IsTrue | Self::IsFalse => (ColumnType::BigInt, true),
             Self::RowKey | Self::Row => (ColumnType::VarBinary(65535), false),
+            Self::RowTemporal => args[0],
             Self::DateLiteral => (ColumnType::Date, true),
             Self::TimeLiteral => (ColumnType::Time, true),
             Self::TimestampLiteral => (ColumnType::DateTime, true),
@@ -254,6 +258,7 @@ impl Operator {
                 }
                 return Ok(quotient);
             }
+            Self::RowTemporal => return Ok(args[0].clone().into_owned()),
             Self::RowKey => return Ok(row_key(args, collations)),
             Self::DateLiteral | Self::TimeLiteral | Self::TimestampLiteral => {
                 let text = eval_value_to_string(&args[0]);
@@ -328,6 +333,7 @@ impl Operator {
             Self::IsFalse => format!("({} is false)", args[0]),
             Self::RowKey => args.join(","),
             Self::Row => format!("({})", args.join(",")),
+            Self::RowTemporal => args[0].clone(),
             Self::DateLiteral => format!("DATE{}", args[0]),
             Self::TimeLiteral => format!("TIME{}", args[0]),
             Self::TimestampLiteral => format!("TIMESTAMP{}", args[0]),

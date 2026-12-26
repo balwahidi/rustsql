@@ -12825,13 +12825,15 @@ fn infer_expr_temporal_fsp(
         ExprKind::FuncCall { name, args } => {
             let upper = name.to_ascii_uppercase();
             match upper.as_str() {
-                "TIME LITERAL" | "TIMESTAMP LITERAL" | "ROW TIMESTAMP LITERAL" | "VALUES" => {
-                    args.first().map_or(0, |a| {
-                        infer_expr_temporal_fsp(
-                            a, scope, aliases, store, outer, ctes, ctx, params, depth,
-                        )
-                    })
-                }
+                "TIME LITERAL"
+                | "TIMESTAMP LITERAL"
+                | "ROW TIMESTAMP LITERAL"
+                | "ROW TEMPORAL"
+                | "VALUES" => args.first().map_or(0, |a| {
+                    infer_expr_temporal_fsp(
+                        a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                    )
+                }),
                 "NULLIF" => args.first().map_or(0, |a| {
                     infer_expr_temporal_fsp(
                         a, scope, aliases, store, outer, ctes, ctx, params, depth,
@@ -14722,6 +14724,8 @@ fn eval_bool_with_upsert(
                 && listed::compares_as_moments(compared, list, &|e| {
                     operand_type(e, scope, ctx, params, subq.as_deref())
                 });
+            let has_datetime = std::cell::OnceCell::new();
+            let has_number = std::cell::OnceCell::new();
             let text_nullif = list.len() > 1
                 && choices::is_nullif(compared)
                 && list.iter().all(|e| {
@@ -14758,6 +14762,42 @@ fn eval_bool_with_upsert(
                     choices::together((compared, operand.clone()), (item, iv.clone().into())).0
                 };
                 let mut iv = iv;
+                if ctx.config.functions.strict_writes()
+                    && list.len() > 1
+                    && matches!(v, EvalValue::Time(_))
+                {
+                    if matches!(iv, EvalValue::Date(_))
+                        && *has_number.get_or_init(|| listed.has_number())
+                    {
+                        convert::truncated(
+                            ctx,
+                            format!(
+                                "Truncated incorrect time value: '{}'",
+                                eval_value_to_string(&iv)
+                            ),
+                            item.span,
+                        )?;
+                    }
+                    if matches!(compared.kind, ExprKind::Placeholder(_))
+                        && matches!(item.kind, ExprKind::Placeholder(_))
+                        && let EvalValue::Text(text) = &iv
+                        && *has_datetime.get_or_init(|| {
+                            list.iter().any(|e| {
+                                matches!(
+                                    operand_type(e, scope, ctx, params, subq.as_deref()),
+                                    Some(ColumnType::DateTime | ColumnType::Timestamp)
+                                )
+                            })
+                        })
+                    {
+                        convert::moment_or_null(
+                            EvalValue::Text(text.clone()),
+                            false,
+                            ctx,
+                            item.span,
+                        )?;
+                    }
+                }
                 if listed.is_converted() && listed.is_converted_beside_value(&v) {
                     round_beside((compared, &v), (item, &mut iv), || {
                         exact_time::fraction_digits(
@@ -15354,6 +15394,23 @@ fn is_between<'a>(
 ) -> Result<TriBool, SqlError> {
     if matches!(v, EvalValue::Null) {
         return Ok(TriBool::Unknown);
+    }
+    if ctx.config.functions.strict_writes()
+        && matches!(v, EvalValue::Time(_))
+        && matches!(target.kind, ExprKind::FuncCall { .. })
+    {
+        for (bound, value) in [(low, &lo), (high, &hi)] {
+            if matches!(bound.kind, ExprKind::Placeholder(_))
+                && let EvalValue::Text(text) = value
+                && convert::time_of_text(text).is_none()
+            {
+                convert::truncated(
+                    ctx,
+                    format!("Truncated incorrect time value: '{text}'"),
+                    bound.span,
+                )?;
+            }
+        }
     }
     // After reprepare a numeric bound can force a TIME range to compare as numbers.
     if matches!(target.kind, ExprKind::Column { .. })

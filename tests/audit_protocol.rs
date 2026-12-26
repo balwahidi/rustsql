@@ -812,6 +812,51 @@ fn strict_ranges_and_lists_reject_invalid_conversions_before_deleting() {
 }
 
 #[test]
+fn strict_mixed_predicates_do_not_skip_failed_conversions() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("SET sql_mode='STRICT_TRANS_TABLES'");
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY,d DATE,dt DATETIME,tm TIME(3),dc DECIMAL(20,3),db DOUBLE,y YEAR)");
+    client
+        .ok("INSERT INTO t VALUES (1,'2024-01-06','2024-01-05','10:00:00',100000.5,100000.5,2024)");
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "DATE '1970-01-02' >= CASE dt WHEN id THEN ? ELSE dc END",
+            &["DATE'2024-01-05'"],
+        ),
+        (
+            "tm NOT IN (20240105000000,20240105100000.5,DATE '2024-01-06')",
+            &[],
+        ),
+        ("? NOT IN (?,dt)", &["TIME'10:00:00'", "'2024'"]),
+        (
+            "TIME(dt) BETWEEN ? AND ?",
+            &["DATETIME'2024-01-05 10:00:00'", "''"],
+        ),
+        (
+            "CASE TIME(dt) WHEN ? THEN db ELSE dt END >= d",
+            &["DATETIME'2024-01-06 00:00:00'"],
+        ),
+        ("id BETWEEN '100000' AND LEAST(y,'x')", &[]),
+    ];
+    for &(predicate, params) in cases {
+        let sql = format!("DELETE FROM t WHERE {predicate}");
+        if params.is_empty() {
+            client.command(COM_QUERY, sql.as_bytes());
+        } else {
+            let (id, _) = prepare(&mut client, &sql);
+            execute_params(&mut client, id, params);
+        }
+        let reply = client.reply().0;
+        assert!(
+            matches!(reply, Reply::Err(ServerError(1292, ..))),
+            "{sql}: {reply:?}"
+        );
+        assert_eq!(client.cell("SELECT id FROM t"), "1");
+    }
+}
+
+#[test]
 fn strict_update_conversions_preserve_every_row_on_error() {
     let server = server();
     let mut client = connect(&server);

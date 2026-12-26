@@ -133,12 +133,53 @@ fn pair_columns<'a>(
     Ok(pairs)
 }
 
+fn computed_date_constant(mut expr: &Expr<'_>) -> bool {
+    loop {
+        match &expr.kind {
+            ExprKind::DateAddSub { base, amount, .. }
+                if matches!(
+                    amount.kind,
+                    ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::StrLit(_)
+                ) =>
+            {
+                expr = base
+            }
+            ExprKind::FuncCall { name, args }
+                if args.len() == 1
+                    && (name.eq_ignore_ascii_case("DATE")
+                        || name.eq_ignore_ascii_case("TIMESTAMP")) =>
+            {
+                expr = &args[0]
+            }
+            ExprKind::FuncCall { name, .. } => {
+                return matches!(name.as_ref(), "DATE LITERAL" | "TIMESTAMP LITERAL");
+            }
+            ExprKind::StrLit(_) | ExprKind::IntLit(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
 /// Row ordering and membership keep calendar dates beside TIME columns.
 /// Only scalar comparisons (including expanded row equality) drop the date.
 fn keep_row_dates<'a>(pairs: &mut [(Expr<'a>, Expr<'a>)]) {
     for (left, right) in pairs {
         for operand in [left, right] {
-            if let ExprKind::FuncCall { name, .. } = &mut operand.kind {
+            if matches!(&operand.kind, ExprKind::DateAddSub { .. })
+                || matches!(&operand.kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("DATE") || name.eq_ignore_ascii_case("TIMESTAMP"))
+            {
+                if !computed_date_constant(operand) {
+                    continue;
+                }
+                let inner = std::mem::replace(&mut operand.kind, ExprKind::NullLit);
+                operand.kind = ExprKind::FuncCall {
+                    name: "ROW TEMPORAL".into(),
+                    args: vec![Expr {
+                        kind: inner,
+                        span: operand.span,
+                    }],
+                };
+            } else if let ExprKind::FuncCall { name, .. } = &mut operand.kind {
                 *name = match name.as_ref() {
                     "DATE LITERAL" => "ROW DATE LITERAL".into(),
                     "TIMESTAMP LITERAL" => "ROW TIMESTAMP LITERAL".into(),

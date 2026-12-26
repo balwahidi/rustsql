@@ -152,7 +152,19 @@ pub(in crate::exec) fn number_of_dates<'a>(
         name if name.eq_ignore_ascii_case("LEAST") => BinaryOp::Lt,
         _ => return Ok(None),
     };
-    let Some(is_date) = compared_as_dates(&call.arg_types()?) else {
+    let types = call.arg_types()?;
+    let Some(is_date) = compared_as_dates(&types) else {
+        // In numeric context a YEAR makes MySQL read even the losing
+        // string argument as a number.
+        if call.ctx.config.functions.strict_writes()
+            && types.iter().any(|arg| arg.col == ColumnType::Year)
+        {
+            for arg in types {
+                if let ExprKind::StrLit(text) = &arg.expr.kind {
+                    convert::double_of_text(text, call.ctx, arg.expr.span)?;
+                }
+            }
+        }
         return Ok(None);
     };
     let Some(values) = call.non_null_values()? else {
