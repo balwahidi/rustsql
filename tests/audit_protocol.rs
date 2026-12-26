@@ -603,6 +603,8 @@ fn strict_prepared_predicates_fail_without_partial_writes() {
         ("id < 0 AND dt > ?", "-10000"),
         ("? NOT BETWEEN y AND NULL", "'100000'"),
         ("y BETWEEN ? AND dt", "DATE'2024-01-05'"),
+        ("y > ?", "DATE'2023-12-31'"),
+        ("y BETWEEN ? AND 20240105100000", "DATE'1970-01-02'"),
         ("NULLIF(?, TIME(dt)) >= dt", "DATETIME'2024-01-05 12:30:00'"),
     ] {
         let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
@@ -767,6 +769,11 @@ fn parameters_next_to_dates_and_times() {
         ),
         (
             "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE ? > y",
+            &["TIMESTAMP'2023-12-31 10:00:00'"],
+            "1,2,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(IF(? > y,id,NULL) ORDER BY id) FROM t",
             &["TIMESTAMP'2023-12-31 10:00:00'"],
             "2,3",
         ),

@@ -127,6 +127,8 @@ enum Place {
     NullSafe,
     /// `<`, `<=`, `>` or `>=`, and what a `BETWEEN` compares.
     Order,
+    /// A range predicate on a YEAR column in a WHERE clause.
+    YearRange,
     /// The target and bounds of a `BETWEEN`.
     Target,
     Low,
@@ -286,7 +288,7 @@ fn year(value: &Value, place: Place) -> Option<Value> {
                 Place::Item => -1,
                 _ => whole as i64,
             }
-        } else if whole == 0.0 && place == Place::Order {
+        } else if whole == 0.0 && matches!(place, Place::Order | Place::YearRange) {
             0
         } else {
             NO_YEAR
@@ -366,6 +368,14 @@ fn has_time_of_day(value: &Value) -> bool {
         // More digits than a date has.
         value => number(value)
             .is_some_and(|n| n >= 1e8 && convert::place_of_number(&value_to_eval(value)).is_some()),
+    }
+}
+
+fn temporal_digits(value: &Value) -> Option<Value> {
+    match convert::temporal_number(&value_to_eval(value)) {
+        EvalValue::Int(n) => i64::try_from(n).ok().map(Value::BigInt),
+        EvalValue::Decimal(number) => Some(Value::Decimal(number)),
+        _ => None,
     }
 }
 
@@ -511,15 +521,17 @@ impl ParamType {
                 read => or_null(read),
             },
             (ParamKind::Year, _) if !again => year(value, place?),
-            // A date and time next to a number is the number that writes it.
+            // MySQL compares the numeric date against a YEAR range in a
+            // filter, unlike the calendar comparison in a projection.
+            (ParamKind::Year, Value::Date(_) | Value::DateTime(_))
+                if place == Some(Place::YearRange) =>
+            {
+                temporal_digits(value)
+            }
             (
                 ParamKind::Integer { .. } | ParamKind::Decimal | ParamKind::Double,
-                Value::DateTime(micros),
-            ) if place.is_some() => match convert::temporal_number(&EvalValue::DateTime(*micros)) {
-                EvalValue::Int(n) => i64::try_from(n).ok().map(Value::BigInt),
-                EvalValue::Decimal(number) => Some(Value::Decimal(number)),
-                _ => None,
-            },
+                Value::DateTime(_),
+            ) if place.is_some() => temporal_digits(value),
             (ParamKind::Integer { .. } | ParamKind::Decimal | ParamKind::Double, _) => {
                 if let Value::Float(f) = value
                     && f.fract() == 0.0
@@ -959,6 +971,13 @@ impl Context<'_, '_> {
             });
         for &(operand, place) in operands {
             let reads = match typed {
+                Some(_)
+                    if place == Place::Order
+                        && column == Some(ColumnType::Year)
+                        && self.clause == "where clause" =>
+                {
+                    Reads::Compared(Place::YearRange)
+                }
                 Some(_) if !is_mixed => Reads::Compared(place),
                 _ => Reads::Sent,
             };

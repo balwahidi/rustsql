@@ -15250,6 +15250,22 @@ fn is_between<'a>(
     }
     let is_date =
         |value: &EvalValue<'_>| matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_));
+    // A numeric bound makes a YEAR range numeric. A supplied date
+    // then contributes all its digits, not just its calendar year.
+    if matches!(v, EvalValue::Year(_)) {
+        if matches!(low.kind, ExprKind::Placeholder(_))
+            && is_date(&lo)
+            && convert::is_plain_number(&hi)
+        {
+            lo = convert::temporal_number(&lo);
+        }
+        if matches!(high.kind, ExprKind::Placeholder(_))
+            && is_date(&hi)
+            && convert::is_plain_number(&lo)
+        {
+            hi = convert::temporal_number(&hi);
+        }
+    }
     // A literal that reads as a date makes the other bound a date parameter
     // for a stored date column. An unreadable number then gives UNKNOWN.
     if is_date(&v) && matches!(target.kind, ExprKind::Column { .. }) {
