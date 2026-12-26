@@ -1530,7 +1530,7 @@ fn synthetic_key_tag() -> &'static [u8; 17] {
     static TAG: OnceLock<[u8; 17]> = OnceLock::new();
     TAG.get_or_init(|| {
         let mut tag = [0xFF; 17];
-        for half in tag[1..].chunks_exact_mut(8) {
+        for half in tag[1..].as_chunks_mut::<8>().0 {
             half.copy_from_slice(&RandomState::new().hash_one(0u8).to_be_bytes());
         }
         tag

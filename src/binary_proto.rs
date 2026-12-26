@@ -96,7 +96,7 @@ impl PreparedStmtGauge {
             move |used: usize| used.checked_add(more).filter(|&total| total <= limit)
         };
         self.count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, below(max_count, 1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, below(max_count, 1))
             .map_err(|_| SqlError::max_prepared_stmts_exceeded(max_count))?;
         // Dropping the slot gives both back, so it is made before the second reservation.
         let mut slot = PreparedStmtSlot {
@@ -104,7 +104,7 @@ impl PreparedStmtGauge {
             sql_bytes: 0,
         };
         self.sql_bytes
-            .fetch_update(
+            .try_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
                 below(MAX_PREPARED_SQL_BYTES, sql_bytes),
