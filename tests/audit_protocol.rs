@@ -673,6 +673,52 @@ fn a_previous_insert_does_not_make_prepare_a_strict_write() {
 }
 
 #[test]
+fn a_clock_string_beside_a_time_cast_is_not_a_calendar_date() {
+    let server = server();
+    let mut client = connect(&server);
+    for key in ["", ", KEY ((CAST(dt AS TIME)))"] {
+        client.ok(&format!(
+            "CREATE TABLE t(id INT PRIMARY KEY, dt DATETIME{key})"
+        ));
+        client.ok("INSERT INTO t VALUES (1,'2024-01-05 12:01:01'),(2,'2024-01-06 12:01:02')");
+        for mode in ["STRICT_TRANS_TABLES", ""] {
+            client.ok(&format!("SET sql_mode='{mode}'"));
+            for (clock, left) in [
+                ("'12:01:02'", "2"),
+                ("TIME '12:01:02'", "2"),
+                ("'01:02:03'", "1,2"),
+                ("'12:01:02.5'", "NULL"),
+                ("TIME '123:01:02'", "NULL"),
+            ] {
+                for predicate in [
+                    format!("CAST(dt AS TIME) < {clock}"),
+                    format!("{clock} > CAST(dt AS TIME)"),
+                ] {
+                    client.ok("BEGIN");
+                    client.ok(&format!("DELETE FROM t WHERE {predicate}"));
+                    assert_eq!(
+                        client.cell("SELECT GROUP_CONCAT(id ORDER BY id) FROM t"),
+                        left,
+                        "{predicate}"
+                    );
+                    client.ok("ROLLBACK");
+                }
+            }
+            for bound in ["'123:01:02'", "'120102'", "'2024-01-05'"] {
+                let sql = format!("DELETE FROM t WHERE CAST(dt AS TIME) < {bound}");
+                client.command(COM_QUERY, sql.as_bytes());
+                assert!(
+                    matches!(client.reply().0, Reply::Err(ServerError(1235, ..))),
+                    "{sql}"
+                );
+                assert_eq!(client.cell("SELECT COUNT(*) FROM t"), "2");
+            }
+        }
+        client.ok("DROP TABLE t");
+    }
+}
+
+#[test]
 fn date_writes_require_unambiguous_bounds() {
     let server = server();
     let mut client = connect(&server);

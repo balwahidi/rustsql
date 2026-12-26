@@ -258,10 +258,10 @@ impl Constants<'_> {
                 target: CastType::Time(_),
                 expr,
             } if self.column(passed_on(expr)).is_some()
-                && matches!(&bound.kind, ExprKind::StrLit(text) if convert::parse_moment(text).is_some_and(|m| !m.truncated)) =>
+                && matches!(&bound.kind, ExprKind::StrLit(text) if ambiguous_time_text(text)) =>
             {
                 Err(SqlError::unsupported(
-                    "Ambiguous date string beside a TIME cast; compare with a TIME value",
+                    "Ambiguous string beside a TIME cast; compare with a typed TIME value",
                     Some(span),
                 ))
             }
@@ -597,6 +597,19 @@ pub(super) fn is_year_function(expr: &Expr<'_>) -> bool {
         } => args.first().is_some_and(is_year_function),
         _ => selected_constant(expr).is_some_and(is_year_function),
     }
+}
+
+// The date parser also accepts colons. Only a one- or two-digit hour
+// is unambiguous here: MySQL can compare longer hours lexically unless
+// it substitutes a functional index and reads the string as TIME.
+fn ambiguous_time_text(text: &str) -> bool {
+    if let Some((hour, _)) = text.split_once(':')
+        && convert::time_of_text(text).is_some()
+    {
+        let hour = hour.strip_prefix('-').unwrap_or(hour);
+        return hour.len() > 2 || !hour.bytes().all(|b| b.is_ascii_digit());
+    }
+    convert::parse_moment(text).is_some_and(|m| !m.truncated)
 }
 
 /// What a plus sign or a subquery without tables passes on.
