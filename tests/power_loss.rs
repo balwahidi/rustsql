@@ -12,6 +12,8 @@ mod disk_model;
 mod harness;
 #[path = "power_loss/negative.rs"]
 mod negative;
+#[path = "power_loss/restore.rs"]
+mod restore;
 #[path = "power_loss/schema.rs"]
 mod schema;
 #[path = "power_loss/sql.rs"]
@@ -71,4 +73,9 @@ fn index_rebuild() {
 #[test]
 fn backup() {
     assert_no_loss(&backup::BACKUP);
+}
+
+#[test]
+fn restore() {
+    assert_no_loss(&restore::RESTORE);
 }
