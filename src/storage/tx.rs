@@ -2139,6 +2139,12 @@ impl WalCoordinator {
             };
             let new_len = match io.store.append(bytes) {
                 Ok(len) => len,
+                Err(StorageError::WalHalted(reason)) => {
+                    self.halted.store(true, Ordering::Release);
+                    drop(io);
+                    self.complete_halt(Vec::new(), reason.clone());
+                    return Err(StorageError::WalHalted(reason));
+                }
                 Err(err) => {
                     let trunc_res = io.store.truncate(pre_len);
                     let sync_res = io.store.sync_data();
@@ -2917,6 +2923,8 @@ impl WalCoordinator {
             match wal.len() {
                 Err(e) => WalIoOutcome::Uncertain(e.to_string()),
                 Ok(pre_len) => match append_commits(wal, &batch, total_wal_bytes) {
+                    // A sync failed: nothing may be written or synced after it.
+                    Err(StorageError::WalHalted(reason)) => WalIoOutcome::Uncertain(reason),
                     Err(append_err) => {
                         let rollback_ok = wal.truncate(pre_len).is_ok() && wal.sync_data().is_ok();
                         if rollback_ok {

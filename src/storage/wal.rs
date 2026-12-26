@@ -754,6 +754,8 @@ impl FileWalStore {
     ///
     /// Disabled on macOS APFS (Copy-on-Write), where zero-filling extents adds extra
     /// `F_FULLFSYNC`s and zero-writes without avoiding block allocation.
+    ///
+    /// Fails only if a sync failed. Without room for the zeros the log just grows as it is written.
     #[cfg(not(target_os = "macos"))]
     fn preallocate_for(&mut self, needed_end: u64) -> Result<(), StorageError> {
         let mut target = WAL_PREALLOC_INITIAL_BYTES;
@@ -775,15 +777,19 @@ impl FileWalStore {
         let mut remaining = target - self.allocated_len;
         while remaining > 0 {
             let chunk = (remaining as usize).min(ZERO_BUF.len());
-            if let Err(err) = self.file.write_all(&ZERO_BUF[..chunk]) {
+            if self.file.write_all(&ZERO_BUF[..chunk]).is_err() {
                 let _ = self.file.set_len(self.allocated_len);
-                return Err(StorageError::Io(err));
+                return Ok(());
             }
             remaining -= chunk as u64;
         }
+        // The system reports a failed write-back only once: the next sync would succeed without
+        // what was lost.
         if let Err(err) = self.file.sync_all() {
             let _ = self.file.set_len(self.allocated_len);
-            return Err(StorageError::Io(err));
+            return Err(StorageError::WalHalted(format!(
+                "{WAL_FILE_NAME} could not be synced: {err}"
+            )));
         }
         self.allocated_len = target;
         Ok(())
@@ -813,7 +819,7 @@ impl WalStore for FileWalStore {
         // If speculative preallocation hits ENOSPC, fall back cleanly to writing just `bytes`.
         #[cfg(not(target_os = "macos"))]
         if self.write_pos >= WAL_HEADER_SIZE as u64 && needed_end > self.allocated_len {
-            let _ = self.preallocate_for(needed_end);
+            self.preallocate_for(needed_end)?;
         }
         if !self.cursor_at_write_pos {
             self.file.seek(SeekFrom::Start(self.write_pos))?;
@@ -5260,6 +5266,27 @@ mod tests {
         let mut flipped = wal.clone();
         flipped[first_end + WAL_FRAME_HEADER_SIZE + 40] ^= 1;
         open(&flipped).expect_err("a commit is damaged");
+    }
+
+    /// A sync can only fail for real on something that is not a file: here the log is
+    /// `/dev/null`, which takes all writes and no sync.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_sync_while_making_room_in_the_log_is_reported() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = FileWalStore::open(&dir).unwrap();
+        store.reset(&WalHeader::new(1).encode()).unwrap();
+        store.file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        store.cursor_at_write_pos = false;
+        let err = store.append(&[1; 100]).expect_err("the sync failed");
+        assert!(matches!(err, StorageError::WalHalted(_)), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A crash inside the recycle must leave the completed log or the new one, never an empty file:

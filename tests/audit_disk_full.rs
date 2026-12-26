@@ -9,7 +9,7 @@ use rustsql::catalog::SharedCatalog;
 
 use rustsql::storage::format::{PAGE_SIZE, StorageError};
 use rustsql::storage::pager::{PageStore, PageWriter};
-use rustsql::storage::wal::{FaultDiskBackend, inspect_wal_bytes};
+use rustsql::storage::wal::{FaultDiskBackend, WAL_HEADER_SIZE, WalStore, inspect_wal_bytes};
 use rustsql::storage::{PersistentStore, PersistentStoreConfig};
 use rustsql::{Catalog, QueryOutput, Session, SessionConfig};
 
@@ -216,4 +216,89 @@ fn the_lsn_of_a_checkpoint_record_is_not_used_again_after_restarts() {
         "LSN {} is used again after {record_lsn}",
         log.first_lsn
     );
+}
+
+/// A log in which a sync fails inside an append once `failing` is set, and which counts what is
+/// done to it after that.
+struct UnsyncedLog<W> {
+    log: W,
+    failing: Arc<AtomicBool>,
+    failed: bool,
+    after: Arc<AtomicUsize>,
+}
+
+impl<W: WalStore> UnsyncedLog<W> {
+    fn touched(&self) {
+        if self.failed {
+            self.after.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl<W: WalStore> WalStore for UnsyncedLog<W> {
+    fn len(&self) -> Result<u64, StorageError> {
+        self.log.len()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.log.read_at(offset, buf)
+    }
+    fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+        self.touched();
+        if self.failing.load(Ordering::SeqCst) {
+            self.failed = true;
+            return Err(StorageError::WalHalted("the sync failed".to_owned()));
+        }
+        self.log.append(bytes)
+    }
+    fn sync_data(&mut self) -> Result<(), StorageError> {
+        self.touched();
+        self.log.sync_data()
+    }
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        self.touched();
+        self.log.sync_all()
+    }
+    fn truncate(&mut self, len: u64) -> Result<(), StorageError> {
+        self.touched();
+        self.log.truncate(len)
+    }
+    fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.log.reset(header)
+    }
+}
+
+/// A failed sync must not be followed by a cut and another sync, which would report success
+/// whatever is on the disk.
+#[test]
+fn a_sync_that_fails_in_an_append_halts_the_log() {
+    for replicated in [false, true] {
+        let disk = FaultDiskBackend::new();
+        let (pages, log) = disk.new_handles();
+        let (failing, after) = (Arc::default(), Arc::default());
+        let log = UnsyncedLog {
+            log,
+            failing: Arc::clone(&failing),
+            failed: false,
+            after: Arc::clone(&after),
+        };
+        let config = PersistentStoreConfig::default();
+        let (store, _) =
+            PersistentStore::open_with_stores(Box::new(pages), Box::new(log), config).unwrap();
+        let wal = store.wal_coordinator();
+        let catalog = SharedCatalog::from_catalog(Catalog::from_persistent_store(store));
+        let mut session = Session::with_shared_catalog(SessionConfig::default(), catalog.clone());
+        session.execute_one(TABLE).unwrap();
+
+        failing.store(true, Ordering::SeqCst);
+        if replicated {
+            wal.append_replicated_frames_and_sync(&[0; 64])
+                .expect_err("the sync failed");
+        } else {
+            session
+                .execute_one("INSERT INTO t VALUES (1, 1, 'x')")
+                .expect_err("the sync failed");
+        }
+        assert!(catalog.is_halted() || wal.is_halted());
+        assert_eq!(after.load(Ordering::SeqCst), 0, "replicated: {replicated}");
+    }
 }
