@@ -140,6 +140,8 @@ report and notes on how the code works are in `docs/audit/`.
     marker. A log generation beyond Page 0's is what a restore leaves too. A new byte in Page 0, which older
     builds drop, could say that every log since was made after Page 0 named it; checkpoints, restores and
     promotions would have to keep it true.
+  - A replica whose database and log are both older copies: its marker is compared only beside a log beyond
+    the one that Page 0 names, as an empty log put in place of a lost one is not to be refused.
   - A log missing from a database that an older build made and that no newer one has opened.
 - `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
   rows MySQL reads the primary key instead, and so takes other rows.
