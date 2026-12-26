@@ -1533,20 +1533,100 @@ impl TxWriteBuffer {
         row: Vec<Value>,
     ) -> Result<(), SqlError> {
         let is_synthetic_heap = is_synthetic_heap_key(&key);
-        let mut replaces = None;
-        if self.get_mutation(table_id, &key).is_none() {
-            let bytes = self.replaced_bytes + estimate_row_bytes(&old_row);
-            if bytes <= MAX_REPLACED_ROW_BYTES {
-                self.replaced_bytes = bytes;
-                replaces = Some(old_row);
-            }
-        }
+        let replaces = match self.get_mutation(table_id, &key) {
+            Some(_) => None,
+            None => self.keep_replaced(old_row),
+        };
         let new_mut = RowMutation::Upsert {
             row,
             is_synthetic_heap,
             replaces,
         };
         self.apply_mutation(table_id, key, Some(new_mut))
+    }
+
+    /// `old_row`, to be kept for [`RowMutation::Upsert::replaces`], unless that takes too much.
+    fn keep_replaced(&mut self, old_row: Vec<Value>) -> Option<Vec<Value>> {
+        let bytes = self.replaced_bytes + estimate_row_bytes(&old_row);
+        (bytes <= MAX_REPLACED_ROW_BYTES).then(|| {
+            self.replaced_bytes = bytes;
+            old_row
+        })
+    }
+
+    /// Buffers many rows of a table, each with a key of its own: with the row that it replaces as
+    /// [`Self::record_update`] takes it, or without one as [`Self::record_upsert`] does. Where
+    /// none of the table is buffered yet and nothing has to be kept to take the rows back, their
+    /// tree is built at once, which takes much less than to put them in one by one.
+    pub fn record_rows(
+        &mut self,
+        table_id: u32,
+        rows: impl IntoIterator<Item = (Vec<u8>, Vec<Value>, Option<Vec<Value>>)>,
+    ) -> Result<(), SqlError> {
+        let indexes = self
+            .indexes
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let indexed = indexes.keys().any(|&(t, ..)| t == table_id);
+        if indexed || self.tables.contains_key(&table_id) || self.keeps_journal() {
+            for (key, row, old_row) in rows {
+                match old_row {
+                    Some(old_row) => self.record_update(table_id, key, old_row, row)?,
+                    None => {
+                        let is_synthetic_heap = is_synthetic_heap_key(&key);
+                        self.record_upsert(table_id, key, row, is_synthetic_heap)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut counted = Ok(());
+        let buffered: BTreeMap<Vec<u8>, RowMutation> = rows
+            .into_iter()
+            .map_while(|(key, row, old_row)| {
+                let mutation = RowMutation::Upsert {
+                    row,
+                    is_synthetic_heap: is_synthetic_heap_key(&key),
+                    replaces: old_row.and_then(|old| self.keep_replaced(old)),
+                };
+                let projected = self
+                    .approx_bytes
+                    .saturating_add(mutation.approx_bytes(key.len()));
+                counted = self.count_bytes(projected);
+                counted.is_ok().then(|| {
+                    self.approx_bytes = projected;
+                    (key, mutation)
+                })
+            })
+            .collect();
+        if !buffered.is_empty() {
+            self.tables.insert(table_id, buffered);
+        }
+        counted
+    }
+
+    /// Whether a change has to be noted in the journal, to be taken back.
+    fn keeps_journal(&self) -> bool {
+        let can_fail = self.savepoint.as_ref().is_some_and(|sp| !sp.was_empty);
+        can_fail || self.has_savepoints()
+    }
+
+    /// Counts the buffer as `projected` bytes of rows against the limits.
+    fn count_bytes(&mut self, projected: usize) -> Result<(), SqlError> {
+        // What SQL savepoints keep alive counts too.
+        let kept = if self.has_savepoints() {
+            self.journal_bytes
+        } else {
+            0
+        };
+        self.memory.grow_to(projected.saturating_add(kept))?;
+        if projected.saturating_add(kept) > self.max_bytes {
+            return Err(SqlError::from(StorageError::TransactionTooLarge {
+                dirty_pages: projected.div_ceil(8192),
+                max_pages: self.max_bytes.div_ceil(8192),
+            }));
+        }
+        Ok(())
     }
 
     /// Allocates a tx-local synthetic key (see [`synthetic_heap_seq`]) for an uncommitted heap-table
@@ -1597,22 +1677,9 @@ impl TxWriteBuffer {
             .approx_bytes
             .saturating_sub(old_bytes)
             .saturating_add(new_bytes);
-        // What SQL savepoints keep alive counts too.
-        let kept = if self.has_savepoints() {
-            self.journal_bytes
-        } else {
-            0
-        };
-        self.memory.grow_to(projected.saturating_add(kept))?;
-        if projected.saturating_add(kept) > self.max_bytes {
-            return Err(SqlError::from(StorageError::TransactionTooLarge {
-                dirty_pages: projected.div_ceil(8192),
-                max_pages: self.max_bytes.div_ceil(8192),
-            }));
-        }
+        self.count_bytes(projected)?;
 
-        let can_fail = self.savepoint.as_ref().is_some_and(|sp| !sp.was_empty);
-        if can_fail || self.has_savepoints() {
+        if self.keeps_journal() {
             let prev = self.put(table_id, key.clone(), new_val);
             let entry = JournalEntry {
                 table_id,
@@ -1949,6 +2016,65 @@ mod tests {
         assert_eq!(qty_at(&mvcc, b"a", snapshot.snap_seq()), Some(5));
         drop(snapshot);
         assert_no_versions(&mvcc);
+    }
+
+    #[test]
+    fn rows_recorded_together_are_buffered_like_one_by_one() {
+        let key = |i: i32| i.to_be_bytes().to_vec();
+        let updates = || (1..=50).map(|i| (key(i), row(i, i + 1), Some(row(i, i))));
+        let inserts = || (51..=60).map(|i| (key(i), row(i, i), None));
+        let mut together = TxWriteBuffer::default();
+        let mut one_by_one = TxWriteBuffer::default();
+        for buffer in [&mut together, &mut one_by_one] {
+            buffer.begin_statement();
+        }
+        together.record_rows(1, updates()).unwrap();
+        together.record_rows(2, inserts()).unwrap();
+        for (key, new, old) in updates() {
+            one_by_one.record_update(1, key, old.unwrap(), new).unwrap();
+        }
+        for (key, new, _) in inserts() {
+            one_by_one.record_upsert(2, key, new, false).unwrap();
+        }
+        let seen =
+            |b: &TxWriteBuffer| (format!("{:?}", b.tables), b.approx_bytes, b.replaced_bytes);
+        assert_eq!(seen(&together), seen(&one_by_one));
+
+        // The next statement has to be able to take its rows back.
+        together.commit_statement();
+        together.begin_statement();
+        let before = seen(&together);
+        together
+            .record_rows(1, (1..=3).map(|i| (key(i), row(i, 0), Some(row(i, i + 1)))))
+            .unwrap();
+        together
+            .record_rows(3, (1..=3).map(|i| (key(i), row(i, 0), None)))
+            .unwrap();
+        together.restart_statement();
+        assert_eq!(seen(&together), before);
+
+        // A limit stops at the same row, and the rows before it are there.
+        let one = RowMutation::Upsert {
+            row: row(1, 1),
+            is_synthetic_heap: false,
+            replaces: None,
+        }
+        .approx_bytes(4);
+        let mut small = TxWriteBuffer::new(1024);
+        let error = small
+            .record_rows(1, inserts().cycle().take(100))
+            .unwrap_err();
+        assert_eq!(error.errno, 1197);
+        let mut same = TxWriteBuffer::new(1024);
+        let mut kept = 0;
+        for (i, (_, new, _)) in inserts().cycle().take(100).enumerate() {
+            if same.record_upsert(1, key(i as i32), new, false).is_err() {
+                break;
+            }
+            kept += 1;
+        }
+        assert_eq!(kept, 1024 / one);
+        assert_eq!(small.approx_bytes, same.approx_bytes);
     }
 
     #[test]

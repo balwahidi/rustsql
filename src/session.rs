@@ -33167,15 +33167,23 @@ fn exec_insert_concurrent(
 
         let insert_ids = compute_insert_ids(&schema, &staged);
         let inserted = staged.len() as u64;
-        for entry in staged {
-            match entry.raw_pk {
-                Some(raw_pk) => {
-                    tx.write_buf
-                        .record_upsert(table_id, raw_pk, entry.row, false)?;
-                }
-                None => {
-                    tx.write_buf
-                        .record_synthetic_heap_insert(table_id, entry.row)?;
+        if staged.iter().all(|entry| entry.raw_pk.is_some()) {
+            let rows = staged.into_iter();
+            tx.write_buf.record_rows(
+                table_id,
+                rows.filter_map(|entry| Some((entry.raw_pk?, entry.row, None))),
+            )?;
+        } else {
+            for entry in staged {
+                match entry.raw_pk {
+                    Some(raw_pk) => {
+                        tx.write_buf
+                            .record_upsert(table_id, raw_pk, entry.row, false)?;
+                    }
+                    None => {
+                        tx.write_buf
+                            .record_synthetic_heap_insert(table_id, entry.row)?;
+                    }
                 }
             }
         }
@@ -35040,10 +35048,11 @@ fn exec_update_concurrent(
                 record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
             } else if !pk_changed_any && rows_are_in_stored_form(&schema) {
                 // The rows are as they were when they got locked.
-                for u in prepared.into_iter().filter(|u| u.changed) {
-                    tx.write_buf
-                        .record_update(table_id, u.new_ck, u.old_row, u.new_row)?;
-                }
+                let rows = prepared.into_iter().filter(|u| u.changed);
+                tx.write_buf.record_rows(
+                    table_id,
+                    rows.map(|u| (u.new_ck, u.new_row, Some(u.old_row))),
+                )?;
             } else {
                 record_concurrent_updates_to_write_buf(tx, table_id, prepared)?;
             }
@@ -35273,14 +35282,9 @@ fn record_concurrent_updates_to_write_buf(
             }
         }
     }
-    for u in prepared {
-        if u.changed {
-            let is_synth = is_synthetic_heap_key(&u.new_ck);
-            tx.write_buf
-                .record_upsert(table_id, u.new_ck, u.new_row, is_synth)?;
-        }
-    }
-    Ok(())
+    let rows = prepared.into_iter().filter(|u| u.changed);
+    tx.write_buf
+        .record_rows(table_id, rows.map(|u| (u.new_ck, u.new_row, None)))
 }
 
 /// Whether a referencing or referenced key made of `key_cols` is the index on `index_cols`.

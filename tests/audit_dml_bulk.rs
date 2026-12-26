@@ -122,10 +122,7 @@ fn a_set_that_changes_nothing_stamps_nothing() {
                     "UPDATE t SET a=a+1, d=a WHERE id=2",
                     "1/Rows matched: 1  Changed: 1  Warnings: 0",
                 ),
-                (
-                    "SELECT id, a, d FROM t WHERE id<=2",
-                    "1,1,1.00;2,2,2.00",
-                ),
+                ("SELECT id, a, d FROM t WHERE id<=2", "1,1,1.00;2,2,2.00"),
                 // Only some of the rows change, and only they are stamped.
                 (
                     "UPDATE t SET ts=NULL",
@@ -135,14 +132,8 @@ fn a_set_that_changes_nothing_stamps_nothing() {
                     "UPDATE t SET e='x'",
                     "2/Rows matched: 3  Changed: 2  Warnings: 0",
                 ),
-                (
-                    "SELECT id, e, ts IS NULL FROM t",
-                    "1,x,1;2,x,0;3,x,0",
-                ),
-                (
-                    "SELECT id FROM t WHERE s='two' OR a=1 ORDER BY id",
-                    "1;2",
-                ),
+                ("SELECT id, e, ts IS NULL FROM t", "1,x,1;2,x,0;3,x,0"),
+                ("SELECT id FROM t WHERE s='two' OR a=1 ORDER BY id", "1;2"),
                 // The key stays or moves.
                 (
                     "UPDATE t SET id=id+1 ORDER BY id DESC",
@@ -150,10 +141,7 @@ fn a_set_that_changes_nothing_stamps_nothing() {
                 ),
                 ("UPDATE t SET id=3 WHERE id=2", "E1062"),
                 ("UPDATE t SET s='two' WHERE id=2", "E1062"),
-                (
-                    "SELECT id, s FROM t ORDER BY id",
-                    "2,one;3,two;4,NULL",
-                ),
+                ("SELECT id, s FROM t ORDER BY id", "2,one;3,two;4,NULL"),
             ],
         );
     });
@@ -223,9 +211,154 @@ fn generated_and_virtual_columns_of_rows_that_stay() {
                     "UPDATE t SET a=2",
                     "1/Rows matched: 2  Changed: 1  Warnings: 0",
                 ),
-                ("SELECT id, a, b, c, ts IS NULL FROM t", "1,2,4,3,0;2,2,4,3,1"),
+                (
+                    "SELECT id, a, b, c, ts IS NULL FROM t",
+                    "1,2,4,3,0;2,2,4,3,1",
+                ),
                 ("SELECT id FROM t FORCE INDEX (c) WHERE c=3", "1;2"),
                 ("SELECT id FROM t WHERE a+id=3", "1"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn savepoints_and_failed_statements_around_rows_updated_twice() {
+    on_both(|sc| {
+        let mut s = session(sc);
+        check(
+            &mut s,
+            &[
+                (
+                    "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, KEY (a), UNIQUE KEY (b))",
+                    "0/",
+                ),
+                (
+                    "INSERT INTO t VALUES (1,1,1), (2,2,2), (3,3,3)",
+                    "3/Records: 3  Duplicates: 0  Warnings: 0",
+                ),
+                ("BEGIN", "0/"),
+                // The first statement of the transaction buffers its rows together.
+                (
+                    "UPDATE t SET a=a+10",
+                    "3/Rows matched: 3  Changed: 3  Warnings: 0",
+                ),
+                ("SAVEPOINT s1", "0/"),
+                (
+                    "UPDATE t SET a=a+100 WHERE id<=2",
+                    "2/Rows matched: 2  Changed: 2  Warnings: 0",
+                ),
+                (
+                    "INSERT INTO t VALUES (4,4,4), (5,5,5)",
+                    "2/Records: 2  Duplicates: 0  Warnings: 0",
+                ),
+                ("SAVEPOINT s2", "0/"),
+                (
+                    "UPDATE t SET a=0, b=b+10",
+                    "5/Rows matched: 5  Changed: 5  Warnings: 0",
+                ),
+                ("ROLLBACK TO s2", "0/"),
+                (
+                    "SELECT id, a, b FROM t ORDER BY id",
+                    "1,111,1;2,112,2;3,13,3;4,4,4;5,5,5",
+                ),
+                // Fails at its last row, so that nothing of it stays.
+                ("UPDATE t SET b=IF(id=5, 21, b+20) ORDER BY id", "E1062"),
+                (
+                    "SELECT id, a, b FROM t ORDER BY id",
+                    "1,111,1;2,112,2;3,13,3;4,4,4;5,5,5",
+                ),
+                ("SELECT id FROM t WHERE a>100 ORDER BY id", "1;2"),
+                ("ROLLBACK TO s1", "0/"),
+                ("SELECT id, a, b FROM t ORDER BY id", "1,11,1;2,12,2;3,13,3"),
+                (
+                    "UPDATE t SET a=a+1",
+                    "3/Rows matched: 3  Changed: 3  Warnings: 0",
+                ),
+                ("COMMIT", "0/"),
+                ("SELECT id, a, b FROM t ORDER BY id", "1,12,1;2,13,2;3,14,3"),
+                ("SELECT id FROM t WHERE a=13", "2"),
+                // A first statement that fails leaves nothing to commit.
+                ("BEGIN", "0/"),
+                ("UPDATE t SET b=IF(id=3, 21, b+20) ORDER BY id", "E1062"),
+                ("INSERT INTO t VALUES (6,6,6), (7,7,1)", "E1062"),
+                (
+                    "UPDATE t SET a=a+1 WHERE id=1",
+                    "1/Rows matched: 1  Changed: 1  Warnings: 0",
+                ),
+                ("COMMIT", "0/"),
+                ("SELECT id, a, b FROM t ORDER BY id", "1,13,1;2,13,2;3,14,3"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn old_snapshots_read_rows_that_later_commits_changed() {
+    on_both(|sc| {
+        let mut writer = session(sc);
+        check(
+            &mut writer,
+            &[
+                (
+                    "CREATE TABLE t (id INT PRIMARY KEY, a INT, s VARCHAR(20), KEY (a))",
+                    "0/",
+                ),
+                (
+                    "INSERT INTO t VALUES (1,1,'x'), (2,2,'y'), (3,3,'z')",
+                    "3/Records: 3  Duplicates: 0  Warnings: 0",
+                ),
+            ],
+        );
+        let rows = "SELECT id, a, s FROM t ORDER BY id";
+        let mut first = session(sc);
+        check(&mut first, &[("BEGIN", "0/"), (rows, "1,1,x;2,2,y;3,3,z")]);
+        check(
+            &mut writer,
+            &[(
+                "UPDATE t SET a=a+10",
+                "3/Rows matched: 3  Changed: 3  Warnings: 0",
+            )],
+        );
+        let mut second = session(sc);
+        check(
+            &mut second,
+            &[("BEGIN", "0/"), (rows, "1,11,x;2,12,y;3,13,z")],
+        );
+        check(
+            &mut writer,
+            &[
+                (
+                    "UPDATE t SET a=a+10, s=CONCAT(s,s) WHERE id<3",
+                    "2/Rows matched: 2  Changed: 2  Warnings: 0",
+                ),
+                ("DELETE FROM t WHERE id=3", "1/"),
+                (
+                    "INSERT INTO t VALUES (4,4,'w'), (5,5,'v')",
+                    "2/Records: 2  Duplicates: 0  Warnings: 0",
+                ),
+                (
+                    "UPDATE t SET a=a+10",
+                    "4/Rows matched: 4  Changed: 4  Warnings: 0",
+                ),
+            ],
+        );
+        check(
+            &mut first,
+            &[
+                (rows, "1,1,x;2,2,y;3,3,z"),
+                ("SELECT id FROM t WHERE a=2", "2"),
+                ("COMMIT", "0/"),
+                (rows, "1,31,xx;2,32,yy;4,14,w;5,15,v"),
+            ],
+        );
+        check(
+            &mut second,
+            &[
+                (rows, "1,11,x;2,12,y;3,13,z"),
+                ("SELECT id FROM t WHERE a=13", "3"),
+                ("COMMIT", "0/"),
+                (rows, "1,31,xx;2,32,yy;4,14,w;5,15,v"),
             ],
         );
     });
