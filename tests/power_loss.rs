@@ -4,6 +4,8 @@
 //! a workload and how to run longer.
 #![cfg(unix)]
 
+#[path = "power_loss/backup.rs"]
+mod backup;
 #[path = "power_loss/disk_model.rs"]
 mod disk_model;
 #[path = "power_loss/harness.rs"]
@@ -64,4 +66,9 @@ fn load_data() {
 #[test]
 fn index_rebuild() {
     assert_no_loss(&upgrade::INDEX_REBUILD);
+}
+
+#[test]
+fn backup() {
+    assert_no_loss(&backup::BACKUP);
 }

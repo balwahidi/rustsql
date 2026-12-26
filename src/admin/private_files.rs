@@ -4,16 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::storage::disk::{self, File, OpenOptions};
-
-/// Creates `dir` and what is missing above it. A directory that exists keeps its rights.
-pub(super) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    let mut builder = disk::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(dir)
-}
+use crate::storage::disk::{File, OpenOptions};
 
 /// Opens a file for writing, empty. A file that exists loses the rights of others; a device such
 /// as `/dev/stdout` keeps its own.

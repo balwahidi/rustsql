@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use private_files::create_private_file;
 pub use private_files::write_private_file;
-use private_files::{create_private_dir_all, create_private_file};
 
 use crate::ast::{
     AlterTableAction, ForeignKeyAst, QualifiedTable, SetAssignmentTarget, SetScope, SetStmt,
@@ -4472,7 +4472,8 @@ pub fn backup_data_dir_with_report(
     }
 
     // 2. Copy rustsql.db and rustsql.wal into fresh backup_dir and hash every copied file.
-    create_private_dir_all(dst).map_err(|e| {
+    // Durable, or a power failure can take the whole backup with its name.
+    create_dir_all_durable(dst).map_err(|e| {
         SqlError::storage(format!(
             "failed to create backup directory '{}': {e}",
             dst.display()
