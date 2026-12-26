@@ -1164,3 +1164,21 @@ fn a_date_or_time_column_refuses_a_number_that_is_neither() {
         ("SELECT dt FROM t", "2024-01-05 00:00:00"),
     ]);
 }
+
+/// A `NULLIF` of a date is a string, in which a function of times finds no time.
+#[test]
+fn a_nullif_of_a_date_gives_no_time() {
+    check(&[
+        ("CREATE TABLE t (d DATE, dt DATETIME, tm TIME)", "OK 0"),
+        (
+            "INSERT INTO t VALUES ('2024-01-05','2024-01-05 10:00:00','10:00:00')",
+            "OK 1",
+        ),
+        (
+            "SELECT TIME(NULLIF(d,dt)), CAST(NULLIF(d,dt) AS TIME), HOUR(NULLIF(d,1)), ADDTIME(NULLIF(d,1),1), TIME(IFNULL(d,d)), HOUR(NULLIF(dt,1)), YEAR(NULLIF(d,1)) FROM t",
+            "NULL|NULL|NULL|NULL|00:00:00|10|2024",
+        ),
+        ("UPDATE t SET tm = TIME(NULLIF(d,dt))", "E1292"),
+        ("UPDATE t SET tm = NULLIF(d,dt)", "E1292"),
+    ]);
+}

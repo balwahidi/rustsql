@@ -2346,6 +2346,12 @@ pub fn assigned_value<'a>(
             value => time_as_text(expr, value, scope, store, ctx, params),
         };
     }
+    if column.col_type == ColumnType::Time
+        && matches!(value, EvalValue::Date(_))
+        && choices::is_typed_as_text(expr)
+    {
+        return EvalValue::Text(Cow::Owned(eval_value_to_string(&value)));
+    }
     // An integer that a string column takes has no zeros of a `ZEROFILL`.
     if !stores_times_as_text(column) || matches!(value, EvalValue::Int(_) | EvalValue::UInt(_)) {
         return value;
@@ -17475,6 +17481,10 @@ fn apply_to_operand<'a>(
                     EvalValue::Text(Cow::Owned(argument_text(operand, &value).into_owned()))
                 }
                 (value, CastType::Char(_) | CastType::Binary(_)) => value,
+                // To a `TIME` a `NULLIF` of a date is its digits, which are no time.
+                (value @ EvalValue::Date(_), CastType::Time(_)) if choices::is_nullif(operand) => {
+                    convert::temporal_number(&value)
+                }
                 // Everything else is read from a string.
                 (EvalValue::RawStringBytes(b), _) => {
                     EvalValue::Text(Cow::Owned(String::from_utf8_lossy(&b).into_owned()))

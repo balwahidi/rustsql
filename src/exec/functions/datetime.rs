@@ -247,6 +247,23 @@ fn truncated_time(call: &Call<'_, '_, '_, '_, '_>, text: &str) {
     call.warn(1292, format!("Truncated incorrect time value: '{text}'"));
 }
 
+/// Whether a function reads its argument as a duration or a time of day.
+pub(super) fn reads_times(name: &str) -> bool {
+    [
+        "TIME",
+        "HOUR",
+        "MINUTE",
+        "SECOND",
+        "MICROSECOND",
+        "TIME_TO_SEC",
+        "ADDTIME",
+        "SUBTIME",
+        "TIMEDIFF",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
+}
+
 /// The duration or time of day that `v` stands for.
 fn time_of(call: &Call<'_, '_, '_, '_, '_>, v: &EvalValue<'_>) -> Option<ParsedTime> {
     let whole = |micros| ParsedTime {
