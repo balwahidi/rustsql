@@ -1302,6 +1302,23 @@ pub(super) fn is_literal_of(col: ColumnType, item: &Expr<'_>) -> bool {
 fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'static>>, bool) {
     let text = string_of(value);
     let none = (None, true);
+    // Next to a number column a date or time is the number that its digits spell.
+    let is_temporal = matches!(
+        value,
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
+    );
+    let is_numeric = col.is_integer()
+        || matches!(
+            col,
+            ColumnType::Float | ColumnType::Double | ColumnType::Decimal { .. }
+        );
+    if is_temporal && is_numeric {
+        let number = match temporal_number(value) {
+            EvalValue::Decimal(number) if col.is_integer() => EvalValue::Float(number.to_f64()),
+            number => number.into_owned(),
+        };
+        return (Some(number), true);
+    }
     match col {
         ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
             if let Some(text) = text {
@@ -1835,11 +1852,14 @@ pub(super) fn beside_column<'a>(
 ) {
     match (&*value, column) {
         (EvalValue::Time(_), column) if is_string(column) => time_with_digits(value, digits()),
-        (EvalValue::Date(_) | EvalValue::DateTime(_), column)
+        (EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_), column)
             if is_number(column)
                 && !matches!(
                     column,
-                    EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Year(_)
+                    EvalValue::Date(_)
+                        | EvalValue::DateTime(_)
+                        | EvalValue::Time(_)
+                        | EvalValue::Year(_)
                 ) =>
         {
             *value = temporal_number(value);

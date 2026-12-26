@@ -1214,3 +1214,27 @@ fn a_time_column_reads_a_constant_date_as_its_time() {
         ),
     ]);
 }
+
+/// Next to a number that is not compared with a date column itself, a date or time is the number
+/// that its digits spell.
+#[test]
+fn a_date_or_time_beside_a_number_column_is_a_number() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, db DOUBLE, bi BIGINT, tm TIME, KEY k(db))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (7,20240106000000,20240106000000,'10:00:00')",
+            "OK 1",
+        ),
+        (
+            "SELECT DATE '2024-01-06' >= db, TIME '12:30:00' > db, TIME '12:30:00' > bi, tm > db, tm < bi, +tm > db, CAST('12:30:00' AS TIME) > db FROM t",
+            "0|0|0|0|1|0|0",
+        ),
+        ("SELECT id FROM t WHERE db < TIME '12:30:00'", ""),
+        ("SELECT id FROM t WHERE TIME '12:30:00' <= bi", "7"),
+        ("SELECT id FROM t WHERE tm < db", "7"),
+        ("SELECT id FROM t WHERE db >= CURDATE()", "7"),
+    ]);
+}
