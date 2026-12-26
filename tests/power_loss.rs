@@ -8,6 +8,8 @@
 mod disk_model;
 #[path = "power_loss/harness.rs"]
 mod harness;
+#[path = "power_loss/negative.rs"]
+mod negative;
 #[path = "power_loss/sql.rs"]
 mod sql;
 #[path = "power_loss/workloads.rs"]

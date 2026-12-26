@@ -551,7 +551,6 @@ impl Action {
 
 /// A sync, as given to the filter of [`Replay::forget_syncs`].
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct SyncInfo<'a> {
     /// What the file or directory (`.` is the root) was called.
     pub path: &'a str,
