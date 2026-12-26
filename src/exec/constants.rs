@@ -130,6 +130,22 @@ impl Constants<'_> {
         };
         if converts && bounds.into_iter().all(|bound| is_constant(bound)) {
             self.beside(x, &bounds, span, false)?;
+        } else if self.ctx.config.functions.strict_writes()
+            && matches!(
+                col_type,
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        {
+            // A numeric literal is checked before a write even when the
+            // opposite bound is a parameter or a column.
+            for bound in bounds {
+                if matches!(
+                    bound.kind,
+                    ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::UnaryNeg(_)
+                ) {
+                    self.beside(x, &[bound], span, false)?;
+                }
+            }
         }
         Ok(())
     }
