@@ -5612,10 +5612,12 @@ impl PersistentStore {
             } else {
                 None
             };
-            // A primary key of the same values is the same key.
+            // A primary key of the same values is the same key, unless one of them is a `TIMESTAMP`.
             let keeps_key = || {
                 let pk_cols = schema.pk_cols();
-                !pk_cols.is_empty() && pk_cols.iter().all(|&c| u.old_row[c] == u.new_row[c])
+                !pk_cols.is_empty()
+                    && !crate::stmt_env::timestamp_in_primary_key(schema)
+                    && pk_cols.iter().all(|&c| u.old_row[c] == u.new_row[c])
             };
             let new_primary_key: Cow<'_, [u8]> = match entry.layout_mode {
                 TableLayoutMode::Clustered if !keeps_key() => {

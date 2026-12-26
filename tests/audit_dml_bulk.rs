@@ -39,6 +39,14 @@ fn session(sc: &SharedCatalog) -> Session {
     Session::with_shared_catalog(config, sc.clone())
 }
 
+/// Runs `test` on a catalog in a data directory, the only kind that has other time zones than UTC.
+fn on_stored(test: impl Fn(&SharedCatalog)) {
+    let dir = TempDir::new();
+    let stored = SharedCatalog::open(&dir.0).unwrap();
+    run(&mut session(&stored), "CREATE DATABASE IF NOT EXISTS app");
+    test(&stored);
+}
+
 /// Runs `test` on a catalog in memory and on one in a data directory.
 fn on_both(test: impl Fn(&SharedCatalog)) {
     let memory = SharedCatalog::default();
@@ -359,6 +367,94 @@ fn old_snapshots_read_rows_that_later_commits_changed() {
                 ("SELECT id FROM t WHERE a=13", "3"),
                 ("COMMIT", "0/"),
                 (rows, "1,31,xx;2,32,yy;4,14,w;5,15,v"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn a_timestamp_in_the_primary_key_updated_from_another_time_zone() {
+    on_stored(|sc| {
+        let mut s = session(sc);
+        check(&mut s, &[("CREATE TABLE u (a INT, n INT)", "0/")]);
+        // All rows change, and all but the first.
+        for (only, first) in [("", "1,11"), (" WHERE a > 1", "1,1")] {
+            let all = format!("{first};2,12;3,13");
+            check(
+                &mut s,
+                &[
+                    ("SET time_zone='+00:00'", "0/"),
+                    ("DROP TABLE IF EXISTS t", "0/"),
+                    (
+                        "CREATE TABLE t (id TIMESTAMP PRIMARY KEY, a INT, n INT)",
+                        "0/",
+                    ),
+                    (
+                        "INSERT INTO t VALUES ('2024-01-01',1,1), ('2024-01-02',2,2), \
+                         ('2024-06-01 12:00:00',3,3)",
+                        "3/Records: 3  Duplicates: 0  Warnings: 0",
+                    ),
+                    ("SET time_zone='+05:30'", "0/"),
+                    ("BEGIN", "0/"),
+                ],
+            );
+            run(&mut s, &format!("UPDATE t SET n = n + 10{only}"));
+            check(
+                &mut s,
+                &[
+                    (
+                        "INSERT INTO u SELECT a, n FROM t ORDER BY id",
+                        "3/Records: 3  Duplicates: 0  Warnings: 0",
+                    ),
+                    ("SELECT a, n FROM u ORDER BY a, n", all.as_str()),
+                    ("SELECT a, n FROM t ORDER BY id DESC LIMIT 2", "3,13;2,12"),
+                    (
+                        "SELECT a, n FROM t WHERE id > '2000-01-01' ORDER BY id",
+                        all.as_str(),
+                    ),
+                ],
+            );
+            // A row that stays keeps the key of the other zone, and is not found by its value.
+            if only.is_empty() {
+                check(
+                    &mut s,
+                    &[
+                        (
+                            "SELECT x.a, y.n FROM t x JOIN t y ON x.id = y.id ORDER BY x.a, y.n",
+                            all.as_str(),
+                        ),
+                        ("SELECT a, n FROM t WHERE id = '2024-01-01 05:30:00'", first),
+                    ],
+                );
+            }
+            check(&mut s, &[("ROLLBACK", "0/")]);
+        }
+    });
+}
+
+#[test]
+fn a_row_with_a_timestamp_key_moves_to_the_key_of_the_session_that_writes_it() {
+    on_stored(|sc| {
+        let mut s = session(sc);
+        check(
+            &mut s,
+            &[
+                ("CREATE TABLE p (id INT PRIMARY KEY)", "0/"),
+                (
+                    "CREATE TABLE c (id TIMESTAMP PRIMARY KEY, p INT, \
+                     FOREIGN KEY (p) REFERENCES p (id) ON DELETE SET NULL)",
+                    "0/",
+                ),
+                ("SET time_zone='+05:30'", "0/"),
+                ("INSERT INTO p VALUES (1)", "1/"),
+                ("INSERT INTO c VALUES ('2024-01-01 05:30:00', 1)", "1/"),
+                ("SET time_zone='+00:00'", "0/"),
+                // The foreign key writes the row anew, so it is found by its value here.
+                ("DELETE FROM p", "1/"),
+                (
+                    "SELECT p IS NULL FROM c WHERE id = '2024-01-01 00:00:00'",
+                    "1",
+                ),
             ],
         );
     });

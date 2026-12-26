@@ -34817,7 +34817,10 @@ fn exec_update_concurrent(
         let column = &schema.columns[col];
         target_cols.contains(&col) || column.on_update_now() || column.is_generated()
     };
-    let pk_may_change = schema.pk_cols().iter().any(|&col| may_change(col));
+    // A `TIMESTAMP` is in the key as the session that wrote the row saw it, so a row need not have
+    // the key that it has for this session, although no column of the key is assigned.
+    let key_of_zone = crate::stmt_env::timestamp_in_primary_key(&schema);
+    let pk_may_change = key_of_zone || schema.pk_cols().iter().any(|&col| may_change(col));
     // The indexes whose key has to be built for a row, to check it or to see whether it is another
     // one: for a row that changes, and for one that stays as it is.
     let indexes_to_look_at = |may_change: &dyn Fn(usize) -> bool| -> Vec<&IndexDef> {
@@ -34880,7 +34883,7 @@ fn exec_update_concurrent(
                 } else {
                     &indexes_of_unchanged
                 };
-                let new_ck = if !changed {
+                let new_ck = if !changed && !key_of_zone {
                     Vec::new()
                 } else if schema.has_pk() && pk_may_change {
                     encode_raw_pk(&schema, &new_row)
@@ -34911,6 +34914,8 @@ fn exec_update_concurrent(
                     }
                 }
                 if !changed {
+                    // Another key of a row that stays counts too, for how the others are buffered.
+                    pk_changed_any |= key_of_zone && new_ck != old_ck;
                     return Ok::<_, SqlError>(None);
                 }
 
