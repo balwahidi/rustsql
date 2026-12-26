@@ -10,7 +10,6 @@ use crate::exec::RowSettings;
 use crate::memory::Charge;
 use crate::stmt_env;
 use crate::storage::format::{StorageError, decode_u64_key};
-use crate::storage::lock_mgr::{LockKey, RowLockManager};
 use crate::storage::{
     TableLayoutMode, build_secondary_index_key_for_def, encode_index_prefix_for_def,
 };
@@ -898,8 +897,6 @@ struct LogicalStatementSavepoint {
     prev_rows_changed: u64,
     /// Nothing was buffered or marked before. Then the way back needs no journal.
     was_empty: bool,
-    /// Row/unique locks newly acquired ONLY during this statement (released if statement errors!).
-    stmt_acquired_locks: Vec<LockKey>,
 }
 
 /// Mark in the journal of a `TxWriteBuffer`, taken for SQL `SAVEPOINT`.
@@ -993,6 +990,9 @@ fn buffered_index_key(
     });
     build_secondary_index_key_for_def(layout_mode, schema, idx, row, row_id).map(|(key, _, _)| key)
 }
+
+/// A key and the prefix of its row in an index.
+pub type KeyAndPrefix = (Vec<u8>, Vec<u8>);
 
 /// Private per-transaction logical row overlay enabling concurrent multi-statement transactions
 /// without holding global storage locks or 8 KiB page buffers across TCP round-trips.
@@ -1135,7 +1135,7 @@ impl TxWriteBuffer {
         self.savepoint = None;
     }
 
-    fn has_savepoints(&self) -> bool {
+    pub fn has_savepoints(&self) -> bool {
         Arc::strong_count(&self.journal_users) > 1
     }
 
@@ -1220,6 +1220,79 @@ impl TxWriteBuffer {
             end_inc: true,
         };
         self.keys_in_bounds(table_id, Some(idx_pos), schema, None, exactly)
+    }
+
+    /// The buffered row that comes next above (or below) `(prefix, key)` in index `idx_pos`, where
+    /// rows are ordered by their index prefix and then by their keys: its key and its prefix.
+    /// Without an index the keys are the order, and `prefix` is empty.
+    pub fn neighbour(
+        &self,
+        table_id: u32,
+        idx_pos: Option<usize>,
+        schema: &TableSchema,
+        prefix: &[u8],
+        key: &[u8],
+        above: bool,
+    ) -> Result<Option<KeyAndPrefix>, StorageError> {
+        let Some(rows) = self.tables.get(&table_id) else {
+            return Ok(None);
+        };
+        let is_written =
+            |(_, m): &(&Vec<u8>, &RowMutation)| matches!(m, RowMutation::Upsert { .. });
+        let Some(idx_pos) = idx_pos else {
+            let found = match above {
+                true => rows
+                    .range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded))
+                    .find(is_written),
+                false => rows
+                    .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
+                    .rfind(is_written),
+            };
+            return Ok(found.map(|(key, _)| (key.clone(), Vec::new())));
+        };
+        let at = (prefix.to_vec(), key.to_vec());
+        let upserts = rows.iter().filter_map(|(key, m)| match m {
+            RowMutation::Upsert { row, .. } => Some((key, row)),
+            RowMutation::Delete => None,
+        });
+        let key_of =
+            |key: &[u8], row: &[Value]| buffered_index_key(schema, None, idx_pos, key, row);
+        if rows.len() <= SCANNED_BUFFER_ROWS {
+            let mut found: Option<(Vec<u8>, Vec<u8>)> = None;
+            for (row_key, row) in upserts {
+                let entry = (key_of(row_key, row)?, row_key.clone());
+                let beyond = if above { entry > at } else { entry < at };
+                let nearer = found
+                    .as_ref()
+                    .is_none_or(|best| if above { entry < *best } else { entry > *best });
+                if beyond && nearer {
+                    found = Some(entry);
+                }
+            }
+            return Ok(found.map(|(prefix, key)| (key, prefix)));
+        }
+        let mut indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = match indexes.entry((table_id, idx_pos, false)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut keys = BTreeSet::new();
+                for (key, row) in upserts {
+                    keys.insert((key_of(key, row)?, key.clone()));
+                }
+                entry.insert(BufferedIndex {
+                    schema: Arc::new(schema.clone()),
+                    layout_mode: None,
+                    keys,
+                })
+            }
+        };
+        let found = match above {
+            true => (index.keys)
+                .range((Bound::Excluded(at), Bound::Unbounded))
+                .next(),
+            false => index.keys.range(..at).next_back(),
+        };
+        Ok(found.map(|(prefix, key)| (key.clone(), prefix.clone())))
     }
 
     /// Keys of the buffered rows of a table that fall in `bounds`: of index `idx_pos`, or of the
@@ -1322,27 +1395,10 @@ impl TxWriteBuffer {
             prev_next_heap_seq: self.next_heap_seq,
             prev_rows_changed: self.rows_changed,
             was_empty: self.is_empty() && !self.has_savepoints(),
-            stmt_acquired_locks: Vec::new(),
         });
     }
 
-    /// Records a lock newly acquired during the active statement so statement rollback releases it.
-    pub fn record_stmt_lock(&mut self, key: LockKey) {
-        if let Some(sp) = &mut self.savepoint {
-            sp.stmt_acquired_locks.push(key);
-        }
-    }
-
-    /// Removes a previously recorded statement lock after it has been explicitly released early.
-    pub fn unrecord_stmt_lock(&mut self, key: &LockKey) {
-        if let Some(sp) = &mut self.savepoint
-            && let Some(pos) = sp.stmt_acquired_locks.iter().rposition(|k| k == key)
-        {
-            sp.stmt_acquired_locks.swap_remove(pos);
-        }
-    }
-
-    /// Finalizes the active statement savepoint (locks remain held until tx COMMIT/ROLLBACK).
+    /// Finalizes the active statement savepoint.
     pub fn commit_statement(&mut self) {
         self.savepoint = None;
         self.forget_journal_if_unused();
@@ -1398,17 +1454,14 @@ impl TxWriteBuffer {
         self.rows_changed = sp.prev_rows_changed;
     }
 
-    /// Rolls back ONLY the changes and newly-acquired locks of the failing statement, keeping all
-    /// earlier statements in the same transaction completely intact.
-    pub fn rollback_statement(&mut self, tx_id: u64, lock_mgr: &RowLockManager) {
+    /// Rolls back the changes of the failing statement, keeping all earlier statements of the
+    /// transaction. Its locks are the lock manager's to take back.
+    pub fn rollback_statement(&mut self) {
         let Some(sp) = self.savepoint.take() else {
             return;
         };
         self.undo_statement(&sp);
         self.forget_journal_if_unused();
-        for lk in sp.stmt_acquired_locks.iter().rev() {
-            lock_mgr.release_key(tx_id, lk);
-        }
     }
 
     /// Buffers an `Upsert` for `(table_id, key)`.
@@ -1453,6 +1506,15 @@ impl TxWriteBuffer {
         self.apply_mutation(table_id, key, Some(new_mut))
     }
 
+    /// The key that the next [`Self::record_synthetic_heap_insert`] gives its row.
+    pub fn next_synthetic_key(&self) -> Vec<u8> {
+        let tag = synthetic_key_tag();
+        let mut key = Vec::with_capacity(tag.len() + 8);
+        key.extend_from_slice(tag);
+        key.extend_from_slice(&self.next_heap_seq.to_be_bytes());
+        key
+    }
+
     /// Allocates a tx-local synthetic key (see [`synthetic_heap_seq`]) for an uncommitted heap-table
     /// `INSERT` and buffers it.
     pub fn record_synthetic_heap_insert(
@@ -1460,12 +1522,8 @@ impl TxWriteBuffer {
         table_id: u32,
         row: Vec<Value>,
     ) -> Result<Vec<u8>, SqlError> {
-        let seq = self.next_heap_seq;
+        let key = self.next_synthetic_key();
         self.next_heap_seq = self.next_heap_seq.saturating_add(1);
-        let tag = synthetic_key_tag();
-        let mut key = Vec::with_capacity(tag.len() + 8);
-        key.extend_from_slice(tag);
-        key.extend_from_slice(&seq.to_be_bytes());
         self.record_upsert(table_id, key.clone(), row, true)?;
         Ok(key)
     }

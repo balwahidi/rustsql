@@ -187,8 +187,6 @@ pub(super) fn try_lock_table_for_write(
 
 fn note_written(tx: &mut ConcurrentTx, table_id: u32) {
     tx.written_tables.push(table_id);
-    // It stays when the statement fails: a later one would not ask for it again.
-    (tx.write_buf).unrecord_stmt_lock(&LockKey::Table { table_id });
 }
 
 impl Session {

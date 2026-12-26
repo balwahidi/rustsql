@@ -237,7 +237,7 @@ impl Session {
         if self.active_tx.is_none() && self.autocommit {
             let mut tx = ConcurrentTx::new_autocommit(&sc);
             tx.ensure_schema_read(&sc);
-            tx.write_buf.begin_statement();
+            tx.begin_statement();
             let res = f(&mut tx, &sc, &mut self.schema_cache, &[], &env);
             let waited_us = tx.take_lock_wait_us();
             drop(tx);
@@ -268,13 +268,13 @@ impl Session {
                 TableAccess::Direct,
                 ctx,
             )?;
-            tx.write_buf.begin_statement();
+            let started = tx.begin_statement();
             tx.locked_rows = true;
             let out = f(tx, &sc, &mut self.schema_cache, &names, &env);
             match &out {
-                Ok(_) => tx.write_buf.commit_statement(),
+                Ok(_) => tx.commit_statement(started),
                 Err(err) if err.category != ErrorCategory::Deadlock => {
-                    tx.write_buf.rollback_statement(tx.tx_id, sc.lock_mgr());
+                    tx.rollback_statement(&sc, started);
                 }
                 Err(_) => {}
             }
@@ -594,7 +594,6 @@ fn release_new_locks(
             key: key.into(),
         };
         sc.lock_mgr().release_key(tx.tx_id, &key);
-        tx.write_buf.unrecord_stmt_lock(&key);
     }
 }
 

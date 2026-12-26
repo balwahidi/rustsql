@@ -2483,6 +2483,83 @@ impl PersistentStore {
         }
     }
 
+    /// What locks call the first `limit` entries in `bounds` of index `idx_pos` of the committed
+    /// state, or without one the rows in the order of their canonical keys, in the order of the
+    /// keys or backwards. Each name is the columns of the key and then the canonical key of the
+    /// row, and comes with the length of the columns.
+    pub fn committed_names(
+        &mut self,
+        table_name: &str,
+        idx_pos: Option<usize>,
+        bounds: ScanBounds<'_>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, usize)>, StorageError> {
+        let entries = Arc::clone(&self.entries);
+        let entry = find_entry(&entries, table_name)?;
+        let root = match idx_pos {
+            Some(idx) => entry.schema.indexes[idx].root_page_id,
+            None if entry.pk_index_root_page != INVALID_PAGE_ID => entry.pk_index_root_page,
+            None => entry.root_page_id,
+        };
+        let mut keys = Vec::new();
+        BTree::scan_ordered(
+            &mut self.pager,
+            root,
+            bounds,
+            reverse,
+            0,
+            Some(limit as u64),
+            |key, _| {
+                keys.push(key.to_vec());
+                Ok(ScanStep::Next)
+            },
+        )?;
+        let Some(idx_pos) = idx_pos else {
+            return Ok(keys.into_iter().map(|key| (key, 0)).collect());
+        };
+        let idx = &entry.schema.indexes[idx_pos];
+        let pk_col = (entry.layout_mode == TableLayoutMode::Clustered)
+            .then(|| entry.schema.pk_index.map(|c| &entry.schema.columns[c]))
+            .flatten();
+        let mut names = Vec::with_capacity(keys.len());
+        for key in keys {
+            let (_, locator) =
+                decode_secondary_index_key_for_def(&key, &entry.schema.columns, idx, pk_col)?;
+            let (mut name, columns, row_key) = match locator {
+                DecodedLocator::Clustered { pk_val, raw_pk } => {
+                    let mut locator = Vec::new();
+                    if let Some(col) = pk_col {
+                        format::encode_pk_locator(&mut locator, col, &pk_val)?;
+                    }
+                    let columns = key.len().saturating_sub(locator.len());
+                    (key, columns, raw_pk)
+                }
+                DecodedLocator::RowId { raw_key, .. } => {
+                    let columns = key.len().saturating_sub(raw_key.len());
+                    let row_key = match entry.schema.has_pk() {
+                        true => {
+                            let root = entry.root_page_id;
+                            let row = BTree::get_with(&mut self.pager, root, &raw_key, |raw| {
+                                decode_row_for_schema(raw, &entry.schema)
+                            })?;
+                            match row {
+                                Some(row) => encode_raw_pk(&entry.schema, &row)?,
+                                None => None,
+                            }
+                        }
+                        false => None,
+                    };
+                    (key, columns, row_key.unwrap_or_else(|| raw_key.to_vec()))
+                }
+            };
+            name.truncate(columns);
+            name.extend_from_slice(&row_key);
+            names.push((name, columns));
+        }
+        Ok(names)
+    }
+
     /// Scans committed `Pager` (at `visible_seq`) secondary index `idx_pos` returning
     /// `(canonical_key, full_row)` pairs for exact MVCC snapshot merging.
     pub fn scan_committed_secondary_keyed(
