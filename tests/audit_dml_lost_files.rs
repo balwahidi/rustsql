@@ -640,3 +640,55 @@ fn a_replica_with_an_older_database_is_refused() {
         assert!(message.contains("replica-init"), "{message}");
     }
 }
+
+/// A replica has accounts of its own, and its first start makes the first one. Once it had them,
+/// a start must not make them anew.
+#[test]
+fn a_replica_whose_accounts_are_lost_is_refused() {
+    let tmp = TempDir::new("no_accounts_replica");
+    let [data, backup, replica, promoted] =
+        ["data", "backup", "replica", "promoted"].map(|name| tmp.0.join(name));
+    let config = ServerConfig::new(0, "root", "root", "app")
+        .with_data_dir(&data)
+        .with_replication_port(0);
+    let primary = LoopbackServer::bind(config).unwrap();
+    let port = primary.replication_port().unwrap();
+    primary.hot_backup(&backup).unwrap();
+    seed_replica_from_backup(&backup, &replica).unwrap();
+
+    let standby = |dir: &Path, new_accounts: bool| {
+        let config = ServerConfig::new(0, "root", "root", "app")
+            .with_data_dir(dir)
+            .with_new_accounts(new_accounts)
+            .with_replica_of(format!("127.0.0.1:{port}"), "root", "root");
+        LoopbackServer::bind(config).map_err(|err| err.to_string())
+    };
+    // Connected once, so that the marker was written again after the accounts were.
+    {
+        let server = standby(&replica, false).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !server.replica_controller().status().connected {
+            assert!(Instant::now() < end, "the replica does not connect");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    drop(standby(&replica, false).unwrap());
+
+    fs::remove_file(replica.join(ACCOUNTS)).unwrap();
+    copy_files(&replica, &promoted);
+    fs::copy(
+        replica.join("rustsql.standby"),
+        promoted.join("rustsql.standby"),
+    )
+    .unwrap();
+    let message = standby(&replica, false).err().expect("refused");
+    assert!(message.contains("rustsql.auth is missing"), "{message}");
+    assert!(!replica.join(ACCOUNTS).exists());
+    drop(standby(&replica, true).unwrap());
+    drop(standby(&replica, false).unwrap());
+
+    // A promotion does not forget it either.
+    promote_replica_offline(&promoted).unwrap();
+    let message = server(&promoted, false).err().expect("refused");
+    assert!(message.contains("rustsql.auth is missing"), "{message}");
+}

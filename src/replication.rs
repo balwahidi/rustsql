@@ -3791,7 +3791,8 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
     sb.timeline_id = new_tid;
     sb.log_generation = new_wal_gen;
     // The accounts of a standby are its own, and it has none before its first start.
-    sb.has_accounts = dir.join("rustsql.auth").exists();
+    sb.has_accounts =
+        dir.join("rustsql.auth").exists() || crate::storage::standby::had_accounts(dir);
     sb.generation = sb.generation.saturating_add(1);
     let new_page0 = sb.encode_page();
     page_store

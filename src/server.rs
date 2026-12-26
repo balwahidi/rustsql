@@ -839,11 +839,14 @@ impl LoopbackServer {
                 "--wal-archive-dir cannot be used on a standby replica (--replica-of)",
             ));
         }
-        // A seeded standby has no accounts before its first start.
+        // A seeded standby has no accounts before its first start, and its Page 0 is its
+        // primary's: its marker says whether it had them.
         if let Some(dir) = &config.data_dir
-            && !standby_mode
             && !config.new_accounts
-            && catalog.has_accounts()
+            && match standby_mode {
+                true => crate::storage::standby::had_accounts(dir),
+                false => catalog.has_accounts(),
+            }
             && !dir.join("rustsql.auth").exists()
         {
             return Err(io::Error::new(
@@ -911,10 +914,12 @@ impl LoopbackServer {
                 );
             }
         }
-        if config.data_dir.is_some() && !standby_mode {
-            catalog
-                .note_accounts()
-                .map_err(|err| io::Error::other(err.to_string()))?;
+        if let Some(dir) = &config.data_dir {
+            match standby_mode {
+                true => crate::storage::standby::note_accounts(dir),
+                false => catalog.note_accounts(),
+            }
+            .map_err(|err| io::Error::other(err.to_string()))?;
         }
 
         let tls_enabled = tls_config.is_some();
