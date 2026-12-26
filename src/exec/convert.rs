@@ -1564,11 +1564,9 @@ pub(super) fn bounds_of_column(
     };
     let is_time = matches!(stored, EvalValue::Time(_));
     let is_operand = |(expr, _): (&Expr<'_>, &EvalValue<'_>)| !super::constants::is_constant(expr);
-    if (bounds.into_iter()).any(|bound| {
-        is_operand(bound)
-            && (matches!(bound.0.kind, ExprKind::Placeholder(_))
-                || matches!(bound.1, EvalValue::Null))
-    }) {
+    if (bounds.into_iter())
+        .any(|bound| is_operand(bound) && matches!(bound.0.kind, ExprKind::Placeholder(_)))
+    {
         return Ok(Bounds::Unread);
     }
     let has_number = bounds.into_iter().any(is_number);

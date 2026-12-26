@@ -367,3 +367,25 @@ fn numbers_with_a_zero_month_or_day_are_dates_in_a_list() {
         ),
     ]);
 }
+
+#[test]
+fn a_null_end_of_between_leaves_the_other_end_as_the_column_reads_it() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, dt DATETIME, i INT, s VARCHAR(30), KEY(dt))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-05 10:00:00',7,NULL)",
+            "OK 1",
+        ),
+        (
+            "SELECT dt BETWEEN s AND 100000, dt BETWEEN NULL AND 100000, dt BETWEEN NULL AND 20250101, dt BETWEEN 100000 AND NULL, dt BETWEEN NULL AND i, dt BETWEEN s AND i FROM t",
+            "NULL|NULL|NULL|0|0|0",
+        ),
+        (
+            "SELECT id FROM t WHERE NOT (dt BETWEEN NULL AND 100000) ORDER BY id",
+            "",
+        ),
+    ]);
+}
