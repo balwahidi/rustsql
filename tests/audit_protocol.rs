@@ -564,12 +564,41 @@ fn parameter(literal: &str) -> (u8, Vec<u8>) {
 }
 
 fn execute_one(client: &mut Client, id: u32, literal: &str) -> Reply {
-    let (code, value) = parameter(literal);
-    let mut execute = id.to_le_bytes().to_vec();
-    execute.extend([0, 1, 0, 0, 0, 0, 1, code, 0]);
-    execute.extend(value);
-    client.command(COM_STMT_EXECUTE, &execute);
+    execute_params(client, id, &[literal]);
     client.reply().0
+}
+
+fn execute_params(client: &mut Client, id: u32, literals: &[&str]) {
+    let parameters: Vec<_> = literals.iter().map(|text| parameter(text)).collect();
+    let mut execute = [&id.to_le_bytes()[..], &[0, 1, 0, 0, 0]].concat();
+    execute.extend(std::iter::repeat_n(0, literals.len().div_ceil(8)));
+    execute.push(1);
+    execute.extend(parameters.iter().flat_map(|(code, _)| [*code, 0]));
+    execute.extend(parameters.into_iter().flat_map(|(_, value)| value));
+    client.command(COM_STMT_EXECUTE, &execute);
+}
+
+#[test]
+fn prepared_time_in_a_date_choice_compares_as_time() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE)");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-01'),(2,NULL)");
+    for predicate in [
+        "IFNULL(?,d) <> ?",
+        "? <> COALESCE(?,d)",
+        "(id,IFNULL(?,d)) NOT IN ((NULL,?))",
+    ] {
+        let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
+        for (other, count) in [("TIME'10:00:00'", "2"), ("TIME'11:00:00'", "0")] {
+            client.ok("BEGIN");
+            execute_params(&mut client, id, &["TIME'10:00:00'", other]);
+            let reply = client.reply().0;
+            assert!(matches!(reply, Reply::Ok { .. }), "{predicate}: {reply:?}");
+            assert_eq!(client.cell("SELECT COUNT(*) FROM t"), count, "{predicate}");
+            client.ok("ROLLBACK");
+        }
+    }
 }
 
 #[test]
@@ -1009,13 +1038,7 @@ fn parameters_next_to_dates_and_times() {
     let mut failures = Vec::new();
     for &(sql, literals, expected) in cases {
         let (id, _) = prepare(&mut client, sql);
-        let parameters: Vec<(u8, Vec<u8>)> = literals.iter().map(|text| parameter(text)).collect();
-        let mut execute = [&id.to_le_bytes()[..], &[0, 1, 0, 0, 0]].concat();
-        execute.extend(std::iter::repeat_n(0, literals.len().div_ceil(8)));
-        execute.push(1);
-        execute.extend(parameters.iter().flat_map(|(code, _)| [*code, 0]));
-        execute.extend(parameters.iter().flat_map(|(_, value)| value.clone()));
-        client.command(COM_STMT_EXECUTE, &execute);
+        execute_params(&mut client, id, literals);
         let first = client.recv();
         assert_eq!(first, [1], "{sql}: {}", String::from_utf8_lossy(&first));
         client.recv();

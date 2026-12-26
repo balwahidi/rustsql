@@ -50,11 +50,18 @@ pub(super) struct Operand<'a> {
     /// The days of the `DATE` that it is next to a number, if the type of a `COALESCE`, `IFNULL` or
     /// `NULLIF` gives that date a time of day in `value`.
     date: Option<i32>,
+    /// A TIME parameter promoted to DATETIME has no calendar day when
+    /// compared to another TIME parameter.
+    time_param: Option<i64>,
 }
 
 impl<'a> From<EvalValue<'a>> for Operand<'a> {
     fn from(value: EvalValue<'a>) -> Self {
-        Self { value, date: None }
+        Self {
+            value,
+            date: None,
+            time_param: None,
+        }
     }
 }
 
@@ -71,7 +78,14 @@ impl<'a> Operand<'a> {
             (EvalValue::DateTime(_), _) => self.date,
             _ => None,
         };
-        Self { value, date }
+        let time_param = self
+            .time_param
+            .filter(|_| matches!(value, EvalValue::DateTime(_)));
+        Self {
+            value,
+            date,
+            time_param,
+        }
     }
 }
 
@@ -80,6 +94,18 @@ pub(super) fn together<'a>(
     (left, l): (&Expr<'_>, Operand<'a>),
     (right, r): (&Expr<'_>, Operand<'a>),
 ) -> (EvalValue<'a>, EvalValue<'a>) {
+    if let Some(time) = l.time_param
+        && matches!(right.kind, ExprKind::Placeholder(_))
+        && matches!(r.value, EvalValue::Time(_))
+    {
+        return (EvalValue::Time(time), r.value);
+    }
+    if let Some(time) = r.time_param
+        && matches!(left.kind, ExprKind::Placeholder(_))
+        && matches!(l.value, EvalValue::Time(_))
+    {
+        return (l.value, EvalValue::Time(time));
+    }
     let r_is_number = l.date.is_some() && is_number_beside(right, &r.value, left);
     let l_is_number = r.date.is_some() && is_number_beside(left, &l.value, right);
     let value = |operand: Operand<'a>, beside_number| match beside_number {
@@ -206,6 +232,11 @@ pub(super) fn first_of<'a>(
             EvalValue::Date(date) => Some(date),
             _ => given.date,
         };
+        if let EvalValue::Time(time) = given.value
+            && matches!(call.args[i].kind, ExprKind::Placeholder(_))
+        {
+            given.time_param = Some(time);
+        }
         let value = std::mem::replace(&mut given.value, EvalValue::Null);
         let value = call.result(value, i, 0, Digits::OfType)?;
         given.date = date;
