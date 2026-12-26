@@ -40,6 +40,8 @@ found most of the bugs in `docs/audit/`. Nothing here is part of the product or 
 | `PORT=34100 node locks.cjs rustsql <case>` | Locking and isolation; `mysql` in place of `rustsql` for the reference |
 | `node crash.cjs 34100 <data dir> 5 1` | Kills its own server under load and checks that no commit is lost |
 | `node perf2.cjs 34100 [filter]` | Speed of each kind of query next to MySQL (`ROWS=100000`) |
+| `REPS=60 OLD=34101 node perf2.cjs 34100 [filter]` | The same with a fixed number of repeats, minima, and an older build that takes turns with both |
+| `CONNS=8,32 node rates.cjs 34100 [filter]` | Statements per second with many connections next to MySQL; also takes `OLD`, and `BIG` for the rows that the table of the inserts holds first |
 | `./rebench.sh <binary> 34100` | The shorter benchmark for one build |
 | `probe_storage.rs` | Damaged pages and logs; see its first lines |
 

@@ -1,8 +1,11 @@
 // node perf2.cjs <rustsql port> [filter regex]   wide query-by-query comparison with MySQL (33984). RELOAD=0 keeps the tables.
+// OLD=<port> also runs another build of RustSQL. REPS=<n> repeats each query n times however long it takes, and prints the minima too.
 const mysql = require('mysql2/promise');
 const N = +(process.env.ROWS || 100000), U = N / 10, O = N * 2;
 const rsPort = +process.argv[2], only = process.argv[3] && new RegExp(process.argv[3]);
 const servers = [{ label: 'rs', cfg: { host: '127.0.0.1', port: rsPort, user: 'app', password: 'auditpass' } }, { label: 'my', cfg: { host: '127.0.0.1', port: +(process.env.MYSQL_PORT || 33984), user: 'root', password: process.env.MYSQL_PASSWORD || '' } }];
+if (process.env.OLD) servers.push({ label: 'old', cfg: { ...servers[0].cfg, port: +process.env.OLD } });
+const REPS = +(process.env.REPS || 0);
 let seed = 7; const rnd = (n) => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) % n; };
 const T = 'items';
 const Q = [
@@ -99,6 +102,7 @@ const Q = [
   // writes of 1000 rows by what has to be kept up to date with them
   ['b update no index', () => { const a = 1 + rnd(N - 1000); return [`UPDATE items SET qty=(qty+1)%20 WHERE id BETWEEN ${a} AND ${a + 999}`]; }, 20],
   ['b update index', () => { const a = 1 + rnd(N - 1000); return [`UPDATE items SET cat=(cat+1)%${N / 100} WHERE id BETWEEN ${a} AND ${a + 999}`]; }, 20],
+  ['b update same', () => { const a = 1 + rnd(N - 1000); return [`UPDATE items SET qty=qty WHERE id BETWEEN ${a} AND ${a + 999}`]; }, 20],
   ['b update unique', (i) => [`UPDATE b_uq SET u=u${i % 2 ? '-' : '+'}10000000 WHERE id<=1000`], 20],
   ['b update pk', (i) => [`UPDATE b_pk SET id=id${i % 2 ? '-' : '+'}10000000`], 20],
   ['b insert', () => [`INSERT INTO b_plain (v,s) VALUES ${rows(i => `(${rnd(1e6)},'bulk ${i}')`)}`], 20],
@@ -122,7 +126,7 @@ const bulkTables = async (c) => {
   await c.query('CREATE TABLE b_del (id INT PRIMARY KEY, v INT, s VARCHAR(40), KEY (v))');
   await c.query(`INSERT INTO b_uq (u,s) VALUES ${rows(i => `(${i},'row ${i}')`)}`);
   await c.query(`INSERT INTO b_pk VALUES ${rows(i => `(${i},'row ${i}')`)}`);
-  for (let b = 0; b < 21; b++) await c.query(`INSERT INTO b_del VALUES ${rows(i => `(${b * 1000 + i + 1},${(i * 7919 + b) % 100000},'row ${i}')`)}`);
+  for (let b = 0; b < Math.max(REPS, 20) + 1; b++) await c.query(`INSERT INTO b_del VALUES ${rows(i => `(${b * 1000 + i + 1},${(i * 7919 + b) % 100000},'row ${i}')`)}`);
 };
 // Dates and documents as text, made by the server when they are missing.
 const texts = async (c) => {
@@ -164,22 +168,26 @@ const canon = (r) => { if (!Array.isArray(r)) return 'w' + r.affectedRows; let h
   }
   if (!only || Q.some(([name]) => name.startsWith('b ') && only.test(name))) for (const s of servers) await bulkTables(s.c);
   const out = [];
-  for (const [name, gen, reps] of Q) {
+  for (const [name, gen, usual] of Q) {
+    const reps = REPS || usual;
     if (only && !only.test(name)) continue;
-    const lat = [[], []], sig = ['', '']; let err = '';
+    const lat = servers.map(() => []), sig = servers.map(() => ''); let err = '';
     const t0 = Date.now();
     for (let r = 0; r < reps + 1 && !err; r++) {
       const [sql, p] = gen(r);
-      for (const k of r % 2 ? [1, 0] : [0, 1]) {
+      for (let turn = 0; turn < servers.length; turn++) {
+        const k = (r + turn) % servers.length;
         const c = servers[k].c, t = process.hrtime.bigint();
         try { const [rows] = p ? await c.execute(sql, p) : await c.query(sql); if (r > 0) lat[k].push(Number(process.hrtime.bigint() - t) / 1e6); if (r < 2) sig[k] += canon(rows); } catch (e) { err += `${servers[k].label}: ${e.message.slice(0, 120)} `; }
       }
-      if (Date.now() - t0 > 8000 && r > 2) break;
+      if (!REPS && Date.now() - t0 > 8000 && r > 2) break;
     }
     if (err) { console.log(name.padEnd(20), 'ERR', err); continue; }
-    const [a, b] = lat.map(med); out.push([name, a / b]);
-    console.log(name.padEnd(20), a.toFixed(3).padStart(9), b.toFixed(3).padStart(9), (a / b).toFixed(2).padStart(7) + 'x', a / b > 1.1 ? 'SLOWER' : '      ', sig[0] === sig[1] ? '' : 'RESULTS DIFFER');
+    const [a, b, old] = lat.map(med); out.push([name, a / b]);
+    console.log(name.padEnd(20), a.toFixed(3).padStart(9), b.toFixed(3).padStart(9), (a / b).toFixed(2).padStart(7) + 'x', a / b > 1.1 ? 'SLOWER' : '      ', sig.every(x => x === sig[0]) ? '' : 'RESULTS DIFFER',
+      REPS ? `min ${lat.map(l => l[0].toFixed(3)).join(' ')} (${(lat[0][0] / lat[1][0]).toFixed(2)}x)` : '', old ? `old ${old.toFixed(3)} (${(old / b).toFixed(2)}x)` : '');
   }
+  console.log('geometric mean', Math.exp(out.reduce((n, x) => n + Math.log(x[1]), 0) / out.length).toFixed(3));
   const slow = out.filter(x => x[1] > 1.1).length; console.log(`${out.length} queries, ${slow} slower than MySQL by more than 10%`);
   process.exit(0);
 })().catch(e => { console.error('perf harness failure', e); process.exit(2); });
