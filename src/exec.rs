@@ -8,6 +8,7 @@ mod constants;
 pub(crate) mod convert;
 mod correlated;
 mod dates;
+mod day_keys;
 mod decimal_type;
 mod default_exprs;
 mod derived;
@@ -1181,12 +1182,15 @@ impl<'a> QueryStore<'a> {
     /// The definition of `name`, when rows from the version store need converting to the
     /// session's time zone.
     fn zoned_schema(&mut self, name: &str) -> Result<Option<TableSchema>, SqlError> {
-        if !stored_exprs::needs_session_row() {
-            return Ok(None);
-        }
-        Ok(self
-            .snapshot_table_meta(name)?
-            .map(|(_, schema, _, _)| schema.clone()))
+        let schema = match self {
+            Self::Persistent { store, overlay, .. } => {
+                (store.get_entry_in_tx(*overlay, name)).map(|entry| &*entry.schema)
+            }
+            Self::InMemory { tables, .. } => tables.get(name).map(|table| &table.schema),
+        };
+        Ok(schema
+            .filter(|schema| stored_exprs::needs_session_row(schema))
+            .cloned())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -37875,10 +37879,20 @@ pub(crate) fn infer_functional_index_expr_type(
                         | IntervalUnit::Quarter
                         | IntervalUnit::Year
                 );
-                let ty = if matches!(bt.ty, InferType::Concrete(ColumnType::Date)) && is_date_unit {
-                    ColumnType::Date
-                } else {
-                    ColumnType::DateTime
+                // `TIME + INTERVAL 1 HOUR` stays a time.
+                let is_time_unit = !is_date_unit
+                    && !matches!(
+                        unit,
+                        IntervalUnit::YearMonth
+                            | IntervalUnit::DayHour
+                            | IntervalUnit::DayMinute
+                            | IntervalUnit::DaySecond
+                            | IntervalUnit::DayMicrosecond
+                    );
+                let ty = match bt.ty {
+                    InferType::Concrete(ColumnType::Date) if is_date_unit => ColumnType::Date,
+                    InferType::Concrete(ColumnType::Time) if is_time_unit => ColumnType::Time,
+                    _ => ColumnType::DateTime,
                 };
                 Ok(mk(ty))
             }
