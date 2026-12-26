@@ -21,6 +21,7 @@ mod hints;
 pub(crate) mod ignore;
 mod json_table;
 mod json_value;
+mod listed;
 pub(crate) mod lock_clauses;
 mod non_strict;
 mod operators;
@@ -3909,6 +3910,10 @@ struct CachedInSet {
     is_looked_up: bool,
     /// A `DATE` compares with a string among them, or a string with a `DATE`, without its time.
     drops_times: bool,
+    /// Whether both sides are values of rows, which compare as two columns do.
+    of_columns: bool,
+    /// Whether a constant is compared with values of rows, so that it reads as a year next to one.
+    reads_years: bool,
     is_empty: bool,
     has_null: bool,
     family: Option<CachedInFamily>,
@@ -4014,6 +4019,23 @@ fn operand_collation(
         RuntimeOperand::Subquery(query) => subquery_collation(query, scope, ctx, params, subq),
         RuntimeOperand::Param(idx) => numeric_param_collation(params, idx),
     })
+}
+
+/// The type of an operand, if it can be found.
+fn operand_type(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    subq: Option<&SubqueryExecCtx<'_, '_>>,
+) -> Option<ColumnType> {
+    let outer = subq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
+    let store = subq.map(|sq| &*sq.store);
+    let ctes = subq.and_then(|sq| sq.ctes);
+    let depth = subq.map_or(0, |sq| sq.depth);
+    infer_expr_type(expr, scope, store, outer.as_ref(), ctes, ctx, params, depth)
+        .ok()
+        .map(|(col_type, _)| col_type)
 }
 
 /// The collation of the column a scalar subquery selects, looked up once per statement.
@@ -13392,6 +13414,8 @@ fn build_cached_in_set(
         are_of_rows: false,
         is_looked_up: false,
         drops_times: false,
+        of_columns: false,
+        reads_years: false,
         is_empty,
         has_null,
         family,
@@ -13420,6 +13444,8 @@ fn eval_in_set(
         // Non-empty result set containing only NULLs.
         return Ok(TriBool::Unknown);
     }
+    let year = listed::as_year(lhs, cached.values.first()).filter(|_| cached.reads_years);
+    let lhs = year.as_ref().unwrap_or(lhs);
     // A write that would fail for the string does not then.
     let is_quiet = cached.is_looked_up && ctx.config.functions.strict_writes();
     if let EvalValue::Text(text) = lhs
@@ -13446,7 +13472,8 @@ fn eval_in_set(
             found => TriBool::from_bool(found != negated),
         });
     }
-    let lhs_fam = eval_value_in_family(lhs);
+    let as_columns = cached.of_columns && listed::differ_in_time(lhs, cached.values.first());
+    let lhs_fam = eval_value_in_family(lhs).filter(|_| !as_columns);
     if lhs_fam.is_some() && lhs_fam == cached.family && cached.family != Some(CachedInFamily::Mixed)
     {
         let lhs_val_opt = match lhs {
@@ -13488,15 +13515,12 @@ fn eval_in_set(
         }
     }
     for v in &cached.values {
-        if compare_eval_values_collated(
-            lhs,
-            &value_to_eval(v),
-            BinaryOp::Eq,
-            cached.collation,
-            ctx,
-            span,
-        )?
-        .is_true()
+        let (mut left, mut right) = (lhs.reborrow(), value_to_eval(v));
+        if as_columns {
+            listed::conform_columns(&mut left, &mut right);
+        }
+        if compare_eval_values_collated(&left, &right, BinaryOp::Eq, cached.collation, ctx, span)?
+            .is_true()
         {
             return Ok(TriBool::from_bool(!negated));
         }
@@ -13766,6 +13790,7 @@ fn values_beside(
 #[allow(clippy::too_many_arguments)]
 fn eval_in_subquery(
     lhs: &EvalValue<'_>,
+    of_row: bool,
     lhs_coll: DerivedCollation,
     query: &QueryBody<'_>,
     negated: bool,
@@ -13808,6 +13833,8 @@ fn eval_in_subquery(
         rebuilt.are_of_rows = cached.are_of_rows;
         rebuilt.is_looked_up = cached.is_looked_up;
         rebuilt.drops_times = cached.drops_times;
+        rebuilt.of_columns = cached.of_columns;
+        rebuilt.reads_years = cached.reads_years;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_in_set(lhs, &rebuilt, negated, ctx, expr_span);
@@ -13835,13 +13862,16 @@ fn eval_in_subquery(
         ctx,
         params,
     )?;
-    let (rows, rhs_coll) = match found {
+    let (mut rows, rhs_coll) = match found {
         Some(found) => (found.rows, found.collation),
         None => values_beside(lhs, query, expr_span, ctx, params, eff_outer, sq)?,
     };
+    listed::numbers_of_literal(query, lhs, &mut rows);
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
+    in_set.of_columns = of_row && in_set.are_of_rows;
+    in_set.reads_years = !of_row && in_set.are_of_rows;
     in_set.is_looked_up =
         is_uncorrelated && in_set.can_look_up() && !ctx.config.functions.is_semijoin(expr_span);
     in_set.drops_times = dates::is_joined(expr_span, sq.uncorrelated);
@@ -13884,6 +13914,8 @@ fn eval_quantified_set(
     if matches!(lhs, EvalValue::Null) {
         return Ok(TriBool::Unknown);
     }
+    let year = listed::as_year(lhs, cached.values.first()).filter(|_| cached.reads_years);
+    let lhs = year.as_ref().unwrap_or(lhs);
     let mut acc = match quantifier {
         SubqueryQuantifier::Any => TriBool::False,
         SubqueryQuantifier::All => TriBool::True,
@@ -13892,8 +13924,11 @@ fn eval_quantified_set(
         if (idx & 0xFF) == 0 {
             ctx.check_cancelled()?;
         }
-        let rv = value_to_eval(v);
-        let cmp = compare_eval_values_collated(lhs, &rv, op, cached.collation, ctx, span)?;
+        let (mut left, mut right) = (lhs.reborrow(), value_to_eval(v));
+        if cached.of_columns {
+            listed::conform_columns(&mut left, &mut right);
+        }
+        let cmp = compare_eval_values_collated(&left, &right, op, cached.collation, ctx, span)?;
         acc = match quantifier {
             SubqueryQuantifier::Any => {
                 let next = acc.or(cmp);
@@ -13923,6 +13958,7 @@ fn eval_quantified_set(
 #[allow(clippy::too_many_arguments)]
 fn eval_quantified_subquery(
     lhs: &EvalValue<'_>,
+    of_row: bool,
     lhs_coll: DerivedCollation,
     op: BinaryOp,
     quantifier: SubqueryQuantifier,
@@ -13965,6 +14001,8 @@ fn eval_quantified_subquery(
         rebuilt.are_of_rows = cached.are_of_rows;
         rebuilt.is_looked_up = cached.is_looked_up;
         rebuilt.drops_times = cached.drops_times;
+        rebuilt.of_columns = cached.of_columns;
+        rebuilt.reads_years = cached.reads_years;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_quantified_set(lhs, op, quantifier, &rebuilt, expr_span, ctx);
@@ -13992,13 +14030,20 @@ fn eval_quantified_subquery(
         ctx,
         params,
     )?;
-    let (rows, rhs_coll) = match found {
+    let (mut rows, rhs_coll) = match found {
         Some(found) => (found.rows, found.collation),
         None => values_beside(lhs, query, expr_span, ctx, params, eff_outer, sq)?,
     };
+    // MySQL rewrites `ALL` and `ANY` that order to a `MIN` or `MAX`, which of a constant is a
+    // string.
+    if of_row || matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+        listed::numbers_of_literal(query, lhs, &mut rows);
+    }
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
+    in_set.of_columns = of_row && in_set.are_of_rows;
+    in_set.reads_years = !of_row && in_set.are_of_rows;
     in_set.is_looked_up =
         is_uncorrelated && in_set.can_look_up() && !ctx.config.functions.is_semijoin(expr_span);
     in_set.drops_times = dates::is_joined(expr_span, sq.uncorrelated);
@@ -14505,7 +14550,11 @@ fn eval_bool_with_upsert(
                 })?
             };
             let mut acc = TriBool::False;
-            let listed = constants::InItems::new(list);
+            let mut listed = constants::InItems::new(list);
+            listed.as_moments = list.len() > 1
+                && listed::compares_as_moments(compared, list, &|e| {
+                    operand_type(e, scope, ctx, params, subq.as_deref())
+                });
             for item in list {
                 let (iv, number) = match compared_value.number_first(item, &mut subq)? {
                     Some((iv, number)) => (iv, Some(number)),
@@ -14620,8 +14669,18 @@ fn eval_bool_with_upsert(
                 operand_collation(target, scope, aliases, ctx, params, &mut subq)?
             };
             let lhs = literal_beside(target, lhs, query, scope, ctx, params, &mut subq);
+            listed::reject_no_date(
+                (target, &lhs),
+                query,
+                false,
+                scope,
+                ctx,
+                params,
+                subq.as_deref_mut(),
+            )?;
+            let of_row = expr_has_any_column(target);
             eval_in_subquery(
-                &lhs, lhs_coll, query, *negated, expr.span, scope, src, ctx, params, subq,
+                &lhs, of_row, lhs_coll, query, *negated, expr.span, scope, src, ctx, params, subq,
             )
         }
         ExprKind::QuantifiedSubquery {
@@ -14666,8 +14725,21 @@ fn eval_bool_with_upsert(
                 operand_collation(target, scope, aliases, ctx, params, &mut subq)?
             };
             let lhs = literal_beside(target, lhs, query, scope, ctx, params, &mut subq);
+            let is_rewritten =
+                context == "where clause" && !matches!(op, BinaryOp::Eq | BinaryOp::Neq);
+            listed::reject_no_date(
+                (target, &lhs),
+                query,
+                is_rewritten,
+                scope,
+                ctx,
+                params,
+                subq.as_deref_mut(),
+            )?;
+            let of_row = expr_has_any_column(target);
             eval_quantified_subquery(
                 &lhs,
+                of_row,
                 lhs_coll,
                 *op,
                 *quantifier,
@@ -15075,33 +15147,46 @@ fn equals_item<'a>(
     if listed.items.len() == 1 {
         return compare_operands((target, v), (item, iv), BinaryOp::Eq, collation, ctx, span);
     }
+    if listed.as_moments {
+        return listed::moments_equal(&v, &iv, ctx, span);
+    }
     let is_converted = listed.is_converted_beside_value(&v);
-    if matches!(v, EvalValue::Date(_))
-        && matches!(target.kind, ExprKind::Column { .. })
-        && listed.are_numbers()
-        && is_converted
-    {
+    let is_column = matches!(target.kind, ExprKind::Column { .. });
+    if matches!(v, EvalValue::Date(_)) && is_column && listed.are_numbers() && is_converted {
         convert::beside_date(&mut iv);
     }
-    if matches!(v, EvalValue::Date(_) | EvalValue::DateTime(_))
-        && matches!(target.kind, ExprKind::Column { .. })
+    // Next to a number a date or time in a list is the number that its digits spell, unless it is
+    // that of a column and MySQL converts the whole list to the type of the column. If it cannot
+    // convert all numbers, those that it can never match.
+    if scan::is_temporal(&v)
         && choices::is_number_beside(item, &iv, target)
-        && listed.has_parameter()
+        && !(is_column && is_converted && listed.are_constant_numbers())
     {
-        // A column only reads the numbers of a list without parameters as dates.
+        if is_column && listed.are_constant_numbers() && listed.is_of_type_of(&v, item) {
+            return Ok(TriBool::False);
+        }
         v = convert::temporal_number(&v);
     }
-    constants::result_as_number((target, &mut v), (item, &iv));
+    if scan::is_temporal(&iv) && choices::is_number_beside(target, &v, item) {
+        iv = convert::temporal_number(&iv);
+    }
+    // In a list a string compares with a date or time as with its text.
+    if convert::is_string(&v) && !matches!(target.kind, ExprKind::Placeholder(_)) {
+        listed::as_text(&mut iv);
+    }
+    // Next to a `TIME` a hexadecimal literal in a list is the string of its bytes, read as a time.
+    let mut is_hex = false;
+    if matches!(v, EvalValue::Time(_))
+        && let EvalValue::Bytes(bytes) = &iv
+    {
+        iv = EvalValue::Text(Cow::Owned(String::from_utf8_lossy(bytes).into_owned()));
+        is_hex = true;
+    }
     convert::beside(target, false, &mut v, &iv);
     // In a list a `YEAR` reads decimals, and strings if all are strings, as years; integers stay
     // as they are.
     let year = matches!(item.kind, ExprKind::DecLit(_) | ExprKind::StrLit(_)) && listed.are_alike();
     convert::beside(item, year, &mut iv, &v);
-    if convert::is_string(&v)
-        && (expr_has_any_column(target) || is_time_beside_text(item, &iv, target))
-    {
-        convert::time_as_text(&mut iv);
-    }
     // Next to a number in the list, a string that is only a time is still one.
     let is_time = || {
         listed.has_number()
@@ -15109,7 +15194,7 @@ fn equals_item<'a>(
                 if parse_time_str(text).is_ok() && !text.trim_start_matches('-').contains('-'))
     };
     if convert::is_string(&iv)
-        && !(matches!(target.kind, ExprKind::Column { .. }) && (is_converted || is_time()))
+        && !(is_column && (is_hex || is_converted || is_time()))
         && !listed.has_column()
     {
         convert::time_as_text(&mut v);
@@ -15153,6 +15238,8 @@ fn round_beside(
 
 /// [`convert::beside`] for both operands of a comparison.
 fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut EvalValue<'a>)) {
+    listed::result_beside_date(left.0, left.1, right.1);
+    listed::result_beside_date(right.0, right.1, left.1);
     // Next to a column a constant is not read as a `DOUBLE`.
     let is_exact = |constant: &Expr<'_>, other: &Expr<'_>| {
         expr_is_deterministic_const(constant) && matches!(other.kind, ExprKind::Column { .. })
@@ -15214,9 +15301,11 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
     if matches!(left.1, EvalValue::Bytes(_) | EvalValue::Year(_))
         || matches!(right.1, EvalValue::Bytes(_) | EvalValue::Year(_))
     {
-        let constant = !expr_has_any_column(left.0);
+        // A `YEAR` reads a constant as a year only if it is that of a column.
+        let is_column = |e: &Expr<'_>| matches!(e.kind, ExprKind::Column { .. });
+        let constant = !is_of_row(left.0) && is_column(right.0);
         convert::beside(left.0, constant, left.1, right.1);
-        let constant = !expr_has_any_column(right.0);
+        let constant = !is_of_row(right.0) && is_column(left.0);
         convert::beside(right.0, constant, right.1, left.1);
     }
 }
@@ -15350,7 +15439,7 @@ fn reject_invalid_temporal(
 ) -> Result<(), SqlError> {
     for ((_, temporal), (expr, constant)) in [(left, right), (right, left)] {
         if matches!(temporal, EvalValue::Date(_) | EvalValue::DateTime(_))
-            && matches!(constant, EvalValue::Text(_))
+            && matches!(constant, EvalValue::Text(_) | EvalValue::Bytes(_))
             && !expr_has_any_column(expr)
             && !ctx.config.functions.strict_writes()
         {
@@ -19868,6 +19957,11 @@ fn extract_table_predicates_with_exprs(
                     column,
                 } = &expr.kind
                     && list.iter().all(|e| !varies(e))
+                    // As dates, strings that differ can be equal.
+                    && !(list.len() > 1
+                        && listed::compares_as_moments(expr, list, &|e| {
+                            operand_type(e, Some(scope), ctx, params, None)
+                        }))
                     && let Ok((t_idx, local_idx, _)) = scope.resolve_column(
                         col_schema.as_deref(),
                         table.as_ref(),

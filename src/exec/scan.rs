@@ -2077,6 +2077,23 @@ impl<'c> Compiler<'c> {
         }
     }
 
+    fn static_type(&self, expr: &Expr<'_>) -> Option<ColumnType> {
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        let (scope, ctx) = (Some(self.env.scope), self.env.ctx);
+        infer_expr_type(
+            expr,
+            scope,
+            None,
+            outer.as_ref(),
+            None,
+            ctx,
+            self.env.params,
+            0,
+        )
+        .ok()
+        .map(|(col_type, _)| col_type)
+    }
+
     /// Whether an operand is computed for each row (see [`is_computed`]) or a column of a table
     /// that has no stored types, as the result of a subquery.
     fn compares_by_row<const N: usize>(&self, operands: [&Node<'_>; N]) -> bool {
@@ -2826,6 +2843,15 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
+                let as_moments = list.len() > 1
+                    && listed::compares_as_moments(choices::named(value, None), list, &|e| {
+                        self.static_type(e)
+                    });
+                if as_moments {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted_pred(expr));
+                }
                 let node = self.node(value)?;
                 let collation =
                     in_list_collation(value, list, expr.span, &mut |e| self.operand_collation(e))
@@ -3054,7 +3080,8 @@ impl<'c> Compiler<'c> {
     }
 
     /// Whether the result of a subquery compares with a column as another column would and only one
-    /// of them is a date or time. A `TIME` next to a string is converted instead.
+    /// of them is a date or time. A `TIME` next to a string is converted instead, and next to a date
+    /// it is read as a date.
     fn is_result_to_interpret(&self, expr: &Expr<'_>, value: &Node<'_>, other: &Node<'_>) -> bool {
         let temporal = |v: &EvalValue<'_>| {
             matches!(
@@ -3066,8 +3093,13 @@ impl<'c> Compiler<'c> {
             && matches!(
                 (value, self.column_type(other)),
                 (Node::Const(v), Some(col)) if !matches!(v, EvalValue::Null)
-                    && temporal(v) != is_temporal_type(col)
-                    && !(matches!(v, EvalValue::Time(_)) && is_string_type(col))
+                    && (temporal(v) != is_temporal_type(col)
+                        && !(matches!(v, EvalValue::Time(_)) && is_string_type(col))
+                        || matches!(v, EvalValue::Time(_))
+                            && matches!(
+                                col,
+                                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                            ))
             )
     }
 
@@ -3112,16 +3144,26 @@ impl<'c> Compiler<'c> {
         binary(column) && number(other)
     }
 
-    /// Whether `constant` next to the column `other` is an error that the interpreter reports.
+    /// Whether `constant` next to `other`, a date column or the date of a subquery, is an error that
+    /// the interpreter reports.
     fn is_invalid_date(&self, constant: &Node<'_>, other: &Node<'_>) -> bool {
-        matches!(
-            self.column_type(other),
-            Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
-        ) && match constant {
-            Node::Const(EvalValue::Text(text)) => convert::compared_moment(text).is_none(),
-            Node::Const(value) => convert::is_no_moment(value),
-            _ => false,
-        }
+        let is_date = match other {
+            Node::Const(value) => matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_)),
+            _ => matches!(
+                self.column_type(other),
+                Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
+            ),
+        };
+        is_date
+            && match constant {
+                Node::Const(value) => match convert::numeric_text(value) {
+                    Some(text) if !convert::is_plain_number(value) => {
+                        convert::compared_moment(&text).is_none()
+                    }
+                    _ => convert::is_no_moment(value),
+                },
+                _ => false,
+            }
     }
 
     /// Whether a parameter next to a date column is no date, which the interpreter handles.

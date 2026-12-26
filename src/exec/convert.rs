@@ -805,7 +805,7 @@ pub(super) fn whole_beside_integer(
 }
 
 /// The place of what is no date, before all dates.
-const NO_MOMENT: i64 = i64::MIN;
+pub(super) const NO_MOMENT: i64 = i64::MIN;
 
 /// Whether a place among dates is that of a date itself, and not that of one with a zero month or
 /// day.
@@ -1370,7 +1370,7 @@ pub(super) fn invalid_temporal(
         EvalValue::DateTime(_) => "DATETIME",
         _ => return Ok(()),
     };
-    match string_of(constant) {
+    match numeric_text(constant) {
         Some(text) if compared_moment(&text).is_none() => Err(SqlError::new(
             ErrorCategory::TypeError,
             1525,
@@ -1568,7 +1568,12 @@ pub(super) fn bounds_of_column(
         if !is_operand((expr, value)) {
             return constant_of_column(stored, value, ctx);
         }
+        // Next to a number, a date beside a `TIME` column is its time of day.
         let operand = match value {
+            EvalValue::Date(_) if is_time && has_number => EvalValue::Time(0),
+            EvalValue::DateTime(micros) if is_time && has_number => {
+                EvalValue::Time(micros.rem_euclid(MICROS_PER_DAY))
+            }
             EvalValue::Date(days) => EvalValue::Date(*days),
             EvalValue::DateTime(micros) => EvalValue::DateTime(*micros),
             EvalValue::Time(time) => EvalValue::Time(*time),
@@ -1632,7 +1637,8 @@ fn constant_of_column(
             EvalValue::Time(time) => *time,
             EvalValue::DateTime(micros) => micros.rem_euclid(MICROS_PER_DAY),
             EvalValue::Date(_) => 0,
-            constant => match string_of(constant) {
+            // A hexadecimal literal is the string of its bytes here.
+            constant => match numeric_text(constant) {
                 Some(text) => parse_time_str(&text).ok()?,
                 None => time_of_number(double(constant)?)?,
             },
@@ -1755,6 +1761,11 @@ pub(super) fn beside_column<'a>(value: &mut EvalValue<'a>, column: &EvalValue<'_
         }
         _ => {}
     }
+}
+
+/// A constant that is compared with a `YEAR` as the year that it stands for.
+pub(super) fn year_of(value: &EvalValue<'_>) -> Option<EvalValue<'static>> {
+    converted(ColumnType::Year, value).0
 }
 
 /// A number that is compared with a `DATE` column is a date without a time.

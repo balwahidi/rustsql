@@ -1,0 +1,327 @@
+//! `IN`, `BETWEEN`, `CASE` and subqueries over operands of different types. All expected results
+//! come from MySQL 8.4.10.
+
+use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog, Value};
+
+fn session(catalog: &SharedCatalog, database: Option<&str>) -> Session {
+    let config = SessionConfig {
+        database: database.map(str::to_owned),
+        max_sql_bytes: 1 << 20,
+        ..SessionConfig::default()
+    };
+    Session::with_shared_catalog(config, catalog.clone())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digits: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("x{digits}")
+}
+
+fn text(value: &Value) -> String {
+    match value {
+        Value::Bytes(bytes) => hex(bytes),
+        Value::Bit { value, width } => {
+            hex(&value.to_be_bytes()[8 - usize::from(width.div_ceil(8))..])
+        }
+        value => value.to_string(),
+    }
+}
+
+/// Runs a statement and joins the values with `|` and the rows with `;`, or gives `E<errno>`.
+fn run(session: &mut Session, sql: &str) -> String {
+    match session.execute_one(sql) {
+        Ok(QueryOutput::Rows { rows, .. }) => rows
+            .iter()
+            .map(|row| row.iter().map(text).collect::<Vec<_>>().join("|"))
+            .collect::<Vec<_>>()
+            .join(";"),
+        Ok(QueryOutput::Exec { affected_rows, .. }) => format!("OK {affected_rows}"),
+        Err(e) => format!("E{}", e.errno),
+    }
+}
+
+/// Runs statements in a new database and compares every result.
+fn check(cases: &[(&str, &str)]) {
+    let catalog = SharedCatalog::new();
+    run(
+        &mut session(&catalog, None),
+        "CREATE DATABASE IF NOT EXISTS app COLLATE utf8mb4_0900_ai_ci",
+    );
+    let mut session = session(&catalog, Some("app"));
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(sql, expected)| {
+            let got = run(&mut session, sql);
+            (got != *expected).then(|| format!("{sql}\n  MySQL:   {expected}\n  RustSQL: {got}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn a_list_of_numbers_is_read_by_a_date_column_only_as_a_whole() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, h DATETIME, tm TIME, i BIGINT, c DECIMAL(16,2), KEY(d), KEY(h), KEY(tm))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-05','2024-01-05 00:00:00','00:00:05',20240105,20240105), (2,'2005-05-05','2024-01-01 12:30:00','12:30:00',5,5)",
+            "OK 2",
+        ),
+        (
+            "SELECT id, d IN (20240105,7), d IN (20240105,NULL), d IN (20240105,20050505), d IN (20240105,i), d IN (i,7), d IN (20240105,8.5), c IN (d,7), 20240105 IN (h,7), 20240105 IN (d,7), i IN (d,7) FROM t ORDER BY id",
+            "1|0|NULL|1|1|1|0|1|0|1|1;2|0|NULL|1|0|0|0|0|0|0|0",
+        ),
+        (
+            "SELECT id, +d IN (20240105,20050505), DATE(d) IN (20240105,20050505), h IN (20240105000000,20240101123000), h IN (20240105,7), tm IN (5,123000), tm IN (5,99), tm IN (5.0,NULL), 5 IN (tm,7), d IN (h,20240105) FROM t ORDER BY id",
+            "1|1|1|1|0|1|0|NULL|1|1;2|1|1|1|0|1|0|NULL|0|0",
+        ),
+        ("SELECT id FROM t WHERE d IN (20240105,7) ORDER BY id", ""),
+        (
+            "SELECT id FROM t WHERE d IN (20240105,20050505) ORDER BY id",
+            "1;2",
+        ),
+        ("SELECT id FROM t WHERE tm IN (5,99) ORDER BY id", ""),
+    ]);
+}
+
+#[test]
+fn strings_and_dates_in_a_list_compare_as_dates() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, h DATETIME, tm TIME, s VARCHAR(30), KEY(d), KEY(s))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-01','2024-01-01 00:00:00','00:00:05','2024-01-01'), (2,'2005-05-05','2024-01-01 12:30:00','12:30:00','2005-5-5'), (3,'1999-12-31',NULL,'-01:00:00','zz'), (4,'2001-02-03',NULL,NULL,'12:30:00')",
+            "OK 4",
+        ),
+        (
+            "SELECT id, s IN (d, h), s IN (d, 'a'), s IN (NULL, d), '2024-1-1' IN (s, d), s IN (DATE'2024-01-01', 'q'), 'zz' IN (d, 'x') FROM t ORDER BY id",
+            "1|1|1|1|1|1|1;2|1|1|1|0|0|1;3|NULL|1|NULL|0|1|1;4|NULL|1|NULL|0|1|1",
+        ),
+        (
+            "SELECT id FROM t WHERE s IN (DATE'2024-01-01', 'q') ORDER BY id",
+            "1;3;4",
+        ),
+        (
+            "SELECT id FROM t WHERE d IN ('2024-01-01', 'zz') ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE d NOT IN ('2024-01-01', 'zz') ORDER BY id",
+            "2;3;4",
+        ),
+        (
+            "SELECT id FROM t WHERE d IN ('2024-01-01', '1999-12-31') ORDER BY id",
+            "1;3",
+        ),
+        // next to a number, a string compares with a date as with its text
+        (
+            "SELECT id, s IN (d, 5), '2024-1-1' IN (d, 5), '00:00:05' IN (tm, '1'), '0:0:5' IN (tm, '1'), '0:0:5' IN (TIME'00:00:05', 'x'), tm IN (s, '5') FROM t ORDER BY id",
+            "1|1|0|1|0|0|1;2|0|0|0|0|0|0;3|0|0|0|0|0|0;4|0|0|NULL|NULL|0|NULL",
+        ),
+        (
+            "SELECT id FROM t WHERE s IN (DATE'2024-01-01', 5) ORDER BY id",
+            "1",
+        ),
+    ]);
+}
+
+#[test]
+fn case_compares_a_string_with_a_date_as_text() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, tm TIME, s VARCHAR(30))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-01','00:00:05','2024-01-01'), (2,'2005-05-05','12:30:00','2005-5-5')",
+            "OK 2",
+        ),
+        (
+            "SELECT id, CASE s WHEN d THEN 1 WHEN tm THEN 2 ELSE 0 END, CASE '2024-1-1' WHEN d THEN 1 ELSE 0 END, CASE d WHEN '2024-1-1' THEN 1 ELSE 0 END, CASE '00:00:05' WHEN tm THEN 1 ELSE 0 END, CASE '0:0:5' WHEN tm THEN 1 ELSE 0 END FROM t ORDER BY id",
+            "1|1|0|1|1|0;2|0|0|0|0|0",
+        ),
+        (
+            "SELECT id FROM t WHERE CASE s WHEN d THEN 1 ELSE 0 END = 1 ORDER BY id",
+            "1",
+        ),
+    ]);
+}
+
+#[test]
+fn between_with_times_and_equal_bounds() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, h DATETIME, tm TIME, KEY(d), KEY(tm))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-01','2024-01-01 00:00:00','00:00:05'), (2,'2005-05-05','2024-01-01 12:30:00','12:30:00'), (3,'1999-12-31','1999-12-31 23:59:59','-01:00:00')",
+            "OK 3",
+        ),
+        (
+            "SELECT id FROM t WHERE tm BETWEEN d AND 10 ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE tm BETWEEN -20000 AND h ORDER BY id",
+            "2;3",
+        ),
+        (
+            "SELECT id FROM t WHERE tm BETWEEN 0x35 AND 0x3130 ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE tm BETWEEN '00:00:00' AND 0x35 ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id, tm IN (0x35, 0x35), tm IN ('5', 0x35), tm IN (1.5, 0x35) FROM t ORDER BY id",
+            "1|1|1|1;2|0|0|0;3|0|0|0",
+        ),
+        ("SELECT id FROM t WHERE tm IN (0x35, 0x35) ORDER BY id", "1"),
+        (
+            "SELECT id FROM t WHERE d BETWEEN 'b' AND 'b' AND id > 100",
+            "E1525",
+        ),
+        (
+            "SELECT d BETWEEN 0x35 AND 0x35 FROM t WHERE id > 100",
+            "E1525",
+        ),
+        (
+            "SELECT d BETWEEN 'b' AND 'c', d NOT BETWEEN 'b' AND 'b' FROM t WHERE id > 100",
+            "",
+        ),
+        (
+            "SELECT id FROM t WHERE DATE(h) BETWEEN 'b' AND 'b'",
+            "E1525",
+        ),
+        ("SELECT id FROM t WHERE d IN (0x35)", "E1525"),
+        ("SELECT id FROM t WHERE 0x35 IN (d)", "E1525"),
+    ]);
+}
+
+#[test]
+fn a_year_reads_constants_as_years() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, y YEAR, KEY(y))",
+            "OK 0",
+        ),
+        ("INSERT INTO t VALUES (1,2005), (2,1999), (3,NULL)", "OK 3"),
+        (
+            "SELECT id, y IN (NULL, '5'), y IN ('5', 0x35), y = (SELECT 5) FROM t ORDER BY id",
+            "1|1|1|1;2|NULL|0|0;3|NULL|NULL|NULL",
+        ),
+        (
+            "SELECT 5 IN (SELECT y FROM t), 5 = ANY (SELECT y FROM t), '5' IN (SELECT y FROM t), '5' NOT IN (SELECT y FROM t WHERE id <> 3), 5 = (SELECT y FROM t WHERE id = 1), '5' >= (SELECT y FROM t WHERE id = 1)",
+            "1|1|1|0|0|0",
+        ),
+        ("SELECT id FROM t WHERE y IN (NULL, '5') ORDER BY id", "1"),
+    ]);
+}
+
+#[test]
+fn values_of_a_subquery_compare_as_columns() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, h DATETIME, tm TIME, i BIGINT, y YEAR, s VARCHAR(30), KEY(d))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-01','2024-01-01 00:00:00','00:00:05',20240101,2024,'00:00:05'), (2,'2005-05-05','2024-01-01 12:30:00','12:30:00',5,2005,'5abc'), (3,'1999-12-31',NULL,NULL,53,1999,'b')",
+            "OK 3",
+        ),
+        (
+            "SELECT id, i IN (SELECT d FROM t), i IN (SELECT h FROM t), d IN (SELECT i FROM t), s IN (SELECT tm FROM t), s >= ALL (SELECT tm FROM t WHERE id < 3), d IN (SELECT y FROM t), d >= ALL (SELECT y FROM t), y IN (SELECT d FROM t) FROM t ORDER BY id",
+            "1|1|NULL|1|1|0|0|1|0;2|0|NULL|0|NULL|1|0|0|0;3|0|NULL|0|NULL|1|0|0|0",
+        ),
+        (
+            "SELECT id, i IN (SELECT 0x35 FROM t), i = ANY (SELECT 0x35 FROM t), i = (SELECT 0x35 FROM t WHERE id = 1), 20240101 IN (SELECT d FROM t) FROM t ORDER BY id",
+            "1|0|0|0|1;2|0|0|1|1;3|1|1|0|1",
+        ),
+        (
+            "SELECT id FROM t WHERE i IN (SELECT 0x35 FROM t) ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM t WHERE i IN (SELECT d FROM t) ORDER BY id",
+            "1",
+        ),
+    ]);
+}
+
+#[test]
+fn a_time_or_year_of_a_subquery_is_read_as_a_date() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, h DATETIME, tm TIME, y YEAR, KEY(d))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-01','2024-01-01 00:00:00','00:00:05',2024), (2,'2005-05-05','2024-01-01 12:30:00','12:30:00',2005), (3,'1999-12-31',NULL,'-01:00:00',1999)",
+            "OK 3",
+        ),
+        (
+            "SELECT id, d = (SELECT MAX(tm) FROM t), d < (SELECT tm FROM t WHERE id = 1), d >= (SELECT tm FROM t WHERE id = 2), d < (SELECT y FROM t WHERE id = 1), h > (SELECT tm FROM t WHERE id = 1) FROM t ORDER BY id",
+            "1|NULL|0|NULL|0|1;2|NULL|0|NULL|1|1;3|NULL|1|NULL|1|NULL",
+        ),
+        (
+            "SELECT id FROM t WHERE d < (SELECT tm FROM t w WHERE id = 1) ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM t WHERE d >= (SELECT tm FROM t w WHERE id = 1) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE d > (SELECT y FROM t w WHERE id = 1) ORDER BY id",
+            "1",
+        ),
+    ]);
+}
+
+#[test]
+fn what_is_no_date_next_to_a_subquery_is_refused() {
+    check(&[
+        ("CREATE TABLE t (id INT PRIMARY KEY, d DATE)", "OK 0"),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-01'), (2,'2005-05-05')",
+            "OK 2",
+        ),
+        (
+            "SELECT id FROM t WHERE d IN (SELECT 'b' FROM t WHERE id > 100)",
+            "E1525",
+        ),
+        (
+            "SELECT id FROM t WHERE 'b' IN (SELECT d FROM t WHERE id > 100)",
+            "E1525",
+        ),
+        (
+            "SELECT id FROM t WHERE d NOT IN (SELECT 0x35 FROM t)",
+            "E1525",
+        ),
+        ("SELECT d >= ALL (SELECT 'b' FROM t) FROM t", "E1525"),
+        (
+            "SELECT id FROM t WHERE d >= ALL (SELECT 'b' FROM t) ORDER BY id",
+            "1;2",
+        ),
+        ("SELECT 0x35 = (SELECT MAX(d) FROM t)", "E1525"),
+        (
+            "SELECT id FROM t WHERE 0x35 = (SELECT MAX(d) FROM t)",
+            "E1525",
+        ),
+        (
+            "SELECT id FROM t WHERE 'b' < (SELECT d FROM t WHERE id = 1)",
+            "E1525",
+        ),
+        ("SELECT 5 IN (SELECT d FROM t)", "0"),
+        (
+            "SELECT id FROM t WHERE d IN (SELECT '2024-01-01' FROM t) ORDER BY id",
+            "1",
+        ),
+    ]);
+}

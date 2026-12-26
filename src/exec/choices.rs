@@ -934,6 +934,10 @@ impl<'a> Row<'_, 'a, '_> {
                 item = convert::temporal_number(&item);
             }
             let resolved = resolve_binary_collation(of_operand, of_item, Some(when.span))?;
+            // A string compares with a date or time as with its text.
+            if convert::is_string(&value) && !matches!(operand.kind, ExprKind::Placeholder(_)) {
+                listed::as_text(&mut item);
+            }
             // `CASE y WHEN 1` does not read the constant as a year.
             convert::beside(operand, false, &mut value, &item);
             convert::beside(when, false, &mut item, &value);

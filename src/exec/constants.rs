@@ -46,18 +46,44 @@ impl Constants<'_> {
                 Some(constant) => self.beside(x, &[constant], expr.span, true),
                 None => Ok(()),
             },
+            // With one item it is `=`.
+            ExprKind::InList { expr: x, list, .. } if list.len() == 1 => {
+                self.beside(x, &[&list[0]], expr.span, true)?;
+                self.beside(&list[0], &[x], expr.span, true)
+            }
             ExprKind::InList { expr: x, list, .. } => {
                 let items: Vec<&Expr<'_>> = list.iter().collect();
                 if !matches!(x.kind, ExprKind::Column { .. }) || !are_of_one_kind(&items) {
                     return Ok(());
                 }
-                self.beside(x, &items, expr.span, list.len() == 1)
+                self.beside(x, &items, expr.span, false)
             }
             ExprKind::Between {
-                expr: x, low, high, ..
-            } => self.bounds(x, [low, high], expr.span),
+                expr: x,
+                low,
+                high,
+                negated,
+            } => {
+                // MySQL takes equal bounds of a date for `=`.
+                if !negated && self.is_date(x) && is_constant(low) && rollup::same_expr(low, high) {
+                    return self.beside(x, &[low], expr.span, true);
+                }
+                self.bounds(x, [low, high], expr.span)
+            }
             _ => Ok(()),
         }
+    }
+
+    fn is_date(&self, expr: &Expr<'_>) -> bool {
+        let (ctx, params) = (self.ctx, self.params);
+        let inferred = infer_expr_type(expr, self.scope, None, self.outer, None, ctx, params, 0);
+        matches!(
+            inferred,
+            Ok((
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
+                _
+            ))
+        )
     }
 
     fn is_condition(&self) -> bool {
@@ -325,7 +351,7 @@ impl Constants<'_> {
 }
 
 /// The error for a constant that a `SELECT` cannot compare with a date.
-fn wrong_value(type_name: &str, text: &str, span: Span) -> SqlError {
+pub(super) fn wrong_value(type_name: &str, text: &str, span: Span) -> SqlError {
     let message = format!("Incorrect {type_name} value: '{text}'");
     SqlError::new(ErrorCategory::TypeError, 1525, "HY000", message, Some(span))
 }
@@ -371,19 +397,21 @@ enum Kind {
     Later,
 }
 
+fn is_number_literal(expr: &Expr<'_>) -> bool {
+    let number = match &expr.kind {
+        ExprKind::UnaryNeg(inner) => &inner.kind,
+        kind => kind,
+    };
+    matches!(
+        number,
+        ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::BoolLit(_)
+    )
+}
+
 /// Whether the constants are all strings or all numbers. Others are compared one by one.
 fn are_of_one_kind(constants: &[&Expr<'_>]) -> bool {
     let is_text = |e: &&Expr<'_>| matches!(e.kind, ExprKind::StrLit(_));
-    let is_number = |e: &&Expr<'_>| {
-        let number = match &e.kind {
-            ExprKind::UnaryNeg(inner) => &inner.kind,
-            kind => kind,
-        };
-        matches!(
-            number,
-            ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::BoolLit(_)
-        )
-    };
+    let is_number = |e: &&Expr<'_>| is_number_literal(e);
     let others = |e: &&&Expr<'_>| !matches!(e.kind, ExprKind::NullLit);
     let values = || constants.iter().filter(others).copied();
     values().all(|e| is_text(&e)) || values().all(|e| is_number(&e))
@@ -435,7 +463,9 @@ pub(super) struct InItems<'e> {
     are_numbers: OnceCell<bool>,
     are_alike: OnceCell<bool>,
     has_column: OnceCell<bool>,
-    has_parameter: OnceCell<bool>,
+    are_constant_numbers: OnceCell<bool>,
+    /// Whether everything is compared as dates and times, see [`listed::compares_as_moments`].
+    pub(super) as_moments: bool,
 }
 
 impl<'e> InItems<'e> {
@@ -447,7 +477,8 @@ impl<'e> InItems<'e> {
             are_numbers: OnceCell::new(),
             are_alike: OnceCell::new(),
             has_column: OnceCell::new(),
-            has_parameter: OnceCell::new(),
+            are_constant_numbers: OnceCell::new(),
+            as_moments: false,
         }
     }
 
@@ -493,19 +524,47 @@ impl<'e> InItems<'e> {
         })
     }
 
+    /// Whether all are numbers written in the statement or `NULL`.
+    pub(super) fn are_constant_numbers(&self) -> bool {
+        *self.are_constant_numbers.get_or_init(|| {
+            (self.items.iter())
+                .all(|item| matches!(item.kind, ExprKind::NullLit) || is_number_literal(item))
+        })
+    }
+
+    /// Whether a column that has the value `stored` reads `item` as a value of its type.
+    pub(super) fn is_of_type_of(&self, stored: &EvalValue<'_>, item: &Expr<'_>) -> bool {
+        let column = match stored {
+            EvalValue::Time(_) => ColumnType::Time,
+            EvalValue::Date(_) => ColumnType::Date,
+            _ => ColumnType::DateTime,
+        };
+        convert::is_literal_of(column, item)
+    }
+
     pub(super) fn has_number(&self) -> bool {
         (self.items.iter())
             .any(|item| matches!(item.kind, ExprKind::IntLit(_) | ExprKind::DecLit(_)))
     }
 
-    /// Whether all are expressions of the same kind.
+    /// Whether all but `NULL` are expressions of the same kind. A hexadecimal literal is a string.
     pub(super) fn are_alike(&self) -> bool {
         *self.are_alike.get_or_init(|| {
-            let Some(first) = self.items.first() else {
+            let is_string = |item: &Expr<'_>| {
+                matches!(
+                    item.kind,
+                    ExprKind::StrLit(_) | ExprKind::HexLit(_) | ExprKind::BitLit(_)
+                )
+            };
+            let mut items =
+                (self.items.iter()).filter(|item| !matches!(item.kind, ExprKind::NullLit));
+            let Some(first) = items.next() else {
                 return true;
             };
-            let kind = std::mem::discriminant(&first.kind);
-            (self.items.iter()).all(|item| std::mem::discriminant(&item.kind) == kind)
+            items.all(|item| {
+                std::mem::discriminant(&item.kind) == std::mem::discriminant(&first.kind)
+                    || is_string(item) && is_string(first)
+            })
         })
     }
 
@@ -513,12 +572,6 @@ impl<'e> InItems<'e> {
         *self
             .has_column
             .get_or_init(|| self.items.iter().any(expr_has_any_column))
-    }
-
-    pub(super) fn has_parameter(&self) -> bool {
-        *self.has_parameter.get_or_init(|| {
-            (self.items.iter()).any(|item| matches!(item.kind, ExprKind::Placeholder(_)))
-        })
     }
 }
 
