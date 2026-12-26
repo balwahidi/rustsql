@@ -588,6 +588,12 @@ impl<'a> Row<'_, 'a, '_> {
             return Ok(EvalValue::Null);
         };
         let value = self.number_for(what_for, chosen, subq.as_deref_mut())?;
+        if what_for == Use::Read
+            && is_nullif(chosen)
+            && matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_))
+        {
+            return Ok(convert::temporal_number(&value));
+        }
         if matches!(value, EvalValue::Null) {
             return Ok(value);
         }
@@ -1236,7 +1242,8 @@ pub(super) fn depends_on_use(
         if is_untyped_null_expr(branch, params) {
             return false;
         }
-        if super::functions::is_number_literal(branch)
+        if is_nullif(branch)
+            || super::functions::is_number_literal(branch)
             || depends_on_use(branch, scope, outer, ctx, params)
         {
             return true;

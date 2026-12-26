@@ -15638,13 +15638,17 @@ fn conform<'a>(
 ) {
     // NULLIF returns a date as digits beside the integer from YEAR(),
     // unlike a bare date column which compares by calendar year.
-    if choices::is_nullif(left.0)
+    let numeric_date = |e: &Expr<'_>| {
+        choices::is_nullif(e)
+            || matches!(&e.kind, ExprKind::DateAddSub {base, ..} if choices::is_nullif(base))
+    };
+    if numeric_date(left.0)
         && constants::is_year_function(right.0)
         && matches!(left.1, EvalValue::Date(_) | EvalValue::DateTime(_))
     {
         *left.1 = convert::temporal_number(left.1);
     }
-    if choices::is_nullif(right.0)
+    if numeric_date(right.0)
         && constants::is_year_function(left.0)
         && matches!(right.1, EvalValue::Date(_) | EvalValue::DateTime(_))
     {

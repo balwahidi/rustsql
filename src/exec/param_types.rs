@@ -141,6 +141,8 @@ enum Place {
     Target,
     Low,
     High,
+    /// A list compares its left operand against each item separately.
+    ListTarget,
     /// An item of an `IN` list.
     Item,
     /// All of an `IN` list, which is compared as with `=`.
@@ -606,7 +608,7 @@ impl ParamType {
             (
                 ParamKind::Integer { .. } | ParamKind::Decimal | ParamKind::Double,
                 Value::DateTime(_),
-            ) if place.is_some() => temporal_digits(value),
+            ) if place.is_some() && place != Some(Place::ListTarget) => temporal_digits(value),
             (ParamKind::Integer { .. } | ParamKind::Decimal | ParamKind::Double, _) => {
                 if let Value::Float(f) = value
                     && f.fract() == 0.0
@@ -735,6 +737,18 @@ pub(crate) fn bind_param_types(types: &[Option<ParamType>], params: &mut [Value]
     let again = types.iter().zip(params.iter()).any(|(param_type, value)| {
         param_type.is_some_and(|t| !t.is_count() && t.kind.refuses(value))
     });
+    // Numeric zero makes invalid strings nonmatches instead of NULL in
+    // date lists throughout the statement. Strict writes still validate them.
+    let date_item = |ty: ParamType| {
+        matches!(ty.kind, ParamKind::Date | ParamKind::DateTime)
+            && ty.reads == Reads::Compared(Place::Item)
+    };
+    let zero_date = !strict
+        && types.iter().zip(params.iter()).any(|(ty, value)| {
+            ty.is_some_and(date_item)
+                && !matches!(value, Value::Text(_))
+                && number(value) == Some(0.0)
+        });
     // A decimal or double beside YEAR also retypes the other parameters,
     // but the YEAR comparison itself still packs the number as a year.
     let year_number = types.iter().zip(params.iter()).any(|(ty, value)| {
@@ -746,6 +760,9 @@ pub(crate) fn bind_param_types(types: &[Option<ParamType>], params: &mut [Value]
     });
     for (param_type, value) in types.iter().zip(params) {
         if let Some(param_type) = param_type {
+            if zero_date && date_item(*param_type) && param_type.cannot_read(value) {
+                continue;
+            }
             param_type.bind(
                 value,
                 again || year_number && param_type.kind != ParamKind::Year,
@@ -1225,7 +1242,12 @@ impl Context<'_, '_> {
                     1 => Place::OnlyItem,
                     _ => Place::Item,
                 };
-                let operands: Vec<_> = std::iter::once((expr.as_ref(), Place::Equality))
+                let target = if list.len() > 1 {
+                    Place::ListTarget
+                } else {
+                    Place::Equality
+                };
+                let operands: Vec<_> = std::iter::once((expr.as_ref(), target))
                     .chain(list.iter().map(|item| (item, place)))
                     .collect();
                 self.compare(&operands);

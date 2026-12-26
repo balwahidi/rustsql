@@ -59,6 +59,20 @@ fn check(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn nullif_keeps_calendar_digits_in_numeric_choices_and_date_arithmetic() {
+    check(&[
+        ("CREATE TABLE t(d DATE, dt DATETIME)", "OK 0"),
+        ("INSERT INTO t VALUES ('1970-01-02','2024-01-05')", "OK 1"),
+        ("SELECT IF(0, dt, NULLIF(dt, d)) >= 100000 FROM t", "1"),
+        (
+            "SELECT (NULLIF(d, dt) + INTERVAL 1 DAY) <= YEAR(dt) FROM t",
+            "0",
+        ),
+        ("SELECT (d + INTERVAL 1 DAY) <= YEAR(dt) FROM t", "1"),
+    ]);
+}
+
+#[test]
 fn row_order_and_membership_keep_the_date_beside_time() {
     for key in ["", ", KEY(tm)"] {
         check(&[
