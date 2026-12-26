@@ -440,7 +440,14 @@ impl ParamType {
             // would poison the entire result. Let the destination validate it.
             if converted == Value::Null
                 && place.is_none()
-                && (strict || !matches!(value, Value::Text(_)) && number(value) == Some(0.0))
+                && (strict
+                    || matches!(self.kind, ParamKind::Date | ParamKind::DateTime)
+                        && match value {
+                            Value::Text(text) => {
+                                convert::compared_moment(text).is_some_and(|m| m.micros == i64::MIN)
+                            }
+                            _ => number(value) == Some(0.0),
+                        })
             {
                 return;
             }

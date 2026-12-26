@@ -579,13 +579,16 @@ fn zero_in_a_prepared_date_update_does_not_erase_rows() {
         ("CASE WHEN id=2 THEN ? ELSE d END", false),
     ] {
         let (id, _) = prepare(&mut client, &format!("UPDATE t SET d={expr}"));
-        for zero in ["0", "0.0", "0e0"] {
+        let execute = |client: &mut Client, zero: &str| {
             let (code, value) = parameter(zero);
             let mut execute = id.to_le_bytes().to_vec();
             execute.extend([0, 1, 0, 0, 0, 0, 1, code, 0]);
             execute.extend(value);
             client.command(COM_STMT_EXECUTE, &execute);
-            let reply = client.reply().0;
+            client.reply().0
+        };
+        for zero in ["0", "0.0", "0e0"] {
+            let reply = execute(&mut client, zero);
             if succeeds {
                 assert!(
                     matches!(reply, Reply::Ok { .. }),
@@ -603,6 +606,38 @@ fn zero_in_a_prepared_date_update_does_not_erase_rows() {
                 "2024-01-01,2025-03-15,NULL",
                 "{expr} {zero}"
             );
+        }
+        if succeeds {
+            client.ok("SET sql_mode=''");
+            for zero in [
+                "'0000-00-00'",
+                "'0'",
+                "0",
+                "'0000-00-00'",
+                "DATE'2020-01-01'",
+                "'0'",
+                "'0000-00-00'",
+            ] {
+                client.ok("BEGIN");
+                let reply = execute(&mut client, zero);
+                assert!(
+                    matches!(reply, Reply::Ok { .. }),
+                    "{expr} {zero}: {reply:?}"
+                );
+                // MySQL reads the short string '0' as invalid, not a zero date.
+                let expected = if zero == "'0'" {
+                    "NULL,NULL,NULL"
+                } else {
+                    "2024-01-01,2025-03-15,NULL"
+                };
+                assert_eq!(
+                    client.cell("SELECT GROUP_CONCAT(IFNULL(d,'NULL') ORDER BY id) FROM t"),
+                    expected,
+                    "{expr} {zero}"
+                );
+                client.ok("ROLLBACK");
+            }
+            client.ok("SET sql_mode=DEFAULT");
         }
     }
 }
