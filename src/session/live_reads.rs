@@ -36,6 +36,7 @@ impl Session {
         db: &str,
         schema: &TableSchema,
         storage_key: &str,
+        params: &[Value],
     ) -> Result<Option<LiveRead>, SqlError> {
         let Some(condition) = &stmt.where_clause else {
             return Ok(None);
@@ -47,8 +48,23 @@ impl Session {
         if !self.config.foreign_key_checks
             || !has_subquery && !refers_to_itself
             || !self.with_catalog(|cat| catalog_has_referencing_fks(cat, db, &schema.name))
-            || !sorts_no_rows(stmt, schema, condition)
         {
+            return Ok(None);
+        }
+        // Reading a secondary index instead of sorting pays only for a `LIMIT` below the size of
+        // the table.
+        let is_limited = match stmt.limit.map(|limit| limit.resolve(params)).transpose()? {
+            Some(_) if stmt.order_by.is_empty() => true,
+            Some(limit) => {
+                let key = storage_key.to_owned();
+                let rows = self.with_latest_store(VirtualSchemaNeeds::default(), |store, _| {
+                    store.table_row_count(&key)
+                })?;
+                is_primary_order(&stmt.order_by, schema) || (limit as u64) < rows
+            }
+            None => false,
+        };
+        if !sorts_no_rows(stmt, is_limited, schema, condition) {
             return Ok(None);
         }
         let target = Target {
@@ -682,10 +698,19 @@ fn is_index_order(order_by: &[OrderByItem<'_>], schema: &TableSchema) -> Option<
         .then_some(order)
 }
 
+fn is_primary_order(order_by: &[OrderByItem<'_>], schema: &TableSchema) -> bool {
+    is_index_order(order_by, schema).is_some_and(|order| schema.pk_cols().starts_with(&order))
+}
+
 /// Whether MySQL deletes the rows while it reads them in the order of the statement: it has none,
 /// or that of an index, which it reads instead of sorting where a `LIMIT` or a range of the index
 /// makes that pay.
-fn sorts_no_rows(stmt: &DeleteStmt<'_>, schema: &TableSchema, condition: &Expr<'_>) -> bool {
+fn sorts_no_rows(
+    stmt: &DeleteStmt<'_>,
+    is_limited: bool,
+    schema: &TableSchema,
+    condition: &Expr<'_>,
+) -> bool {
     if stmt.order_by.is_empty() {
         return true;
     }
@@ -698,7 +723,7 @@ fn sorts_no_rows(stmt: &DeleteStmt<'_>, schema: &TableSchema, condition: &Expr<'
         matches!(&expr.kind, ExprKind::Column { column, .. }
             if schema.find_column(&column.name).map(|(at, _)| at) == order.first().copied())
     };
-    stmt.limit.is_some()
+    is_limited
         || terms.iter().any(|term| match &term.kind {
             ExprKind::Binary { op, left, right } => {
                 matches!(

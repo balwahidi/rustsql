@@ -14232,7 +14232,7 @@ impl Session {
                 Some(_) => None,
                 None => {
                     let (db, key) = (&resolved.db, &resolved.storage_key);
-                    self.live_delete_read(stmt, db, &resolved.schema, key)?
+                    self.live_delete_read(stmt, db, &resolved.schema, key, params)?
                 }
             };
             if live.is_some()
