@@ -806,7 +806,7 @@ impl<'a> Row<'_, 'a, '_> {
                 None => return Ok(EvalValue::Null),
             }
         }
-        let value = self.value(chosen, subq)?;
+        let value = self.value(chosen, subq.as_deref_mut())?;
         let has_only_literals = || {
             branches(expr).iter().all(|branch| {
                 matches!(
@@ -823,6 +823,29 @@ impl<'a> Row<'_, 'a, '_> {
         {
             return Ok(value);
         }
+        // TIME and numeric branches give text. Strict writes must check that
+        // text as a date, not silently turn an invalid number into NULL.
+        let mixes_time_and_number = || {
+            let mut time = false;
+            let mut number = false;
+            for branch in branches(expr) {
+                match operand_type(branch, self.scope, self.ctx, self.params, subq.as_deref()) {
+                    Some(ColumnType::Time) => time = true,
+                    Some(t) if t.is_number() => number = true,
+                    _ => {}
+                }
+            }
+            time && number
+        };
+        let value = if self.ctx.config.functions.strict_writes()
+            && matches!(own_type, CommonType::Text(_))
+            && (convert::is_plain_number(&value) || matches!(value, EvalValue::Time(_)))
+            && mixes_time_and_number()
+        {
+            EvalValue::Text(Cow::Owned(eval_value_to_string(&value)))
+        } else {
+            value
+        };
         convert::moment_or_null(
             value,
             matches!(other, EvalValue::Date(_)),

@@ -59,6 +59,36 @@ fn check(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn a_string_choice_must_be_a_valid_date_before_a_strict_write() {
+    check(&[
+        (
+            "CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME, tm TIME)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-05','2024-01-06','10:35:50'),(2,'2024-01-06','2024-01-07','11:35:50')",
+            "OK 2",
+        ),
+        (
+            "DELETE FROM t WHERE id=1 OR d <> IF(id>0,YEAR(dt),tm)",
+            "E1292",
+        ),
+        (
+            "DELETE FROM t WHERE CASE WHEN id>0 THEN tm ELSE YEAR(dt) END <> d",
+            "E1292",
+        ),
+        (
+            "UPDATE t SET d=NULL WHERE NOT ((d,tm)=(CASE WHEN id<0 THEN tm ELSE YEAR(dt) END,CAST(dt AS DECIMAL(20,3))))",
+            "E1292",
+        ),
+        (
+            "SELECT id,d FROM t ORDER BY id",
+            "1|2024-01-05;2|2024-01-06",
+        ),
+    ]);
+}
+
+#[test]
 fn a_temporal_alias_inside_nullif_is_not_a_constant_in_having() {
     check(&[
         ("CREATE TABLE t (ts TIMESTAMP NULL, tm TIME(3))", "OK 0"),

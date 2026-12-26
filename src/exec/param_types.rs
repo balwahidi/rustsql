@@ -118,6 +118,8 @@ enum Reads {
     Nullif,
     /// As a value of its type, in a comparison.
     Compared(Place),
+    /// A TIME item in a list compared as dates, not as individual times.
+    DatedTimeItem,
 }
 
 /// Where a parameter is in a comparison.
@@ -439,6 +441,7 @@ impl ParamType {
                 return;
             }
             Reads::Compared(place) => Some(place),
+            Reads::DatedTimeItem => Some(Place::Item),
             // NULLIF returns its first argument, not its comparison value.
             Reads::Nullif if matches!(value, Value::DateTime(_)) => return,
             Reads::Nullif if matches!(self.kind, ParamKind::Date | ParamKind::DateTime) => {
@@ -457,13 +460,20 @@ impl ParamType {
         // available for the date conversion instead of binding SQL NULL.
         if strict
             && !again
-            && matches!(self.kind, ParamKind::Date | ParamKind::DateTime)
+            && self.reads != Reads::DatedTimeItem
+            && matches!(
+                self.kind,
+                ParamKind::Date | ParamKind::DateTime | ParamKind::Time
+            )
             && let Some(place) = place
             && !matches!(value, Value::Text(_))
             && let Some(n) = number(value)
         {
-            *value = date_of(self.kind, Some(place), value)
-                .unwrap_or_else(|| Value::Text(n.to_string()));
+            let temporal = match self.kind {
+                ParamKind::Time => time_of(value),
+                _ => date_of(self.kind, Some(place), value),
+            };
+            *value = temporal.unwrap_or_else(|| Value::Text(n.to_string()));
             return;
         }
         if let Some(converted) = self.converted(place, value, again) {
@@ -937,7 +947,7 @@ impl Context<'_, '_> {
             if !is_placeholder(expr)
                 && matches!(
                     param_type.reads,
-                    Reads::Result | Reads::Nullif | Reads::Compared(_)
+                    Reads::Result | Reads::Nullif | Reads::Compared(_) | Reads::DatedTimeItem
                 )
             {
                 param_type.reads = match expr.kind {
@@ -990,8 +1000,14 @@ impl Context<'_, '_> {
                             && (matches!(e.kind, ExprKind::Column { .. })
                                 || constants::is_constant(e)))
             });
+        let dated_time_list = kind == ParamKind::Time
+            && operands.iter().any(|&(e, place)| {
+                place == Place::Item
+                    && matches!(self.kind_of(e), Some(ParamKind::Date | ParamKind::DateTime))
+            });
         for &(operand, place) in operands {
             let reads = match typed {
+                Some(_) if dated_time_list && place == Place::Item => Reads::DatedTimeItem,
                 Some(_)
                     if place == Place::Order
                         && column == Some(ColumnType::Year)

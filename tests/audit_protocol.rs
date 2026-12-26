@@ -798,6 +798,10 @@ fn strict_prepared_predicates_fail_without_partial_writes() {
         ("dt NOT BETWEEN ? AND 2024", "20240105e0"),
         ("id=? AND dt BETWEEN 2024 AND dt", "-1"),
         ("CAST(dt AS TIME) IN (?)", "'2024-01-05'"),
+        ("TIME(dt) <> ?", "20249999e0"),
+        ("? NOT IN (TIME(dt))", "99999999e0"),
+        ("TIME(dt) NOT IN (?)", "999999"),
+        ("TIME(dt) IN (?, TIME(dt))", "20240106"),
         ("y = ?", "'10:00:00'"),
         ("y IN (?, 20240105, '240105')", "'10:00:00'"),
     ] {
@@ -814,6 +818,8 @@ fn strict_prepared_predicates_fail_without_partial_writes() {
     }
     for (predicate, value) in [
         ("id < 0 AND dt > ?", "-10000"),
+        ("id < 0 AND TIME(dt) <> ?", "99999999e0"),
+        ("TIME(dt) IN (?, dt)", "20240106"),
         (
             "NULL >= IFNULL(CASE WHEN ? >= dt THEN dt ELSE dt END, dt)",
             "-10000",
