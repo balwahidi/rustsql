@@ -13,6 +13,7 @@ mod wire;
 use wire::{Client, Login, Reply, TempDir};
 
 const MIB: u64 = 1 << 20;
+const COM_STMT_PREPARE: u8 = 0x16;
 
 fn config() -> ServerConfig {
     ServerConfig::new(0, "root", "root", "app").with_memory_limits(MemoryLimits {
@@ -256,4 +257,27 @@ fn the_pages_kept_for_running_reads_have_a_limit() {
     };
     assert_eq!(err.0, 1412, "{}", err.2);
     assert_eq!(writer.cell("SELECT SUM(v) FROM p"), "3000");
+}
+
+/// The tree of a statement takes many times the memory of its text, and counts for the query.
+#[test]
+fn a_long_statement_counts_for_its_query() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE l (v INT)");
+    // Four tokens for each row: 8 MiB take about 65,000 tokens.
+    let insert = |rows: usize| format!("INSERT INTO l VALUES {}(1)", "(1),".repeat(rows - 1));
+    client.denied(&insert(30_000), 1038, TOO_MUCH);
+    let list = format!("SELECT 1 IN ({}1)", "0,".repeat(50_000));
+    client.denied(&list, 1038, TOO_MUCH);
+    client.command(COM_STMT_PREPARE, list.as_bytes());
+    let Reply::Err(err) = client.reply().0 else {
+        panic!("no error");
+    };
+    assert_eq!((err.0, err.2.as_str()), (1038, TOO_MUCH));
+    client.ok(&insert(10_000));
+    assert_eq!(client.cell("SELECT SUM(v) FROM l"), "10000");
+    // Nothing of them is still counted.
+    let rest = "SELECT LENGTH(CONCAT(REPEAT('a', 3000000), 'b'))";
+    assert_eq!(client.cell(rest), "3000001");
 }

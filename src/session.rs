@@ -3237,7 +3237,10 @@ impl Session {
         sql: &str,
         stream: Option<RowStream>,
     ) -> (Result<WireQueryOutput, SqlError>, Option<RowStream>) {
-        let stmt = match parse_statement(sql, &self.config) {
+        let (parsed, _parsed_bytes) = crate::memory::count_parsing(&self.config.memory, || {
+            parse_statement(sql, &self.config)
+        });
+        let stmt = match parsed {
             Ok(s) => s,
             Err(err) => {
                 self.last_info = None;
@@ -3601,7 +3604,10 @@ impl Session {
             }
         }
 
-        let stmt = match parse_statement(sql, &self.config) {
+        let (parsed, _parsed_bytes) = crate::memory::count_parsing(&self.config.memory, || {
+            parse_statement(sql, &self.config)
+        });
+        let stmt = match parsed {
             Ok(s) => s,
             Err(err) => {
                 self.last_info = None;
@@ -3704,7 +3710,10 @@ impl Session {
     // unknown columns), and returning `(num_params, result_columns)`.
     pub fn prepare_statement(&mut self, sql: &str) -> Result<(usize, Vec<ColumnMeta>), SqlError> {
         self.sync_live_observability_config();
-        let (stmt, num_params) = match parse_statement_with_param_count(sql, &self.config) {
+        let (parsed, _parsed_bytes) = crate::memory::count_parsing(&self.config.memory, || {
+            parse_statement_with_param_count(sql, &self.config)
+        });
+        let (stmt, num_params) = match parsed {
             Ok(pair) => pair,
             Err(err) => {
                 self.last_info = None;
