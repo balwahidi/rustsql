@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use rustsql::memory::MemoryLimits;
-use rustsql::protocol::COM_QUERY;
+use rustsql::protocol::{CLIENT_DEPRECATE_EOF, COM_QUERY};
 use rustsql::{LoopbackServer, ServerConfig};
 
 #[path = "support/wire.rs"]
@@ -14,6 +14,9 @@ use wire::{Client, Login, Reply, TempDir};
 
 const MIB: u64 = 1 << 20;
 const COM_STMT_PREPARE: u8 = 0x16;
+const COM_STMT_EXECUTE: u8 = 0x17;
+const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
+const COM_STMT_RESET: u8 = 0x1A;
 
 fn config() -> ServerConfig {
     ServerConfig::new(0, "root", "root", "app").with_memory_limits(MemoryLimits {
@@ -280,4 +283,78 @@ fn a_long_statement_counts_for_its_query() {
     // Nothing of them is still counted.
     let rest = "SELECT LENGTH(CONCAT(REPEAT('a', 3000000), 'b'))";
     assert_eq!(client.cell(rest), "3000001");
+}
+
+/// Reads the answer to a preparation with one parameter and one column.
+fn prepared(client: &mut Client) -> u32 {
+    let ok = client.recv();
+    assert_eq!((ok[0], ok[5], ok[7]), (0, 1, 1));
+    // The definitions of the parameter and of the column, each with its end unless the client
+    // does without.
+    let packets = 2 + 2 * usize::from(client.caps & CLIENT_DEPRECATE_EOF == 0);
+    for _ in 0..packets {
+        client.recv();
+    }
+    u32::from_le_bytes([ok[1], ok[2], ok[3], ok[4]])
+}
+
+/// Large packets and long data count for the server. What does not fit is read and thrown away,
+/// and the connection goes on.
+#[test]
+fn large_packets_count_for_the_server() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut client = root(&server);
+    const NO_MEMORY: &str = "Out of sort memory; all queries together need more than the server's \
+                             memory limit of 20971520 bytes";
+    let length = |mib: usize| format!("SELECT LENGTH('{}')", "x".repeat(mib * MIB as usize));
+    // Twice its size counts, for the text and for what is copied of it. 17 MiB arrive in two
+    // packets.
+    for mib in [12, 17] {
+        client.denied(&length(mib), 1038, NO_MEMORY);
+        assert_eq!(client.cell("SELECT 1"), "1", "after {mib} MiB");
+    }
+    let size = 3 * MIB as usize;
+    for _ in 0..8 {
+        assert_eq!(client.cell(&length(3)), size.to_string());
+    }
+
+    // The same for a value that is sent ahead of an execution.
+    client.command(COM_STMT_PREPARE, b"SELECT LENGTH(?)");
+    let id = prepared(&mut client);
+    let piece = vec![b'x'; 2 * MIB as usize];
+    let long_data = |client: &mut Client, pieces: usize| {
+        for _ in 0..pieces {
+            let mut body = id.to_le_bytes().to_vec();
+            body.extend([0, 0]);
+            body.extend(&piece);
+            client.command(COM_STMT_SEND_LONG_DATA, &body);
+        }
+    };
+    let mut execute = id.to_le_bytes().to_vec();
+    // No cursor, one execution, not null, new types: a string, which is not in this packet.
+    execute.extend([0, 1, 0, 0, 0, 0, 1, 253, 0]);
+    // Under 20 MiB, 3 pieces count 12 MiB, and 4 more for the packet at hand; 6 count 24.
+    long_data(&mut client, 6);
+    client.command(COM_STMT_EXECUTE, &execute);
+    let Reply::Err(err) = client.reply().0 else {
+        panic!("no error");
+    };
+    assert_eq!((err.0, err.2.as_str()), (1038, NO_MEMORY));
+    client.command(COM_STMT_RESET, &id.to_le_bytes());
+    assert!(matches!(client.reply().0, Reply::Ok { .. }));
+    // Nothing of it is still counted, again and again.
+    for _ in 0..3 {
+        long_data(&mut client, 3);
+        client.command(COM_STMT_EXECUTE, &execute);
+        let column_count = client.recv();
+        assert_eq!(column_count, [1]);
+        // The definition of the column, its end if the client wants one, and the row. A binary
+        // row begins with 0, the end of the rows with 0xFE.
+        client.recv();
+        while client.recv()[0] != 0xFE {}
+        if client.caps & CLIENT_DEPRECATE_EOF == 0 {
+            while client.recv()[0] != 0xFE {}
+        }
+    }
+    assert_eq!(client.cell(&length(8)), (8 * MIB).to_string());
 }

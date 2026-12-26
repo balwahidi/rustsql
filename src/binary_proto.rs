@@ -20,6 +20,7 @@ use crate::auth::{ClientCertInfo, parse_x509_cert_dn_info};
 
 use crate::error::{ErrorCategory, SqlError};
 use crate::exec::{ParamKind, ParamType, ParamTypes};
+use crate::memory::{Charge, SessionMemory};
 use crate::protocol::{
     CHARSET_BINARY, FIELD_FLAG_BINARY, FIELD_FLAG_UNSIGNED, encode_column_definition_with_charset,
     encode_eof_packet, encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int,
@@ -173,6 +174,8 @@ pub struct PreparedStmtStore {
     next_id: u32,
     stmts: HashMap<u32, PreparedStatement>,
     pending_long_data: usize,
+    /// Counts twice `pending_long_data` for the server, which holds it until it is executed.
+    long_data_memory: Option<Charge>,
     /// The server's count of statements and where its limit is set.
     server: Option<(Arc<PreparedStmtGauge>, RuntimeConfig)>,
 }
@@ -190,8 +193,36 @@ impl PreparedStmtStore {
             next_id: 1,
             stmts: HashMap::new(),
             pending_long_data: 0,
+            long_data_memory: None,
             server: None,
         }
+    }
+
+    /// Counts long data that waits for its execution for the server of `memory`.
+    pub(crate) fn with_long_data_memory(mut self, memory: &SessionMemory) -> Self {
+        self.long_data_memory = Some(memory.of_server().charge(u64::MAX));
+        self
+    }
+
+    /// Long data of `bytes` does not wait any more.
+    fn release_long_data(&mut self, bytes: usize) {
+        self.pending_long_data -= bytes;
+        if let Some(memory) = &mut self.long_data_memory {
+            memory.sub(2 * bytes);
+        }
+    }
+
+    /// The server had no memory for a part of a long value, so the execution fails.
+    pub(crate) fn refuse_long_data(&mut self, body: &[u8], error: SqlError) {
+        let Some((id, _)) = body.split_first_chunk::<4>() else {
+            return;
+        };
+        let Some(stmt) = self.stmts.get_mut(&u32::from_le_bytes(*id)) else {
+            return;
+        };
+        let held = std::mem::take(&mut stmt.long_data).len();
+        stmt.long_data.error = Some(error);
+        self.release_long_data(held);
     }
 
     /// Counts the statements against the `max_prepared_stmt_count` of `config` as well.
@@ -274,7 +305,7 @@ impl PreparedStmtStore {
         let Some(stmt) = self.stmts.remove(&stmt_id) else {
             return false;
         };
-        self.pending_long_data -= stmt.long_data.len();
+        self.release_long_data(stmt.long_data.len());
         true
     }
 
@@ -284,13 +315,14 @@ impl PreparedStmtStore {
             .get_mut(&stmt_id)
             .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
         stmt.cached_param_types = None;
-        self.pending_long_data -= std::mem::take(&mut stmt.long_data).len();
+        let held = std::mem::take(&mut stmt.long_data).len();
+        self.release_long_data(held);
         Ok(())
     }
 
     pub fn clear(&mut self) {
         self.stmts.clear();
-        self.pending_long_data = 0;
+        self.release_long_data(self.pending_long_data);
     }
 
     /// Handles a `COM_STMT_SEND_LONG_DATA` body. There is no reply: an unknown statement is
@@ -322,21 +354,29 @@ impl PreparedStmtStore {
             if buffer.len() + data.len() <= max_allowed_packet
                 && self.pending_long_data + data.len() <= MAX_PENDING_LONG_DATA_BYTES
             {
-                buffer.extend_from_slice(data);
-                self.pending_long_data += data.len();
-                return;
-            }
-            SqlError::new(
-                ErrorCategory::LimitExceeded,
-                1105,
-                "HY000",
-                "Parameter of prepared statement which is set through mysql_send_long_data() is \
+                let memory = self.long_data_memory.as_mut();
+                match memory.map_or(Ok(()), |memory| memory.add(2 * data.len())) {
+                    Ok(()) => {
+                        buffer.extend_from_slice(data);
+                        self.pending_long_data += data.len();
+                        return;
+                    }
+                    Err(error) => error,
+                }
+            } else {
+                SqlError::new(
+                    ErrorCategory::LimitExceeded,
+                    1105,
+                    "HY000",
+                    "Parameter of prepared statement which is set through mysql_send_long_data() is \
                  longer than 'max_allowed_packet' bytes",
-                None,
-            )
+                    None,
+                )
+            }
         };
-        self.pending_long_data -= std::mem::take(&mut stmt.long_data).len();
+        let held = std::mem::take(&mut stmt.long_data).len();
         stmt.long_data.error = Some(error);
+        self.release_long_data(held);
     }
 }
 
@@ -520,7 +560,7 @@ pub fn decode_stmt_execute_full(
         return Err(err.clone());
     }
     let mut long_data = std::mem::take(&mut stmt.long_data.params);
-    store.pending_long_data -= long_data.values().map(Vec::len).sum::<usize>();
+    store.release_long_data(long_data.values().map(Vec::len).sum());
     let stmt = store
         .get_mut(stmt_id)
         .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
