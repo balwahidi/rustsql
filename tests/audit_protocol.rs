@@ -1214,6 +1214,11 @@ fn parameters_next_to_dates_and_times() {
             "1",
         ),
         (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM (SELECT id, tm AS clock FROM t HAVING clock IN (?, ?)) q",
+            &["'20240105100000'", "NULL"],
+            "NULL",
+        ),
+        (
             "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE tm IN (?, ?)",
             &[
                 "TIMESTAMP'2023-01-05 10:00:00'",
@@ -1380,5 +1385,39 @@ fn date_text_in_a_reprepared_choice_uses_the_other_branch_precision() {
         execute_params(&mut client, id, &[first, second]);
         assert!(matches!(client.reply().0, Reply::Ok { .. }));
         assert_eq!(client.cell("SELECT s FROM t"), expected);
+    }
+}
+
+#[test]
+fn time_lists_distinguish_wire_times_from_numbers_and_strings() {
+    let server = server();
+    let mut client = connect(&server);
+    for index in ["", ", KEY(tm)"] {
+        client.ok(&format!(
+            "CREATE TABLE t(id INT PRIMARY KEY,tm TIME{index})"
+        ));
+        client.ok("INSERT INTO t VALUES(1,'10:00:00'),(2,'00:00:00'),(3,NULL)");
+        for (condition, value, remaining) in [
+            ("tm IN (?,NULL)", "'20240105100000'", "1,2,3"),
+            ("tm IN (?,NULL)", "100000", "1,2,3"),
+            ("tm IN (?,NULL)", "TIME'10:00:00'", "2,3"),
+            ("tm IN (?,TIME '00:00:00')", "'10:00'", "1,3"),
+            ("tm NOT IN (?,TIME '00:00:00')", "'10:00'", "2,3"),
+            ("tm IN (?)", "'10:00'", "2,3"),
+        ] {
+            client.ok("BEGIN");
+            let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {condition}"));
+            assert!(matches!(
+                execute_one(&mut client, id, value),
+                Reply::Ok { .. }
+            ));
+            assert_eq!(
+                client.cell("SELECT GROUP_CONCAT(id ORDER BY id) FROM t"),
+                remaining,
+                "{condition} {value}"
+            );
+            client.ok("ROLLBACK");
+        }
+        client.ok("DROP TABLE t");
     }
 }

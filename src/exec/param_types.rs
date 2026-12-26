@@ -120,6 +120,8 @@ enum Reads {
     Compared(Place),
     /// A TIME item in a list compared as dates, not as individual times.
     DatedTimeItem,
+    /// A parameter in a constant TIME list, not a singleton equality.
+    ConstantTimeItem,
 }
 
 /// Where a parameter is in a comparison.
@@ -441,6 +443,14 @@ impl ParamType {
             }
             Reads::Compared(place) => Some(place),
             Reads::DatedTimeItem => Some(Place::Item),
+            Reads::ConstantTimeItem => {
+                // MySQL's constant list matches a TIME sent as TIME, not
+                // a string or number converted to it. NULL stays unknown.
+                if !again && !matches!(value, Value::Time(_) | Value::Null | Value::DateTime(_)) {
+                    *value = Value::Time(NO_TIME);
+                }
+                return;
+            }
             // NULLIF returns its first argument, not its comparison value.
             Reads::Nullif if matches!(value, Value::DateTime(_)) => return,
             Reads::Nullif if matches!(self.kind, ParamKind::Date | ParamKind::DateTime) => {
@@ -963,7 +973,11 @@ impl Context<'_, '_> {
             if !is_placeholder(expr)
                 && matches!(
                     param_type.reads,
-                    Reads::Result | Reads::Nullif | Reads::Compared(_) | Reads::DatedTimeItem
+                    Reads::Result
+                        | Reads::Nullif
+                        | Reads::Compared(_)
+                        | Reads::DatedTimeItem
+                        | Reads::ConstantTimeItem
                 )
             {
                 param_type.reads = match expr.kind {
@@ -1026,6 +1040,18 @@ impl Context<'_, '_> {
                             && (matches!(e.kind, ExprKind::Column { .. })
                                 || constants::is_constant(e)))
             });
+        let constant_time_list = kind == ParamKind::Time
+            && operands.first().is_some_and(|(target, _)| {
+                matches!(
+                    choices::selected(target, self.aliases).kind,
+                    ExprKind::Column { .. } | ExprKind::SelectRef(_)
+                )
+            })
+            && operands.iter().skip(1).all(|(e, place)| {
+                *place == Place::Item
+                    && (matches!(e.kind, ExprKind::Placeholder(_) | ExprKind::NullLit)
+                        || constants::is_constant(e) && self.kind_of(e) == Some(ParamKind::Time))
+            });
         let dated_time_list = kind == ParamKind::Time
             && operands.iter().any(|&(e, place)| {
                 place == Place::Item
@@ -1033,6 +1059,7 @@ impl Context<'_, '_> {
             });
         for &(operand, place) in operands {
             let reads = match typed {
+                Some(_) if constant_time_list && place == Place::Item => Reads::ConstantTimeItem,
                 Some(_) if dated_time_list && place == Place::Item => Reads::DatedTimeItem,
                 Some(_)
                     if place == Place::Order
