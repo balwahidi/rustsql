@@ -2440,8 +2440,7 @@ fn block_a_pr4_review_regressions() {
 
 #[test]
 fn block_a_pr4_concurrent_retry_auto_inc_regressions() {
-    // 1. Upsert batch where row 0 updates an existing row's PK to row 1's generated ID:
-    //    row 1 must update the row the batch just wrote instead of retrying to a fresh ID.
+    // 1. Upsert batch where row 0 updates an existing row's PK to row 1's generated ID.
     let sc1 = SharedCatalog::new();
     let mut s1 = Session::with_shared_catalog(SessionConfig::default(), sc1);
     exec_ok(
@@ -2451,23 +2450,26 @@ fn block_a_pr4_concurrent_retry_auto_inc_regressions() {
     exec_ok(&mut s1, "INSERT INTO u_self (u, v) VALUES (100, 'orig')");
     exec_ok(&mut s1, "UPDATE u_self SET id = 10 WHERE id = 1");
     // SharedCatalog next_auto_inc is now 11; row 0 gets generated id=11 (hits u=100, updates id->12),
-    // row 1 gets generated id=12 (hits row 0's newly written id=12 in tx.write_buf -> must update!).
-    exec_ok(
-        &mut s1,
-        "INSERT INTO u_self (id, u, v) VALUES (NULL, 100, 'r0'), (NULL, 200, 'r1') \
-         ON DUPLICATE KEY UPDATE id = 12, v = VALUES(v)",
-    );
+    // row 1 would get generated id=12.
+    // MySQL 8.4 refuses the update of row 0: it assigns 12, which the statement reserved for a
+    // later row (ER_AUTO_INCREMENT_CONFLICT).
+    let error = s1
+        .execute_one(
+            "INSERT INTO u_self (id, u, v) VALUES (NULL, 100, 'r0'), (NULL, 200, 'r1') \
+             ON DUPLICATE KEY UPDATE id = 12, v = VALUES(v)",
+        )
+        .expect_err("12 is one of the reserved values");
+    assert_eq!(error.errno, 1869);
     assert_eq!(
         query_rows(&mut s1, "SELECT id, u, v FROM u_self ORDER BY id"),
         vec![vec![
-            Value::Int(12),
+            Value::Int(10),
             Value::Int(100),
-            Value::Text("r1".to_owned())
-        ]],
-        "row 1 must update the row written by row 0 at id=12 instead of inserting an extra row"
+            Value::Text("orig".to_owned())
+        ]]
     );
 
-    // 2. Concurrent upsert retry must NOT steal an explicit ID supplied by a later batch row.
+    // 2. A later row of the batch brings the value along that an earlier one got after a wait.
     let sc2 = SharedCatalog::new();
     let mut tx1 = Session::with_shared_catalog(SessionConfig::default(), sc2.clone());
     exec_ok(
@@ -2497,13 +2499,8 @@ fn block_a_pr4_concurrent_retry_auto_inc_regressions() {
         );
     });
 
-    // Wait until tx2 has staged auto_inc=2 and is blocked waiting on PrimaryRow(1).
-    let table_id2 = sc2.lock().get_table_id("u_steal").expect("u_steal id");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while sc2.current_auto_inc(table_id2) < 3 && std::time::Instant::now() < deadline {
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
-    thread::sleep(std::time::Duration::from_millis(20));
+    // Let tx2 reach the lock of its first row.
+    thread::sleep(std::time::Duration::from_millis(200));
 
     // tx1 claims explicit id=2 and commits, unblocking tx2.
     exec_ok(
@@ -2528,16 +2525,11 @@ fn block_a_pr4_concurrent_retry_auto_inc_regressions() {
             ],
             vec![
                 Value::Int(3),
-                Value::Int(300),
+                Value::Int(200),
                 Value::Text("explicit".to_owned())
             ],
-            vec![
-                Value::Int(4),
-                Value::Int(200),
-                Value::Text("auto".to_owned())
-            ],
         ],
-        "retrying row 1 must skip later batch row's explicit id=3 and not overwrite it"
+        "as MySQL: row 1 gets 3 after it has waited, and row 2 updates it"
     );
 
     // 3. Regular insert retry must NOT jump floor past an explicit i32::MAX in the same batch.

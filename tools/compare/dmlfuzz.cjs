@@ -46,8 +46,7 @@ const BAD = {
   en: () => pick(["'w'", '2', '0', "''"]),
 };
 // Differences that are decided and known, and so left out: there is no date 0000-00-00, which MySQL
-// stores for a bad date with IGNORE or without a strict mode; utf8mb4_bin does not pad with spaces; and
-// how many values of AUTO_INCREMENT a failed or ignored row uses up (rounds with `AUTO` may show it).
+// stores for a bad date with IGNORE or without a strict mode; and utf8mb4_bin does not pad with spaces.
 let BIN = false, AUTO = false, FK_OFF = false;
 let T; // the tables of the round: name -> { cols: [[name, kind]], gen: [names], unique: [names], parent }
 
@@ -328,11 +327,6 @@ function onlyIdsDiffer(found, history) {
   return rest(found[1]) === rest(found[2]);
 }
 
-/// Whether MySQL counts more rows for an upsert with the same result: it counts a NULL assigned to a
-/// NULL as a change if the column has a default, and an assignment that a trigger takes back.
-function onlyCountsMore(found, sql) {
-  return found?.[0] === 'AFFECTED' && found[1].affected > found[2].affected && /ON DUPLICATE KEY UPDATE/.test(sql);
-}
 async function main() {
   const minors = {};
   const stats = { seed: SEED, statements: 0, errors: 0, differences: 0, loose: 0 };
@@ -370,7 +364,7 @@ async function main() {
         stats.statements++;
         if (x.m.errno !== undefined) stats.errors++;
       }
-      loose = !!s.loose || AUTO || onlyIdsDiffer(found, history) || onlyCountsMore(found, history.at(-1));
+      loose = !!s.loose || onlyIdsDiffer(found, history);
       if (found) history.length = i + 1;
     }
     for (const c of cs) c.destroy();

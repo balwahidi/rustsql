@@ -11,7 +11,8 @@
 //! `?` runs a statement that may wait for a lock, and `.` ends one that does. A statement
 //! that waits for a table rather than for rows `-> waits for the table`. A change gives the
 //! number of affected rows as for a client with `CLIENT_FOUND_ROWS`, and warnings follow after `|`.
-//! Its info text, if the script gives one, comes last after `#`. Without `->` any success will do.
+//! Its info text, if the script gives one, comes after `#`, and the insert id of its OK packet
+//! last as `id=`. Without `->` any success will do.
 
 #![allow(dead_code)]
 
@@ -159,6 +160,9 @@ fn run_with(new_session: &mut dyn FnMut() -> Session, sc: Option<&SharedCatalog>
             if let Some(expected) = expected {
                 if expected.contains(" # ") {
                     got += &format!(" # {}", session.last_info().unwrap_or("no info"));
+                }
+                if expected.contains(" id=") {
+                    got += &format!(" id={}", session.last_ok_insert_id());
                 }
                 assert_eq!(got.trim(), expected, "\n  {name}: {sql}");
             }

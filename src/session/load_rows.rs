@@ -60,12 +60,7 @@ impl LoadOutcome {
         }
         self.warnings += outcome.warnings.len() as u64;
         self.unchecked += outcome.warnings.iter().filter(|w| w.code == 3819).count() as u64;
-        if self.ids.first_auto_id.is_none() {
-            self.ids.first_auto_id = outcome.ids.first_auto_id;
-            if outcome.ids.ok_insert_id > 0 {
-                self.ids.ok_insert_id = outcome.ids.ok_insert_id;
-            }
-        }
+        self.ids.first_auto_id = self.ids.first_auto_id.or(outcome.ids.first_auto_id);
     }
 }
 
@@ -377,10 +372,12 @@ impl Session {
             })?
         };
 
-        if let Some(id) = outcome.ids.first_auto_id {
+        let (made, last_value, has_changed) = (self.config.functions)
+            .auto_values(|auto| (auto.first_written, auto.last_value, auto.has_changed));
+        if let Some(id) = made {
             self.last_insert_id = id;
         }
-        self.last_ok_insert_id = outcome.ids.ok_insert_id;
+        self.last_ok_insert_id = made.unwrap_or(last_value * u64::from(has_changed));
         let records = file.lines - outcome.unchecked;
         let (deleted, skipped) = match plan.insert_mode {
             InsertMode::Replace => (outcome.affected.saturating_sub(records), 0),

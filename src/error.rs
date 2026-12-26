@@ -316,6 +316,17 @@ impl SqlError {
         )
     }
 
+    /// An upsert gave a row a value that is reserved for another new row.
+    pub fn auto_inc_conflict() -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1869,
+            "HY000",
+            "Auto-increment value in UPDATE conflicts with internally generated values",
+            None,
+        )
+    }
+
     pub fn data_too_long(column: &str, row_num: usize) -> Self {
         Self::new(
             ErrorCategory::RangeOverflow,

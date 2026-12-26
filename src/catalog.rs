@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::auto_values;
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::fulltext;
@@ -2543,7 +2544,8 @@ impl Table {
             }
         }
         if let Some(val) = observed_auto_inc {
-            self.next_auto_inc = self.next_auto_inc.max(val.saturating_add(1));
+            let counter = auto_values::counter_of(&self.schema, val);
+            self.next_auto_inc = self.next_auto_inc.max(counter);
         }
         Ok(())
     }
@@ -2692,7 +2694,8 @@ impl Table {
             }
         }
         if let Some(val) = max_observed_auto_inc {
-            self.next_auto_inc = self.next_auto_inc.max(val.saturating_add(1));
+            let counter = auto_values::counter_of(&self.schema, val);
+            self.next_auto_inc = self.next_auto_inc.max(counter);
         }
         Ok(())
     }
@@ -4596,48 +4599,55 @@ impl SharedCatalog {
         Arc::clone(&self.user_locks)
     }
 
-    /// Atomically reserves `count` consecutive `AUTO_INCREMENT` IDs for `table_id`, ensuring the
-    /// allocated range starts at least at `floor.max(1)`. Returns the first reserved ID.
-    pub fn reserve_auto_inc(&self, table_id: u32, floor: u64, count: u64) -> u64 {
-        let mut map = self
-            .auto_inc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = map.entry(table_id).or_insert(1);
-        let start = (*entry).max(u128::from(floor.max(1)));
-        *entry = start.saturating_add(u128::from(count));
-        self.auto_inc_dirty.store(true, Ordering::Release);
-        start.min(u128::from(u64::MAX)) as u64
-    }
-
-    /// Atomically reserves `count` consecutive `AUTO_INCREMENT` IDs for `table_id`, ensuring the
-    /// allocated range starts at least at `floor.max(1)` and its last ID does not exceed
-    /// `max_allowed`. Returns `None` without mutating the tracked counter if the reservation would
-    /// overflow `max_allowed`.
-    pub fn try_reserve_auto_inc(
+    /// Atomically reserves `need` consecutive `AUTO_INCREMENT` values of `table_id`, from the
+    /// larger of its counter, `floor` and `cursor` on. See [`auto_values::reserve`].
+    pub(crate) fn reserve_auto_block(
         &self,
         table_id: u32,
         floor: u64,
-        count: u64,
-        max_allowed: u64,
-    ) -> Option<u64> {
+        cursor: u128,
+        need: u64,
+        last: u64,
+    ) -> Result<auto_values::Block, auto_values::Exhausted> {
         let mut map = self
             .auto_inc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(table_id).or_insert(1);
-        let start = (*entry).max(u128::from(floor.max(1)));
-        if count == 0 {
-            return u64::try_from(start).ok();
-        }
-        let start = crate::stmt_env::align_auto_inc(start);
-        let end = start.checked_add(u128::from(count - 1))?;
-        if end > u128::from(max_allowed) {
-            return None;
-        }
-        *entry = end + 1;
+        let counter = (*entry)
+            .max(u128::from(floor.max(1)))
+            .min(u128::from(u64::MAX)) as u64;
+        let block = auto_values::reserve(counter, cursor, need, last)?;
+        *entry = (*entry).max(u128::from(block.counter));
         self.auto_inc_dirty.store(true, Ordering::Release);
-        Some(start as u64)
+        Ok(block)
+    }
+
+    /// Takes back reservations that left the counter of `table_id` at `after`, unless another
+    /// statement has moved it since.
+    pub(crate) fn retract_auto_inc(&self, table_id: u32, before: u64, after: u64) {
+        let mut map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&table_id)
+            && *entry == u128::from(after)
+        {
+            *entry = u128::from(before);
+        }
+    }
+
+    /// Makes the counter of `table_id` at least `next`.
+    pub(crate) fn raise_auto_inc(&self, table_id: u32, next: u64) {
+        let mut map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(table_id).or_insert(1);
+        if u128::from(next) > *entry {
+            *entry = u128::from(next);
+            self.auto_inc_dirty.store(true, Ordering::Release);
+        }
     }
 
     /// Returns the currently tracked in-memory `AUTO_INCREMENT` high-water mark for `table_id`
