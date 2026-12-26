@@ -382,6 +382,13 @@ reviewed. Open, most important first:
   workload `group_commit`, which counts them instead of failing. A half-done fix without a format change is
   commit `351aae3`: its parent chain is in this branch, its content is not. It marks the commits of a batch with
   `PageDelta` frames that change nothing. It holds debugging switches (`DBG_*`) and was not tested to the end.
+- **It can also refuse after a cut during a single commit**, or during a recovery, with `corrupt checksum`: the damaged
+  frame shows no sector that was surely unwritten (`holds_unwritten_sector`). Again nothing confirmed is lost. Seen in
+  a run with 300 cuts per workload, 6 times in about 250,000 disks (`alter`, `backup`, `index_rebuild`), not in the
+  normal run:
+  `RUSTSQL_POWER_LOSS_SEED=11 RUSTSQL_POWER_LOSS_CUTS=300 cargo test --release --test power_loss -- --nocapture`.
+  In that long run the two `negative` tests of the backup also fail with "no sync was taken away": they stop after
+  20 cuts, before the backup begins, so that is a fault of the tests.
 - **A replica whose promotion was cut by a crash is refused for good** if its log had been lost and replaced by an
   empty one before (`check_not_behind` in `src/storage/mod.rs`, called from `promote_replica_offline`).
 - `check`, `doctor` and `dump` accept an older `rustsql.db` beside a newer archive, which `serve` refuses.
