@@ -1,0 +1,933 @@
+-- Scripted interleavings for lockfuzz.cjs; the format is described at the top of that file.
+setup: CREATE TABLE t (id INT PRIMARY KEY, v INT, u INT, x INT, KEY kv (v), UNIQUE KEY ku (u))
+setup: INSERT INTO t VALUES (10,10,10,0),(20,20,20,0),(30,20,30,0),(40,40,40,0),(50,50,50,0)
+
+# point in the primary key
+iso: rr rc
+begin: A B C
+A: SELECT * FROM t WHERE id = 20 FOR UPDATE
+B: INSERT INTO t VALUES (15,1,1,0)
+B: INSERT INTO t VALUES (25,2,2,0)
+C: UPDATE t SET x = 1 WHERE id = 20
+A: COMMIT
+
+# missing point locks the gap, and gap locks do not conflict
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t WHERE id = 25 FOR UPDATE
+B: SELECT * FROM t WHERE id = 26 FOR UPDATE
+C: UPDATE t SET x = 1 WHERE id = 30
+D: INSERT INTO t VALUES (22,1,1,0)
+A: COMMIT
+B: COMMIT
+
+# missing point past the last row
+iso: rr rc
+begin: A B C
+A: DELETE FROM t WHERE id = 99
+B: INSERT INTO t VALUES (45,1,1,0)
+C: INSERT INTO t VALUES (60,2,2,0)
+A: COMMIT
+
+# missing point before the first row
+begin: A B C
+A: UPDATE t SET x = 1 WHERE id = 5
+B: INSERT INTO t VALUES (15,1,1,0)
+C: INSERT INTO t VALUES (1,2,2,0)
+A: COMMIT
+
+# IN list of rows that exist
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t WHERE id IN (20,40) FOR UPDATE
+B: INSERT INTO t VALUES (25,1,1,0)
+B: UPDATE t SET x = 1 WHERE id = 30
+C: INSERT INTO t VALUES (35,2,2,0)
+D: UPDATE t SET x = 2 WHERE id = 40
+A: COMMIT
+
+# IN list with missing values
+begin: A B C D
+A: SELECT * FROM t WHERE id IN (15,30,55) FOR SHARE
+B: INSERT INTO t VALUES (25,1,1,0)
+B: INSERT INTO t VALUES (12,2,2,0)
+C: INSERT INTO t VALUES (60,3,3,0)
+D: UPDATE t SET x = 1 WHERE id = 20
+A: COMMIT
+
+# range between two rows, both bounds open
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t WHERE id > 20 AND id < 40 FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 20
+B: INSERT INTO t VALUES (15,1,1,0)
+C: UPDATE t SET x = 2 WHERE id = 40
+D: INSERT INTO t VALUES (45,2,2,0)
+D: INSERT INTO t VALUES (35,3,3,0)
+A: COMMIT
+
+# range from a row that exists, with >= and <=
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t WHERE id >= 20 AND id <= 30 FOR UPDATE
+B: INSERT INTO t VALUES (15,1,1,0)
+B: INSERT INTO t VALUES (35,2,2,0)
+C: UPDATE t SET x = 1 WHERE id = 40
+D: INSERT INTO t VALUES (25,3,3,0)
+A: COMMIT
+
+# range to the end with >
+begin: A B C D
+A: SELECT * FROM t WHERE id > 30 FOR UPDATE
+B: INSERT INTO t VALUES (25,1,1,0)
+B: UPDATE t SET x = 1 WHERE id = 30
+C: INSERT INTO t VALUES (35,2,2,0)
+D: INSERT INTO t VALUES (99,3,3,0)
+A: COMMIT
+
+# range to the end with >=
+begin: A B C D
+A: SELECT * FROM t WHERE id >= 30 FOR UPDATE
+B: INSERT INTO t VALUES (25,1,1,0)
+C: UPDATE t SET x = 1 WHERE id = 30
+D: INSERT INTO t VALUES (99,2,2,0)
+A: COMMIT
+
+# range from the start with <
+begin: A B C D
+A: SELECT * FROM t WHERE id < 30 FOR UPDATE
+B: INSERT INTO t VALUES (1,1,1,0)
+C: UPDATE t SET x = 1 WHERE id = 30
+D: INSERT INTO t VALUES (35,2,2,0)
+A: COMMIT
+
+# range from the start with <=
+begin: A B C D
+A: SELECT * FROM t WHERE id <= 30 FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 40
+B: INSERT INTO t VALUES (35,1,1,0)
+C: UPDATE t SET x = 2 WHERE id = 30
+D: INSERT INTO t VALUES (5,2,2,0)
+A: COMMIT
+
+# range whose bounds are no rows
+begin: A B C D
+A: UPDATE t SET x = x + 1 WHERE id BETWEEN 15 AND 35
+B: INSERT INTO t VALUES (5,1,1,0)
+B: INSERT INTO t VALUES (45,2,2,0)
+C: INSERT INTO t VALUES (12,3,3,0)
+D: UPDATE t SET x = 9 WHERE id = 40
+A: COMMIT
+
+# empty range inside one gap
+begin: A B C
+A: SELECT * FROM t WHERE id > 22 AND id < 28 FOR UPDATE
+B: INSERT INTO t VALUES (35,1,1,0)
+B: UPDATE t SET x = 1 WHERE id = 30
+C: INSERT INTO t VALUES (21,2,2,0)
+A: COMMIT
+
+# equal in a secondary index
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (kv) WHERE v = 20 FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 40
+B: INSERT INTO t VALUES (15,45,1,0)
+C: INSERT INTO t VALUES (5,15,2,0)
+D: INSERT INTO t VALUES (35,25,3,0)
+A: COMMIT
+
+# entries with the same value are ordered by the primary key
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (kv) WHERE v = 20 FOR UPDATE
+B: INSERT INTO t VALUES (5,10,1,0)
+C: INSERT INTO t VALUES (15,10,2,0)
+D: INSERT INTO t VALUES (45,20,3,0)
+A: COMMIT
+
+# missing value in a secondary index
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (kv) WHERE v = 30 FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 40
+B: UPDATE t SET x = 1 WHERE id = 30
+C: INSERT INTO t VALUES (25,30,1,0)
+D: INSERT INTO t VALUES (55,45,2,0)
+A: COMMIT
+
+# range to the end of a secondary index
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (kv) WHERE v > 20 FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 30
+B: INSERT INTO t VALUES (5,15,1,0)
+C: INSERT INTO t VALUES (35,20,2,0)
+D: UPDATE t SET x = 2 WHERE id = 50
+A: COMMIT
+
+# range from the start of a secondary index locks the next entry, not its row
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (kv) WHERE v <= 20 FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 40
+C: UPDATE t SET v = 45 WHERE id = 40
+D: INSERT INTO t VALUES (60,45,1,0)
+A: COMMIT
+
+# UPDATE over a secondary range locks the row of the next entry too
+iso: rr rc
+begin: A B C D
+A: UPDATE t SET x = x + 1 WHERE v <= 20
+B: UPDATE t SET x = 9 WHERE id = 50
+C: UPDATE t SET x = 9 WHERE id = 40
+D: INSERT INTO t VALUES (60,45,1,0)
+A: COMMIT
+
+# a locking read of the index alone locks the row of the next entry too
+begin: A B C D
+A: SELECT v, id FROM t FORCE INDEX (kv) WHERE v <= 20 FOR UPDATE
+B: SELECT * FROM t WHERE id = 50 FOR UPDATE
+C: SELECT * FROM t WHERE id = 40 FOR UPDATE
+D: INSERT INTO t VALUES (60,45,1,0)
+A: COMMIT
+
+# IN list in a secondary index
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (kv) WHERE v IN (10,40) FOR UPDATE
+B: INSERT INTO t VALUES (15,15,1,0)
+C: INSERT INTO t VALUES (25,25,2,0)
+D: UPDATE t SET x = 1 WHERE id = 20
+A: COMMIT
+
+# ORDER BY DESC LIMIT in a secondary index
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (kv) WHERE v < 50 ORDER BY v DESC, id DESC LIMIT 1 FOR UPDATE
+B: INSERT INTO t VALUES (60,55,1,0)
+B: INSERT INTO t VALUES (70,35,2,0)
+C: INSERT INTO t VALUES (80,45,3,0)
+D: UPDATE t SET x = 1 WHERE id = 30
+A: COMMIT
+
+# LIMIT without an index stops at the last row taken
+iso: rr rc
+begin: A B C D
+A: DELETE FROM t WHERE x = 0 LIMIT 2
+B: UPDATE t SET x = 1 WHERE id = 30
+C: INSERT INTO t VALUES (15,1,1,0)
+D: INSERT INTO t VALUES (25,2,2,0)
+A: COMMIT
+
+# BETWEEN in a secondary index
+begin: A B C D
+A: DELETE FROM t WHERE v BETWEEN 25 AND 45
+B: UPDATE t SET x = 1 WHERE id = 30
+B: INSERT INTO t VALUES (60,55,1,0)
+C: INSERT INTO t VALUES (35,22,2,0)
+D: UPDATE t SET x = 2 WHERE id = 50
+A: COMMIT
+
+# equal in a unique index
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (ku) WHERE u = 20 FOR UPDATE
+B: INSERT INTO t VALUES (15,1,15,0)
+B: INSERT INTO t VALUES (25,1,25,0)
+C: UPDATE t SET x = 1 WHERE id = 20
+D: INSERT INTO t VALUES (60,1,20,0)
+A: COMMIT
+
+# missing value in a unique index
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (ku) WHERE u = 25 FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 30
+B: INSERT INTO t VALUES (60,1,35,0)
+C: INSERT INTO t VALUES (70,1,22,0)
+A: COMMIT
+
+# range in a unique index
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (ku) WHERE u > 20 AND u < 40 FOR UPDATE
+B: INSERT INTO t VALUES (60,1,15,0)
+B: UPDATE t SET x = 1 WHERE id = 20
+C: INSERT INTO t VALUES (70,1,35,0)
+D: UPDATE t SET x = 2 WHERE id = 40
+A: COMMIT
+
+# a share read of the index alone locks no rows
+iso: rr rc
+begin: A B C
+A: SELECT v, id FROM t FORCE INDEX (kv) WHERE v = 20 FOR SHARE
+B: UPDATE t SET x = 1 WHERE id = 20
+C: UPDATE t SET v = 25 WHERE id = 30
+A: COMMIT
+
+# LIMIT in the primary key
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t WHERE id > 10 ORDER BY id LIMIT 2 FOR UPDATE
+B: INSERT INTO t VALUES (35,1,1,0)
+B: UPDATE t SET x = 1 WHERE id = 40
+C: INSERT INTO t VALUES (25,2,2,0)
+D: INSERT INTO t VALUES (5,3,3,0)
+A: COMMIT
+
+# LIMIT in a secondary index
+begin: A B C D
+A: UPDATE t SET x = x + 1 WHERE v >= 20 ORDER BY v, id LIMIT 1
+B: INSERT INTO t VALUES (25,25,1,0)
+B: UPDATE t SET x = 1 WHERE id = 30
+C: INSERT INTO t VALUES (15,20,2,0)
+A: COMMIT
+
+# ORDER BY DESC over a range
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t WHERE id > 20 AND id < 40 ORDER BY id DESC FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 20
+C: UPDATE t SET x = 2 WHERE id = 40
+D: INSERT INTO t VALUES (45,1,1,0)
+D: INSERT INTO t VALUES (25,2,2,0)
+A: COMMIT
+
+# ORDER BY DESC LIMIT from the end
+begin: A B C D
+A: SELECT * FROM t ORDER BY id DESC LIMIT 1 FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 40
+B: INSERT INTO t VALUES (35,1,1,0)
+C: INSERT INTO t VALUES (45,2,2,0)
+D: INSERT INTO t VALUES (99,3,3,0)
+A: COMMIT
+
+# ORDER BY DESC in a secondary index
+begin: A B C D
+A: SELECT * FROM t FORCE INDEX (kv) WHERE v <= 20 ORDER BY v DESC, id DESC FOR UPDATE
+B: UPDATE t SET x = 1 WHERE id = 40
+B: INSERT INTO t VALUES (60,45,1,0)
+C: INSERT INTO t VALUES (35,30,2,0)
+D: INSERT INTO t VALUES (1,5,3,0)
+A: COMMIT
+
+# no index locks every row and every gap
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM t WHERE x = 7 FOR UPDATE
+B: INSERT INTO t VALUES (15,1,1,0)
+C: UPDATE t SET v = 11 WHERE id = 10
+D: INSERT INTO t VALUES (99,2,2,0)
+A: COMMIT
+
+# rows that do not match are given back under READ COMMITTED only
+iso: rr rc
+begin: A B C
+A: UPDATE t SET x = 1 WHERE x = 0 AND id % 20 = 0
+B: SELECT * FROM t WHERE id = 30 FOR UPDATE
+C: SELECT * FROM t WHERE id = 20 FOR UPDATE
+A: COMMIT
+
+# UPDATE passes a locked row that does not match under READ COMMITTED only
+iso: rr rc
+begin: A B C
+A: UPDATE t SET x = 1 WHERE id = 20
+B: UPDATE t SET v = v WHERE x = 9
+C: DELETE FROM t WHERE x = 9
+A: COMMIT
+
+# no primary key
+setup: CREATE TABLE n (v INT, x INT, KEY kv (v))
+setup: INSERT INTO n VALUES (10,1),(20,2),(30,3)
+iso: rr rc
+begin: A B C
+A: SELECT * FROM n WHERE x = 2 FOR UPDATE
+B: INSERT INTO n VALUES (25,4)
+C: UPDATE n SET x = 9 WHERE v = 10
+A: COMMIT
+
+# no primary key, through a secondary index
+setup: CREATE TABLE n (v INT, x INT, KEY kv (v))
+setup: INSERT INTO n VALUES (10,1),(20,2),(30,3)
+begin: A B C D
+A: DELETE FROM n WHERE v = 20
+B: INSERT INTO n VALUES (35,4)
+B: UPDATE n SET x = 9 WHERE v = 30
+C: INSERT INTO n VALUES (15,5)
+D: INSERT INTO n VALUES (5,6)
+A: COMMIT
+
+# composite primary key, prefix
+setup: CREATE TABLE c (a INT, b INT, x INT, PRIMARY KEY (a, b))
+setup: INSERT INTO c VALUES (10,10,0),(20,10,0),(20,30,0),(30,10,0)
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM c WHERE a = 20 FOR UPDATE
+B: UPDATE c SET x = 1 WHERE a = 10 AND b = 10
+B: INSERT INTO c VALUES (30,20,0)
+C: INSERT INTO c VALUES (20,40,0)
+D: INSERT INTO c VALUES (10,20,0)
+A: COMMIT
+
+# composite primary key, all columns
+setup: CREATE TABLE c (a INT, b INT, x INT, PRIMARY KEY (a, b))
+setup: INSERT INTO c VALUES (10,10,0),(20,10,0),(20,30,0),(30,10,0)
+begin: A B C D
+A: SELECT * FROM c WHERE a = 20 AND b = 10 FOR UPDATE
+B: INSERT INTO c VALUES (20,5,0)
+B: INSERT INTO c VALUES (20,20,0)
+C: SELECT * FROM c WHERE a = 20 AND b = 20 FOR UPDATE
+D: UPDATE c SET x = 1 WHERE a = 20 AND b = 10
+A: COMMIT
+
+# composite primary key, range in the second column
+setup: CREATE TABLE c (a INT, b INT, x INT, PRIMARY KEY (a, b))
+setup: INSERT INTO c VALUES (10,10,0),(20,10,0),(20,30,0),(30,10,0)
+begin: A B C D
+A: SELECT * FROM c WHERE a = 20 AND b > 10 FOR UPDATE
+B: UPDATE c SET x = 1 WHERE a = 20 AND b = 10
+B: INSERT INTO c VALUES (20,5,0)
+C: INSERT INTO c VALUES (30,5,0)
+D: UPDATE c SET x = 2 WHERE a = 30 AND b = 10
+A: COMMIT
+
+# text key
+setup: CREATE TABLE s (k VARCHAR(10) PRIMARY KEY, x INT)
+setup: INSERT INTO s VALUES ('b',0),('d',0),('f',0)
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM s WHERE k = 'D' FOR UPDATE
+B: INSERT INTO s VALUES ('c',0)
+C: INSERT INTO s VALUES ('D',1)
+D: SELECT * FROM s WHERE k = 'e' FOR UPDATE
+A: COMMIT
+
+# range of a text key
+setup: CREATE TABLE s (k VARCHAR(10) PRIMARY KEY, x INT)
+setup: INSERT INTO s VALUES ('b',0),('d',0),('f',0),('h',0)
+begin: A B C D
+A: SELECT * FROM s WHERE k BETWEEN 'C' AND 'e' FOR UPDATE
+B: INSERT INTO s VALUES ('g',0)
+C: INSERT INTO s VALUES ('Cz',0)
+D: UPDATE s SET x = 1 WHERE k = 'f'
+A: COMMIT
+
+# inserts into one gap do not wait for each other
+iso: rr rc ser
+begin: A B C
+A: INSERT INTO t VALUES (22,22,22,0)
+B: INSERT INTO t VALUES (24,24,24,0)
+C: INSERT INTO t VALUES (26,26,26,0)
+A: COMMIT
+B: COMMIT
+
+# INSERT behind a next-key lock that is itself waiting
+iso: rr rc
+begin: A B C
+A: UPDATE t SET x = 1 WHERE id = 30
+B: SELECT * FROM t WHERE id > 20 AND id <= 30 FOR UPDATE
+C: INSERT INTO t VALUES (25,1,1,0)
+A: COMMIT
+B: COMMIT
+
+# two holders of one gap both insert
+iso: rr rc ser
+begin: A B
+A: SELECT * FROM t WHERE id = 25 FOR UPDATE
+B: SELECT * FROM t WHERE id = 26 FOR UPDATE
+A: INSERT INTO t VALUES (25,1,1,0)
+B: INSERT INTO t VALUES (26,2,2,0)
+A: COMMIT
+B: COMMIT
+
+# duplicate in the primary key leaves a shared lock
+iso: rr rc
+begin: A B C D
+A: INSERT INTO t VALUES (30,1,1,0)
+B: SELECT * FROM t WHERE id = 30 FOR SHARE
+C: INSERT INTO t VALUES (25,2,2,0)
+D: UPDATE t SET x = 1 WHERE id = 30
+A: COMMIT
+B: COMMIT
+
+# duplicate in a unique key leaves a shared next-key lock
+iso: rr rc
+begin: A B C D
+A: INSERT INTO t VALUES (60,1,30,0)
+B: INSERT INTO t VALUES (70,1,35,0)
+C: INSERT INTO t VALUES (80,1,25,0)
+D: UPDATE t SET x = 1 WHERE id = 30
+A: COMMIT
+
+# duplicate of an uncommitted insert waits for the commit
+iso: rr rc
+begin: A B
+A: INSERT INTO t VALUES (25,1,1,0)
+B: INSERT INTO t VALUES (25,2,2,0)
+A: COMMIT
+B: COMMIT
+
+# duplicate of an uncommitted unique key, rolled back
+iso: rr rc
+begin: A B
+A: INSERT INTO t VALUES (25,1,25,0)
+B: INSERT INTO t VALUES (26,2,25,0)
+A: ROLLBACK
+B: COMMIT
+
+# three inserters of one key, the first rolls back; the lighter of the others is the victim
+iso: rr rc
+begin: A B C
+A: INSERT INTO t VALUES (25,1,1,0)
+B: UPDATE t SET x = 1 WHERE id = 40
+B: INSERT INTO t VALUES (25,2,2,0)
+C: INSERT INTO t VALUES (25,3,3,0)
+A: ROLLBACK
+B: COMMIT
+C: COMMIT
+
+# REPLACE of an existing row
+iso: rr rc
+begin: A B C D
+A: REPLACE INTO t VALUES (30,35,30,9)
+B: INSERT INTO t VALUES (25,1,1,0)
+C: INSERT INTO t VALUES (35,2,2,0)
+D: SELECT * FROM t WHERE id = 30 FOR SHARE
+A: COMMIT
+
+# REPLACE that removes a row by its unique key
+iso: rr rc
+begin: A B C D
+A: REPLACE INTO t VALUES (60,1,30,9)
+B: INSERT INTO t VALUES (70,1,25,0)
+C: UPDATE t SET x = 1 WHERE id = 30
+D: INSERT INTO t VALUES (80,1,45,0)
+A: COMMIT
+
+# ON DUPLICATE KEY UPDATE on the primary key
+iso: rr rc
+begin: A B C D
+A: INSERT INTO t VALUES (30,1,1,0) ON DUPLICATE KEY UPDATE x = x + 1
+B: INSERT INTO t VALUES (25,2,2,0)
+C: INSERT INTO t VALUES (30,3,3,0) ON DUPLICATE KEY UPDATE x = x + 10
+D: SELECT * FROM t WHERE id = 40 FOR UPDATE
+A: COMMIT
+
+# ON DUPLICATE KEY UPDATE on a unique key
+iso: rr rc
+begin: A B C
+A: INSERT INTO t VALUES (60,1,30,0) ON DUPLICATE KEY UPDATE x = x + 1
+B: INSERT INTO t VALUES (70,1,25,0)
+C: UPDATE t SET x = 5 WHERE id = 30
+A: COMMIT
+
+# INSERT IGNORE of a duplicate
+iso: rr rc
+begin: A B C
+A: INSERT IGNORE INTO t VALUES (30,1,1,0),(35,35,35,0)
+B: UPDATE t SET x = 1 WHERE id = 30
+C: INSERT INTO t VALUES (25,2,2,0)
+A: COMMIT
+
+# UPDATE moves a secondary key into a locked gap
+iso: rr rc
+begin: A B C
+A: SELECT * FROM t FORCE INDEX (kv) WHERE v = 30 FOR UPDATE
+B: UPDATE t SET v = 45 WHERE id = 10
+C: UPDATE t SET v = 30 WHERE id = 50
+A: COMMIT
+
+# UPDATE moves the primary key into a locked gap
+iso: rr rc
+begin: A B C
+A: SELECT * FROM t WHERE id = 25 FOR UPDATE
+B: UPDATE t SET id = 45 WHERE id = 10
+C: UPDATE t SET id = 26 WHERE id = 50
+A: COMMIT
+
+# UPDATE moves a unique key into a locked range
+begin: A B C
+A: SELECT * FROM t FORCE INDEX (ku) WHERE u > 30 AND u < 40 FOR UPDATE
+B: UPDATE t SET u = 25 WHERE id = 10
+C: UPDATE t SET u = 35 WHERE id = 50
+A: COMMIT
+
+# a scan meets an uncommitted insert
+iso: rr rc
+begin: A B
+A: INSERT INTO t VALUES (25,25,25,0)
+B: SELECT * FROM t WHERE id > 20 AND id < 30 FOR UPDATE
+A: COMMIT
+
+# a scan meets an uncommitted insert that is rolled back
+iso: rr rc
+begin: A B C
+A: INSERT INTO t VALUES (25,25,25,0)
+B: SELECT * FROM t WHERE id BETWEEN 22 AND 28 FOR UPDATE
+A: ROLLBACK
+C: INSERT INTO t VALUES (27,1,1,0)
+
+# a scan meets an uncommitted update that makes a row match
+iso: rr rc
+begin: A B
+A: UPDATE t SET v = 20 WHERE id = 40
+B: SELECT * FROM t FORCE INDEX (kv) WHERE v = 20 FOR UPDATE
+A: COMMIT
+
+# a scan meets an uncommitted update that makes a row stop matching
+iso: rr rc
+begin: A B C
+A: UPDATE t SET v = 45 WHERE id = 30
+B: DELETE FROM t WHERE v = 20
+A: COMMIT
+C: INSERT INTO t VALUES (35,20,1,0)
+
+# a scan meets an uncommitted delete
+iso: rr rc
+begin: A B C
+A: DELETE FROM t WHERE id = 30
+B: SELECT * FROM t WHERE id > 20 AND id < 45 FOR UPDATE
+A: COMMIT
+C: INSERT INTO t VALUES (35,1,1,0)
+
+# DELETE, then another session inserts the same key
+iso: rr rc
+begin: A B
+A: DELETE FROM t WHERE id = 30
+B: INSERT INTO t VALUES (30,1,1,0)
+A: COMMIT
+
+# DELETE, then INSERT of the same key by the same transaction
+iso: rr rc
+begin: A B C
+A: DELETE FROM t WHERE id = 30
+A: INSERT INTO t VALUES (30,30,30,1)
+B: INSERT INTO t VALUES (25,1,1,0)
+C: SELECT * FROM t WHERE id = 30 FOR UPDATE
+A: ROLLBACK
+
+# a statement that fails keeps its locks
+iso: rr rc
+begin: A B C
+A: INSERT INTO t VALUES (26,1,1,0),(20,1,2,0)
+B: UPDATE t SET x = 1 WHERE id = 20
+C: INSERT INTO t VALUES (26,1,3,0)
+A: COMMIT
+
+# the key that a failed statement had inserted stays locked as a gap, under REPEATABLE READ
+iso: rr rc
+begin: A B C
+A: INSERT INTO t VALUES (99,1,1,0),(20,1,2,0)
+B: INSERT INTO t VALUES (45,2,3,0)
+C: INSERT INTO t VALUES (60,3,4,0)
+A: COMMIT
+
+# ROLLBACK TO SAVEPOINT keeps row locks
+iso: rr rc
+begin: A B
+A: SELECT * FROM t WHERE id = 10 FOR UPDATE
+A: SAVEPOINT s
+A: UPDATE t SET x = 9 WHERE id = 20
+A: ROLLBACK TO s
+B: UPDATE t SET x = x + 1 WHERE id = 20
+A: COMMIT
+
+# ROLLBACK TO SAVEPOINT of an insert leaves its gap locked
+iso: rr rc
+begin: A B C
+A: SELECT * FROM t WHERE id = 10 FOR UPDATE
+A: SAVEPOINT s
+A: INSERT INTO t VALUES (99,1,1,0)
+A: ROLLBACK TO s
+B: INSERT INTO t VALUES (99,2,2,0)
+C: INSERT INTO t VALUES (60,3,3,0)
+A: COMMIT
+
+# a savepoint from before the first lock takes everything back, gaps and all
+iso: rr rc
+begin: A B C
+A: SAVEPOINT s
+A: UPDATE t SET x = 9 WHERE id >= 40
+A: INSERT INTO t VALUES (99,1,1,0)
+A: ROLLBACK TO s
+B: UPDATE t SET x = x + 1 WHERE id = 40
+C: INSERT INTO t VALUES (60,3,3,0)
+A: COMMIT
+
+# a child row locks its parent
+setup: CREATE TABLE p (id INT PRIMARY KEY, x INT)
+setup: CREATE TABLE c (id INT PRIMARY KEY, pid INT, x INT, KEY kp (pid), FOREIGN KEY (pid) REFERENCES p (id))
+setup: INSERT INTO p VALUES (10,0),(20,0),(30,0)
+setup: INSERT INTO c VALUES (1,10,0),(2,30,0)
+iso: rr rc
+begin: A B C D
+A: INSERT INTO c VALUES (3,20,0)
+B: SELECT * FROM p WHERE id = 20 FOR SHARE
+C: INSERT INTO p VALUES (25,0)
+D: DELETE FROM p WHERE id = 20
+A: COMMIT
+B: COMMIT
+
+# a cascade locks the range of children
+setup: CREATE TABLE p (id INT PRIMARY KEY, x INT)
+setup: CREATE TABLE c (id INT PRIMARY KEY, pid INT, x INT, KEY kp (pid), FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE)
+setup: INSERT INTO p VALUES (10,0),(20,0),(30,0),(40,0)
+setup: INSERT INTO c VALUES (1,10,0),(2,20,0),(3,40,0)
+iso: rr rc
+begin: A B C D
+A: DELETE FROM p WHERE id = 20
+B: INSERT INTO c VALUES (4,10,0)
+C: UPDATE c SET x = 1 WHERE id = 3
+D: INSERT INTO c VALUES (5,20,0)
+A: COMMIT
+
+# ON UPDATE CASCADE and a child inserted meanwhile
+setup: CREATE TABLE p (id INT PRIMARY KEY, x INT)
+setup: CREATE TABLE c (id INT PRIMARY KEY, pid INT, x INT, KEY kp (pid), FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE)
+setup: INSERT INTO p VALUES (10,0),(20,0),(30,0)
+setup: INSERT INTO c VALUES (1,10,0),(2,20,0)
+begin: A B C
+A: UPDATE p SET id = 25 WHERE id = 20
+B: INSERT INTO c VALUES (3,25,0)
+C: UPDATE c SET x = 1 WHERE id = 2
+A: COMMIT
+
+# a refused delete of a parent keeps its locks
+setup: CREATE TABLE p (id INT PRIMARY KEY, x INT)
+setup: CREATE TABLE c (id INT PRIMARY KEY, pid INT, x INT, KEY kp (pid), FOREIGN KEY (pid) REFERENCES p (id))
+setup: INSERT INTO p VALUES (10,0),(20,0),(30,0)
+setup: INSERT INTO c VALUES (1,10,0),(2,30,0)
+iso: rr rc
+begin: A B C D
+A: DELETE FROM p WHERE id = 30
+B: UPDATE p SET x = 1 WHERE id = 30
+C: UPDATE c SET x = 1 WHERE id = 2
+D: INSERT INTO c VALUES (3,30,0)
+A: COMMIT
+
+# a child of a missing parent locks the gap of the parent
+setup: CREATE TABLE p (id INT PRIMARY KEY, x INT)
+setup: CREATE TABLE c (id INT PRIMARY KEY, pid INT, x INT, KEY kp (pid), FOREIGN KEY (pid) REFERENCES p (id))
+setup: INSERT INTO p VALUES (10,0),(30,0)
+iso: rr rc
+begin: A B C
+A: INSERT INTO c VALUES (1,20,0)
+B: INSERT INTO p VALUES (35,0)
+C: INSERT INTO p VALUES (20,0)
+A: COMMIT
+
+# INSERT ... SELECT locks what it reads under REPEATABLE READ
+also: CREATE TABLE d (id INT PRIMARY KEY, v INT)
+iso: rr rc
+begin: A B C D
+A: INSERT INTO d SELECT id, v FROM t WHERE id >= 20 AND id <= 30
+B: UPDATE t SET x = 1 WHERE id = 40
+C: INSERT INTO t VALUES (25,1,1,0)
+D: UPDATE t SET x = 2 WHERE id = 20
+A: COMMIT
+
+# subquery in UPDATE
+also: CREATE TABLE d (id INT PRIMARY KEY, v INT)
+also: INSERT INTO d VALUES (10,0),(20,0)
+iso: rr rc
+begin: A B C D
+A: UPDATE d SET v = (SELECT COUNT(*) FROM t WHERE t.id > 30) WHERE id = 10
+B: UPDATE t SET x = 1 WHERE id = 20
+C: INSERT INTO t VALUES (99,1,1,0)
+D: UPDATE t SET x = 2 WHERE id = 50
+A: COMMIT
+
+# subquery in DELETE
+also: CREATE TABLE d (id INT PRIMARY KEY, v INT)
+also: INSERT INTO d VALUES (20,0),(25,0),(60,0)
+iso: rr rc
+begin: A B C D
+A: DELETE FROM d WHERE id IN (SELECT id FROM t WHERE v = 20)
+B: UPDATE t SET x = 1 WHERE id = 50
+B: INSERT INTO t VALUES (15,20,1,0)
+C: UPDATE t SET x = 2 WHERE id = 20
+D: INSERT INTO d VALUES (22,0)
+A: COMMIT
+
+# UPDATE of two tables
+also: CREATE TABLE d (id INT PRIMARY KEY, v INT)
+also: INSERT INTO d VALUES (20,0),(40,0),(60,0)
+iso: rr rc
+begin: A B C D
+A: UPDATE t JOIN d ON d.id = t.id SET t.x = 1 WHERE t.id = 20
+B: UPDATE d SET v = 1 WHERE id = 40
+C: SELECT * FROM d WHERE id = 20 FOR SHARE
+D: UPDATE t SET x = 9 WHERE id = 20
+A: COMMIT
+
+# DELETE from two tables
+also: CREATE TABLE d (id INT PRIMARY KEY, v INT)
+also: INSERT INTO d VALUES (20,0),(40,0),(60,0)
+iso: rr rc
+begin: A B C D
+A: DELETE t, d FROM t JOIN d ON d.id = t.id WHERE d.id = 40
+B: UPDATE d SET v = 1 WHERE id = 20
+C: INSERT INTO t VALUES (40,1,1,0)
+D: INSERT INTO d VALUES (45,0)
+A: COMMIT
+
+# FOR UPDATE inside a subquery
+also: CREATE TABLE d (id INT PRIMARY KEY, v INT)
+also: INSERT INTO d VALUES (20,0),(40,0)
+iso: rr rc
+begin: A B C
+A: SELECT * FROM d WHERE id IN (SELECT id FROM t WHERE id = 20 FOR UPDATE)
+B: UPDATE d SET v = 1 WHERE id = 20
+C: UPDATE t SET x = 1 WHERE id = 20
+A: COMMIT
+
+# FOR SHARE in a derived table and in a scalar subquery
+iso: rr rc
+begin: A B C D
+A: SELECT * FROM (SELECT id FROM t WHERE id > 30 FOR SHARE) q
+A: SELECT (SELECT x FROM t WHERE id = 10 FOR UPDATE)
+B: UPDATE t SET x = 1 WHERE id = 20
+C: UPDATE t SET x = 2 WHERE id = 10
+D: INSERT INTO t VALUES (45,1,1,0)
+A: COMMIT
+
+# locking clauses of the parts of a UNION
+iso: rr rc
+begin: A B C D
+A: (SELECT id FROM t WHERE id = 20 FOR UPDATE) UNION ALL (SELECT id FROM t WHERE id = 40 FOR SHARE)
+B: SELECT * FROM t WHERE id = 40 FOR SHARE
+C: UPDATE t SET x = 1 WHERE id = 40
+D: UPDATE t SET x = 2 WHERE id = 20
+A: COMMIT
+B: COMMIT
+
+# join that locks one of its tables with OF
+also: CREATE TABLE d (id INT PRIMARY KEY, v INT)
+also: INSERT INTO d VALUES (20,0),(40,0)
+iso: rr rc
+begin: A B C
+A: SELECT * FROM t JOIN d ON d.id = t.id WHERE t.id = 20 FOR UPDATE OF d
+B: UPDATE t SET x = 1 WHERE id = 20
+C: UPDATE d SET v = 1 WHERE id = 20
+A: COMMIT
+
+# plain reads under SERIALIZABLE lock what they read
+iso: ser
+begin: A B C D
+A: SELECT * FROM t WHERE id > 20 AND id < 40
+B: SELECT * FROM t WHERE id = 30
+C: UPDATE t SET x = 1 WHERE id = 30
+D: INSERT INTO t VALUES (25,1,1,0)
+A: COMMIT
+B: COMMIT
+
+# write skew under SERIALIZABLE ends in a deadlock
+iso: ser
+begin: A B
+A: SELECT SUM(v) FROM t
+B: SELECT SUM(v) FROM t
+A: UPDATE t SET v = v - 1 WHERE id = 10
+B: UPDATE t SET v = v - 1 WHERE id = 20
+A: COMMIT
+B: COMMIT
+
+# a plain read under SERIALIZABLE in autocommit does not lock
+iso: ser
+begin: A
+A: UPDATE t SET x = 1 WHERE id = 20
+B: SELECT * FROM t WHERE id = 20
+A: COMMIT
+
+# deadlock, the one that closes the circle has changed more rows
+iso: rr rc
+begin: A B
+A: UPDATE t SET x = 1 WHERE id = 10
+B: UPDATE t SET x = 1 WHERE id = 20
+B: UPDATE t SET x = 1 WHERE id IN (30,40,50)
+A: UPDATE t SET x = 2 WHERE id = 20
+B: UPDATE t SET x = 2 WHERE id = 10
+A: COMMIT
+B: COMMIT
+
+# deadlock, the one that waits already has changed more rows
+iso: rr rc
+begin: A B
+A: UPDATE t SET x = 1 WHERE id = 10
+B: UPDATE t SET x = 1 WHERE id = 20
+A: UPDATE t SET x = 1 WHERE id IN (30,40,50)
+A: UPDATE t SET x = 2 WHERE id = 20
+B: UPDATE t SET x = 2 WHERE id = 10
+A: COMMIT
+B: COMMIT
+
+# deadlock of equal weights
+iso: rr rc
+begin: A B
+A: UPDATE t SET x = 1 WHERE id = 10
+B: UPDATE t SET x = 1 WHERE id = 20
+A: UPDATE t SET x = 2 WHERE id = 20
+B: UPDATE t SET x = 2 WHERE id = 10
+A: COMMIT
+B: COMMIT
+
+# deadlock weighs locks without changes too
+iso: rr rc
+begin: A B
+A: SELECT * FROM t WHERE id = 10 FOR UPDATE
+B: SELECT * FROM t WHERE id >= 20 FOR UPDATE
+A: UPDATE t SET x = 2 WHERE id = 20
+B: UPDATE t SET x = 2 WHERE id = 10
+A: COMMIT
+B: COMMIT
+
+# deadlock of three
+iso: rr rc
+begin: A B C
+A: UPDATE t SET x = 1 WHERE id = 10
+B: UPDATE t SET x = 1 WHERE id = 20
+C: UPDATE t SET x = 1 WHERE id = 30
+C: UPDATE t SET x = 1 WHERE id = 40
+A: UPDATE t SET x = 2 WHERE id = 20
+B: UPDATE t SET x = 2 WHERE id = 30
+C: UPDATE t SET x = 2 WHERE id = 10
+B: COMMIT
+A: COMMIT
+C: COMMIT
+
+# NOWAIT and SKIP LOCKED on rows
+iso: rr rc
+begin: A B
+A: SELECT * FROM t WHERE id IN (20,40) FOR UPDATE
+B: SELECT * FROM t WHERE id = 20 FOR UPDATE NOWAIT
+B: SELECT * FROM t WHERE id = 20 FOR SHARE SKIP LOCKED
+B: SELECT * FROM t WHERE id >= 20 ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED
+B: SELECT * FROM t FOR UPDATE NOWAIT
+A: COMMIT
+
+# NOWAIT and SKIP LOCKED meet gap locks
+iso: rr
+begin: A B C
+A: SELECT * FROM t WHERE id > 20 AND id < 30 FOR UPDATE
+B: SELECT * FROM t WHERE id = 25 FOR UPDATE NOWAIT
+B: SELECT * FROM t WHERE id > 10 AND id <= 50 FOR UPDATE SKIP LOCKED
+C: INSERT INTO t VALUES (27,1,1,0)
+A: COMMIT
+
+# 1205 takes back the statement only
+timeout: 1
+iso: rr rc
+begin: A B C
+A: UPDATE t SET x = 1 WHERE id = 40
+B: UPDATE t SET x = 5 WHERE id >= 20 AND id <= 40
+C: UPDATE t SET x = 7 WHERE id = 20
+C: UPDATE t SET x = 7 WHERE id = 10
+B: SELECT * FROM t ORDER BY id
+B: COMMIT
+A: COMMIT
+
+# 1205 of an insert into a locked gap
+timeout: 1
+iso: rr
+begin: A B C
+A: SELECT * FROM t WHERE id > 20 AND id < 40 FOR UPDATE
+B: INSERT INTO t VALUES (15,1,1,0),(25,2,2,0)
+C: SELECT * FROM t WHERE id = 15 FOR UPDATE
+B: SELECT * FROM t ORDER BY id
+A: COMMIT

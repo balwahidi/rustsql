@@ -38,6 +38,8 @@ found most of the bugs in `docs/audit/`. Nothing here is part of the product or 
 | `node functions.cjs 34100` | Every built-in function and operator of MySQL 8.4 |
 | `RSPORT=34100 node pool.cjs` | Connection pools, transactions, streaming |
 | `PORT=34100 node locks.cjs rustsql <case>` | Locking and isolation; `mysql` in place of `rustsql` for the reference |
+| `node lockfuzz.cjs --port 34100 --cases lockcases.txt` | Scripted interleavings of 2 to 4 sessions: which sessions wait after each step, what finishes with which result, the data at the end |
+| `node lockfuzz.cjs --port 34100 --seed 1 --rounds 200` | The same with random transactions, shrunk when they differ; `--mysql-only` runs MySQL against itself, `--timeouts` lets every wait run into 1205, `--locks "<setup>" "<statement>"` shows what MySQL locks |
 | `node crash.cjs 34100 <data dir> 5 1` | Kills its own server under load and checks that no commit is lost |
 | `node perf2.cjs 34100 [filter]` | Speed of each kind of query next to MySQL (`ROWS=100000`) |
 | `./rebench.sh <binary> 34100` | The shorter benchmark for one build |
