@@ -19,6 +19,7 @@ pub mod standby;
 mod table_extras;
 pub(crate) mod text_key;
 pub mod tx;
+mod utc_keys;
 pub mod wal;
 
 pub(crate) use build_format::BuildFormat;
@@ -123,6 +124,9 @@ const CATALOG_EXT_TEXT_KEYS: u16 = 0x0100;
 const CATALOG_EXT_INDEX_FLAGS: u16 = 0x0200;
 /// Databases whose default character set is `latin1`, `ascii` or `utf8mb3`.
 const CATALOG_EXT_DATABASE_CHARSETS: u16 = 0x0400;
+/// Only with a `TIMESTAMP` primary key: the `UTC_KEY_REVISION` of those keys. Older builds refuse it;
+/// they would make them of the time in the zone of the session.
+const CATALOG_EXT_UTC_KEYS: u16 = 0x0800;
 /// Added to the tag of a `SQL SECURITY INVOKER` view. Older builds refuse it; they would read the
 /// tables of the view for everybody.
 const VIEW_TAG_INVOKER: u8 = 8;
@@ -7912,6 +7916,12 @@ fn encode_catalog_ext_tlvs(
         sections.push((CATALOG_EXT_DATABASE_CHARSETS, buf));
     }
 
+    // 0x0800: only once the rows are under their right keys
+    if key_revisions.utc == utc_keys::UTC_KEY_REVISION && utc_keys::any_timestamp_key(entries) {
+        let revision = key_revisions.utc.to_le_bytes().to_vec();
+        sections.push((CATALOG_EXT_UTC_KEYS, revision));
+    }
+
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
     for (tag, payload) in sections {
         out.extend_from_slice(&tag.to_le_bytes());
@@ -8338,6 +8348,14 @@ fn decode_catalog_ext_tlvs(
                     payload,
                     &mut tp,
                     KeyRevisions::CURRENT.computed,
+                    catalog_root,
+                )?);
+            }
+            CATALOG_EXT_UTC_KEYS => {
+                saved.utc = Some(index_rebuild::decode_revision(
+                    payload,
+                    &mut tp,
+                    utc_keys::UTC_KEY_REVISION,
                     catalog_root,
                 )?);
             }

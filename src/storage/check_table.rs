@@ -100,8 +100,10 @@ fn compare_indexes<P: PageAccess + ?Sized>(
     let has_pk_map = entry.pk_index_root_page != INVALID_PAGE_ID && !skipped.contains(&OLD_PRIMARY);
     let mut pk_map = Entries::default();
     // In a clustered table the rows are stored under their primary keys.
-    let keys_rows =
-        entry.layout_mode == TableLayoutMode::Clustered && !skipped.contains(&OLD_PRIMARY);
+    // Keys that an older version made of a time in the zone of a session may be right, so they are
+    // looked at even before they are built again.
+    let keys_rows = entry.layout_mode == TableLayoutMode::Clustered
+        && (!skipped.contains(&OLD_PRIMARY) || utc_keys::has_timestamp_key(schema));
     let mut wrong_key = false;
     let mut indexes: Vec<(&IndexDef, Words)> = (schema.indexes.iter())
         .enumerate()

@@ -28,7 +28,9 @@ report and notes on how the code works are in `docs/audit/`.
   directories written by unmerged builds of the audit branches (their own versions 11 and 12) are not
   readable; they only ever held test data.
 - **Time zones.** `TIMESTAMP` is stored in UTC and converted where rows and index keys are read and
-  written (`stored_us` and `session_us` in `src/storage/format.rs`, `src/stmt_env.rs`).
+  written (`stored_us` and `session_us` in `src/storage/format.rs`, `src/stmt_env.rs`). Every key is made
+  of the value in UTC. Rows that a transaction holds are values of its session: whatever makes bytes of
+  them needs its `StmtEnv`, also on another thread (`commit_concurrent_tx`).
 - **Fast read paths.** Compiled scans, ordered reads and join probes skip tables with virtual columns
   and indexes with a prefix or an expression; those use the general path. Joins therefore no longer
   probe prefix indexes: results are the same, speed may not be.
@@ -94,9 +96,10 @@ report and notes on how the code works are in `docs/audit/`.
 - **Long keys.** A B+ tree page holds up to 3,900 bytes of a key, the rest is a tail outside of it; a key
   has at most 7,168 bytes. Pages with tails carry leaf flag 2 or the internal bit `0x8000`.
 - **Later catalog sections.** `0x0200` holds flags of indexes (`src/storage/index_flags.rs`: invisible, generated and
-  `PRIMARY`), `0x0400` the character sets of databases; older versions refuse both. The next free one is
-  `0x0800`. A primary key with a prefix is a heap with a unique index named `PRIMARY` at position 0: ask
-  `has_primary_key()`, `in_primary_key()` and `is_primary()`. `SET DEFAULT` of a foreign key is rule 5.
+  `PRIMARY`), `0x0400` the character sets of databases, `0x0800` the revision of the keys of `TIMESTAMP`
+  primary keys; older versions refuse all of them. The next free one is `0x1000`. A primary key with a
+  prefix is a heap with a unique index named `PRIMARY` at position 0: ask `has_primary_key()`,
+  `in_primary_key()` and `is_primary()`. `SET DEFAULT` of a foreign key is rule 5.
 - **`CREATE INDEX` and `DROP INDEX`** run as `ALTER TABLE` (`alter_copy.rs`, `alter_trial.rs`). A dump writes all
   keys inside `CREATE TABLE`.
 - **Before `TEXT_KEY_REVISION` is raised again,** keep primary keys with a prefix whose keys got too long:
@@ -108,6 +111,19 @@ report and notes on how the code works are in `docs/audit/`.
   columns of older databases are then built again once, when the database is first opened for writing or
   a replica is promoted. The revision is catalog section `0x0040`, which exists only in databases with
   such an index; older builds refuse to open these from then on. `STORED` columns keep their old values.
+- **Keys of `TIMESTAMP` primary keys** (`src/storage/utc_keys.rs`). Older builds made the key of a single
+  `TIMESTAMP` primary key of the time in the zone of the session. At the first start of such a database
+  the rows are moved to their keys and the indexes of their tables are built again. Of rows that then
+  have the same primary key one stays, the others go to a new table without keys (`t_same_key`), and the
+  log says so: unlike texts, nothing but their keys could tell them apart inside one table. The mark is
+  catalog section `0x0800`, written only while there is such a primary key, so other databases stay
+  readable for older builds (`UTC_KEY_REVISION`; `INDEX_KEY_REVISION` did not change). A replica that
+  follows an older primary reads these tables without their keys until the primary is upgraded or the
+  replica is promoted. Backups and log archives of older builds are repaired when first opened for
+  writing. What an older build did because of a wrong key stays: rows that it overwrote or deleted, an
+  update that added a row instead of changing one, rows of child tables without a parent
+  (`rustsql check` reports them) and, for commits that another thread wrote, `TIMESTAMP` values of rows
+  in any table that are off by the difference of two sessions' zones.
 
 - **Values around triggers.** `src/session/buffered_rows.rs` decides which values of an
   `INSERT ... SELECT` are computed before the first trigger, as in MySQL: if the target is read, with
@@ -144,6 +160,8 @@ report and notes on how the code works are in `docs/audit/`.
   ambiguous column in an `UPDATE` of two tables, one of them locked for reading, gives 1099 before 1052.
 - Rounding to the digits of a `DECIMAL` column gives no note 1265.
 - Connections of replicas have no TCP keep-alive.
+- A `DATETIME(n)` or `TIMESTAMP(n)` read through a secondary index is sent without its zeros after the
+  point (`2024-01-01 00:00:00` for `.000`).
 
 - Not supported: `COM_CHANGE_USER` (`changeUser` in mysql2), zstd compression, `DIV` in an index expression.
 - A few parameters of prepared statements are described with another type than MySQL's: in subqueries of
