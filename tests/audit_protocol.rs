@@ -199,6 +199,22 @@ fn a_client_is_told_the_types_of_the_parameters() {
     assert_eq!(prepare(&mut client, &all).1, columns);
 
     let cases: &[(&str, &[Kind])] = &[
+        (
+            "SELECT dt AS a FROM t ORDER BY CAST(a AS DATE) IN (?)",
+            &[DATE],
+        ),
+        (
+            "SELECT GREATEST(da, da) AS a FROM t HAVING a + INTERVAL 1 DAY NOT IN (?)",
+            &[DATE],
+        ),
+        (
+            "SELECT NULLIF(NULLIF(dt, da), +TIMESTAMP(dt)) AS a FROM t ORDER BY a <> ?",
+            &[TEXT],
+        ),
+        (
+            "SELECT GREATEST(TIMESTAMP(ts), ?) = ? AS g, COUNT(*) FROM t GROUP BY g",
+            &[DATE_TIME, DATE_TIME],
+        ),
         ("SELECT id FROM t LIMIT ?, ?", &[COUNT, COUNT]),
         (
             "SELECT id FROM t WHERE v = ? UNION SELECT 1 LIMIT ?",
@@ -634,6 +650,26 @@ fn prepared_date_ranges_and_nullif_beside_year_choose_the_right_rows() {
     execute_params(&mut client, id, &["20231231e0", "'10:00:00'"]);
     assert!(matches!(client.reply().0, Reply::Ok { .. }));
     assert_eq!(client.cell("SELECT id FROM t"), "2");
+}
+
+#[test]
+fn a_previous_insert_does_not_make_prepare_a_strict_write() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci");
+    client.ok("SET sql_mode='STRICT_TRANS_TABLES'");
+    client.ok("CREATE TABLE t(dt DATETIME)");
+    client.ok("INSERT INTO t VALUES('2024-01-05')");
+    let (_, types) = prepare(&mut client, "SELECT dt BETWEEN ? AND 7 FROM t");
+    assert_eq!(types, [DATE_TIME]);
+    client.ok("INSERT INTO t VALUES('2024-01-06')");
+    let (id, _) = prepare(&mut client, "DELETE FROM t WHERE +dt NOT BETWEEN ? AND 7");
+    let reply = execute_one(&mut client, id, "20240105e0");
+    assert!(
+        matches!(reply, Reply::Err(ServerError(1292, ..))),
+        "{reply:?}"
+    );
+    assert_eq!(client.cell("SELECT COUNT(*) FROM t"), "2");
 }
 
 #[test]

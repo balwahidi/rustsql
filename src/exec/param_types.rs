@@ -896,6 +896,19 @@ impl Context<'_, '_> {
         let expr = choices::selected(expr, self.aliases);
         match &expr.kind {
             ExprKind::NullLit => return Some(ParamKind::Binary),
+            ExprKind::FuncCall { name, args }
+                if (name.eq_ignore_ascii_case("GREATEST")
+                    || name.eq_ignore_ascii_case("LEAST"))
+                    && args.iter().any(is_open) =>
+            {
+                let mut typed = args.iter().filter(|e| !is_open(e)).map(|e| self.kind_of(e));
+                if let Some(Some(kind @ (ParamKind::Date | ParamKind::DateTime | ParamKind::Time))) =
+                    typed.next()
+                    && typed.all(|ty| ty == Some(kind))
+                {
+                    return Some(kind);
+                }
+            }
             _ if self.gives_nullif_of_datetime(expr)
                 || choices::is_nullif(expr) && self.column_type(expr) == Some(ColumnType::Date) =>
             {
@@ -927,7 +940,10 @@ impl Context<'_, '_> {
             }
             ExprKind::FuncCall { name, args } if name.eq_ignore_ascii_case("NULLIF") => {
                 args.first().is_some_and(|first| {
-                    !is_open(first) && self.kind_of(first) == Some(ParamKind::DateTime)
+                    !is_open(first)
+                        && (self.gives_nullif_of_datetime(first)
+                            || self.column_type(first).map(ParamKind::from)
+                                == Some(ParamKind::DateTime))
                 })
             }
             ExprKind::FuncCall { name, args } => chosen(name, args).iter().any(gives),
@@ -959,6 +975,18 @@ impl Context<'_, '_> {
             Ok((column, ..)) => Some(column),
             // A function of an alias, which cannot be inferred.
             Err(_) => match &expr.kind {
+                ExprKind::Cast { target, .. } => match target {
+                    CastType::Date => Some(ColumnType::Date),
+                    CastType::Time(_) => Some(ColumnType::Time),
+                    CastType::DateTime(_) => Some(ColumnType::DateTime),
+                    _ => None,
+                },
+                ExprKind::DateAddSub { base, unit, .. } => match self.column_type(base)? {
+                    ColumnType::Date if !unit.has_time_field() => Some(ColumnType::Date),
+                    ColumnType::Time if !unit.has_date_field() => Some(ColumnType::Time),
+                    ty if scan::is_temporal_type(ty) => Some(ColumnType::DateTime),
+                    _ => None,
+                },
                 ExprKind::FuncCall { name, args } => match &*name.to_ascii_uppercase() {
                     "DATE" => Some(ColumnType::Date),
                     "TIME" => Some(ColumnType::Time),

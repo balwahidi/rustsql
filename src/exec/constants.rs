@@ -204,7 +204,12 @@ impl Constants<'_> {
 
     /// `x BETWEEN low AND high`: strings next to a date are compared one by one.
     fn bounds(&self, x: &Expr<'_>, bounds: [&Expr<'_>; 2], span: Span) -> Result<(), SqlError> {
-        let Some((col_type, _)) = self.column(passed_on(x)) else {
+        let target = if self.ctx.config.functions.strict_writes() {
+            passed_on(x)
+        } else {
+            x
+        };
+        let Some((col_type, _)) = self.column(target) else {
             return Ok(());
         };
         // A TIME parameter supplies no calendar date. MySQL's range scan and
