@@ -743,7 +743,7 @@ impl LoopbackServer {
         }
         // A stop file left from before is not a request. The catalog holds the directory's lock.
         if let Some(dir) = &config.data_dir {
-            let _ = std::fs::remove_file(dir.join(STOP_FILE_NAME));
+            let _ = crate::storage::disk::remove_file(dir.join(STOP_FILE_NAME));
         }
         Self::bind_configured(config, catalog, tls_config)
     }
@@ -1322,7 +1322,7 @@ impl LoopbackServer {
                 return requested_by;
             }
             if let Some(file) = stop_file.as_ref().filter(|file| file.exists()) {
-                let _ = std::fs::remove_file(file);
+                let _ = crate::storage::disk::remove_file(file);
                 return format!("{STOP_FILE_NAME} in the data directory");
             }
             thread::sleep(Duration::from_millis(100));

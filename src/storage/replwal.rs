@@ -8,10 +8,11 @@
 //! Nothing here is needed to recover the primary, so no failure here halts it: a replica that
 //! needs a missing segment is told to reseed.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::storage::disk::{self, OpenOptions};
 use crate::storage::format::StorageError;
 use crate::storage::tx::DEFAULT_WAL_KEEP_BYTES;
 use crate::storage::wal::{
@@ -100,12 +101,9 @@ fn try_retain(
         let mut options = OpenOptions::new();
         options.create(true).write(true).truncate(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
+        options.mode(0o600);
         options.open(&temp)?.write_all(&wal_bytes[..pos])?;
-        fs::rename(&temp, dir.join(format!("wal-{generation:020}.wal")))?;
+        disk::rename(&temp, dir.join(format!("wal-{generation:020}.wal")))?;
     }
     evict(dir, limit, generation);
     Ok(())
@@ -138,7 +136,7 @@ fn evict(dir: &Path, limit: u64, newest: u64) {
         .sum();
     for (generation, len) in found {
         if generation > newest || total > limit {
-            let _ = fs::remove_file(dir.join(format!("wal-{generation:020}.wal")));
+            let _ = disk::remove_file(dir.join(format!("wal-{generation:020}.wal")));
             if generation <= newest {
                 total -= len;
             }
@@ -192,7 +190,7 @@ pub fn reset(data_dir: &Path) -> Result<(), StorageError> {
         return Ok(());
     }
     evict(&dir, 0, 0);
-    match fs::remove_file(dir.join(HISTORY_FILE)) {
+    match disk::remove_file(dir.join(HISTORY_FILE)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(StorageError::Io(e)),

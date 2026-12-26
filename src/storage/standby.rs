@@ -73,7 +73,7 @@ pub fn note_accounts(dir: &Path) -> Result<(), StorageError> {
 }
 
 pub fn remove_standby_marker(dir: &Path) -> Result<(), StorageError> {
-    match std::fs::remove_file(dir.join(STANDBY_MARKER_FILE)) {
+    match crate::storage::disk::remove_file(dir.join(STANDBY_MARKER_FILE)) {
         Ok(()) => crate::storage::wal::sync_dir_best_effort(dir),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(StorageError::Io(e)),

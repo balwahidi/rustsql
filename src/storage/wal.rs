@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
+use crate::storage::disk::{self, File, OpenOptions};
 use crate::storage::format::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     format_timeline_id_hex, parse_timeline_id_hex, verify_page,
@@ -725,7 +726,7 @@ impl FileWalStore {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
-            File::open(parent)?.sync_all()?;
+            disk::sync_dir(parent)?;
         }
         Ok(())
     }
@@ -746,7 +747,7 @@ impl FileWalStore {
             Ok(file)
         });
         let failed = |err: io::Error| {
-            let _ = fs::remove_file(&new_path);
+            let _ = disk::remove_file(&new_path);
             match is_disk_full(&err) {
                 true => StorageError::DiskFull(err.to_string()),
                 false => StorageError::Io(err),
@@ -786,8 +787,8 @@ impl FileWalStore {
                 Err(err) => return Err(err),
             },
         };
-        if let Err(err) = fs::rename(&next.new_path, &next.path) {
-            let _ = fs::remove_file(&next.new_path);
+        if let Err(err) = disk::rename(&next.new_path, &next.path) {
+            let _ = disk::remove_file(&next.new_path);
             return match was_prepared && is_disk_full(&err) {
                 true => Err(StorageError::DiskFull(err.to_string())),
                 false => Ok(false),
@@ -797,7 +798,7 @@ impl FileWalStore {
         self.set_only_header();
         #[cfg(unix)]
         if let Some(parent) = next.path.parent() {
-            File::open(parent)?.sync_all()?;
+            disk::sync_dir(parent)?;
         }
         Ok(true)
     }
@@ -1322,20 +1323,24 @@ fn is_torn_last_transaction(
     open_tx: Option<u64>,
     last_tx_id: u64,
 ) -> bool {
-    if !holds_unwritten_sector(wal, pos, wal_generation) {
-        return false;
-    }
+    // Any damaged frame of it can show the unwritten sector: what one lost may say too little.
+    let mut unwritten = holds_unwritten_sector(wal, pos, wal_generation);
     let magic = WAL_FRAME_MAGIC.to_le_bytes();
     let mut tx = open_tx.or((last_tx_id > 0).then_some(last_tx_id + 1));
     let mut lsn = prev_lsn;
     let mut committed = false;
     let mut at = pos + 1;
     while at < wal.len() {
-        let frame = match wal[at..].starts_with(&magic) {
+        let starts = wal[at..].starts_with(&magic);
+        let frame = match starts {
             true => try_parse_frame(wal, at, wal_generation),
             false => FrameParse::Truncated,
         };
         let FrameParse::Valid(frame) = frame else {
+            unwritten = unwritten
+                || (starts
+                    && is_header_of(wal, at, tx, lsn)
+                    && holds_unwritten_sector(wal, at, wal_generation));
             at += 1;
             continue;
         };
@@ -1351,7 +1356,17 @@ fn is_torn_last_transaction(
         committed = is_commit;
         at += frame.total_len;
     }
-    true
+    unwritten
+}
+
+/// Whether the header at `at`, of a frame that does not check out, names transaction `tx` and
+/// comes after `lsn`. Data of a row can look like the start of a frame.
+fn is_header_of(wal: &[u8], at: usize, tx: Option<u64>, lsn: u64) -> bool {
+    let number = |from: usize| {
+        wal.get(at + from..at + from + 8)
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+    };
+    number(4).is_some_and(|found| found > lsn) && tx.is_some() && number(12) == tx
 }
 
 /// Whether a disk sector of the damaged frame at `pos` was never written: it is all zero, and the
@@ -2729,8 +2744,7 @@ pub fn sync_dir_best_effort(dir: &Path) -> Result<(), StorageError> {
         } else {
             dir
         };
-        let f = File::open(target)?;
-        f.sync_all()?;
+        disk::sync_dir(target)?;
     }
     #[cfg(not(unix))]
     {
@@ -2776,10 +2790,10 @@ pub fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
     }
 
     for target in missing.into_iter().rev() {
-        let mut builder = fs::DirBuilder::new();
+        let mut builder = disk::DirBuilder::new();
         // They hold what all accounts wrote.
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.mode(0o700);
         match builder.create(target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -2837,10 +2851,7 @@ pub(crate) fn replace_file_before_dir_sync(
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
 
     // Create the temp file before registering error cleanup so a failed `create_new`
     // can never delete an unrelated pre-existing file.
@@ -2855,12 +2866,12 @@ pub(crate) fn replace_file_before_dir_sync(
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp_path, &final_path)?;
+        disk::rename(&tmp_path, &final_path)?;
         Ok(())
     })();
 
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = disk::remove_file(&tmp_path);
     }
     write_res
 }
@@ -3238,7 +3249,7 @@ pub fn save_persisted_wal_archive_config(
 /// Returns `Ok(true)` if the file was removed, or `Ok(false)` if it did not exist.
 pub fn remove_persisted_wal_archive_config(data_dir: &Path) -> Result<bool, StorageError> {
     let path = data_dir.join(WAL_ARCHIVE_CONFIG_FILE);
-    match fs::remove_file(&path) {
+    match disk::remove_file(&path) {
         Ok(()) => {
             sync_dir_best_effort(data_dir)?;
             Ok(true)
@@ -3308,7 +3319,7 @@ fn finish_interrupted_prune(archive_dir: &Path) -> Result<(), StorageError> {
         if let Some(wal_gen) = seg_gen
             && wal_gen <= max_pruned_gen
         {
-            match fs::remove_file(entry.path()) {
+            match disk::remove_file(entry.path()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(StorageError::Io(e)),
@@ -3316,7 +3327,7 @@ fn finish_interrupted_prune(archive_dir: &Path) -> Result<(), StorageError> {
         }
     }
     sync_dir_best_effort(archive_dir)?;
-    match fs::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
+    match disk::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(StorageError::Io(e)),
@@ -4975,12 +4986,12 @@ pub fn prune_wal_archive(
         let meta_len = fs::metadata(&meta_path).map_or(0, |m| m.len());
         // Remove sidecar BEFORE segment (inverse of publish order); ignore NotFound for crash
         // recovery idempotency.
-        match fs::remove_file(&meta_path) {
+        match disk::remove_file(&meta_path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::Io(e)),
         }
-        match fs::remove_file(&wal_path) {
+        match disk::remove_file(&wal_path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::Io(e)),
@@ -4992,7 +5003,7 @@ pub fn prune_wal_archive(
     }
     let retained_segments = report.segments.len().saturating_sub(prune_prefix_len);
     sync_dir_best_effort(archive_dir)?;
-    match fs::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
+    match disk::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(StorageError::Io(e)),
@@ -5474,6 +5485,62 @@ mod tests {
         let err = store.append(&[1; 100]).expect_err("the sync failed");
         assert!(matches!(err, StorageError::WalHalted(_)), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where the first damaged frame lost only a sector that says little about it (here the end
+    /// of the header of a free page), a later frame of the same commit can still tell.
+    #[test]
+    fn a_later_frame_of_the_last_commit_shows_that_it_was_torn() {
+        const SECTOR: usize = 512;
+        // A sector starts at this byte of the page in the free page's frame.
+        const BOUNDARY: usize = 20;
+        let mut sb = Superblock::new_empty();
+        sb.total_pages = 4;
+        let mut wal = WalHeader::new(1).encode().to_vec();
+        encode_fpi_frame(&mut wal, 1, 1, 1, 0, &sb.encode_page_with_lsn(3));
+        // Enough frames that the frame after the commit record puts the boundary there.
+        let mut lsn = 1;
+        while !(wal.len() + WAL_FRAME_OVERHEAD + WAL_FRAME_HEADER_SIZE + BOUNDARY)
+            .is_multiple_of(SECTOR)
+        {
+            lsn += 1;
+            encode_fpi_frame(&mut wal, 1, lsn, 1, 1, &make_valid_leaf(1, 3, 0x33));
+        }
+        let mut free = [0u8; PAGE_SIZE];
+        let mut header = PageHeader::new(PageType::FreeList, 2);
+        header.aux0 = 4;
+        header.encode(&mut free);
+        crate::storage::format::stamp_page_checksum(&mut free);
+        encode_commit_frame(&mut wal, 1, lsn + 1, 1);
+        let free_at = wal.len();
+        encode_fpi_frame(&mut wal, 1, lsn + 2, 2, 2, &free);
+        let leaf_at = wal.len();
+        encode_fpi_frame(&mut wal, 1, lsn + 3, 2, 3, &make_valid_leaf(3, 6, 0x55));
+        encode_commit_timed_frame(&mut wal, 1, lsn + 4, 2, 2_000);
+        wal.resize(wal.len().next_multiple_of(SECTOR) + SECTOR, 0);
+        let open = |log: &[u8]| {
+            let mut store = MemWalStore::new();
+            store.append(log).unwrap();
+            recover(&mut MemPageStore::new(), &mut store).map(|report| report.last_lsn)
+        };
+        assert_eq!(open(&wal).unwrap(), lsn + 4);
+
+        let lost = (free_at + WAL_FRAME_HEADER_SIZE + BOUNDARY) / SECTOR * SECTOR;
+        assert_eq!(lost, free_at + WAL_FRAME_HEADER_SIZE + BOUNDARY);
+        // And one in the middle of the next frame.
+        let other = (leaf_at + 2 * SECTOR).next_multiple_of(SECTOR);
+        let mut torn = wal.clone();
+        torn[lost..lost + SECTOR].fill(0);
+        assert_ne!(torn, wal);
+        torn[other..other + SECTOR].fill(0);
+        assert_eq!(open(&torn).unwrap(), lsn + 1);
+        assert_eq!(inspect_wal_bytes(&torn).unwrap().last_lsn, lsn + 1);
+
+        // Two flipped bits are no unwritten sectors.
+        let mut flipped = wal.clone();
+        flipped[free_at + WAL_FRAME_HEADER_SIZE + BOUNDARY] ^= 1;
+        flipped[other] ^= 1;
+        open(&flipped).expect_err("a commit is damaged");
     }
 
     /// A crash inside the recycle must leave the completed log or the new one, never an empty file:

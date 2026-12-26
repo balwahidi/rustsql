@@ -16,6 +16,7 @@ use super::privileges::GrantLevel;
 use super::{
     Account, AccountMap, AccountState, Credential, PasswordLifetime, Privilege, RequireTls,
 };
+use crate::storage::disk;
 
 pub(super) const AUTH_FILE_MAGIC: &[u8; 8] = b"RSQLAUTH";
 /// Legacy auth file format version where table-level grants were folded case-insensitively.
@@ -443,7 +444,7 @@ fn sync_dir_of(path: &Path) -> io::Result<()> {
             true => Path::new("."),
             false => parent,
         };
-        fs::File::open(dir)?.sync_all()?;
+        disk::sync_dir(dir)?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -454,13 +455,10 @@ fn sync_dir_of(path: &Path) -> io::Result<()> {
 fn replace_file(path: &Path, content: &[u8]) -> io::Result<()> {
     let tmp_path = path.with_extension("auth.tmp");
     let write = || {
-        let mut opts = fs::OpenOptions::new();
+        let mut opts = disk::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
+        opts.mode(0o600);
         let mut f = opts.open(&tmp_path)?;
         #[cfg(unix)]
         {
@@ -470,10 +468,10 @@ fn replace_file(path: &Path, content: &[u8]) -> io::Result<()> {
         f.write_all(content)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp_path, path)
+        disk::rename(&tmp_path, path)
     };
     write().inspect_err(|_| {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = disk::remove_file(&tmp_path);
     })?;
     sync_dir_of(path)
 }

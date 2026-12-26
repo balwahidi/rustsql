@@ -18,6 +18,7 @@ use crate::json::{JsonKey, JsonValue, parse_json_no_duplicates, write_json_escap
 use crate::load_data::validate_secure_file_priv_dir;
 use crate::observability::{DEFAULT_LONG_QUERY_TIME_US, ObservabilityRegistry};
 use crate::server::ServerConfig;
+use crate::storage::disk;
 use crate::storage::lock_mgr::DEFAULT_LOCK_WAIT_TIMEOUT_MS;
 use crate::storage::wal::{replace_file_before_dir_sync, sync_dir_best_effort};
 use crate::types::current_utc_datetime_us_precise;
@@ -898,7 +899,7 @@ fn write_auto_cnf(
         let rollback = if existing.is_some() {
             replace_file_before_dir_sync(dir, AUTO_CNF_FILE, &serialize_auto_cnf(previous))
         } else {
-            fs::remove_file(path).map_err(crate::StorageError::from)
+            disk::remove_file(path).map_err(crate::StorageError::from)
         };
         rollback
             .and_then(|()| sync_dir_best_effort(dir))

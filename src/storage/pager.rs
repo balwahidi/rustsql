@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, TryLockError};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -58,10 +58,12 @@ impl PagerStats {
     }
 }
 
+use crate::storage::disk::{self, File, OpenOptions};
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     generate_timeline_id, stamp_page_checksum, verify_page,
 };
+use crate::storage::wal::{create_dir_all_durable, sync_dir_best_effort};
 
 /// Default bounded page cache size (`4096 * 8 KiB = 32 MiB`, allocated lazily on touch).
 pub const DEFAULT_MAX_CACHED_PAGES: usize = 4096;
@@ -142,12 +144,12 @@ fn check_restore_marker_with_sync(
         // cannot revert the marker back to `in-progress`.
         sync_marker(&marker_file)?;
         drop(marker_file);
-        match fs::remove_file(&marker_path) {
+        match disk::remove_file(&marker_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::Io(e)),
         }
-        crate::storage::wal::sync_dir_best_effort(dir)?;
+        sync_dir_best_effort(dir)?;
         return Ok(());
     }
 
@@ -480,18 +482,6 @@ pub trait PageAccess {
     fn free_page(&mut self, page_id: u32) -> Result<(), StorageError>;
 }
 
-/// Creates `dir` and what is missing above it, for the server's own account only.
-fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
-}
-
 /// Opens or creates a file that holds table data. Only the server's account may open a new one,
 /// and one from before that rule loses the rights of all other accounts.
 pub(super) fn open_private_file(path: &Path) -> io::Result<File> {
@@ -499,7 +489,7 @@ pub(super) fn open_private_file(path: &Path) -> io::Result<File> {
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let file = options.mode(0o600).open(path)?;
         let mode = file.metadata()?.permissions().mode();
         if mode & 0o007 != 0 {
@@ -534,7 +524,11 @@ impl FilePageStore {
     /// already holds the lock.
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let dir = data_dir.as_ref().to_path_buf();
-        create_private_dir_all(&dir)?;
+        // Its name too: what is committed goes with the directory if a power failure loses that.
+        // (An empty path is the current directory, which is there.)
+        if !dir.as_os_str().is_empty() {
+            create_dir_all_durable(&dir)?;
+        }
 
         let lock_path = dir.join(LOCK_FILE_NAME);
         let mut lock_file = open_private_file(&lock_path)?;
@@ -563,12 +557,16 @@ impl FilePageStore {
         let db_path = dir.join(DB_FILE_NAME);
         let db_existed = db_path.exists();
         let db_file = open_private_file(&db_path)?;
-        #[cfg(unix)]
         if !db_existed {
-            File::open(&dir)?.sync_all()?;
+            sync_dir_best_effort(&dir)?;
+            // The directory may have been made just before, by hand or by a start that was cut,
+            // with nobody syncing its name. A parent that may not be opened is left alone.
+            if let Ok(real) = dir.canonicalize()
+                && let Some(parent) = real.parent()
+            {
+                let _ = sync_dir_best_effort(parent);
+            }
         }
-        #[cfg(not(unix))]
-        let _ = db_existed;
 
         Ok(Self {
             data_dir: dir,
@@ -593,7 +591,7 @@ impl Drop for FilePageStore {
 /// Fills `buf` from the bytes at `offset`, with one system call where the system has it.
 fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     #[cfg(unix)]
-    return std::os::unix::fs::FileExt::read_exact_at(file, buf, offset);
+    return file.read_exact_at(buf, offset);
     #[cfg(not(unix))]
     {
         file.seek(SeekFrom::Start(offset))?;

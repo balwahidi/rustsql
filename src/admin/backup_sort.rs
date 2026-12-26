@@ -97,8 +97,8 @@ impl Sort<'_> {
             }
             out.flush()?;
         }
-        fs::remove_file(left.path)?;
-        fs::remove_file(right.path)?;
+        disk::remove_file(&left.path)?;
+        disk::remove_file(&right.path)?;
         Ok(run)
     }
 
@@ -229,8 +229,8 @@ pub(super) fn count_orphans(
             }
         }
     }
-    fs::remove_file(pr.path).map_err(StorageError::from)?;
-    fs::remove_file(cr.path).map_err(StorageError::from)?;
+    disk::remove_file(&pr.path).map_err(StorageError::from)?;
+    disk::remove_file(&cr.path).map_err(StorageError::from)?;
     Ok(orphans)
 }
 
@@ -259,7 +259,7 @@ pub(super) fn digests(
             }
         }
         drop(input);
-        fs::remove_file(run.path).map_err(StorageError::from)?;
+        disk::remove_file(&run.path).map_err(StorageError::from)?;
         digests.insert(
             format_storage_key_for_stats(&name),
             TableDigest {

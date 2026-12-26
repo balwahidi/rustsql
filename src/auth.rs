@@ -1142,7 +1142,9 @@ impl AccountStore {
     /// A store without accounts. The file is written with the first one.
     pub(crate) fn new_file(path: PathBuf) -> io::Result<Self> {
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+            crate::storage::disk::DirBuilder::new()
+                .recursive(true)
+                .create(dir)?;
         }
         Ok(Self::from_inner(AccountStoreInner::new(
             AccountMap::new(),
