@@ -8,11 +8,11 @@ use std::collections::BTreeSet;
 use super::own_references::Key;
 use super::row_faults::key_of;
 use super::*;
+use crate::auto_values::{Block, Exhausted};
 use crate::fast_hash::FastSet;
 
 /// The tables as they were before the statement.
 pub(super) trait NewRowStore {
-    fn has_view(&self) -> bool;
     fn check_view(&mut self, row: &[Value]) -> Result<(), SqlError>;
     /// Whether `key`, a position in `TableSchema::indexes` or `None` for the primary key, has an
     /// entry `encoded`. `row` is the position of the new row in the statement.
@@ -145,16 +145,9 @@ impl<'a> NewRowChecks<'a> {
         let unknown = auto_inc.filter(|_| new.pending_auto_inc);
         let is_known = |columns: &[usize]| unknown.is_none_or(|column| !columns.contains(&column));
 
-        // The check option comes before the row gets its `AUTO_INCREMENT` value and sees 0.
-        let is_generated = new.pending_auto_inc || new.auto_generated_id.is_some();
-        match auto_inc.filter(|_| is_generated) {
-            Some(column) if store.has_view() => {
-                let mut row = row.to_vec();
-                row[column] = auto_inc_id_to_value(0, &schema.columns[column], at + 1)?;
-                store.check_view(&row)?;
-            }
-            _ => store.check_view(row)?,
-        }
+        // The check option comes before the row gets its value.
+        let is_made = new.auto_generated_id.is_some();
+        store.check_view(&auto_ids::before_id(schema, row, is_made))?;
         let checks_unknown = unknown.is_some_and(|column| {
             let name = &schema.columns[column].name;
             (schema.check_constraints.iter())
@@ -229,7 +222,7 @@ impl<'a> NewRowChecks<'a> {
             };
             let columns = &self.schema.columns;
             let is_new = reference.own_columns.as_ref().is_some_and(|own| {
-                let wanted = extract_fk_tuple_key(row, &fk.columns, columns);
+                let wanted = fk_values::child_key(row, (columns, &fk.columns), (columns, own));
                 // A key checked with the primary key is checked before the row itself is there.
                 let is_itself =
                     key != Some(None) && extract_fk_tuple_key(row, own, columns) == wanted;
@@ -266,17 +259,18 @@ impl<'a> NewRowChecks<'a> {
     }
 }
 
-/// Checks the rows of a statement that inserts all of them or none.
+/// Checks the rows of a statement that inserts all of them or none. An error says how many rows
+/// before its one have passed.
 pub(super) fn check_all(
     schema: &TableSchema,
     db: &str,
     ctx: EvalCtx<'_>,
     staged: &[StagedInsertEntry],
     store: &mut impl NewRowStore,
-) -> Result<(), SqlError> {
+) -> Result<(), (usize, SqlError)> {
     let mut checks = NewRowChecks::new(schema, db, ctx, store);
     for (at, entry) in staged.iter().enumerate() {
-        checks.check(at, &entry.new_row(), store)?;
+        (checks.check(at, &entry.new_row(), store)).map_err(|fault| (at, fault.into()))?;
         if at + 1 < staged.len() {
             checks.add(&entry.new_row());
         }
@@ -284,16 +278,15 @@ pub(super) fn check_all(
     Ok(())
 }
 
-/// Checks a row against the table as it is now and makes its `AUTO_INCREMENT` value, from
-/// `next_id` on (see `usable_id` for `repeats_last`), unless it is refused before. A row with a duplicate gets one if `needs_id`.
+/// Checks a row against the table as it is now and makes its `AUTO_INCREMENT` value with `make`,
+/// unless it is refused before. A row with a duplicate gets one if `needs_id`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_one(
     schema: &TableSchema,
     db: &str,
     layout_mode: TableLayoutMode,
     ctx: EvalCtx<'_>,
-    next_id: u128,
-    repeats_last: bool,
+    mut make: impl FnMut(u128, u64, u64) -> Result<Block, Exhausted>,
     needs_id: bool,
     row_num: usize,
     entry: &mut StagedInsertEntry,
@@ -302,18 +295,23 @@ pub(super) fn check_one(
     loop {
         let mut checks = NewRowChecks::new(schema, db, ctx, store);
         let checked = checks.check(row_num - 1, &entry.new_row(), store);
-        let is_taken = matches!(checked, Err(KeyFault::Duplicate { .. }));
+        // The row is handed to the table, which finds these.
+        let is_taken = match &checked {
+            Err(KeyFault::Duplicate { .. }) => true,
+            Err(KeyFault::Other(err)) => err.errno == 1452,
+            Ok(()) => false,
+        };
         let auto_inc = (schema.auto_increment_index())
             .filter(|_| entry.pending_auto_inc && (checked.is_ok() || (is_taken && needs_id)));
         let Some(auto_inc) = auto_inc else {
             return checked;
         };
+        let id = auto_ids::make_id(ctx.config, &schema.columns[auto_inc], row_num, &mut make)?;
         materialize_pending_auto_inc_local(
             schema,
             layout_mode,
             auto_inc,
-            next_id,
-            repeats_last,
+            id,
             row_num,
             &mut entry.row,
             &mut entry.auto_generated_id,
@@ -337,10 +335,6 @@ pub(super) struct InMemoryNewRows<'a> {
 }
 
 impl NewRowStore for InMemoryNewRows<'_> {
-    fn has_view(&self) -> bool {
-        self.view.is_some()
-    }
-
     fn check_view(&mut self, row: &[Value]) -> Result<(), SqlError> {
         let view = self.view;
         view.map_or(Ok(()), |view| {
@@ -368,6 +362,7 @@ impl NewRowStore for InMemoryNewRows<'_> {
             &fk.ref_table,
             &fk.ref_columns,
             tuple,
+            (&self.schema.columns, &fk.columns),
             self.eff_default,
         )
     }
@@ -389,10 +384,6 @@ pub(super) struct PersistentNewRows<'a> {
 }
 
 impl NewRowStore for PersistentNewRows<'_> {
-    fn has_view(&self) -> bool {
-        self.view.is_some()
-    }
-
     fn check_view(&mut self, row: &[Value]) -> Result<(), SqlError> {
         match self.view {
             Some(view) => view.eval(self.store, self.overlay, self.schema, row, self.ctx),
@@ -424,6 +415,7 @@ impl NewRowStore for PersistentNewRows<'_> {
             &fk.ref_table,
             &fk.ref_columns,
             tuple,
+            (&self.schema.columns, &fk.columns),
         )
     }
 
@@ -450,10 +442,6 @@ pub(super) struct ConcurrentNewRows<'a> {
 }
 
 impl NewRowStore for ConcurrentNewRows<'_> {
-    fn has_view(&self) -> bool {
-        self.view.is_some()
-    }
-
     fn check_view(&mut self, row: &[Value]) -> Result<(), SqlError> {
         match self.view {
             Some(view) => view.eval_locked(self.cat, self.sc, self.tx, self.schema, row, self.ctx),
@@ -495,7 +483,16 @@ impl NewRowStore for ConcurrentNewRows<'_> {
         fk: &ForeignKeyDef,
         tuple: &[Value],
     ) -> Result<bool, SqlError> {
-        parent_has_tuple_concurrent(self.cat, self.tx, db, &fk.ref_table, &fk.ref_columns, tuple)
+        let child = (&self.schema.columns[..], &fk.columns[..]);
+        parent_has_tuple_concurrent(
+            self.cat,
+            self.tx,
+            db,
+            &fk.ref_table,
+            &fk.ref_columns,
+            tuple,
+            child,
+        )
     }
 
     fn refers_to_itself(&mut self, fk: &ForeignKeyDef) -> bool {
@@ -544,7 +541,10 @@ impl ConcurrentNewRows<'_> {
             }
         }
         Ok(match checked {
+            // The row has its value when the table finds what is wrong with it.
             Ok(()) if new.pending_auto_inc => Probe::MakeId,
+            Err(KeyFault::Duplicate { .. }) if new.pending_auto_inc => Probe::MakeId,
+            Err(KeyFault::Other(err)) if new.pending_auto_inc && err.errno == 1452 => Probe::MakeId,
             Ok(()) => Probe::Insert,
             Err(KeyFault::Duplicate { key, error, .. }) => match self.id_of_others(key, new) {
                 Some(id) => Probe::ReplaceId(id),

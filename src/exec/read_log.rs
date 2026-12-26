@@ -165,11 +165,9 @@ pub(super) fn note_scan(name: &str, start: Option<&[u8]>, stopped_at: Option<&[u
 }
 
 /// Whether the rows of a table can be locked one by one. A row without a primary key has no name
-/// that a lock could use, and a `TIMESTAMP` is read in the time zone of the session.
+/// that a lock could use.
 pub(super) fn has_row_keys(schema: &TableSchema) -> bool {
-    schema.has_pk()
-        && (schema.pk_cols().iter())
-            .all(|&c| schema.columns[c].col_type != ColumnType::Timestamp && c < 64)
+    schema.has_pk() && schema.pk_cols().iter().all(|&c| c < 64)
 }
 
 /// Notes a row that has its key columns.

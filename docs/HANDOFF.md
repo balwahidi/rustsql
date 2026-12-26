@@ -28,7 +28,9 @@ report and notes on how the code works are in `docs/audit/`.
   directories written by unmerged builds of the audit branches (their own versions 11 and 12) are not
   readable; they only ever held test data.
 - **Time zones.** `TIMESTAMP` is stored in UTC and converted where rows and index keys are read and
-  written (`stored_us` and `session_us` in `src/storage/format.rs`, `src/stmt_env.rs`).
+  written (`stored_us` and `session_us` in `src/storage/format.rs`, `src/stmt_env.rs`). Every key is made
+  of the value in UTC. Rows that a transaction holds are values of its session: whatever makes bytes of
+  them needs its `StmtEnv`, also on another thread (`commit_concurrent_tx`).
 - **Fast read paths.** Compiled scans, ordered reads and join probes skip tables with virtual columns
   and indexes with a prefix or an expression; those use the general path. Joins therefore no longer
   probe prefix indexes: results are the same, speed may not be.
@@ -94,9 +96,10 @@ report and notes on how the code works are in `docs/audit/`.
 - **Long keys.** A B+ tree page holds up to 3,900 bytes of a key, the rest is a tail outside of it; a key
   has at most 7,168 bytes. Pages with tails carry leaf flag 2 or the internal bit `0x8000`.
 - **Later catalog sections.** `0x0200` holds flags of indexes (`src/storage/index_flags.rs`: invisible, generated and
-  `PRIMARY`), `0x0400` the character sets of databases; older versions refuse both. The next free one is
-  `0x0800`. A primary key with a prefix is a heap with a unique index named `PRIMARY` at position 0: ask
-  `has_primary_key()`, `in_primary_key()` and `is_primary()`. `SET DEFAULT` of a foreign key is rule 5.
+  `PRIMARY`), `0x0400` the character sets of databases, `0x0800` the revision of the keys of `TIMESTAMP`
+  primary keys; older versions refuse all of them. The next free one is `0x1000`. A primary key with a
+  prefix is a heap with a unique index named `PRIMARY` at position 0: ask `has_primary_key()`,
+  `in_primary_key()` and `is_primary()`. `SET DEFAULT` of a foreign key is rule 5.
 - **`CREATE INDEX` and `DROP INDEX`** run as `ALTER TABLE` (`alter_copy.rs`, `alter_trial.rs`). A dump writes all
   keys inside `CREATE TABLE`.
 - **Before `TEXT_KEY_REVISION` is raised again,** keep primary keys with a prefix whose keys got too long:
@@ -108,12 +111,26 @@ report and notes on how the code works are in `docs/audit/`.
   columns of older databases are then built again once, when the database is first opened for writing or
   a replica is promoted. The revision is catalog section `0x0040`, which exists only in databases with
   such an index; older builds refuse to open these from then on. `STORED` columns keep their old values.
+- **Keys of `TIMESTAMP` primary keys** (`src/storage/utc_keys.rs`). Older builds made the key of a single
+  `TIMESTAMP` primary key of the time in the zone of the session. At the first start of such a database
+  the rows are moved to their keys and the indexes of their tables are built again. Of rows that then
+  have the same primary key one stays, the others go to a new table without keys (`t_same_key`), and the
+  log says so: unlike texts, nothing but their keys could tell them apart inside one table. The mark is
+  catalog section `0x0800`, written only while there is such a primary key, so other databases stay
+  readable for older builds (`UTC_KEY_REVISION`; `INDEX_KEY_REVISION` did not change). A replica that
+  follows an older primary reads these tables without their keys until the primary is upgraded or the
+  replica is promoted. Backups and log archives of older builds are repaired when first opened for
+  writing. What an older build did because of a wrong key stays: rows that it overwrote or deleted, an
+  update that added a row instead of changing one, rows of child tables without a parent
+  (`rustsql check` reports them) and, for commits that another thread wrote, `TIMESTAMP` values of rows
+  in any table that are off by the difference of two sessions' zones.
 
 - **Values around triggers.** `src/session/buffered_rows.rs` decides which values of an
   `INSERT ... SELECT` are computed before the first trigger, as in MySQL: if the target is read, with
   `SQL_BUFFER_RESULT`, `DISTINCT`, a join with `ORDER BY`, `GROUP BY` without an index for it,
   `ORDER BY RAND()` and most windows. Where that depends on MySQL's plan they are computed first.
-  Values that read no row follow the triggers.
+  Values that read no row follow the triggers, subqueries among them. `src/session/var_rows.rs`
+  rewrites the query for what runs row by row besides the select list.
 - **Outdated plans.** A write whose definitions changed before it held its locks runs again with all
   locks taken first (`run_with_locked_definitions`), and starts over only if the plan of its own
   tables changed. A statement never takes `L0` twice; use `read_schema`.
@@ -121,6 +138,29 @@ report and notes on how the code works are in `docs/audit/`.
   statements in `ignores_kill_query` always run.
 
 ## Known problems
+
+Writes part of batch 1, stopped on 2026-12-26 before its reviews. None of its changes has had a complete review;
+the one of `AUTO_INCREMENT` and upserts was cut off without a result. In the order to go on:
+
+- Three tests fail, and MySQL 8.4.10 confirms what each of them expects. All come from the new code for `ALTER TABLE`:
+  - `ALTER TABLE f ADD KEY p (p)` gives 1061 if `p` is the index that a foreign key got by itself; MySQL replaces that index
+    (`a_new_key_replaces_the_index_of_a_foreign_key`, `src/session/alter_statement.rs`).
+  - `CREATE INDEX k ON t ((nosuch + 1))` where `k` exists gives 1061 before 1054, and also before 3758 and 3762
+    (`a_name_that_is_taken_is_found_before_a_wrong_column`, the same file).
+  - `MODIFY` of a `TIME` to `DATE` gives note 1265, in MySQL note 1292 (`a_time_becomes_that_time_of_today`).
+- Not tested: the conversions of `ALTER TABLE` have no tests of their own yet, only `tools/compare/alterfuzz.cjs` (34 of 21,854
+  differ, all in non-strict mode: to `ENUM`, `SET`, `JSON`, `FLOAT UNSIGNED` and `ascii`). They changed code that `INSERT`
+  and `UPDATE` use too (`src/temporal.rs`, note 1265 for a rounded `DECIMAL`): check that reads do not give that note.
+- `DELETE p, c FROM p JOIN c .. WHERE p.id < k` starts with the parent since `dc64cf3`, which has no test. Some joins of
+  equal cost still begin with another table than in MySQL.
+- `INSERT IGNORE ... SELECT ... ON DUPLICATE KEY UPDATE` whose update gives a child key without a parent: MySQL ignores
+  the row (1452 as a warning), here it is changed (`dmlfuzz.cjs --seed 9101`, round 2). Older than this part.
+- `INSERT INTO v (id) SELECT .. ` that reads no row gives 1423 for a view without a needed column; MySQL gives no error
+  (`dmlfuzz.cjs --seed 9102`, round 0). Older than this part.
+- Not begun: strict errors 1292 that depend on the rows read, `UPDATE ... LIMIT` and `UPDATE ... JOIN` with several matches,
+  which of two errors of a row is reported, `INSERT IGNORE` of a missing `NOT NULL` value into a table with a trigger (rows
+  can be lost: `dmlfuzz.cjs --seed 9003`, round 4), and `dmlfuzz.cjs` with several-table writes, deeper cascades and
+  concurrent inserts.
 
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
@@ -132,13 +172,19 @@ report and notes on how the code works are in `docs/audit/`.
   rows MySQL reads the primary key instead, and so takes other rows.
 
 - Triggers: not supported in a body are labels, loops, the `CASE` statement, `DECLARE`, `CALL` and `SELECT ... INTO`.
-  User variables inside a derived table are read before the first trigger runs.
-- `LAST_INSERT_ID()` after a statement that failed can differ, `INSERT ... SELECT LAST_INSERT_ID(n)` into a table with
-  triggers reports `n` as the new id (MySQL: 0), and the warning 1287 for `@a := ...` in a `SELECT` is missing.
+- The warning 1287 for `@a := ...` in a `SELECT` is missing.
+- MySQL may move `AUTO_INCREMENT` one past an id that a refused row had given itself, when it opens
+  the table once more (a self-join, `INSERT ... SELECT` from the same table, `FLUSH TABLES`). It
+  depends on what is in MySQL's table cache; RustSQL does not.
+- `AUTO_INCREMENT`: with `auto_increment_offset` above `auto_increment_increment` the values differ. A session with a
+  catalog of its own (not a server) forgets the counter of a statement that fails or is rolled back. An `UPDATE` whose
+  `WHERE` calls `LAST_INSERT_ID(n)` and can match no row reports `n` as the insert id (MySQL: 0).
 - `LOCK TABLES`: a write to a table whose foreign key names a missing table gives 1146 (MySQL: 1100), and an
   ambiguous column in an `UPDATE` of two tables, one of them locked for reading, gives 1099 before 1052.
 - Rounding to the digits of a `DECIMAL` column gives no note 1265.
 - Connections of replicas have no TCP keep-alive.
+- A `DATETIME(n)` or `TIMESTAMP(n)` read through a secondary index is sent without its zeros after the
+  point (`2024-01-01 00:00:00` for `.000`).
 
 - Not supported: `COM_CHANGE_USER` (`changeUser` in mysql2), zstd compression, `DIV` in an index expression.
 - A few parameters of prepared statements are described with another type than MySQL's: in subqueries of
@@ -155,14 +201,19 @@ report and notes on how the code works are in `docs/audit/`.
 - If the disk gets full while a checkpoint writes the pages, the log goes on, and the checkpoint is tried
   again after 5 seconds. Writes still stop until the restart if there is no room for the checkpoint's own
   record in the log or for the next log file, or if a sync fails. No commit is lost then either.
-- `ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id), MODIFY id INT AUTO_INCREMENT` gives 1075; MySQL accepts it.
 
 - Locks: no gap locks for ranges. Full scans, tables without a primary key and more than 10,000 rows lock the
   whole table. `UPDATE` and `FOR UPDATE` do not wait for a row of which only another transaction's
   uncommitted version matches. Locking clauses in subqueries, derived tables and `UNION` give 1235.
 - Joins in locking reads and in DML of several tables are nested loops over full tables.
-- DML: the depth limit of cascades (15, error 3008) is not applied; `DELETE` of several tables takes parents
-  and children in any order; a row that a view's check option refuses uses up its `AUTO_INCREMENT` value.
+- Foreign keys and `UPDATE`: a multi-table `UPDATE` checks them after all its rows, so one that changes a
+  referenced key and the children succeeds where MySQL gives 1451 or 1452. An `UPDATE` with two errors can
+  report the other one (1062 where a table refers to itself and MySQL gives 1451, 1451 for 1452, 1062 for
+  3008). A self-join that assigns the primary key is not refused (MySQL: 1706).
+- Where MySQL's answer depends on its estimates, RustSQL does what MySQL does for small tables with fresh
+  statistics: the join order of a `DELETE` of several tables, and whether a `DELETE` finds all its rows before
+  the first one goes (a subquery read first, or rows sorted). With other sizes or statistics, 1451 or success,
+  and the affected rows, can differ.
 - Warnings and messages: `@@warning_count` and `@@error_count` are unknown (1193); warnings of different
   kinds of one statement come in another order; 1305 and 1356 lack the name of the database.
 
@@ -193,13 +244,15 @@ report and notes on how the code works are in `docs/audit/`.
 - `CREATE TABLE ... SELECT` of a long `GROUP_CONCAT` or XML gives `text` or `blob`, not the longer types.
 - `REGEXP` has no `\X`, `\N{}` or `(?w)`. `DECIMAL` results above 67 digits and literals of 68 to 81 digits.
 
-- A foreign key with `CASCADE` or `SET NULL` on the base column of a `STORED` column is accepted (MySQL: 1215).
+- `MODIFY` that makes the column of a foreign key a `STORED` generated one gives 3106 when the key would write
+  to it. MySQL accepts it, and its cascades then store values that differ from the expression.
+- One `ALTER TABLE` that renames a column of a foreign key and adds a `CHECK` over it gives 1846, not 3823.
 - Messages and warnings of DDL: 3144 for 3140 or 3156, 1264 for 1292, 1146 for 1049 or 1109 in a few places;
   warnings 124, 1356 and 1831 are missing; `COLUMN_DEFAULT` of view columns is `NULL`.
-- 18 of 743 strict conversions of `ALTER TABLE` differ, such as `DOUBLE` to `TIME` or text to `BIT`.
-- Foreign keys over columns that differ in the scale of a `DECIMAL`, the length of a `BIT`, or `DATETIME` and
-  `TIMESTAMP` are accepted (MySQL: 3780). Zero dates and `SET_VAR` hints are not supported, and the planner
-  does not use indexes over a prefix.
+- Zero dates and `SET_VAR` hints are not supported, and the planner does not use indexes over a prefix.
+- A foreign key over an `ENUM` or `SET` and a column of another kind (MySQL compares the member numbers): rows
+  that an older version let in are compared by value. `MODIFY` of a `SET` of more than 32 members that a foreign
+  key uses gives 3780 or 1170, MySQL 1553.
 - Character sets: others than `utf8mb4`, `utf8mb3`, `ascii`, `latin1` and `binary` give 1115; texts of the
   smaller ones compare with the nearest collation of `utf8mb4`, and `LENGTH` counts their bytes in UTF-8.
 
@@ -207,10 +260,10 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 
 - Writes: a string that is no number, compared with a number in a correlated subquery or a join, is error
   1292 for every row that is read. MySQL raises it depending on its plan and on the order of the rows.
-- `REPLACE` counts 3 rows instead of 2 if a cascade removed the second conflicting row. An upsert that
-  assigns `NULL` to a `NULL`, or whose trigger restores the old value, may count as no change.
-- Deleting several parents: 1451 also if a later cascade of the same statement would remove the child.
-- A few refusals are missing: 3823, 1215 for some generated columns, 1235 for `LIMIT` in an `IN` subquery,
+- A `BEFORE UPDATE` trigger that restores what a multi-table `UPDATE` changes: MySQL sets
+  `ON UPDATE CURRENT_TIMESTAMP` before the trigger if it updates the table as it reads the join, and
+  after it if not (a later table of the plan, a self-join). RustSQL always sets it before.
+- A few refusals are missing: 1235 for `LIMIT` in an `IN` subquery,
   and 1690 where a branch of `IF` or `CASE` with a huge `DOUBLE` is cast to an integer (it saturates).
 - Without a data directory, rows that the transaction changed are read last. If several rows have a bad
   value, error 1292 may name another one than MySQL does.
@@ -219,22 +272,26 @@ Found by the random comparisons (`tools/compare`) and left as they are:
   1267. `CONVERT(.. USING utf8mb4)` has the collation of the connection, in MySQL that of the character set.
 - Two string parameters in one `IN` beside a number (`? IN (n, ?)`) compare as strings, in MySQL as numbers.
 - If a row has two errors, the other one may be reported (1364 before 1048, 1264, 1265 and 1366).
-- `DELETE ... WHERE x IN (SELECT ..) ORDER BY .. LIMIT` decides on all rows first; in MySQL a row's cascade changes what
-  the subquery finds for the next one.
-- `REPLACE INTO p SELECT .. FROM c` reads all rows of `c` first; in MySQL a row can already show what the cascade of an
-  earlier one changed in `c`.
-- Gaps in `AUTO_INCREMENT` values differ after a rollback, so generated ids can differ.
+- `DELETE` reads in the order of the primary key where MySQL reads a range of a secondary index: with
+  `IGNORE`, or a key of the table on itself, other rows can stay and be counted.
+- An upsert from a query of a table that its cascade changes: MySQL reads a row again that the cascade moves
+  forward in the index it reads.
 - `1 IN (1 COLLATE utf8mb4_bin, column with another explicit collation)` is refused with 1267.
-- A `BIGINT UNSIGNED` id can be 18446744073709551615; MySQL stops one before it with error 1467.
 - The number of decimals of `IF`, `CASE`, `UNION` and parameters; the last digit of `VAR_SAMP` and
   `STDDEV_POP` over a frame.
 
-- User variables in an `INSERT ... SELECT` into a table with triggers: joins with `ORDER BY` whose
-  plan MySQL reads row by row, `SQL_BUFFER_RESULT` with a subquery that reads a variable the query
-  assigns, and `@v` before a subquery whose derived table assigns it (first row only). Variables
-  assigned in `WHERE`, `ON` or `HAVING` are not applied row by row.
-- After some `REPLACE` statements with triggers the next `AUTO_INCREMENT` value is one lower than in
-  MySQL. `LOCK TABLES ... WRITE` does not wait for a transaction whose trigger used the table, and
+- User variables in an `INSERT ... SELECT` into a table with triggers. A join with `ORDER BY` counts
+  as sorted, while MySQL reads some row by row: that depends on its plan (with `STRAIGHT_JOIN`,
+  `s JOIN r ... ORDER BY s.a` is read row by row and `r JOIN s ... ORDER BY s.a` is sorted). A
+  derived table that reads variables is read before the first trigger unless it is the only one in
+  `FROM` and could be part of the query. A counter in `WHERE`, `(@n := @n + 1) > 0`, and assignments
+  under `OR` or in the `ON` of an outer join are not made again row by row.
+- A subquery whose derived table assigns a variable and reads no column of the row runs once in MySQL,
+  also in a plain `SELECT`; RustSQL runs it for each row. MySQL computes the select list of
+  `ORDER BY RAND()` in the order of the scan, RustSQL in that of the result. MySQL drops a `GROUP BY`
+  that has the primary key and keeps the order of the scan, RustSQL sorts by the columns named, so
+  `INSERT ... SELECT` gives the ids in another order.
+- `LOCK TABLES ... WRITE` does not wait for a transaction whose trigger used the table, and
   `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` locks child tables of tables that it only reads.
 
 - `FIELD`, `GREATEST`, `LEAST` and `NULLIF` over a user variable and a column of another collation fail

@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::exec::{
-    any_part, eval_dml_set_subquery, expr_has_user_var_assign, has_part, numbered_columns,
-    validate_dml_set_subquery,
+    any_part, eval_dml_set_subquery, expr_any, expr_has_user_var_assign, has_part,
+    numbered_columns, validate_dml_set_subquery,
 };
 use buffered_rows::Buffering;
 use dml_syntax::RowTarget;
@@ -17,17 +17,40 @@ pub(super) enum NewRows<'s, 'a> {
     Values(std::slice::Iter<'s, Vec<Expr<'a>>>, Option<RowTarget>),
     /// The rows of a query, and values that are computed from them.
     Late(std::vec::IntoIter<Vec<Value>>, LateValues),
+    /// The rows of a query that the foreign keys can change before it is their turn.
+    Live(live_reads::LiveRows),
 }
 
 /// Values of a select list that read user variables.
 pub(super) struct LateValues {
-    /// The position of each of them in a row, and its expression. What it takes from the row of
-    /// the query is a column of `given`.
-    values: Vec<(usize, Expr<'static>)>,
+    /// Assignments of the conditions, which run again for each row before its values.
+    replayed: Vec<Expr<'static>>,
+    /// The position of each of them in a row, and how it is made.
+    values: Vec<(usize, LateValue)>,
     /// The columns of the query after those that the table gets.
     given: TableSchema,
     /// How many columns the table gets.
     width: usize,
+}
+
+/// How a value of a row is made when the row is stored. What an expression takes from the row of
+/// the query is a column of [`LateValues::given`].
+enum LateValue {
+    /// It is computed then.
+    Computed(Expr<'static>),
+    /// It is computed for the first row and is the same for the others.
+    Once(Expr<'static>, Option<Value>),
+    /// The query has computed it, and the variable with this name is assigned it again.
+    Reassigned(String),
+}
+
+impl LateValue {
+    fn expr(&self) -> Option<&Expr<'static>> {
+        match self {
+            Self::Computed(expr) | Self::Once(expr, _) => Some(expr),
+            Self::Reassigned(_) => None,
+        }
+    }
 }
 
 impl NewRows<'_, '_> {
@@ -35,6 +58,7 @@ impl NewRows<'_, '_> {
         match self {
             Self::Given(rows) | Self::Late(rows, _) => rows.len(),
             Self::Values(rows, _) => rows.len(),
+            Self::Live(rows) => rows.len(),
         }
     }
 }
@@ -61,11 +85,23 @@ fn ident(name: Cow<'static, str>, span: Span) -> Ident<'static> {
     }
 }
 
+/// The column of [`GIVEN`] with this number.
+fn given_column(number: usize, span: Span) -> Expr<'static> {
+    let kind = ExprKind::Column {
+        schema: None,
+        table: Some(ident(Cow::Borrowed(GIVEN), span)),
+        column: ident(Cow::Owned(number.to_string()), span),
+    };
+    Expr { kind, span }
+}
+
 /// A query without the values of its select list that read user variables.
 struct Split {
     query: QueryBody<'static>,
     /// The values. In their places are columns with the names [`late_column`] gives.
-    values: Vec<Expr<'static>>,
+    values: Vec<LateValue>,
+    /// See [`LateValues::replayed`].
+    replayed: Vec<Expr<'static>>,
     /// How many columns at the end of the select list are for these.
     extra: usize,
 }
@@ -104,18 +140,42 @@ impl Session {
         let QueryBody::Select(select) = query else {
             return None;
         };
+        let merged = var_rows::merge_derived(select);
+        let query = match &merged {
+            Some(select) => &QueryBody::Select(Box::new(select.clone())),
+            None => query,
+        };
+        let select: &SelectStmt<'_> = merged.as_ref().map_or(select, |merged| merged);
         let reads_vars = |item: &SelectProjectionItem<'_>| matches!(item, SelectProjectionItem::Expr { expr, .. } if reads_user_vars(expr));
-        if select.json_table.is_some() || !select.projection.iter().any(reads_vars) {
+        let mut replayed = var_rows::assignments_of_conditions(select);
+        if select.json_table.is_some()
+            || replayed.is_empty() && !select.projection.iter().any(reads_vars)
+        {
             return None;
         }
         let buffering = self.buffering(query, reads_target)?;
+        if !self.reads_row_by_row(select, &buffering) {
+            replayed.clear();
+        }
+        // A variable that is assigned again with the value of the temporary table.
+        let is_reassigned = |expr: &Expr<'_>| {
+            buffering.reassigns
+                && matches!(expr.kind, ExprKind::AssignUserVar { .. })
+                && !any_part(expr, &|part| {
+                    matches!(
+                        part.kind,
+                        ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. }
+                    )
+                })
+        };
         let is_late = |item: &SelectProjectionItem<'_>| {
             matches!(item, SelectProjectionItem::Expr { expr, .. }
-            if reads_user_vars(expr) && !buffering.reads_vars_once(expr) && !self.is_buffered(expr, &buffering))
+            if reads_user_vars(expr) && (is_reassigned(expr) || self.assigns_once(expr, &buffering)
+                || !buffering.reads_vars_once(expr, self) && !self.is_buffered(expr, &buffering)))
         };
         let is_star =
             |item: &SelectProjectionItem<'_>| !matches!(item, SelectProjectionItem::Expr { .. });
-        let mut select = (**select).clone().into_owned();
+        let mut select = select.clone().into_owned();
         let count = select.projection.len();
         let first_star = select.projection.iter().position(is_star).unwrap_or(count);
         let last_star = select.projection.iter().rposition(is_star);
@@ -169,16 +229,41 @@ impl Session {
                     return None;
                 }
             }
+            let number = values.len();
+            let span = expr.span;
+            *alias = Some(ident(Cow::Owned(late_column(number)), span));
+            if let ExprKind::AssignUserVar { name, .. } = &expr.kind
+                && is_reassigned(expr)
+            {
+                values.push(LateValue::Reassigned(name.to_string()));
+                continue;
+            }
             let null = Expr {
                 kind: ExprKind::NullLit,
-                span: expr.span,
+                span,
             };
             let mut value = std::mem::replace(expr, null);
-            self.take_given(&mut value, &buffering, &mut given);
-            *alias = Some(ident(Cow::Owned(late_column(values.len())), value.span));
-            values.push(value);
+            values.push(if self.assigns_once(&value, &buffering) {
+                LateValue::Once(value, None)
+            } else {
+                // An assignment beside an aggregate is not in the temporary table: it runs when
+                // the row is taken from it.
+                let is_of_group = expr_any(&value, &|kind| {
+                    matches!(
+                        kind,
+                        ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. }
+                    )
+                });
+                self.take_given(&mut value, &buffering, is_of_group, &mut given);
+                LateValue::Computed(value)
+            });
         }
-        if values.is_empty() {
+        for assignment in &mut replayed {
+            if let ExprKind::AssignUserVar { value, .. } = &mut assignment.kind {
+                self.take_columns(value, &mut given);
+            }
+        }
+        if values.is_empty() && replayed.is_empty() {
             return None;
         }
         // `HAVING` finds a selected column by its table, too, so there it must not be one.
@@ -201,8 +286,22 @@ impl Session {
         Some(Split {
             query: QueryBody::Select(Box::new(select)),
             values,
+            replayed,
             extra,
         })
+    }
+
+    /// Replaces the columns that `value` names by columns of [`GIVEN`].
+    fn take_columns(&self, value: &mut Expr<'static>, given: &mut Vec<Expr<'static>>) {
+        if matches!(value.kind, ExprKind::Column { .. }) {
+            let column = given_column(given.len(), value.span);
+            given.push(std::mem::replace(value, column));
+            return;
+        }
+        let _ = value.for_each_child_mut::<()>(&mut |child| {
+            self.take_columns(child, given);
+            Ok(())
+        });
     }
 
     /// Replaces the largest parts of `value` that are computed with the rows by columns of
@@ -211,16 +310,12 @@ impl Session {
         &self,
         value: &mut Expr<'static>,
         buffering: &Buffering,
+        is_of_group: bool,
         given: &mut Vec<Expr<'static>>,
     ) {
         let mut take = |part: &mut Expr<'static>| {
-            let span = part.span;
-            let kind = ExprKind::Column {
-                schema: None,
-                table: Some(ident(Cow::Borrowed(GIVEN), span)),
-                column: ident(Cow::Owned(given.len().to_string()), span),
-            };
-            given.push(std::mem::replace(part, Expr { kind, span }));
+            let column = given_column(given.len(), part.span);
+            given.push(std::mem::replace(part, column));
         };
         match &value.kind {
             ExprKind::NullLit
@@ -238,8 +333,9 @@ impl Session {
             | ExprKind::Window { .. }
             | ExprKind::MatchAgainst { .. } => return take(value),
             _ if !reads_user_vars(value)
-                || self.is_buffered(value, buffering)
-                || buffering.reads_vars_once(value) =>
+                || !(is_of_group && expr_has_user_var_assign(value))
+                    && self.is_buffered(value, buffering)
+                || buffering.reads_vars_once(value, self) =>
             {
                 return take(value);
             }
@@ -259,7 +355,7 @@ impl Session {
             _ => {}
         }
         let _ = value.for_each_child_mut::<()>(&mut |child| {
-            self.take_given(child, buffering, given);
+            self.take_given(child, buffering, is_of_group, given);
             Ok(())
         });
     }
@@ -308,11 +404,13 @@ impl Session {
             .map(|(number, value)| (place(number), value))
             .collect();
         let late = LateValues {
+            replayed: split.replayed,
             values,
             given: numbered_columns(GIVEN, &columns[width..]),
             width,
         };
-        for (_, value) in &late.values {
+        let computed = late.values.iter().filter_map(|(_, value)| value.expr());
+        for value in computed.chain(&late.replayed) {
             let needs = self.expr_virtual_schema_needs(value);
             self.with_latest_store(needs, |store, ctx| {
                 validate_dml_set_subquery(store, value, &late.given, Some(GIVEN), ctx, params)
@@ -321,11 +419,29 @@ impl Session {
         Ok(NewRows::Late(rows, late))
     }
 
+    /// The rows of the query of a `REPLACE` or upsert into `targets`, which are read one by one.
+    pub(super) fn query_live_rows<'s, 'a>(
+        &mut self,
+        query: &QueryBody<'_>,
+        params: &[Value],
+        targets: &[usize],
+    ) -> Result<NewRows<'s, 'a>, SqlError> {
+        let QueryOutput::Rows { columns, .. } =
+            self.read_and_lock(|sess| sess.exec_latest_query_body(query, params))?
+        else {
+            unreachable!("QueryBody always returns Rows");
+        };
+        if columns.len() != targets.len() {
+            return Err(SqlError::column_count_mismatch(1));
+        }
+        Ok(NewRows::Live(self.live_rows(query, params)?))
+    }
+
     /// Computes a late value for the row `given`, which is stored in `column`.
     fn eval_late_value(
         &mut self,
         value: &Expr<'_>,
-        late: &LateValues,
+        columns: &TableSchema,
         given: &[Value],
         params: &[Value],
         column: &ColumnDef,
@@ -335,7 +451,7 @@ impl Session {
             let result = self.read_and_lock(|sess| {
                 let needs = sess.expr_virtual_schema_needs(value);
                 sess.with_latest_store(needs, |store, ctx| {
-                    let (schema, table) = (&late.given, Some(GIVEN));
+                    let (schema, table) = (columns, Some(GIVEN));
                     let cache = &mut DmlSubqueryCache::new();
                     eval_dml_set_subquery(
                         store, value, schema, table, given, ctx, params, cache, as_text,
@@ -345,7 +461,7 @@ impl Session {
             return Ok(queried_value(value, result, column));
         }
         let ctx = self.make_eval_ctx();
-        let scope = single_table_scope(&late.given, Some(GIVEN), ctx);
+        let scope = single_table_scope(columns, Some(GIVEN), ctx);
         let result = eval_scoped_expr(value, &scope, given, ctx, params, "field list")?;
         let result = assigned_value(value, result, column, Some(&scope), None, ctx, params);
         Ok(eval_val_to_value(result))
@@ -389,6 +505,7 @@ impl Session {
     }
 
     /// The next row, with values for the columns `targets`. `row_num` is its number in errors.
+    /// `None` for a row of a query that is gone by now.
     pub(super) fn next_new_row(
         &mut self,
         rows: &mut NewRows<'_, '_>,
@@ -401,14 +518,38 @@ impl Session {
         let bound;
         let exprs = match rows {
             NewRows::Given(rows) => return Ok(rows.next()),
+            NewRows::Live(rows) => return rows.next(self, schema, targets),
             NewRows::Late(rows, late) => {
                 let Some(mut row) = rows.next() else {
                     return Ok(None);
                 };
                 let given = row.split_off(late.width);
-                for (index, value) in &late.values {
+                let columns = &late.given;
+                // MySQL makes a derived table that runs once before it computes the first row.
+                for (index, value) in &mut late.values {
+                    if let LateValue::Once(value, made @ None) = value {
+                        let column = &schema.columns[targets[*index]];
+                        *made = Some(self.eval_late_value(value, columns, &given, params, column)?);
+                    }
+                }
+                for assignment in &late.replayed {
+                    let ctx = self.make_eval_ctx();
+                    let scope = single_table_scope(&late.given, Some(GIVEN), ctx);
+                    eval_scoped_expr(assignment, &scope, &given, ctx, params, "field list")?;
+                }
+                for (index, value) in &mut late.values {
                     let column = &schema.columns[targets[*index]];
-                    row[*index] = self.eval_late_value(value, late, &given, params, column)?;
+                    row[*index] = match value {
+                        LateValue::Computed(value) => {
+                            self.eval_late_value(value, columns, &given, params, column)?
+                        }
+                        LateValue::Once(_, made) => made.clone().unwrap_or(Value::Null),
+                        LateValue::Reassigned(name) => {
+                            let ctx = self.make_eval_ctx();
+                            ctx.set_user_var(name, row[*index].clone(), None)?;
+                            row[*index].clone()
+                        }
+                    };
                 }
                 return Ok(Some(row));
             }

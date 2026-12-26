@@ -165,7 +165,7 @@ pub(super) fn starts_key(schema: &TableSchema, column: usize) -> bool {
 }
 
 /// The unique key without `NULL` that MySQL orders a table without a primary key by.
-fn stand_in(schema: &TableSchema) -> Option<&IndexDef> {
+pub(super) fn stand_in(schema: &TableSchema) -> Option<&IndexDef> {
     if schema.has_primary_key() {
         return None;
     }

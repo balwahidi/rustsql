@@ -1,6 +1,7 @@
 //! What a `TIME`, `DATE`, `DATETIME`, `TIMESTAMP` or `YEAR` column stores of a value.
 
 use super::functions::datetime::round_to;
+use super::temporal_delimiters::{LongNumber, has_exponent, long_number};
 use super::{
     EvalValue, bytes_to_u64_be, coerce_eval_to_i128_int, convert, datetime_to_ymdhms_us,
     days_to_ymd,
@@ -83,13 +84,22 @@ pub(super) fn time(
             let Some(text) = convert::text_next_to_temporal(other) else {
                 return Err(incorrect("time", value, col, row));
             };
-            if text.trim().is_empty() {
+            // What goes on as the exponent of a number is zero, with nothing said.
+            if text.trim().is_empty() || has_exponent(&text) {
                 return Ok(Value::Time(0));
             }
             like_time = text
                 .trim_start()
                 .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | ':'));
-            parse_time(&text)
+            match long_number(&text) {
+                Some(LongNumber::Nothing) => return Ok(Value::Time(0)),
+                Some(LongNumber::Time(parsed)) => parsed,
+                Some(LongNumber::Moment) => {
+                    like_time = false;
+                    parse_time(&text).filter(|p| p.micros.abs() < MAX_TIME)
+                }
+                None => parse_time(&text),
+            }
         }
     };
     match parsed {
@@ -98,6 +108,18 @@ pub(super) fn time(
         _ => {}
     }
     let too_large = parsed.map_or(like_time, |p| p.micros.abs() >= MAX_TIME);
+    // A number beyond every time is the last one.
+    let beyond = match value {
+        EvalValue::Int(n) => (n.unsigned_abs() > 8_385_959).then_some(*n < 0),
+        EvalValue::UInt(n) => (*n > 8_385_959).then_some(false),
+        EvalValue::Decimal(d) => {
+            let n = d.to_i128_truncated();
+            (n.unsigned_abs() > 8_385_959).then_some(n < 0)
+        }
+        EvalValue::Float(f) => (f.abs() > 8_385_959.0).then_some(*f < 0.0),
+        EvalValue::Float32(f) => (f.abs() > 8_385_959.0).then_some(*f < 0.0),
+        _ => None,
+    };
     let (code, what) = if too_large {
         (1264, "Out of range value")
     } else {
@@ -107,7 +129,12 @@ pub(super) fn time(
         code,
         format!("{what} for column '{}' at row {row}", col.name),
     );
-    stored(parsed.map_or(0, |p| p.micros))
+    stored(match (parsed, beyond) {
+        (Some(p), _) => p.micros,
+        (None, Some(true)) => -MAX_TIME,
+        (None, Some(false)) => MAX_TIME,
+        (None, None) => 0,
+    })
 }
 
 /// What a `DATE`, `DATETIME` or `TIMESTAMP` column stores.
@@ -126,19 +153,14 @@ pub(super) fn moment(
         }
         value => convert::stored_moment(value),
     };
-    let Some(us) = us.filter(|&us| us < END_OF_TIME_US) else {
+    let Some(us) = us else {
         let kind = if date { "date" } else { "datetime" };
         return Err(incorrect(kind, value, col, row));
     };
+    // The fraction of the last second can round past the last day.
     let us = with_digits(us, col);
     if us >= END_OF_TIME_US {
-        return Err(SqlError::new(
-            ErrorCategory::TypeError,
-            1441,
-            "22008",
-            "Datetime function: datetime field overflow".to_owned(),
-            None,
-        ));
+        return Err(SqlError::datetime_overflow());
     }
     if date {
         return Ok(Value::Date(us.div_euclid(MICROS_PER_DAY) as i32));

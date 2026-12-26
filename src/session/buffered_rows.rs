@@ -41,6 +41,9 @@ enum Source {
 pub(super) struct Buffering {
     mode: Buffered,
     assigned: Vec<String>,
+    /// The temporary table is one that groups the rows or takes out repeated ones. MySQL then
+    /// assigns a variable again with the value in the table when it takes a row from it.
+    pub(super) reassigns: bool,
 }
 
 impl Session {
@@ -58,13 +61,37 @@ impl Session {
             }
             false
         });
+        let (mode, reassigns) = self.buffered_rows(select, reads_target);
         Some(Buffering {
-            mode: self.buffered_rows(select, reads_target),
+            mode,
             assigned: assigned.into_inner(),
+            reassigns,
         })
     }
 
-    fn buffered_rows(&self, select: &SelectStmt<'_>, reads_target: bool) -> Buffered {
+    /// Whether MySQL reads a row of `select`, computes it and stores it before it reads the next
+    /// one: there is no temporary table, and no sort that reads all rows first.
+    pub(super) fn reads_row_by_row(&self, select: &SelectStmt<'_>, buffering: &Buffering) -> bool {
+        if buffering.mode != Buffered::Nothing {
+            return false;
+        }
+        if select.order_by.iter().all(|item| is_fixed(&item.expr)) {
+            return true;
+        }
+        // The primary key gives the rows of one table in its order.
+        let Source::Table(table) = self.source_of(select, &[]) else {
+            return false;
+        };
+        select.order_by.iter().enumerate().all(|(at, item)| {
+            item.direction == SortDirection::Asc
+                && (table.column(&item.expr))
+                    .is_some_and(|column| table.schema.pk_columns.get(at) == Some(&column))
+        })
+    }
+
+    /// What is in the temporary table, and whether it is one that groups or takes out rows.
+    fn buffered_rows(&self, select: &SelectStmt<'_>, reads_target: bool) -> (Buffered, bool) {
+        let source = self.source_of(select, &[]);
         let is_sorted = select.order_by.iter().any(|item| !is_fixed(&item.expr));
         let is_grouped = !select.group_by.is_empty();
         let has_window = |test: &dyn Fn(WindowFunc, &WindowSpec<'_>) -> bool| {
@@ -75,10 +102,16 @@ impl Session {
         let sorts_windows =
             has_window(&|_, over| !over.partition_by.is_empty() || !over.order_by.is_empty());
         let is_kept_at_the_end = reads_target || select.buffer_result;
-        if select.distinct
+        // Rows that have a key of the one table among their columns are all different already.
+        let is_distinct = select.distinct
+            && !matches!(&source, Source::Table(table) if !has_windows && !is_grouped && selects_key(select, table));
+        let reassigns = is_distinct
+            || is_grouped
+                && !matches!(&source, Source::Table(table) if is_grouped_by_key(select, table, is_sorted));
+        if is_distinct
             || (has_windows && (is_kept_at_the_end || is_sorted && (sorts_windows || is_grouped)))
         {
-            return Buffered::Values;
+            return (Buffered::Values, reassigns);
         }
         // These need no other row than the one they are at.
         let looks_around = has_window(&|func, _| {
@@ -88,9 +121,8 @@ impl Session {
             )
         });
         if is_kept_at_the_end || looks_around {
-            return Buffered::Parts;
+            return (Buffered::Parts, reassigns);
         }
-        let source = self.source_of(select, &[]);
         let is_kept = match &source {
             Source::Join => is_sorted || sorts_windows || is_grouped,
             _ if is_grouped && has_windows => true,
@@ -100,20 +132,28 @@ impl Session {
             _ => select.order_by.iter().any(|item| is_random(&item.expr)),
         };
         if is_kept {
-            Buffered::Parts
+            (Buffered::Parts, reassigns)
         } else {
-            Buffered::Nothing
+            (Buffered::Nothing, false)
         }
     }
 
     /// `with` are the `WITH` tables around `select`.
     fn source_of(&self, select: &SelectStmt<'_>, with: &[&CteDef<'_>]) -> Source {
-        if !select.joins.is_empty() || select.where_clause.as_ref().is_some_and(is_join) {
+        if select.where_clause.as_ref().is_some_and(is_join) {
             return Source::Join;
         }
         let Some(from) = &select.from else {
             return Source::Other;
         };
+        // MySQL reads a table of one constant row first, so it does not make a join.
+        let mut tables = std::iter::once(from)
+            .chain(select.joins.iter().map(|join| &join.table))
+            .filter(|table| !is_constant(table));
+        let from = tables.next().unwrap_or(from);
+        if tables.next().is_some() {
+            return Source::Join;
+        }
         let with: Vec<&CteDef<'_>> = with.iter().copied().chain(&select.ctes).collect();
         let mut source = match &from.source {
             TableSource::Derived(query) => self.source_of_derived(query, &[], &with),
@@ -216,8 +256,10 @@ impl Session {
         }
     }
 
-    /// Whether the value of `expr` can be another one for each row. For MySQL that is not so if it
-    /// only reads user variables that the query does not assign, and no table.
+    /// Whether the value of `expr` can be another one for each row, so that it is in the temporary
+    /// table. For MySQL that is not so if it only reads user variables that the query does not
+    /// assign, and no table. A subquery without a table and without a column of the row is not in
+    /// the temporary table: it runs when the row is taken from it, even if it assigns variables.
     fn depends_on_row(&self, expr: &Expr<'_>, assigned: &[String]) -> bool {
         let reads_row = |part: &Expr<'_>| match &part.kind {
             ExprKind::Column { .. }
@@ -225,7 +267,10 @@ impl Session {
             | ExprKind::AssignUserVar { .. } => true,
             ExprKind::UserVar(name) => assigned.contains(&name.to_lowercase()),
             ExprKind::ScalarSubquery(query) => match selected(query) {
-                Some(selected) => self.depends_on_row(selected, assigned),
+                Some(selected) => any_part(selected, &|part| match &part.kind {
+                    ExprKind::Column { .. } => true,
+                    kind => is_random_call(kind),
+                }),
                 None => query_has_part(query, &is_user_var) || self.reads_outer_columns(part),
             },
             ExprKind::Exists { query, .. }
@@ -238,7 +283,21 @@ impl Session {
         any_part(expr, &reads_row)
     }
 
-    fn reads_outer_columns(&self, subquery: &Expr<'_>) -> bool {
+    /// Whether `expr` is a subquery that MySQL runs for the first row only, and whose derived table
+    /// assigns variables: the row sees them from there on, so it has to run then.
+    pub(super) fn assigns_once(&self, expr: &Expr<'_>, buffering: &Buffering) -> bool {
+        let ExprKind::ScalarSubquery(query) = &expr.kind else {
+            return false;
+        };
+        buffering.mode == Buffered::Nothing
+            && query_has_part(query, &|kind| {
+                matches!(kind, ExprKind::AssignUserVar { .. })
+            })
+            && !self.reads_outer_columns(expr)
+            && buffering.reads_vars_once(expr, self)
+    }
+
+    pub(super) fn reads_outer_columns(&self, subquery: &Expr<'_>) -> bool {
         let mut found = false;
         let mut note = |name: &mut Expr<'_>, _| {
             found |= matches!(name.kind, ExprKind::Column { .. });
@@ -253,26 +312,29 @@ impl Buffering {
     /// Whether the subquery `expr` reads user variables where MySQL reads them only for the first
     /// row: outside its select list. It keeps the rows of a derived table, and the plan with the
     /// values in `WHERE`, but there it reads those again that the query assigns.
-    pub(super) fn reads_vars_once(&self, expr: &Expr<'_>) -> bool {
+    pub(super) fn reads_vars_once(&self, expr: &Expr<'_>, sess: &Session) -> bool {
         match &expr.kind {
             ExprKind::ScalarSubquery(query)
             | ExprKind::Exists { query, .. }
             | ExprKind::InSubquery { query, .. }
-            | ExprKind::QuantifiedSubquery { query, .. } => self.is_read_once(query),
+            | ExprKind::QuantifiedSubquery { query, .. } => {
+                // A derived table of a subquery that reads the row is made again for each.
+                self.is_read_once(query, sess.reads_outer_columns(expr))
+            }
             _ => false,
         }
     }
 
-    fn is_read_once(&self, query: &QueryBody<'_>) -> bool {
+    fn is_read_once(&self, query: &QueryBody<'_>, reads_row: bool) -> bool {
         let select = match query {
             QueryBody::Select(select) => select,
             QueryBody::Union(union) => {
                 return (union.ctes.iter()).any(|cte| query_has_part(&cte.query, &is_user_var))
-                    || self.is_read_once(&union.first)
+                    || self.is_read_once(&union.first, reads_row)
                     || union
                         .branches
                         .iter()
-                        .any(|branch| self.is_read_once(&branch.body));
+                        .any(|branch| self.is_read_once(&branch.body, reads_row));
             }
         };
         // One that reads a variable which the query assigns runs for each row.
@@ -289,9 +351,10 @@ impl Buffering {
             )
         };
         (select.ctes.iter()).any(|cte| query_has_part(&cte.query, &is_user_var))
-            || (select.from.iter())
-                .chain(select.joins.iter().map(|join| &join.table))
-                .any(is_derived)
+            || !reads_row
+                && (select.from.iter())
+                    .chain(select.joins.iter().map(|join| &join.table))
+                    .any(is_derived)
             || (select.joins.iter())
                 .filter_map(|join| join.on.as_ref())
                 .chain(&select.where_clause)
@@ -299,9 +362,17 @@ impl Buffering {
                 .any(reads_vars)
             || (select.having.as_ref())
                 .is_some_and(|having| reads_vars(having) && !expr_any(having, &is_of_group))
-            || values(select)
-                .chain(&select.having)
-                .any(|expr| any_part(expr, &|part| self.reads_vars_once(part)))
+            || values(select).chain(&select.having).any(|expr| {
+                any_part(expr, &|part| match &part.kind {
+                    ExprKind::ScalarSubquery(query)
+                    | ExprKind::Exists { query, .. }
+                    | ExprKind::InSubquery { query, .. }
+                    | ExprKind::QuantifiedSubquery { query, .. } => {
+                        self.is_read_once(query, reads_row)
+                    }
+                    _ => false,
+                })
+            })
     }
 }
 
@@ -315,6 +386,45 @@ impl OneTable {
             (self.columns.iter()).find(|(name, _)| name.eq_ignore_ascii_case(&column.name))?;
         *at
     }
+}
+
+/// Whether `table` is a derived table of the one row that a query without a table gives.
+fn is_constant(table: &TableRef<'_>) -> bool {
+    matches!(&table.source, TableSource::Derived(query) if matches!(&**query, QueryBody::Select(select)
+        if select.from.is_none() && select.where_clause.is_none() && select.limit.is_none()))
+}
+
+/// Whether `select` has the columns of a key of `table` among its own, so that no two of its rows
+/// are alike.
+fn selects_key(select: &SelectStmt<'_>, table: &OneTable) -> bool {
+    let schema = &table.schema;
+    let selected: Vec<usize> = (select.projection.iter())
+        .filter_map(|item| match item {
+            SelectProjectionItem::Expr { expr, .. } => table.column(expr),
+            SelectProjectionItem::Wildcard { .. } => None,
+        })
+        .collect();
+    let has_key = |key: &[usize]| {
+        !key.is_empty()
+            && (key.iter()).all(|&c| schema.columns[c].not_null && selected.contains(&c))
+    };
+    has_key(&schema.pk_columns)
+        || schema
+            .indexes
+            .iter()
+            .filter(|index| index.unique)
+            .any(|index| {
+                let columns: Option<Vec<usize>> = (index.key_parts.iter())
+                    .map(|part| match part {
+                        IndexKeyPart::Column {
+                            col_idx,
+                            prefix_len: None,
+                        } => Some(*col_idx),
+                        _ => None,
+                    })
+                    .collect();
+                columns.is_some_and(|columns| has_key(&columns))
+            })
 }
 
 pub(super) fn is_user_var(kind: &ExprKind<'_>) -> bool {

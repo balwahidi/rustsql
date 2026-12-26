@@ -503,7 +503,7 @@ fn deep_statements_through_tables_views_and_foreign_keys() {
     let sql = format!("SELECT SUM(id{}) FROM h1", "+0".repeat(600));
     check(&mut c, o, &sql, Err(1436));
 
-    // Cascades walk a queue, not the stack, so a long chain of rows is no danger to it.
+    // Cascades stop at their depth limit, so a long chain of rows is no danger to the stack.
     check(
         &mut c,
         o,
@@ -520,8 +520,11 @@ fn deep_statements_through_tables_views_and_foreign_keys() {
             ok(),
         );
     }
-    check(&mut c, o, "DELETE FROM tree WHERE id = 0", ok());
-    check(&mut c, o, "SELECT COUNT(*) FROM tree", one("0"));
+    // MySQL stops a cascade after 15 rows, however long the chain is.
+    check(&mut c, o, "DELETE FROM tree WHERE id = 0", Err(3008));
+    check(&mut c, o, "SELECT COUNT(*) FROM tree", one("201"));
+    check(&mut c, o, "DELETE FROM tree WHERE id = 186", ok());
+    check(&mut c, o, "SELECT COUNT(*) FROM tree", one("186"));
     server.shutdown();
 }
 

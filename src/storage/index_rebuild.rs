@@ -1,6 +1,7 @@
-//! Builds the keys again that an older build made differently: those of indexes on expressions, and
-//! those of texts.
+//! Builds the keys again that an older build made differently: those of indexes on expressions, those
+//! of texts, and those of `TIMESTAMP` primary keys (see [`super::utc_keys`]).
 
+use super::utc_keys::{self, UTC_KEY_REVISION};
 use super::*;
 use crate::catalog::{NamedCollation, OLD_PRIMARY, RowMark};
 use crate::log::{self, LogLevel};
@@ -25,12 +26,14 @@ const BATCH: usize = 1024;
 pub(super) struct KeyRevisions {
     pub(super) computed: u32,
     pub(super) text: u32,
+    pub(super) utc: u32,
 }
 
 impl KeyRevisions {
     pub(super) const CURRENT: Self = Self {
         computed: INDEX_KEY_REVISION,
         text: TEXT_KEY_REVISION,
+        utc: UTC_KEY_REVISION,
     };
 
     fn is_old(self) -> bool {
@@ -45,6 +48,11 @@ impl KeyRevisions {
     fn is_primary_old(self, schema: &TableSchema) -> bool {
         self.text < TEXT_KEY_REVISION && has_text_pk(schema)
     }
+
+    /// Whether the rows of the table may be under wrong keys.
+    fn are_rows_misplaced(self, entry: &CatalogEntry) -> bool {
+        self.utc < UTC_KEY_REVISION && utc_keys::is_keyed_by_time(entry)
+    }
 }
 
 /// The revisions that a catalog has a section for.
@@ -52,6 +60,7 @@ impl KeyRevisions {
 pub(super) struct SavedRevisions {
     pub(super) computed: Option<u32>,
     pub(super) text: Option<u32>,
+    pub(super) utc: Option<u32>,
     /// Not a revision: the default character sets of databases, which go elsewhere.
     pub(super) database_charsets: BTreeMap<String, NamedCollation>,
 }
@@ -67,6 +76,9 @@ impl SavedRevisions {
             text: self
                 .text
                 .unwrap_or_else(|| first(any_text(entries), TEXT_KEY_REVISION)),
+            utc: self
+                .utc
+                .unwrap_or_else(|| first(utc_keys::any_keyed_by_time(entries), UTC_KEY_REVISION)),
         }
     }
 }
@@ -229,14 +241,18 @@ pub(super) fn mark_old_keys(
         return;
     }
     for entry in entries.values_mut().map(Arc::make_mut) {
+        // Indexes lead to rows by their right keys. A full-text index has the keys of the rows.
+        let misplaced = revisions.are_rows_misplaced(entry);
         let schema = &entry.schema;
         let old = schema
             .indexes
             .iter()
             .enumerate()
-            .filter(|(_, index)| revisions.is_index_old(schema, index))
+            .filter(|(_, index)| {
+                revisions.is_index_old(schema, index) || misplaced && !index.is_fulltext()
+            })
             .map(|(position, _)| position)
-            .chain(revisions.is_primary_old(schema).then_some(OLD_PRIMARY))
+            .chain((misplaced || revisions.is_primary_old(schema)).then_some(OLD_PRIMARY))
             .collect();
         Arc::make_mut(&mut entry.schema).set_old_keys(old);
     }
@@ -281,8 +297,13 @@ impl PersistentStore {
     pub(crate) fn rebuild_old_indexes(&mut self) -> Result<(), StorageError> {
         let old = self.key_revisions;
         let mut trees = Vec::new();
+        let mut misplaced = Vec::new();
         for (name, entry) in &*self.entries {
             let schema = &entry.schema;
+            let are_rows_misplaced = old.are_rows_misplaced(entry);
+            if are_rows_misplaced {
+                misplaced.push(name.clone());
+            }
             // Rows with equal primary keys may have been changed since.
             let repeated = !schema.repeated_rows().is_empty();
             if entry.pk_index_root_page != INVALID_PAGE_ID
@@ -292,7 +313,7 @@ impl PersistentStore {
             }
             // The last one first, so that one that is dropped does not move the others.
             for (position, index) in schema.indexes.iter().enumerate().rev() {
-                if old.is_index_old(schema, index) {
+                if are_rows_misplaced || old.is_index_old(schema, index) {
                     trees.push((name.clone(), Tree::Index(position)));
                 }
             }
@@ -301,8 +322,9 @@ impl PersistentStore {
             log::write(
                 LogLevel::Info,
                 &format!(
-                    "building {} indexes on texts, expressions and virtual columns again, once, because an older version made their keys differently",
-                    trees.len()
+                    "building {} indexes again and checking the keys of {} tables with a TIMESTAMP primary key, once, because an older version made keys differently",
+                    trees.len(),
+                    misplaced.len()
                 ),
             );
         }
@@ -313,6 +335,10 @@ impl PersistentStore {
             {
                 infer_key_types(Arc::make_mut(&mut entry.schema));
             }
+        }
+        // Before their indexes, which lead to the rows.
+        for table in &misplaced {
+            self.rekey_rows(table)?;
         }
         for (table, tree) in &trees {
             self.rebuild_tree(table, *tree)?;
@@ -388,7 +414,7 @@ impl PersistentStore {
                             log::write(
                                 LogLevel::Warn,
                                 &format!(
-                                    "unique index '{}' of table '{name}' has {repeated} rows with the key of another row, which an older version told apart; they were kept",
+                                    "unique index '{}' of table '{name}' has {repeated} rows with the key of another row, which an older version let in; they were kept",
                                     index.name
                                 ),
                             );
@@ -432,7 +458,7 @@ impl PersistentStore {
     }
 
     /// Calls `each` with the rows of the table, in batches, and the pages to write to.
-    fn each_batch(
+    pub(super) fn each_batch(
         &mut self,
         overlay: &mut TxOverlay,
         entry: &CatalogEntry,

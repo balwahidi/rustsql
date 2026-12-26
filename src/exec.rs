@@ -19,8 +19,10 @@ mod functions;
 mod group_concat;
 mod hints;
 pub(crate) mod ignore;
+mod joined_rows;
 mod json_table;
 mod json_value;
+pub(crate) use joined_rows::{condition_holds, joined_row_holds};
 pub(crate) mod lock_clauses;
 mod non_strict;
 mod operators;
@@ -39,6 +41,7 @@ mod sort;
 mod stored_exprs;
 mod stored_json;
 mod stored_time;
+mod temporal_delimiters;
 mod text_rows;
 mod unique_rows;
 mod unused_columns;
@@ -5184,7 +5187,12 @@ fn coerce_eval_to_i128_int(
             .trim()
             .parse::<i128>()
             .or_else(|_| DecimalVal::parse_str(s.trim()).map(DecimalVal::to_i128_rounded))
-            .map_err(|_| ignore::no_number(s, col, row_num)),
+            // Too large for any column, so out of the range of this one.
+            .or_else(|problem| match problem {
+                crate::decimal::OVERFLOW if s.trim_start().starts_with('-') => Ok(i128::MIN),
+                crate::decimal::OVERFLOW => Ok(i128::MAX),
+                _ => Err(ignore::no_number(s, col, row_num)),
+            }),
         EvalValue::Bytes(b) => bytes_to_u64_be(b)
             .map(i128::from)
             .ok_or_else(|| SqlError::out_of_range(&col.name, row_num)),
@@ -5498,7 +5506,14 @@ fn finalize_decimal_for_col(
     strict_mode: bool,
 ) -> Result<Value, SqlError> {
     match d.rescale(precision, scale) {
-        Ok(rescaled) => Ok(Value::Decimal(rescaled)),
+        Ok(rescaled) => {
+            // MySQL notes that digits were rounded off.
+            if d.scale() > scale && rescaled.cmp_numeric(d) != std::cmp::Ordering::Equal {
+                let note = SqlError::data_truncated(&col.name, row_num);
+                crate::stmt_env::note(note.errno, note.message);
+            }
+            Ok(Value::Decimal(rescaled))
+        }
         Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
         Err(_) => {
             let most = DecimalVal::most(precision, scale, d.is_negative());
@@ -5603,7 +5618,7 @@ pub fn coerce_for_column(
         }
         return coerce_for_column(converted.value, col, row_num, strict_mode);
     }
-    let val = convert::for_time_column(val, col, row_num, strict_mode);
+    let val = temporal_delimiters::for_column(val, col, row_num, strict_mode);
     if strict_mode {
         return coerce_column_value(val, col, row_num, true);
     }
@@ -5750,6 +5765,18 @@ fn coerce_to_column_type(
                     && f.is_finite()
                 {
                     Ok(Value::float(f))
+                } else if s.trim().parse::<f64>().is_ok_and(f64::is_infinite)
+                    && !ignore::numeric_prefix(s).is_empty()
+                {
+                    if strict_mode {
+                        return Err(SqlError::out_of_range(&col.name, row_num));
+                    }
+                    let most = if s.trim_start().starts_with('-') {
+                        f64::MIN
+                    } else {
+                        f64::MAX
+                    };
+                    Ok(Value::float(most))
                 } else {
                     Err(ignore::no_number(s, col, row_num))
                 }
@@ -5851,6 +5878,14 @@ fn coerce_to_column_type(
             }
             EvalValue::Text(ref s) => match DecimalVal::parse_str(s) {
                 Ok(d) => finalize_decimal_for_col(d, precision, scale, col, row_num, strict_mode),
+                Err(crate::decimal::OVERFLOW) if strict_mode => {
+                    Err(SqlError::out_of_range(&col.name, row_num))
+                }
+                Err(crate::decimal::OVERFLOW) => {
+                    let negative = s.trim_start().starts_with('-');
+                    let most = DecimalVal::most(precision, scale, negative);
+                    Ok(Value::Decimal(most))
+                }
                 Err(_) => Err(SqlError::type_error(
                     format!(
                         "Incorrect decimal value: '{s}' for column '{}' at row {row_num}",
@@ -5904,13 +5939,21 @@ fn coerce_to_column_type(
             };
             // MySQL 8.4 strips trailing spaces when storing into CHAR(N).
             let stripped = s.trim_end_matches(' ');
-            coerce_string_len(
+            let stored = coerce_string_len(
                 Cow::Owned(stripped.to_owned()),
                 max_chars as usize,
                 col,
                 row_num,
                 strict_mode,
-            )
+            )?;
+            // What is cut off can leave spaces at the end.
+            Ok(match stored {
+                Value::Text(mut text) => {
+                    text.truncate(text.trim_end_matches(' ').len());
+                    Value::Text(text)
+                }
+                other => other,
+            })
         }
         ColumnType::Varchar(max_chars) => match val {
             EvalValue::Text(s)
@@ -37211,27 +37254,6 @@ pub fn expr_sql_referenced_columns(expr_sql: &str, schema: &TableSchema) -> Vec<
         }
     }
     out
-}
-
-/// Returns direct column dependency lists for every generated column in `columns`.
-pub(crate) fn gen_col_deps_from_defs(columns: &[ColumnDef]) -> Vec<Vec<usize>> {
-    let cfg = SessionConfig::default();
-    columns
-        .iter()
-        .map(|col| {
-            let Some(ref g) = col.generated else {
-                return Vec::new();
-            };
-            let Ok(expr) = parse_expr_standalone(&g.expr_sql, &cfg) else {
-                return Vec::new();
-            };
-            columns
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, c)| expr_references_column(&expr, &c.name).then_some(idx))
-                .collect()
-        })
-        .collect()
 }
 
 /// Builds a canonical whitespace-, quote-, and identifier-case-insensitive key for matching

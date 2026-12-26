@@ -2710,6 +2710,7 @@ impl<'a> Parser<'a> {
     fn parse_joins(&mut self) -> Result<Vec<JoinClause<'a>>, SqlError> {
         let mut joins = Vec::new();
         loop {
+            let straight = self.is_kw("STRAIGHT_JOIN");
             let (jt, is_comma, natural) = if matches!(self.current.kind, TokenKind::Comma) {
                 self.advance()?;
                 (JoinType::Cross, true, false)
@@ -2806,6 +2807,7 @@ impl<'a> Parser<'a> {
                 on,
                 is_comma,
                 natural,
+                straight,
                 using_cols,
             });
             self.check_join_tables(&joins)?;

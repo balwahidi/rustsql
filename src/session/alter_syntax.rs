@@ -1,6 +1,7 @@
 //! `ALTER TABLE` actions that only reshape a table: `FIRST`/`AFTER`, `ALTER COLUMN ...
 //! DEFAULT`, `ADD PRIMARY KEY`, `RENAME INDEX` and those for `CHECK` constraints.
 
+use super::alter_convert;
 use super::*;
 use crate::exec::check_default_expr;
 
@@ -71,9 +72,10 @@ fn move_column(
 
 fn add_primary_key(
     schema: &TableSchema,
-    rows: Vec<Vec<Value>>,
+    mut rows: Vec<Vec<Value>>,
     parts: &[PrimaryKeyPart<'_>],
     span: Span,
+    copies: bool,
     config: &SessionConfig,
 ) -> Result<Reshape, SqlError> {
     let mut keyed = schema.clone();
@@ -85,11 +87,13 @@ fn add_primary_key(
         if matches!(keyed.stored_default(index), Some(Value::Null)) {
             keyed.column_defaults[index] = None;
         }
-        if rows.iter().any(|row| row[index] == Value::Null) {
-            return Err(SqlError::invalid_use_of_null(
-                "Invalid use of NULL value",
-                Some(span),
-            ));
+        let column = &keyed.columns[index];
+        for (at, row) in rows.iter_mut().enumerate() {
+            if row[index] == Value::Null {
+                let strict = config.strict_mode;
+                row[index] =
+                    alter_convert::convert(&Value::Null, column, column, at + 1, strict, copies)?;
+            }
         }
     }
     if let Some(key) = keyed.prefix_pk() {
@@ -111,6 +115,7 @@ fn add_primary_key(
 pub(crate) fn reshape(
     schema: &TableSchema,
     action: &AlterTableAction<'_>,
+    copies: bool,
     rows: impl FnOnce() -> Result<Vec<Vec<Value>>, SqlError>,
     ctx: EvalCtx<'_>,
 ) -> Result<Reshape, SqlError> {
@@ -229,7 +234,7 @@ pub(crate) fn reshape(
             span,
             extra,
         } => {
-            let mut added = add_primary_key(schema, rows()?, columns, *span, ctx.config)?;
+            let mut added = add_primary_key(schema, rows()?, columns, *span, copies, ctx.config)?;
             if let Reshape::Rows(keyed, _) = &mut added {
                 keyed.set_index_extra("PRIMARY", extra.clone());
             }

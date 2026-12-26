@@ -170,6 +170,19 @@ fn explicit(parts: Vec<Part>) -> Key {
     }
 }
 
+/// Whether a key that `actions` leave or add starts with `column`, by its name afterwards.
+pub(super) fn some_key_starts_with(
+    schema: &TableSchema,
+    actions: &[AlterTableAction<'_>],
+    column: &str,
+) -> bool {
+    let mut keys = remaining_keys(schema, actions);
+    add_written_keys(&mut keys, actions);
+    keys.iter()
+        .filter_map(|key| key.parts.first())
+        .any(|part| part.column.eq_ignore_ascii_case(column))
+}
+
 /// The keys that `actions` leave of `schema`, with the new names of their columns.
 fn remaining_keys(schema: &TableSchema, actions: &[AlterTableAction<'_>]) -> Vec<Key> {
     let is = |name: &Ident<'_>, other: &str| name.name.eq_ignore_ascii_case(other);
@@ -235,14 +248,8 @@ fn remaining_keys(schema: &TableSchema, actions: &[AlterTableAction<'_>]) -> Vec
     keys
 }
 
-/// Adds the index of each new foreign key that needs one to `actions`, and drops the indexes of
-/// foreign keys that a new key replaces.
-pub(super) fn plan_foreign_key_indexes<'a>(
-    schema: &TableSchema,
-    actions: &mut Vec<AlterTableAction<'a>>,
-) {
-    let mut keys = remaining_keys(schema, actions);
-    let old = keys.len();
+/// Adds the keys that `actions` write, those of foreign keys among them.
+fn add_written_keys(keys: &mut Vec<Key>, actions: &[AlterTableAction<'_>]) {
     for (at, action) in actions.iter().enumerate() {
         match action {
             AlterTableAction::AddColumn(new)
@@ -269,6 +276,17 @@ pub(super) fn plan_foreign_key_indexes<'a>(
             _ => {}
         }
     }
+}
+
+/// Adds the index of each new foreign key that needs one to `actions`, and drops the indexes of
+/// foreign keys that a new key replaces.
+pub(super) fn plan_foreign_key_indexes<'a>(
+    schema: &TableSchema,
+    actions: &mut Vec<AlterTableAction<'a>>,
+) {
+    let mut keys = remaining_keys(schema, actions);
+    let old = keys.len();
+    add_written_keys(&mut keys, actions);
     if keys.len() == old {
         return;
     }

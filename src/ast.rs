@@ -567,6 +567,8 @@ pub struct JoinClause<'a> {
     pub on: Option<Expr<'a>>,
     pub is_comma: bool,
     pub natural: bool,
+    /// `STRAIGHT_JOIN`: the table is read after those before it.
+    pub straight: bool,
     pub using_cols: Vec<Ident<'a>>,
 }
 
@@ -1111,8 +1113,14 @@ pub enum AlterTableAction<'a> {
         extra: IndexExtra,
     },
     Option(AlterOption<'a>),
-    /// Internal: turns on `AUTO_INCREMENT` of an added column and numbers the existing rows.
-    NumberRows(Ident<'a>),
+    /// Internal: turns on `AUTO_INCREMENT` of a column and numbers the rows.
+    NumberRows {
+        column: Ident<'a>,
+        /// The counter before the first row.
+        start: u64,
+        /// The column was there before the statement, so its values stay.
+        keeps_values: bool,
+    },
     RenameIndex {
         old: Ident<'a>,
         new: Ident<'a>,
@@ -2077,6 +2085,7 @@ impl JoinClause<'_> {
             on: self.on.map(Expr::into_owned),
             is_comma: self.is_comma,
             natural: self.natural,
+            straight: self.straight,
             using_cols: self.using_cols.into_iter().map(Ident::into_owned).collect(),
         }
     }
@@ -2487,7 +2496,15 @@ impl AlterTableAction<'_> {
                 extra,
             },
             Self::Option(option) => AlterTableAction::Option(option.into_owned()),
-            Self::NumberRows(name) => AlterTableAction::NumberRows(name.into_owned()),
+            Self::NumberRows {
+                column,
+                start,
+                keeps_values,
+            } => AlterTableAction::NumberRows {
+                column: column.into_owned(),
+                start,
+                keeps_values,
+            },
             Self::RenameIndex { old, new } => AlterTableAction::RenameIndex {
                 old: old.into_owned(),
                 new: new.into_owned(),

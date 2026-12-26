@@ -316,6 +316,17 @@ impl SqlError {
         )
     }
 
+    /// An upsert gave a row a value that is reserved for another new row.
+    pub fn auto_inc_conflict() -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1869,
+            "HY000",
+            "Auto-increment value in UPDATE conflicts with internally generated values",
+            None,
+        )
+    }
+
     pub fn data_too_long(column: &str, row_num: usize) -> Self {
         Self::new(
             ErrorCategory::RangeOverflow,
@@ -1630,6 +1641,16 @@ impl SqlError {
                 "Illegal mix of collations ({left_coll},{left_coerc}) and ({right_coll},{right_coerc}) for operation"
             ),
             span,
+        )
+    }
+
+    pub fn datetime_overflow() -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1441,
+            "22008",
+            "Datetime function: datetime field overflow".to_owned(),
+            None,
         )
     }
 

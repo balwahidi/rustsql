@@ -116,7 +116,12 @@ pub fn parse_datetime(s: &str) -> Option<Parsed> {
         if split {
             c.at += 1;
         }
-        if split || run > year_digits + 4 {
+        // Also what follows a point is the time: `101112.7` is seven o'clock.
+        let pointed = run <= year_digits + 4
+            && c.peek() == Some(b'.')
+            && c.b.get(c.at + 1).is_some_and(u8::is_ascii_digit);
+        c.at += usize::from(pointed);
+        if split || pointed || run > year_digits + 4 {
             p.has_time = true;
             p.hour = c.digits(2).0;
             p.minute = c.digits(2).0;
@@ -279,7 +284,9 @@ pub fn parse_time(s: &str) -> Option<ParsedTime> {
     while c.peek() == Some(b' ') {
         c.at += 1;
     }
-    let days = c.at > after_first && c.peek().is_some_and(|d| d.is_ascii_digit());
+    // Days need more than one character after them: `1 2` is one second with more behind it.
+    let days =
+        c.at > after_first && c.b.len() - c.at > 1 && c.peek().is_some_and(|d| d.is_ascii_digit());
     if days {
         h = u64::from(first) * 24 + u64::from(c.digits(9).0);
     } else {
