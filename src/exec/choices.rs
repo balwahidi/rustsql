@@ -938,6 +938,14 @@ impl<'a> Row<'_, 'a, '_> {
             if convert::is_string(&value) && !matches!(operand.kind, ExprKind::Placeholder(_)) {
                 listed::as_text(&mut item);
             }
+            // And only a string that is just a time is read as one.
+            if matches!(value, EvalValue::Time(_))
+                && convert::is_string(&item)
+                && !matches!(when.kind, ExprKind::Placeholder(_))
+                && !listed::is_only_a_time(&item)
+            {
+                listed::as_text(&mut value);
+            }
             // `CASE y WHEN 1` does not read the constant as a year.
             convert::beside(operand, false, &mut value, &item);
             convert::beside(when, false, &mut item, &value);

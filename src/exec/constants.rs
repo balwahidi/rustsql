@@ -410,7 +410,12 @@ fn is_number_literal(expr: &Expr<'_>) -> bool {
 
 /// Whether the constants are all strings or all numbers. Others are compared one by one.
 fn are_of_one_kind(constants: &[&Expr<'_>]) -> bool {
-    let is_text = |e: &&Expr<'_>| matches!(e.kind, ExprKind::StrLit(_));
+    let is_text = |e: &&Expr<'_>| {
+        matches!(
+            e.kind,
+            ExprKind::StrLit(_) | ExprKind::HexLit(_) | ExprKind::BitLit(_)
+        )
+    };
     let is_number = |e: &&Expr<'_>| is_number_literal(e);
     let others = |e: &&&Expr<'_>| !matches!(e.kind, ExprKind::NullLit);
     let values = || constants.iter().filter(others).copied();

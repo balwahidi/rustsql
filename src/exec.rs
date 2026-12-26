@@ -15174,28 +15174,23 @@ fn equals_item<'a>(
     if convert::is_string(&v) && !matches!(target.kind, ExprKind::Placeholder(_)) {
         listed::as_text(&mut iv);
     }
-    // Next to a `TIME` a hexadecimal literal in a list is the string of its bytes, read as a time.
-    let mut is_hex = false;
+    // Next to a `TIME` a hexadecimal literal in a list is the string of its bytes.
     if matches!(v, EvalValue::Time(_))
         && let EvalValue::Bytes(bytes) = &iv
     {
         iv = EvalValue::Text(Cow::Owned(String::from_utf8_lossy(bytes).into_owned()));
-        is_hex = true;
     }
     convert::beside(target, false, &mut v, &iv);
     // In a list a `YEAR` reads decimals, and strings if all are strings, as years; integers stay
     // as they are.
     let year = matches!(item.kind, ExprKind::DecLit(_) | ExprKind::StrLit(_)) && listed.are_alike();
     convert::beside(item, year, &mut iv, &v);
-    // Next to a number in the list, a string that is only a time is still one.
-    let is_time = || {
-        listed.has_number()
-            && matches!(&iv, EvalValue::Text(text)
-                if parse_time_str(text).is_ok() && !text.trim_start_matches('-').contains('-'))
-    };
-    if convert::is_string(&iv)
-        && !(is_column && (is_hex || is_converted || is_time()))
-        && !listed.has_column()
+    // A `TIME` compares with a string as with its text, unless its column converts the whole list
+    // of constants, or the list also has numbers or columns and the string is only a time.
+    if matches!(v, EvalValue::Time(_))
+        && convert::is_string(&iv)
+        && !(is_column && is_converted && !listed.has_column())
+        && !((listed.has_number() || listed.has_column()) && listed::is_only_a_time(&iv))
     {
         convert::time_as_text(&mut v);
     }

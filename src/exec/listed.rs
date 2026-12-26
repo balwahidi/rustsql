@@ -264,3 +264,10 @@ pub(super) fn as_year(value: &EvalValue<'_>, beside: Option<&Value>) -> Option<E
         _ => None,
     }
 }
+
+/// Whether a constant is a time and nothing else, as `'10:00'`, unlike a date with a time.
+pub(super) fn is_only_a_time(value: &EvalValue<'_>) -> bool {
+    convert::text_next_to_temporal(value).is_some_and(|text| {
+        parse_time_str(&text).is_ok() && !text.trim_start_matches('-').contains('-')
+    })
+}

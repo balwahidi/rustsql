@@ -1215,12 +1215,25 @@ pub(super) fn for_column(col: ColumnType, value: &EvalValue<'_>, strict: bool) -
 pub(super) fn is_literal_of(col: ColumnType, item: &Expr<'_>) -> bool {
     let value = match &item.kind {
         ExprKind::StrLit(text) => EvalValue::Text(Cow::Borrowed(text)),
+        // Next to a `TIME` a hexadecimal literal is the string of its bytes.
+        ExprKind::HexLit(bytes) | ExprKind::BitLit(bytes) if col == ColumnType::Time => {
+            EvalValue::Text(Cow::Owned(String::from_utf8_lossy(bytes).into_owned()))
+        }
         ExprKind::IntLit(number) => EvalValue::Int(*number),
         ExprKind::DecLit(number) => EvalValue::Text(Cow::Borrowed(number)),
-        ExprKind::UnaryNeg(_) => return true,
+        // A negative number is a time but no date.
+        ExprKind::UnaryNeg(_) => return col == ColumnType::Time,
         _ => return false,
     };
+    let is_date = matches!(
+        col,
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+    );
     match (&item.kind, value) {
+        (ExprKind::DecLit(_), EvalValue::Text(digits)) if is_date => {
+            digits.parse().is_ok_and(is_date_number)
+        }
+        (ExprKind::IntLit(_), value) if is_date => double(&value).is_some_and(is_date_number),
         (ExprKind::DecLit(_), EvalValue::Text(digits)) => {
             let whole = digits.split('.').next().unwrap_or_default();
             whole
@@ -1229,6 +1242,16 @@ pub(super) fn is_literal_of(col: ColumnType, item: &Expr<'_>) -> bool {
         }
         (_, value) => converted(col, &value).1,
     }
+}
+
+/// Whether a number is a date to MySQL, also one with a zero month or day.
+fn is_date_number(number: f64) -> bool {
+    let number = number.trunc();
+    // Between `YYMMDD` and `YYYYMMDD` it is a date of a year before 1000.
+    if (991_232.0..10_000_101.0).contains(&number) {
+        return number % 10_000.0 < 1300.0 && number % 100.0 < 32.0;
+    }
+    number == 0.0 || number > 0.0 && moment_at(&EvalValue::Float(number)).is_some()
 }
 
 /// The value that stands for a constant next to a column, and whether all of it was read. `None`
