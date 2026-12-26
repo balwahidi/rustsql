@@ -771,6 +771,20 @@ pub(super) fn is_no_moment(value: &EvalValue<'_>) -> bool {
     is_plain_number(value) && double(value) != Some(0.0) && moment_at(value).is_none()
 }
 
+/// Whether a statement that writes rows in strict mode refuses a number that is compared with a
+/// date column: it is no date, or a date with a fraction. A `TIMESTAMP` also refuses a zero month
+/// or day.
+pub(super) fn is_wrong_for_column(value: &EvalValue<'_>, is_timestamp: bool) -> bool {
+    let Some(number) = double(value).filter(|n| is_plain_number(value) && *n != 0.0) else {
+        return false;
+    };
+    let reading = match is_timestamp {
+        true => Reading::Value,
+        false => Reading::Place,
+    };
+    moment_from(value, reading).is_none() || number < 101_000_000.0 && number.fract() != 0.0
+}
+
 /// Whether a number has more digits than a date without a time of day.
 pub(super) fn has_time_of_day(value: &EvalValue<'_>) -> bool {
     is_plain_number(value) && double(value).is_some_and(|number| number >= 1e8)

@@ -1090,3 +1090,30 @@ fn a_cast_to_float_rounds_the_value() {
         ("SELECT CAST('1e39' AS FLOAT)", "E1690"),
     ]);
 }
+
+/// A statement that writes rows in strict mode refuses a number that is compared with a date
+/// column and is no date.
+#[test]
+fn a_change_refuses_a_number_that_is_no_date() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, dt DATETIME, ts TIMESTAMP NULL)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-05 10:00:00','2024-01-05 10:00:00')",
+            "OK 1",
+        ),
+        ("UPDATE t SET id = 1 WHERE dt = 20240105.5", "E1292"),
+        ("UPDATE t SET id = 1 WHERE 100000.5 < dt", "E1292"),
+        ("DELETE FROM t WHERE ts < 100000", "E1292"),
+        ("DELETE FROM t WHERE ts < 1e5", "E1292"),
+        (
+            "DELETE FROM t WHERE dt < 100000 OR dt = 20240105100000.5 OR ts = 0",
+            "OK 0",
+        ),
+        ("SELECT COUNT(*) FROM t WHERE dt > 20240105.5", "1"),
+        ("SET sql_mode = ''", "OK 0"),
+        ("DELETE FROM t WHERE dt = 20240105.5", "OK 0"),
+    ]);
+}

@@ -233,7 +233,9 @@ impl Constants<'_> {
                 }
                 parsed.is_none_or(|m| m.truncated).then_some(name)
             }
-            (Kind::Moment(name, _), None) => convert::is_no_moment(&value).then_some(name),
+            (Kind::Moment(name, type_name), None) => {
+                convert::is_wrong_for_column(&value, type_name == "TIMESTAMP").then_some(name)
+            }
             (Kind::Time, Some(text)) => {
                 (!text.is_empty() && parse_time_str(text).is_err()).then_some("time")
             }
