@@ -112,8 +112,8 @@ Extent of the intervals under `REPEATABLE READ`, `p` and `n` being the neighbour
 | All columns of a unique key `=`, row exists | the row and its entry, no gap |
 | The same, no row | gap `(p, n)` |
 | Other key or prefix `=`, or a range in a secondary index `=` | `(p, last match]`, gap up to `n` |
-| Range in the primary key | `(p, last]`, gap up to `n`; a lower bound `>=` that exists has no gap before it |
-| Other range in a secondary index | as above, and the entry `n` itself is locked, not its row |
+| Range in the primary key | `(p, last]`, gap up to `n`; a lower bound `>=` that exists has no gap before it, an upper bound `<=` that exists none behind it |
+| Other range in a secondary index | `(p, n]`: the entry `n` is locked too, and its row as well, except by a `SELECT` that has to read the row and whose condition the index decides alone (index condition pushdown) |
 | To the end of the index | up to infinity |
 | No index | the whole clustered index |
 | Stops at a `LIMIT` | up to and with the last row read |
@@ -130,7 +130,8 @@ that would match is always inside.
 - A duplicate (1062) leaves a shared lock on what it met: the row for a primary key, `(p, entry]` for a
   secondary one; `REPLACE` and `ON DUPLICATE KEY UPDATE` take it exclusively.
 - A statement that fails keeps its locks, as in InnoDB. The entries it touched are forgotten, with the `X` locks made from them, and whoever waited for one goes on.
-  Each index that had got a key keeps the gap `(p, n)` around it, under `READ COMMITTED` nothing. The same for `ROLLBACK TO SAVEPOINT`.
+  Each index that had got a key keeps the gap `(p, n)` around it, under `READ COMMITTED` nothing. The same for `ROLLBACK TO SAVEPOINT`; back to a savepoint that
+  was set before the transaction first used a table, all locks go.
 - Foreign keys under `REPEATABLE READ`: a parent that is missing leaves a gap lock in its index, and deleting or re-keying a parent locks the gaps in the indexes of its children.
 - A bulk load checks for foreign ranges in the critical section that gives it the claim. If there are any it gives the claim up, waits for their owners like any waiter, and tries again.
 

@@ -72,7 +72,7 @@ class Side {
   async reset(sc) {
     await this.release();
     await this.mon.query(`DROP DATABASE IF EXISTS ${this.db}`);
-    await this.mon.query(`CREATE DATABASE ${this.db}`);
+    await this.mon.query(`CREATE DATABASE ${this.db} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`);
     await this.mon.query(`USE ${this.db}`);
     for (const sql of sc.setup) {
       // statistics that change by themselves would change plans
