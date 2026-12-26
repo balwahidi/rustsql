@@ -1256,12 +1256,18 @@ struct Operands<'e, const N: usize> {
     exprs: [&'e Expr<'e>; N],
     /// What the constant strings among them are next to a date, in microseconds since 1970.
     moments: [Option<i64>; N],
+    /// Whether one is a `NULLIF`, whose dates and times are texts next to strings.
+    has_nullif: bool,
+    /// The fraction digits of their types, for a time that is compared as a text.
+    digits: [u8; N],
 }
 
 impl<'e, const N: usize> Operands<'e, N> {
     fn new(exprs: [&'e Expr<'e>; N], nodes: [&Node<'_>; N]) -> Self {
         Self {
             exprs,
+            digits: [0; N],
+            has_nullif: exprs.iter().any(|e| choices::is_nullif(e)),
             moments: nodes.map(|node| match node {
                 Node::Const(EvalValue::Text(text)) => whole_moment(text),
                 _ => None,
@@ -1272,6 +1278,9 @@ impl<'e, const N: usize> Operands<'e, N> {
     /// All values as microseconds, if each is a date or a string that is one.
     #[inline]
     fn as_moments(&self, values: [&EvalValue<'_>; N]) -> Option<[i64; N]> {
+        if self.has_nullif {
+            return None;
+        }
         let mut all = [0; N];
         for (i, value) in values.into_iter().enumerate() {
             all[i] = match value {
@@ -1595,12 +1604,14 @@ impl Pred<'_> {
                     }));
                 }
                 match operands {
-                    Some(operands) if mixes_kinds(&left, &right) => {
+                    Some(operands) if mixes_kinds(&left, &right) || operands.has_nullif => {
                         if let Some([left, right]) = operands.as_moments([&left, &right]) {
                             return Ok(TriBool::from_bool(holds(*op, left.cmp(&right))));
                         }
                         let [l, r] = operands.exprs;
-                        compare_operands((l, left), (r, right), *op, *collation, env.ctx, *span)?
+                        let digits = |i: usize| operands.digits[i];
+                        let (l, r) = ((l, left), (r, right));
+                        compare_operands(l, r, *op, *collation, env.ctx, *span, digits)?
                     }
                     _ => compare_eval_values_collated(
                         &left, &right, *op, *collation, env.ctx, *span,
@@ -2306,9 +2317,24 @@ impl<'c> Compiler<'c> {
         exprs: [&'e Expr<'e>; 2],
         span: Span,
     ) -> Pred<'e> {
-        let operands = self.compares_by_row([&left, &right]).then(|| {
+        // A `TIME` that is compared as a text has all fraction digits of its type.
+        let digits = exprs.map(|expr| {
+            let scope = Some(self.env.scope);
+            let (ctx, params) = (Some(self.env.ctx), self.env.params);
+            infer_expr_temporal_fsp(expr, scope, None, None, None, None, ctx, params, 0)
+        });
+        let has_digits = [(&left, digits[0]), (&right, digits[1])]
+            .iter()
+            .any(|&(node, digits)| {
+                let is_time = matches!(node, Node::Const(EvalValue::Time(_)))
+                    || self.column_type(node) == Some(ColumnType::Time);
+                digits > 0 && is_time
+            });
+        let operands = (has_digits || self.compares_by_row([&left, &right])).then(|| {
             let exprs = exprs.map(|e| choices::named(e, None));
-            Box::new(Operands::new(exprs, [&left, &right]))
+            let mut operands = Operands::new(exprs, [&left, &right]);
+            operands.digits = digits;
+            Box::new(operands)
         });
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
@@ -2397,7 +2423,8 @@ impl<'c> Compiler<'c> {
                             target: CastType::Signed
                                 | CastType::Unsigned
                                 | CastType::Decimal { .. }
-                                | CastType::Double,
+                                | CastType::Double
+                                | CastType::Float,
                             ..
                         }
                 );
@@ -3044,7 +3071,18 @@ impl<'c> Compiler<'c> {
             return;
         };
         if is_string_type(col_type) {
-            convert::time_as_text(value);
+            if matches!(value, EvalValue::Time(_)) {
+                let scope = Some(self.env.scope);
+                let (ctx, params) = (Some(self.env.ctx), self.env.params);
+                let digits =
+                    infer_expr_temporal_fsp(expr, scope, None, None, None, None, ctx, params, 0);
+                convert::time_with_digits(value, digits);
+            } else {
+                convert::time_as_text(value);
+            }
+        }
+        if col_type == ColumnType::Time && matches!(expr.kind, ExprKind::Placeholder(_)) {
+            convert::time_parameter(value);
         }
         // Only what is written in the statement is a constant to the comparison.
         // To a year, a column of an outer query is a number like any other.
@@ -3065,7 +3103,13 @@ impl<'c> Compiler<'c> {
     }
 
     /// See [`constants::rounded`].
-    fn round_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+    fn round_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, mut other: &Node<'_>) {
+        // A plus sign leaves a column what it is.
+        while let Node::Unary(outer, _, inner) = other
+            && matches!(outer.kind, ExprKind::UnaryPos(_))
+        {
+            other = inner;
+        }
         if let (Node::Const(value), Node::Column(idx)) = (constant, other)
             && let Some((_, column)) = find_col_def_by_global(self.env.scope, *idx)
             && let Some(rounded) =

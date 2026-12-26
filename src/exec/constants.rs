@@ -136,7 +136,17 @@ impl Constants<'_> {
         if !constants.iter().all(|constant| is_constant(constant)) {
             return Ok(());
         }
-        let Some((col_type, name)) = self.column(column) else {
+        let is_date = |(col_type, _): &(ColumnType, String)| {
+            matches!(
+                col_type,
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        };
+        // A date column after a plus sign, or selected by a subquery, is still read as one.
+        let found = self
+            .column(column)
+            .or_else(|| self.column(passed_on(column)).filter(is_date));
+        let Some((col_type, name)) = found else {
             // Other values are read when a row is compared, but no more than once.
             for constant in constants {
                 if let ExprKind::StrLit(text) = &constant.kind
@@ -172,11 +182,19 @@ impl Constants<'_> {
     /// Fails if `text` is no date but is compared with what an expression gives as one.
     fn beside_result(&self, expr: &Expr<'_>, text: &str, span: Span) -> Result<(), SqlError> {
         let (ctx, params) = (self.ctx, self.params);
+        // A column of a derived table is not looked at here: its type does not tell whether it
+        // is a `NULLIF`, which is compared as a text.
         let is_computed = matches!(
             expr.kind,
-            ExprKind::FuncCall { .. } | ExprKind::Cast { .. } | ExprKind::DateAddSub { .. }
+            ExprKind::FuncCall { .. }
+                | ExprKind::Cast { .. }
+                | ExprKind::DateAddSub { .. }
+                | ExprKind::UnaryPos(_)
+                | ExprKind::ScalarSubquery(_)
+                | ExprKind::Aggregate { .. }
+                | ExprKind::Window { .. }
         );
-        if !is_computed || convert::compared_moment(text).is_some() {
+        if !is_computed || is_nullif_value(expr) || convert::compared_moment(text).is_some() {
             return Ok(());
         }
         let inferred = infer_expr_type(expr, self.scope, None, self.outer, None, ctx, params, 0);
@@ -234,7 +252,9 @@ impl Constants<'_> {
                 }
                 parsed.is_none_or(|m| m.truncated).then_some(name)
             }
-            (Kind::Moment(name, _), None) => convert::is_no_moment(&value).then_some(name),
+            (Kind::Moment(name, type_name), None) => {
+                convert::is_wrong_for_column(&value, type_name == "TIMESTAMP").then_some(name)
+            }
             (Kind::Time, Some(text)) => {
                 (!text.is_empty() && parse_time_str(text).is_err()).then_some("time")
             }
@@ -326,6 +346,38 @@ impl Constants<'_> {
                 .ok()?
         })?;
         Some((col_type, column.name.to_string()))
+    }
+}
+
+/// Whether an expression is what a `NULLIF` gives, moved by an interval or not.
+fn is_nullif_value(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::UnaryPos(operand) => is_nullif_value(operand),
+        ExprKind::DateAddSub { base, .. } => is_nullif_value(base),
+        _ => choices::is_typed_as_text(expr),
+    }
+}
+
+/// Whether an expression gives a `YEAR` by its type: `YEAR()`, also after a plus sign, as the
+/// `MIN` or `MAX` of it or selected by a subquery.
+pub(super) fn is_year_function(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::FuncCall { name, .. } => name.eq_ignore_ascii_case("YEAR"),
+        ExprKind::UnaryPos(operand) => is_year_function(operand),
+        ExprKind::Aggregate {
+            func: AggFunc::Min | AggFunc::Max,
+            args,
+            ..
+        } => args.first().is_some_and(is_year_function),
+        _ => selected_constant(expr).is_some_and(is_year_function),
+    }
+}
+
+/// What a plus sign or a subquery without tables passes on.
+fn passed_on<'e>(expr: &'e Expr<'e>) -> &'e Expr<'e> {
+    match &expr.kind {
+        ExprKind::UnaryPos(operand) => passed_on(operand),
+        _ => selected_constant(expr).map_or(expr, passed_on),
     }
 }
 
@@ -576,7 +628,8 @@ pub(super) fn result_as_number(
     if matches!(
         value,
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
-    ) && choices::is_number_beside(other, number, expr)
+    ) && !matches!(number, EvalValue::Year(_))
+        && choices::is_number_beside(other, number, expr)
         && !matches!(
             selected_constant(expr).unwrap_or(expr).kind,
             ExprKind::Column { .. } | ExprKind::Placeholder(_)

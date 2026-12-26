@@ -226,7 +226,8 @@ pub(super) fn nullif<'a>(
     }
     let [first, second] = [0, 1].map(|i| named(&args[i], call.aliases));
     let (mut x, mut y) = together((first, given.clone()), (second, call.operand(1)?));
-    conform((first, &mut x), (second, &mut y));
+    let digits = |i: usize| call.arg_types().map_or(0, |types| types[i].fsp);
+    conform((first, &mut x), (second, &mut y), digits);
     reject_invalid_temporal((first, &x), (second, &y), ctx)?;
     let is_equal = compare_eval_values_collated(&x, &y, BinaryOp::Eq, collation, ctx, span)?;
     Ok(match is_equal.is_true() {
@@ -600,7 +601,11 @@ impl<'a> Row<'_, 'a, '_> {
             ExprKind::UnaryNeg(_) => true,
             ExprKind::Cast { target, .. } => matches!(
                 target,
-                CastType::Decimal { .. } | CastType::Double | CastType::Signed | CastType::Unsigned
+                CastType::Decimal { .. }
+                    | CastType::Double
+                    | CastType::Float
+                    | CastType::Signed
+                    | CastType::Unsigned
             ),
             _ => false,
         };
@@ -622,7 +627,7 @@ impl<'a> Row<'_, 'a, '_> {
             && match &expr.kind {
                 ExprKind::UnaryNeg(_) => true,
                 ExprKind::Cast { target, .. } => match target {
-                    CastType::Decimal { .. } | CastType::Double => true,
+                    CastType::Decimal { .. } | CastType::Double | CastType::Float => true,
                     // These read a string up to its first other character, unlike a date.
                     CastType::Signed | CastType::Unsigned => {
                         matches!(
@@ -1031,6 +1036,11 @@ fn is_extremum(name: &str) -> bool {
     name.eq_ignore_ascii_case("GREATEST") || name.eq_ignore_ascii_case("LEAST")
 }
 
+/// Whether an expression is a `GREATEST` or `LEAST`.
+pub(super) fn is_extremum_call(expr: &Expr<'_>) -> bool {
+    matches!(&expr.kind, ExprKind::FuncCall { name, .. } if is_extremum(name))
+}
+
 /// Whether an expression gives the value of an argument, as a `DATETIME` if others have that type.
 pub(super) fn passes_a_date_on(expr: &Expr<'_>) -> bool {
     let ExprKind::FuncCall { name, args } = &expr.kind else {
@@ -1047,6 +1057,19 @@ pub(super) fn is_read_by_use(expr: &Expr<'_>) -> bool {
 
 pub(super) fn is_nullif(expr: &Expr<'_>) -> bool {
     value_of_nullif(expr).is_some()
+}
+
+/// Whether MySQL types what `expr` gives as a string although it can be a date or time: a `NULLIF`
+/// and the `MIN` or `MAX` of one.
+pub(super) fn is_typed_as_text(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::Aggregate {
+            func: AggFunc::Min | AggFunc::Max,
+            args,
+            ..
+        } => args.iter().any(is_nullif),
+        _ => is_nullif(expr),
+    }
 }
 
 /// The first argument of a `NULLIF`.
@@ -1091,13 +1114,13 @@ pub(super) fn depends_on_use(
     if let ExprKind::FuncCall { name, args } = &expr.kind
         && is_extremum(name)
     {
-        let types = arg_types(args, scope, None, outer, None, ctx, params, 0);
+        let types = arg_types(args, scope, None, None, outer, None, ctx, params, 0);
         return types.map_or(true, |types| functions::compare::is_of_dates(name, &types));
     }
     if let ExprKind::FuncCall { args, .. } = &expr.kind
         && passes_a_date_on(expr)
     {
-        let types = arg_types(args, scope, None, outer, None, ctx, params, 0);
+        let types = arg_types(args, scope, None, None, outer, None, ctx, params, 0);
         return types.map_or(true, |types| {
             let has = |is: fn(ColumnType) -> bool| types.iter().any(|t| is(t.col));
             let is_other = |t| is_temporal_type(t) && t != ColumnType::Date;

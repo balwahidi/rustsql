@@ -226,8 +226,8 @@ pub(super) fn conform_columns<'a>(left: &mut EvalValue<'a>, right: &mut EvalValu
         }
         (a, b) if is_temporal(a) != is_temporal(b) => {
             let other = right.clone();
-            convert::beside_column(right, left);
-            convert::beside_column(left, &other);
+            convert::beside_column(right, left, || 0);
+            convert::beside_column(left, &other, || 0);
         }
         _ => {}
     }

@@ -124,7 +124,12 @@ pub(super) fn moment(
             let now = stmt_env::get().now_us;
             Some(now - now.rem_euclid(MICROS_PER_DAY) + if date { 0 } else { *time })
         }
-        value => convert::stored_moment(value),
+        value => match convert::whole_of_date_with_fraction(value) {
+            // Only strict mode refuses it; otherwise the fraction is dropped.
+            Some(whole) if !strict => convert::stored_moment(&whole),
+            Some(_) => None,
+            None => convert::stored_moment(value),
+        },
     };
     let Some(us) = us.filter(|&us| us < END_OF_TIME_US) else {
         let kind = if date { "date" } else { "datetime" };

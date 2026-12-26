@@ -53,7 +53,12 @@ impl CommonType {
         params: &[Value],
         derive: &mut dyn FnMut(&Expr<'_>) -> Result<DerivedCollation, SqlError>,
     ) -> Result<Self, SqlError> {
-        if let Some(collation) = text_result_collation(branches.clone(), derive)? {
+        let mut derive_branch =
+            |e: &Expr<'_>| match is_no_string(e, scope, subq, outer, ctx, params) {
+                true => Ok(DerivedCollation::numeric()),
+                false => derive(e),
+            };
+        if let Some(collation) = text_result_collation(branches.clone(), &mut derive_branch)? {
             return Ok(Self::Text(collation));
         }
         let branches: Vec<&Expr<'_>> = branches.collect();
@@ -263,6 +268,28 @@ fn text_result_collation<'e: 'x, 'x>(
     Ok(strings.map(|c| c.collation))
 }
 
+/// Whether a branch is a `GREATEST` or `LEAST` of dates or of integers, which is no string whatever
+/// its collation says.
+fn is_no_string(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    subq: Option<(&QueryStore<'_>, Option<&CteScope>, usize)>,
+    outer: Option<&OuterCtx<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> bool {
+    if !choices::is_extremum_call(expr) {
+        return false;
+    }
+    let outer = outer.map(OuterScope::Ctx);
+    let (store, ctes, depth) = match subq {
+        Some((store, ctes, depth)) => (Some(store), ctes, depth),
+        None => (None, None, 0),
+    };
+    let found = infer_expr_type(expr, scope, store, outer.as_ref(), ctes, ctx, params, depth);
+    found.is_ok_and(|(of, _)| scan::is_temporal_type(of) || of.is_integer())
+}
+
 /// A number, date or `ENUM` / `SET` member as a string, so that it compares, sorts and groups with
 /// the other results of the same expression.
 fn as_text_result(val: EvalValue<'_>, collation: Collation) -> EvalValue<'_> {
@@ -361,7 +388,12 @@ pub(super) fn common_type<'e: 'x, 'x>(
     subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<CommonType, SqlError> {
     let collation = text_result_collation(branches.clone(), &mut |e| {
-        operand_collation(e, scope, aliases, ctx, params, subq)
+        let known = subq.as_deref().map(|sq| (&*sq.store, sq.ctes, sq.depth));
+        let outer = subq.as_deref().and_then(|sq| sq.outer);
+        match is_no_string(e, scope, known, outer, ctx, params) {
+            true => Ok(DerivedCollation::numeric()),
+            false => operand_collation(e, scope, aliases, ctx, params, subq),
+        }
     })?;
     if let Some(collation) = collation {
         return Ok(CommonType::Text(collation));

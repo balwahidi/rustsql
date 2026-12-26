@@ -8,6 +8,7 @@ mod constants;
 pub(crate) mod convert;
 mod correlated;
 mod dates;
+mod day_keys;
 mod decimal_type;
 mod default_exprs;
 mod derived;
@@ -1182,12 +1183,15 @@ impl<'a> QueryStore<'a> {
     /// The definition of `name`, when rows from the version store need converting to the
     /// session's time zone.
     fn zoned_schema(&mut self, name: &str) -> Result<Option<TableSchema>, SqlError> {
-        if !stored_exprs::needs_session_row() {
-            return Ok(None);
-        }
-        Ok(self
-            .snapshot_table_meta(name)?
-            .map(|(_, schema, _, _)| schema.clone()))
+        let schema = match self {
+            Self::Persistent { store, overlay, .. } => {
+                (store.get_entry_in_tx(*overlay, name)).map(|entry| &*entry.schema)
+            }
+            Self::InMemory { tables, .. } => tables.get(name).map(|table| &table.schema),
+        };
+        Ok(schema
+            .filter(|schema| stored_exprs::needs_session_row(schema))
+            .cloned())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2333,6 +2337,22 @@ pub fn assigned_value<'a>(
     if column.col_type == ColumnType::Year {
         return year_source::Source::of(expr).convert(value);
     }
+    // A number column takes a date or time that a function chose as its text.
+    if column.col_type.is_number()
+        && scan::is_temporal(&value)
+        && year_source::Source::of(expr) == year_source::Source::Choice
+    {
+        return match value {
+            EvalValue::Date(_) => EvalValue::Text(Cow::Owned(eval_value_to_string(&value))),
+            value => time_as_text(expr, value, scope, store, ctx, params),
+        };
+    }
+    if column.col_type == ColumnType::Time
+        && matches!(value, EvalValue::Date(_))
+        && choices::is_typed_as_text(expr)
+    {
+        return EvalValue::Text(Cow::Owned(eval_value_to_string(&value)));
+    }
     // An integer that a string column takes has no zeros of a `ZEROFILL`.
     if !stores_times_as_text(column) || matches!(value, EvalValue::Int(_) | EvalValue::UInt(_)) {
         return value;
@@ -2351,6 +2371,11 @@ pub fn assigned_value<'a>(
 pub(crate) fn queried_value(expr: &Expr<'_>, mut value: Value, column: &ColumnDef) -> Value {
     if column.col_type == ColumnType::Year {
         year_source::Source::of(expr).convert_value(&mut value);
+    } else if column.col_type.is_number()
+        && matches!(value, Value::Date(_) | Value::DateTime(_) | Value::Time(_))
+        && year_source::Source::of(expr) == year_source::Source::Choice
+    {
+        return Value::Text(eval_value_to_string(&value_to_eval(&value)));
     }
     value
 }
@@ -11163,11 +11188,15 @@ fn infer_common_type(
             all_not_null = false;
             continue;
         }
-        let (ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
+        let (mut ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
         if nn {
             any_not_null = true;
         } else {
             all_not_null = false;
+        }
+        // Beside others MySQL takes a `NULLIF` of a date or time for a string.
+        if exprs.len() > 1 && choices::is_nullif(e) && scan::is_temporal_type(ct) {
+            ct = ColumnType::Varchar(26);
         }
         non_null_types.push(ct);
     }
@@ -11207,7 +11236,7 @@ fn registry_result_type(
     params: &[Value],
     depth: usize,
 ) -> Result<functions::ResultType, SqlError> {
-    let mut types = arg_types(args, scope, store, outer, ctes, ctx, params, depth)?;
+    let mut types = arg_types(args, scope, None, store, outer, ctes, ctx, params, depth)?;
     if f.names == ["STR_TO_DATE"] {
         types[1].format = functions::datetime::constant_format(&args[1], ctx, params);
     }
@@ -11218,6 +11247,7 @@ fn registry_result_type(
 fn arg_types<'e, 'a>(
     args: &'e [Expr<'a>],
     scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'a>>,
     store: Option<&QueryStore<'_>>,
     outer: Option<&OuterScope<'_>>,
     ctes: Option<&CteScope>,
@@ -11227,14 +11257,30 @@ fn arg_types<'e, 'a>(
 ) -> Result<Vec<functions::ArgType<'e, 'a>>, SqlError> {
     let mut types = Vec::with_capacity(args.len());
     for expr in args {
-        let (col, not_null) = infer_expr_type(expr, scope, store, outer, ctes, ctx, params, depth)?;
+        // The type of an alias is that of what it names.
+        let named;
+        let typed = match aliases {
+            Some(aliases) if expr_any(expr, &|kind| matches!(kind, ExprKind::SelectRef(_))) => {
+                let mut copy = expr.clone();
+                inline_aliases(&mut copy, aliases, scope);
+                named = copy;
+                &named
+            }
+            _ => expr,
+        };
+        let (mut col, not_null) =
+            infer_expr_type(typed, scope, store, outer, ctes, ctx, params, depth)?;
+        // `GREATEST` and `LEAST` take a `NULLIF` of a date or time for a string.
+        if args.len() > 1 && choices::is_nullif(typed) && scan::is_temporal_type(col) {
+            col = ColumnType::Varchar(26);
+        }
         types.push(functions::ArgType {
             expr,
             col,
             not_null,
-            collation: correlated_collation(expr, scope, None, outer, ctx)?,
+            collation: correlated_collation(typed, scope, None, outer, ctx)?,
             fsp: infer_expr_temporal_fsp(
-                expr,
+                typed,
                 scope,
                 None,
                 store,
@@ -11248,6 +11294,38 @@ fn arg_types<'e, 'a>(
         });
     }
     Ok(types)
+}
+
+/// Puts in place of each alias of the select list what it names.
+fn inline_aliases<'a>(expr: &mut Expr<'a>, aliases: &AliasMap<'a>, scope: Option<&QueryScope>) {
+    let ExprKind::SelectRef(item) = expr.kind else {
+        let _ = expr.for_each_child_mut::<()>(&mut |child| {
+            inline_aliases(child, aliases, scope);
+            Ok(())
+        });
+        return;
+    };
+    let ident = |name: &str| Ident {
+        name: Cow::Owned(name.to_owned()),
+        quoted: false,
+        span: expr.span,
+    };
+    let named = match aliases.items[item].kind {
+        ExpandedSelectKind::Expr(selected) => return *expr = selected.clone(),
+        ExpandedSelectKind::ColumnGlobal(global) => scope
+            .and_then(|scope| find_col_def_by_global(scope, global))
+            .map(|(table, column)| (Some(ident(&table.alias)), ident(&column.name))),
+        ExpandedSelectKind::Coalesced(at) => {
+            scope.map(|scope| (None, ident(&scope.coalesced_cols[at].name)))
+        }
+    };
+    if let Some((table, column)) = named {
+        expr.kind = ExprKind::Column {
+            schema: None,
+            table,
+            column,
+        };
+    }
 }
 
 /// Adds to the metadata of a result column what only a registry function knows.
@@ -11540,6 +11618,7 @@ fn infer_expr_type(
                 CastType::Char(n) => ColumnType::Varchar(n.unwrap_or(255)),
                 CastType::Binary(n) => ColumnType::VarBinary(n.unwrap_or(64)),
                 CastType::Double => ColumnType::Double,
+                CastType::Float => ColumnType::Float,
                 CastType::Date => ColumnType::Date,
                 CastType::DateTime(_) => ColumnType::DateTime,
                 CastType::Time(_) => ColumnType::Time,
@@ -12565,6 +12644,9 @@ fn infer_expr_temporal_fsp(
         ExprKind::DecLit(d) => d.split_once('.').map_or(0, |(_, f)| {
             f.bytes().take_while(|b| b.is_ascii_digit()).count().min(6) as u8
         }),
+        ExprKind::UnaryPos(inner) => infer_expr_temporal_fsp(
+            inner, scope, aliases, store, outer, ctes, ctx, params, depth,
+        ),
         ExprKind::Placeholder(index) => match params.get(*index) {
             Some(Value::DateTime(_) | Value::Time(_)) => 6,
             _ => 0,
@@ -13282,6 +13364,7 @@ fn eval_cast_value(
         | CastType::Unsigned
         | CastType::Decimal { .. }
         | CastType::Double
+        | CastType::Float
         | CastType::Year => Ok(cast_number::read(&val, target).0),
         CastType::Time(fsp) => Ok(functions::datetime::cast_time(&val, fsp, ctx)),
         CastType::Binary(max_len) => {
@@ -15012,7 +15095,8 @@ fn eval_bool_with_upsert(
             };
             round_beside((left, &l), (right, &mut r), || digits(selected[0]));
             round_beside((right, &r), (left, &mut l), || digits(selected[1]));
-            compare_operands((left, l), (right, r), *op, coll, ctx, expr.span)
+            let digits = |i: usize| digits(selected[i]);
+            compare_operands((left, l), (right, r), *op, coll, ctx, expr.span, digits)
         }
         _ => eval_truth(&row.number(expr, subq)?, ctx, expr.span),
     }
@@ -15056,9 +15140,34 @@ fn compare_operands<'a>(
     collation: Collation,
     ctx: EvalCtx<'_>,
     span: Span,
+    digits: impl Fn(usize) -> u8,
 ) -> Result<TriBool, SqlError> {
+    // Next to a string, date or time a `NULLIF` of a date or time is its text.
+    let compared_as_text =
+        |v: &EvalValue<'_>| matches!(v, EvalValue::Text(_)) || scan::is_temporal(v);
+    let is_text = [(left, &l, &r), (right, &r, &l)].map(|(operand, own, other)| {
+        choices::is_typed_as_text(operand) && scan::is_temporal(own) && compared_as_text(other)
+    });
+    for (side, value) in [&mut l, &mut r].into_iter().enumerate() {
+        if is_text[side] {
+            *value = EvalValue::Text(Cow::Owned(temporal_text(value, digits(side))));
+        }
+    }
+    // And that of a `YEAR` next to a string is a number, not a year the string is read as.
+    let is_year = [(left, &l, &r), (right, &r, &l)].map(|(operand, own, other)| {
+        matches!(own, EvalValue::Year(_))
+            && matches!(other, EvalValue::Text(_))
+            && choices::is_nullif(operand)
+    });
+    for (side, value) in [&mut l, &mut r].into_iter().enumerate() {
+        if is_year[side]
+            && let EvalValue::Year(year) = *value
+        {
+            *value = EvalValue::Int(year.into());
+        }
+    }
     dates::cut_times((left, &mut l), (right, &mut r), ctx, span)?;
-    conform((left, &mut l), (right, &mut r));
+    conform((left, &mut l), (right, &mut r), digits);
     reject_invalid_temporal((left, &l), (right, &r), ctx)?;
     compare_eval_values_collated(&l, &r, op, collation, ctx, span)
 }
@@ -15134,8 +15243,8 @@ fn is_between<'a>(
                 | EvalValue::Time(_)
         )
     {
-        conform((target, &mut v), (low, &mut lo));
-        conform((target, &mut v), (high, &mut hi));
+        conform((target, &mut v), (low, &mut lo), |_| 0);
+        conform((target, &mut v), (high, &mut hi), |_| 0);
     } else {
         let kinds_of = |operands: [(&Expr<'_>, &EvalValue<'_>); 3]| {
             let mut kinds = convert::Kinds::default();
@@ -15204,7 +15313,8 @@ fn equals_item<'a>(
     span: Span,
 ) -> Result<TriBool, SqlError> {
     if listed.items.len() == 1 {
-        return compare_operands((target, v), (item, iv), BinaryOp::Eq, collation, ctx, span);
+        let (op, pair) = (BinaryOp::Eq, ((target, v), (item, iv)));
+        return compare_operands(pair.0, pair.1, op, collation, ctx, span, |_| 0);
     }
     if listed.as_moments {
         return listed::moments_equal(&v, &iv, ctx, span);
@@ -15304,6 +15414,10 @@ fn round_beside(
         EvalValue::Date(_) => ColumnType::Date,
         _ => return,
     };
+    let mut column = column;
+    while let ExprKind::UnaryPos(operand) = &column.kind {
+        column = operand;
+    }
     if matches!(column.kind, ExprKind::Column { .. })
         && let Some(rounded) = constants::rounded(col_type, digits, constant, value)
     {
@@ -15311,8 +15425,18 @@ fn round_beside(
     }
 }
 
-/// [`convert::beside`] for both operands of a comparison.
-fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut EvalValue<'a>)) {
+/// [`convert::beside`] for both operands of a comparison. `digits` finds how many fraction digits
+/// the type of the left (0) or right (1) operand has, for a `TIME` that is compared as a text.
+fn conform<'a>(
+    left: (&Expr<'_>, &mut EvalValue<'a>),
+    right: (&Expr<'_>, &mut EvalValue<'a>),
+    digits: impl Fn(usize) -> u8,
+) {
+    // What `YEAR()` gives compares with a date as a `YEAR` does.
+    if is_year_of_function(left.0, left.1, right.1) || is_year_of_function(right.0, right.1, left.1)
+    {
+        return;
+    }
     listed::result_beside_date(left.0, left.1, (right.0, right.1));
     listed::result_beside_date(right.0, right.1, (left.0, left.1));
     // Next to a column a constant is not read as a `DOUBLE`.
@@ -15339,16 +15463,22 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
             || is_time_beside_text(left.0, left.1, right.0)
             || is_constant_of_no_time(right.0, right.1)
         {
-            convert::beside_column(left.1, right.1);
+            convert::beside_column(left.1, right.1, || digits(0));
         }
         if is_of_row(left.0)
             || is_time_beside_text(right.0, right.1, left.0)
             || is_constant_of_no_time(left.0, left.1)
         {
-            convert::beside_column(right.1, left.1);
+            convert::beside_column(right.1, left.1, || digits(1));
         }
         constants::result_as_number((left.0, left.1), (right.0, right.1));
         constants::result_as_number((right.0, right.1), (left.0, left.1));
+    }
+    if matches!(left.1, EvalValue::Time(_)) && matches!(right.0.kind, ExprKind::Placeholder(_)) {
+        convert::time_parameter(right.1);
+    }
+    if matches!(right.1, EvalValue::Time(_)) && matches!(left.0.kind, ExprKind::Placeholder(_)) {
+        convert::time_parameter(left.1);
     }
     if !is_exact(left.0, right.0) {
         convert::read_quietly(left.0, left.1, right.1);
@@ -15385,6 +15515,23 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
     }
 }
 
+/// Makes what `YEAR()` gives a `YEAR` next to a date.
+fn is_year_of_function(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) -> bool {
+    let number = match *value {
+        EvalValue::Int(number) => u16::try_from(number).ok(),
+        EvalValue::UInt(number) => u16::try_from(number).ok(),
+        _ => None,
+    };
+    if matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_))
+        && let Some(year) = number
+        && constants::is_year_function(expr)
+    {
+        *value = EvalValue::Year(year);
+        return true;
+    }
+    false
+}
+
 /// Whether a `TIME` is its text if `other` is a string. Only next to a column of type `TIME` a
 /// string is read as a time, and a parameter takes the type of the time.
 fn is_time_beside_text(expr: &Expr<'_>, value: &EvalValue<'_>, other: &Expr<'_>) -> bool {
@@ -15396,7 +15543,7 @@ fn is_time_beside_text(expr: &Expr<'_>, value: &EvalValue<'_>, other: &Expr<'_>)
 /// Whether a constant is a string that is no time, which a `TIME` column next to it compares with as
 /// text.
 fn is_constant_of_no_time(expr: &Expr<'_>, value: &EvalValue<'_>) -> bool {
-    matches!(value, EvalValue::Text(text) if parse_time_str(text).is_err())
+    matches!(value, EvalValue::Text(text) if convert::time_of_text(text).is_none())
         && !matches!(expr.kind, ExprKind::Placeholder(_))
         && expr_is_deterministic_const(expr)
 }
@@ -17490,11 +17637,20 @@ fn apply_to_operand<'a>(
                 | CastType::Unsigned
                 | CastType::Decimal { .. }
                 | CastType::Double
+                | CastType::Float
                 | CastType::Year),
             ..
         } => {
             let value = match target {
-                CastType::Decimal { .. } | CastType::Double => convert::own_number(operand, value),
+                CastType::Decimal { .. } | CastType::Double | CastType::Float => {
+                    convert::own_number(operand, value)
+                }
+                // To an integer a `NULLIF` of a date or time is its text.
+                CastType::Signed | CastType::Unsigned
+                    if scan::is_temporal(&value) && choices::is_nullif(operand) =>
+                {
+                    EvalValue::Text(Cow::Owned(eval_value_to_string(&value)))
+                }
                 _ => value,
             };
             cast_number::cast(operand, &value, *target, ctx, expr.span)
@@ -17516,6 +17672,10 @@ fn apply_to_operand<'a>(
                     EvalValue::Text(Cow::Owned(argument_text(operand, &value).into_owned()))
                 }
                 (value, CastType::Char(_) | CastType::Binary(_)) => value,
+                // To a `TIME` a `NULLIF` of a date is its digits, which are no time.
+                (value @ EvalValue::Date(_), CastType::Time(_)) if choices::is_nullif(operand) => {
+                    convert::temporal_number(&value)
+                }
                 // Everything else is read from a string.
                 (EvalValue::RawStringBytes(b), _) => {
                     EvalValue::Text(Cow::Owned(String::from_utf8_lossy(&b).into_owned()))
@@ -19691,9 +19851,9 @@ fn classify_bound_const(
             }
         }
         (ColumnType::Time, EvalValue::Time(us)) => Ok(BoundConst::Exact(Value::Time(*us))),
-        (ColumnType::Time, EvalValue::Text(s)) => match parse_time_str(s) {
-            Ok(us) => Ok(BoundConst::Exact(Value::Time(us))),
-            Err(_) => Ok(BoundConst::NonIndexable),
+        (ColumnType::Time, EvalValue::Text(s)) => match convert::time_of_text(s) {
+            Some(us) => Ok(BoundConst::Exact(Value::Time(us))),
+            None => Ok(BoundConst::NonIndexable),
         },
         (ColumnType::Year, EvalValue::Year(y)) => Ok(BoundConst::Exact(Value::Year(*y))),
         (ColumnType::Year, EvalValue::Int(n)) => {
@@ -38013,6 +38173,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 CastType::Binary(Some(n)) => Ok(mk(ColumnType::VarBinary(*n))),
                 CastType::Binary(None) => Ok(mk(ColumnType::Blob)),
                 CastType::Double => Ok(mk(ColumnType::Double)),
+                CastType::Float => Ok(mk(ColumnType::Float)),
                 CastType::Date => Ok(mk(ColumnType::Date)),
                 CastType::DateTime(_) => Ok(mk(ColumnType::DateTime)),
                 CastType::Time(_) => Ok(mk(ColumnType::Time)),
@@ -38045,10 +38206,20 @@ pub(crate) fn infer_functional_index_expr_type(
                         | IntervalUnit::Quarter
                         | IntervalUnit::Year
                 );
-                let ty = if matches!(bt.ty, InferType::Concrete(ColumnType::Date)) && is_date_unit {
-                    ColumnType::Date
-                } else {
-                    ColumnType::DateTime
+                // `TIME + INTERVAL 1 HOUR` stays a time.
+                let is_time_unit = !is_date_unit
+                    && !matches!(
+                        unit,
+                        IntervalUnit::YearMonth
+                            | IntervalUnit::DayHour
+                            | IntervalUnit::DayMinute
+                            | IntervalUnit::DaySecond
+                            | IntervalUnit::DayMicrosecond
+                    );
+                let ty = match bt.ty {
+                    InferType::Concrete(ColumnType::Date) if is_date_unit => ColumnType::Date,
+                    InferType::Concrete(ColumnType::Time) if is_time_unit => ColumnType::Time,
+                    _ => ColumnType::DateTime,
                 };
                 Ok(mk(ty))
             }
