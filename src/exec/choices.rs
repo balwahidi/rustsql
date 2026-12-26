@@ -907,6 +907,14 @@ impl<'a> Row<'_, 'a, '_> {
             };
         }
         let mut value = self.beside(expr, other_value, subq.as_deref_mut())?;
+        // NULLIF compares its date as text. A TIME branch of a DATETIME
+        // choice must therefore include the date before it is formatted.
+        if is_typed_as_text(other)
+            && matches!(value, EvalValue::Time(_))
+            && let common @ CommonType::DateTime { .. } = self.common_type(expr, &mut subq)?
+        {
+            value = common.convert(value);
+        }
         if matches!(other_value, EvalValue::Date(_))
             && matches!(value, EvalValue::DateTime(_))
             && dates::have_no_time(expr, other)

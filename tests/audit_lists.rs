@@ -59,6 +59,37 @@ fn check(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn nullif_compares_a_time_branch_as_the_date_of_a_datetime_choice() {
+    check(&[
+        ("SET timestamp = 1709294400", "OK 0"),
+        (
+            "CREATE TABLE t(id INT PRIMARY KEY, dt DATETIME, tm TIME)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-05','10:00:00'),(2,'2024-04-05','10:00:00')",
+            "OK 2",
+        ),
+        (
+            "SELECT id FROM t WHERE NULLIF(dt,0) >= IF(id<0,dt,tm) ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM t WHERE CASE WHEN id<0 THEN DATE(dt) ELSE tm END <= NULLIF(dt,0) ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM t WHERE NULLIF(dt,0) >= IF(id<0,tm,tm) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT x.id,y.id FROM t x LEFT JOIN t y ON NULLIF(x.dt,0) >= CASE WHEN x.id<0 THEN DATE(x.dt) ELSE x.tm END ORDER BY x.id,y.id",
+            "1|NULL;2|1;2|2",
+        ),
+    ]);
+}
+
+#[test]
 fn a_string_choice_must_be_a_valid_date_before_a_strict_write() {
     check(&[
         (
