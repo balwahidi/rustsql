@@ -475,6 +475,18 @@ impl ParamType {
         if strict && self.cannot_read(value) {
             return;
         }
+        // A list still reads a numeric calendar date after another parameter
+        // changes type. A fractional day has no time-of-day component.
+        if again
+            && matches!(place, Some(Place::Item | Place::OnlyItem))
+            && matches!(self.kind, ParamKind::Date | ParamKind::DateTime)
+            && !matches!(value, Value::Text(_))
+            && number(value).is_some_and(|n| (100_000.0..1e8).contains(&n))
+            && let Some(date) = date_of(self.kind, place, value)
+        {
+            *value = date;
+            return;
+        }
         // Defer the error to evaluation: a predicate that is never reached
         // must not fail the statement. Like invalid text, keep the digits
         // available for the date conversion instead of binding SQL NULL.
@@ -570,6 +582,20 @@ impl ParamType {
                 read => or_null(read),
             },
             (ParamKind::Year, _) if !again => year(value, place?),
+            (ParamKind::Year, _)
+                if place == Some(Place::YearRange)
+                    && matches!(
+                        value,
+                        Value::BigInt(_)
+                            | Value::UInt(_)
+                            | Value::Int(_)
+                            | Value::SmallInt(_)
+                            | Value::TinyInt(_)
+                    )
+                    && number(value).is_some_and(|n| (1.0..100.0).contains(&n)) =>
+            {
+                year(value, Place::YearRange)
+            }
             // MySQL compares the numeric date against a YEAR range in a
             // filter, unlike the calendar comparison in a projection.
             (ParamKind::Year, Value::Date(_) | Value::DateTime(_))
@@ -1020,6 +1046,11 @@ impl Context<'_, '_> {
                 )
             {
                 param_type.reads = match expr.kind {
+                    ExprKind::FuncCall { .. }
+                        if param_type.reads == Reads::Compared(Place::YearRange) =>
+                    {
+                        Reads::Compared(Place::YearRange)
+                    }
                     ExprKind::FuncCall { .. } | ExprKind::Case { .. } => Reads::Result,
                     _ => Reads::Sent,
                 };
