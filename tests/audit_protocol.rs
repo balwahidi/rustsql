@@ -1209,6 +1209,21 @@ fn parameters_next_to_dates_and_times() {
             "NULL",
         ),
         (
+            "SELECT CAST(CAST(? AS TIME) AS CHAR)",
+            &["20240105.5"],
+            "00:00:00",
+        ),
+        (
+            "SELECT CAST(CAST(? AS TIME) AS CHAR)",
+            &["'2024-01-05'"],
+            "00:00:00",
+        ),
+        (
+            "SELECT CAST(CAST(? AS TIME) AS CHAR)",
+            &["TIME'10:00:00'"],
+            "10:00:00",
+        ),
+        (
             "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE tm = ?",
             &["20240105100000"],
             "1",

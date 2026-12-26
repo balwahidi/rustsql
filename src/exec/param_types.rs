@@ -114,6 +114,8 @@ enum Reads {
     Result,
     /// By `HOUR`, `TIME` and the like, which take a time or a date with one.
     Clock,
+    /// CAST(? AS TIME) first reads a date supplied as a DATETIME parameter.
+    CastTime,
     /// By `NULLIF`, which gives what it cannot read, and a date as a date.
     Nullif,
     /// As a value of its type, in a comparison.
@@ -427,6 +429,15 @@ impl ParamType {
                 return;
             }
             Reads::Result => None,
+            Reads::CastTime => {
+                // Invalid values must still reach the cast for strict error handling.
+                if !matches!(value, Value::Time(_))
+                    && let Some(moment) = date_of(ParamKind::DateTime, None, value)
+                {
+                    *value = moment;
+                }
+                return;
+            }
             Reads::Clock => {
                 let written_as_time = matches!(value, Value::Text(text)
                     if text.contains(':') && !text.contains('-'));
@@ -1191,7 +1202,13 @@ impl Context<'_, '_> {
                     CastType::Json => Json,
                     CastType::Year => Year,
                 };
-                self.describe(expr, kind);
+                if matches!(target, CastType::Time(_))
+                    && matches!(expr.kind, ExprKind::Placeholder(_))
+                {
+                    self.give(expr, ParamType::new(kind, Reads::CastTime));
+                } else {
+                    self.describe(expr, kind);
+                }
             }
             ExprKind::DateAddSub {
                 base, amount, unit, ..
