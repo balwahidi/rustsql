@@ -178,6 +178,31 @@ What the process may need at most:
 | Temporary tables in 16 sessions | 447 | 209 | 95 |
 | 32 connections that sort one after the other | 396 | 399 | 68 |
 
+### Memory: found by the review and still open
+
+The work on the limits stopped on 2026-12-26 before these were fixed. Until then the table of limits above
+is what is meant to hold, not what does. The first three were seen in a running server.
+
+- A multi-table `UPDATE` of a temporary table never looks at the limit: `multi_table_change` and `change` in
+  `src/session/temp_tables.rs` (789 MB with a limit of 32 MB). `DELETE` from a full table is refused with
+  1114 instead, although it needs no more room.
+- One idle session can take the whole limit of the server, with long data that it never executes; then even
+  `SELECT` by key of the others fails with 1038. Planned: what sessions hold between statements gets at most
+  half of the limit, and the first 256 KB of each statement are free.
+- After a refused packet the connection is closed after `net_read_timeout`, not `wait_timeout`: the arm for
+  `OutOfMemory` in `src/protocol.rs` does not reset `received` and `at_start`.
+- `COMMIT` and `ROLLBACK` drop the undo copy of a temporary table without counting again (`end_temporary`).
+- A refused packet of several parts keeps the charge of the first ones until the rest has arrived, and
+  the charge is taken from the length in the header before the bytes are there (`held` in `src/protocol.rs`).
+- `replaced_bytes` in `src/storage/mvcc.rs` does not shrink when a statement or savepoint is rolled back: up to
+  8 MiB too much for a transaction.
+- No test fails without the bytes of undo copies (`Undo.bytes`), the condition `has_grown` in `measure`, or the
+  error in `refuse_long_data`. `tests/audit_memory_process.rs` only notices the count of the parser.
+- Not tested: backups, replicas and a shutdown while commits wait for room.
+
+Fixed after the review, but not reviewed again: small commits, updates of one row and bulk loads wait for
+room too, the wait ends when the log halts, and long data counts until its statement has ended.
+
 ## Known problems
 
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
