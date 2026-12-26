@@ -1141,11 +1141,14 @@ impl PersistentStore {
             // Not on the first binding: until then a new archive is an empty directory.
             if persisted.is_some() {
                 let (generation, ..) = store.wal.wal_generation_and_len();
-                wal::mark_wal_archive(
-                    arch_dir,
-                    store_tid_hex.as_deref().unwrap_or_default(),
-                    generation,
-                )?;
+                let timeline = store_tid_hex.as_deref().unwrap_or_default();
+                match wal::mark_wal_archive(arch_dir, timeline, generation) {
+                    // The next start writes it.
+                    Err(StorageError::DiskFull(reason)) => crate::log::storage_error(&format!(
+                        "the WAL archive is full, it could not be marked: {reason}"
+                    )),
+                    marked => marked?,
+                }
             }
             let need_save = match &persisted {
                 None => true,

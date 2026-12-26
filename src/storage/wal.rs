@@ -4663,7 +4663,7 @@ pub fn mark_wal_archive(
     }
     create_dir_all_durable(archive_dir)?;
     let marker = format!("{timeline}\n{generation}\n");
-    write_file_atomic_replace(archive_dir, WAL_ARCHIVE_MARKER_FILE, marker.as_bytes())
+    write_archive_file(archive_dir, WAL_ARCHIVE_MARKER_FILE, marker.as_bytes())
 }
 
 /// The `(timeline, generation)` of the marker, `None` if there is none that can be read.
@@ -5386,6 +5386,25 @@ mod tests {
         assert_eq!(store.len().unwrap(), WAL_HEADER_SIZE as u64);
         assert!(archive.join(wal_archive_file_name(1)).exists());
         assert!(archive.join(wal_archive_meta_name(1)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_opens_while_its_wal_archive_is_full() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_open_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::storage::PersistentStoreConfig {
+            wal_archive_dir: Some(dir.join("archive")),
+            ..Default::default()
+        };
+        let open =
+            || crate::storage::PersistentStore::open_with_config(dir.join("data"), config.clone());
+        drop(open().unwrap());
+        // The second start marks the archive, which has no segment yet.
+        ARCHIVE_DISK_IS_FULL.set(true);
+        let opened = open().map(drop);
+        ARCHIVE_DISK_IS_FULL.set(false);
+        opened.expect("the marker can wait");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
