@@ -8,7 +8,7 @@ use crate::log::{self, LogLevel};
 /// The results that the keys of indexes on expressions and `VIRTUAL` columns are made with. It goes
 /// up when an expression gets another result that such a key can hold: `PersistentStore` then
 /// builds these indexes again the first time it opens a database of an older build.
-pub(super) const INDEX_KEY_REVISION: u32 = 9;
+pub(super) const INDEX_KEY_REVISION: u32 = 10;
 
 /// The same for the keys of texts with a collation that does not compare bytes, in all indexes and
 /// primary keys: [`Collation::sort_key`], [`text_key`] and the words of full-text indexes.
@@ -646,21 +646,37 @@ mod tests {
 
     #[test]
     fn an_unsafe_unique_key_stops_the_upgrade_before_rebuilding() {
+        for (revision, columns) in [
+            (
+                8,
+                "g DATETIME AS (LEAST(CAST(TIME(dt) AS DATETIME),d)) VIRTUAL",
+            ),
+            (
+                9,
+                "v DATETIME AS (CAST(TIME(dt) AS DATETIME)) VIRTUAL, g DATETIME AS (LEAST(v,d)) VIRTUAL",
+            ),
+        ] {
+            unsafe_upgrade(revision, columns);
+        }
+    }
+
+    fn unsafe_upgrade(revision: u32, columns: &str) {
         let dir = TempDir::new("day_key");
         let mut session = Session::open(&dir.0).unwrap();
         run(
             &mut session,
-            "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, d DATETIME,
-            g DATETIME AS (LEAST(CAST(tm AS DATETIME),d)) VIRTUAL, KEY k(g))",
+            &format!(
+                "CREATE TABLE t (id INT PRIMARY KEY, dt DATETIME, d DATETIME, {columns}, KEY k(g))"
+            ),
         );
         run(
             &mut session,
-            "INSERT INTO t(id,tm,d) VALUES (1,'10:00','2023-01-01'),(2,'11:00','2023-01-01')",
+            "INSERT INTO t(id,dt,d) VALUES (1,'2023-01-01 10:00','2023-01-01'),(2,'2023-01-01 11:00','2023-01-01')",
         );
         drop(session);
         // Simulate the unique flag accepted by an earlier build.
         let mut store = PersistentStore::open(&dir.0).unwrap();
-        store.key_revisions.computed = 8;
+        store.key_revisions.computed = revision;
         let mut overlay = store.begin_overlay().unwrap();
         let entries = Arc::make_mut(&mut overlay.staged_entries);
         let entry = Arc::make_mut(entries.get_mut("t").unwrap());

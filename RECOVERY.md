@@ -16,7 +16,8 @@ RustSQL now refuses writable startup **before rebuilding indexes** if it
 detects an unsafe unique key (error 1235, naming the table and index). It
 also refuses to create one. This is deliberately more restrictive than
 MySQL. A direct `CAST(tm AS DATETIME)` of a nonvirtual TIME column preserves
-equality across days and is allowed. Detection is conservative.
+equality across days and is allowed. Detection is conservative and follows
+references through other virtual columns, even without a TIME column.
 
 1. Stop writers. Keep the previous binary and the original directory. Using
    that binary, take and verify a physical backup and restore it to a **new**

@@ -326,6 +326,33 @@ fn indexes_that_read_a_time_as_a_date_are_not_read() {
             assert!(result[0].starts_with("! 1235"), "{result:?}");
             client.ok("DROP TABLE unsafe_key");
         }
+        let nested = "CREATE TABLE nested_key (dt DATETIME, d DATETIME,
+            v DATETIME AS (CAST(TIME(dt) AS DATETIME)) VIRTUAL,
+            g DATETIME AS (LEAST(v,d)) VIRTUAL";
+        let result = answer(client, &format!("{nested}, UNIQUE KEY k(g))"));
+        assert!(result[0].starts_with("! 1235"), "{result:?}");
+        client.ok(&format!("{nested}, KEY k(g))"));
+        client.ok(march_1);
+        client.ok("INSERT INTO nested_key(dt,d) VALUES ('2023-01-01 10:00','2024-03-03'),('2023-01-01 11:00','2024-03-03')");
+        client.ok(march_5);
+        if on_disk {
+            check(
+                client,
+                "SELECT COUNT(*) FROM nested_key WHERE g='2024-03-03'",
+                &["= 2"],
+            );
+            check(
+                client,
+                "CHECK TABLE nested_key",
+                &["= appdb.nested_key | check | status | OK"],
+            );
+        }
+        client.ok("DELETE FROM nested_key");
+        check(
+            client,
+            "CHECK TABLE nested_key",
+            &["= appdb.nested_key | check | status | OK"],
+        );
         // Times alone stay times, and their index is read.
         client.ok("CREATE TABLE h (tm TIME, KEY k ((tm + INTERVAL 1 HOUR)))");
         client.ok("INSERT INTO h VALUES ('10:00:00')");

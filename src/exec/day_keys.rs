@@ -111,16 +111,21 @@ pub(super) fn stored_reads_today(schema: &TableSchema, sql: &str, col_type: Colu
         })
 }
 
-/// Only a column or a function with `TIME` in its name gives a `TIME`.
+/// An expression may get a TIME indirectly through another virtual column.
 fn may_hold_a_time(schema: &TableSchema, sql: &str) -> bool {
-    schema
-        .columns
-        .iter()
-        .any(|c| c.col_type == ColumnType::Time)
-        || sql
-            .as_bytes()
+    let mentions_time = |sql: &str| {
+        sql.as_bytes()
             .windows(4)
             .any(|w| w.eq_ignore_ascii_case(b"time"))
+    };
+    mentions_time(sql)
+        || schema.columns.iter().any(|c| {
+            c.col_type == ColumnType::Time
+                || c.is_virtual()
+                    && c.generated
+                        .as_ref()
+                        .is_some_and(|g| mentions_time(&g.expr_sql))
+        })
 }
 
 struct Walk<'s> {
