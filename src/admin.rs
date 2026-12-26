@@ -3365,17 +3365,19 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     precheck_errors,
                 })
             }
-            AlterTableAction::Option(_) | AlterTableAction::NumberRows(_) => Ok(MigrationPreview {
-                table: String::new(),
-                operation: "TABLE OPTION".to_owned(),
-                requires_table_rewrite: false,
-                affected_rows: 0,
-                estimated_rewrite_bytes: 0,
-                lock_risk: LockRisk::MetadataOnly,
-                warnings,
-                safe_to_execute: true,
-                precheck_errors,
-            }),
+            AlterTableAction::Option(_) | AlterTableAction::NumberRows { .. } => {
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation: "TABLE OPTION".to_owned(),
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: true,
+                    precheck_errors,
+                })
+            }
             AlterTableAction::SetDefaultCollation(coll, _) => {
                 sim_schema.default_collation = *coll;
                 Ok(MigrationPreview {

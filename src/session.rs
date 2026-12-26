@@ -50,7 +50,9 @@ use crate::user_vars::UserVars;
 mod accounts;
 mod alter_convert;
 mod alter_copy;
+mod alter_numbering;
 mod alter_plan;
+mod alter_statement;
 mod alter_syntax;
 mod alter_trial;
 mod bulk_load;
@@ -85,9 +87,9 @@ mod foreign_key_details;
 mod ignored_rows;
 mod load_rows;
 mod locked_views;
+use alter_numbering::{Numbering, number_rows};
 pub(crate) use alter_plan::{
-    check_dependencies, copies_rows, implicit_default, in_session_zone, number_rows, plan_alter,
-    stored_backfill,
+    check_dependencies, copies_rows, implicit_default, in_session_zone, plan_alter, stored_backfill,
 };
 mod key_text;
 mod lock_alias;
@@ -13339,6 +13341,10 @@ impl Session {
                 };
                 let schema_write =
                     lock_for_ddl(&sc, &self.config, self.cancel_flag.as_deref(), &ddl_targets)?;
+                // A table that is not there is reported below.
+                let sets_counter = self
+                    .lookup_table_schema(&stmt.table, false)
+                    .is_ok_and(|(_, _, s)| alter_numbering::sets_counter(&s, &stmt.actions));
                 let (affected, old_key, final_key, auto_inc_sync, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -13399,10 +13405,8 @@ impl Session {
                     }
                 };
                 if let Some((tid, next_ai)) = auto_inc_sync {
-                    // `AUTO_INCREMENT = n` may also lower the counter.
-                    if stmt.actions.iter().any(|a| {
-                        matches!(a, AlterTableAction::Option(AlterOption::AutoIncrement(_)))
-                    }) {
+                    // `AUTO_INCREMENT = n` and numbering the rows may also lower the counter.
+                    if sets_counter {
                         sc.set_auto_inc(tid, next_ai);
                     } else if next_ai > 1 {
                         sc.observe_auto_inc(tid, next_ai - 1);
@@ -23350,7 +23354,8 @@ fn exec_alter_table_persistent(
     let row_count = store
         .table_entry_count_in_tx(Some(&*overlay), &storage_key)
         .map_err(SqlError::from)?;
-    let plan = plan_alter(&schema, &stmt.actions, ctx.config)?;
+    let counter = overlay.staged_entries[&storage_key].next_auto_inc;
+    let plan = plan_alter(&schema, &stmt.actions, counter, ctx.config)?;
     fk_column_rules::added_together(&plan.actions)?;
     let tables = overlay.staged_entries.iter();
     let tables = tables.map(|(key, e)| (key, e.schema.as_ref()));
@@ -24095,14 +24100,24 @@ fn exec_alter_table_action_persistent(
                 }
                 Ok(0)
             }
-            AlterTableAction::NumberRows(name) => {
+            AlterTableAction::NumberRows {
+                column,
+                start,
+                keeps_values,
+            } => {
+                let numbering = Numbering {
+                    start: *start,
+                    keeps_values: *keeps_values,
+                };
                 let rows = store
                     .scan_rows_in_tx(Some(&*overlay), &storage_key)
                     .map_err(SqlError::from)?
                     .into_iter()
                     .map(|(_, r)| r)
                     .collect();
-                let (new_schema, new_rows, next) = number_rows(&schema, name, rows)?;
+                let zero = ctx.config.no_auto_value_on_zero;
+                let (new_schema, new_rows, next) =
+                    number_rows(&schema, column, numbering, rows, zero)?;
                 store
                     .alter_table_rebuild_in_tx(
                         overlay,
@@ -24233,7 +24248,12 @@ fn exec_alter_table_in_memory(
         ));
     };
     let row_count = table.row_count() as u64;
-    let plan = plan_alter(&table.schema, &stmt.actions, ctx.config)?;
+    let plan = plan_alter(
+        &table.schema,
+        &stmt.actions,
+        table.next_auto_inc,
+        ctx.config,
+    )?;
     fk_column_rules::added_together(&plan.actions)?;
     let before = table.schema.clone();
     let first_db = target_db.clone();
@@ -25001,10 +25021,20 @@ fn exec_alter_table_action_in_memory(
                 }
                 Ok(0)
             }
-            AlterTableAction::NumberRows(name) => {
+            AlterTableAction::NumberRows {
+                column,
+                start,
+                keeps_values,
+            } => {
+                let numbering = Numbering {
+                    start: *start,
+                    keeps_values: *keeps_values,
+                };
                 let table = tables.get_mut(&storage_key).expect("table exists");
                 let rows = table.rows.values().cloned().collect();
-                let (new_schema, new_rows, next) = number_rows(&schema, name, rows)?;
+                let zero = ctx.config.no_auto_value_on_zero;
+                let (new_schema, new_rows, next) =
+                    number_rows(&schema, column, numbering, rows, zero)?;
                 table
                     .rebuild_with_schema(new_schema, new_rows, next)
                     .map_err(SqlError::from)?;

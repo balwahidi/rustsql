@@ -1,10 +1,12 @@
 //! The order in which the actions of one `ALTER TABLE` are applied, and what they may not do.
 
 use super::alter_copy::Work;
+use super::alter_numbering::numbering_start;
+use super::alter_statement::check_statement;
 use super::key_list::plan_foreign_key_indexes;
 use super::primary_key::plan_primary_key;
 use super::*;
-use crate::ast::CheckConstraintAst;
+use crate::ast::{AlterOption, CheckConstraintAst};
 use crate::stmt_env;
 
 pub(crate) struct AlterPlan<'a> {
@@ -49,7 +51,7 @@ fn phase(schema: &TableSchema, action: &AlterTableAction<'_>) -> u8 {
         AlterTableAction::ChangeColumn { .. } | AlterTableAction::RenameColumn { .. } => 5,
         AlterTableAction::ModifyColumn(_) => 6,
         AlterTableAction::AddColumn(_) => 7,
-        AlterTableAction::NumberRows(_) => 8,
+        AlterTableAction::NumberRows { .. } => 8,
         AlterTableAction::AlterColumnDefault { .. }
         | AlterTableAction::AlterCheck { .. }
         | AlterTableAction::SetColumnVisibility { .. } => 9,
@@ -127,72 +129,112 @@ pub(crate) fn wrong_auto_key(span: Span) -> SqlError {
     )
 }
 
-/// `ADD COLUMN ... [PRIMARY KEY] [AUTO_INCREMENT]` as the steps that make it up.
-fn split_added_columns<'a>(
+/// Whether `new` turns on `AUTO_INCREMENT` of the column `old` of `schema`, in a way that can work.
+fn starts_counting(schema: &TableSchema, old: &Ident<'_>, new: &ColumnDefAst<'_>) -> bool {
+    new.auto_increment
+        && new.col_type.is_integer()
+        && new.default_value.is_none()
+        && !new.default_current_timestamp
+        && new.generated.is_none()
+        && schema
+            .find_column(&old.name)
+            .is_some_and(|(_, c)| !c.auto_increment)
+}
+
+/// The keys that the definition of a column writes, as actions of their own.
+fn column_keys<'a>(column: &ColumnDefAst<'a>, unique: bool) -> Vec<AlterTableAction<'a>> {
+    let mut keys = Vec::new();
+    if unique {
+        keys.push(AlterTableAction::AddIndex {
+            name: None,
+            key_parts: vec![IndexKeyPartAst::Column {
+                ident: column.name.clone(),
+                prefix_len: None,
+            }],
+            unique: true,
+            kind: IndexKind::BTree,
+            span: column.name.span,
+            extra: IndexExtra::default(),
+        });
+    }
+    if column.primary_key {
+        keys.push(AlterTableAction::AddPrimaryKey {
+            columns: vec![PrimaryKeyPart {
+                name: column.name.clone(),
+                prefix_len: None,
+            }],
+            span: column.name.span,
+            extra: IndexExtra::default(),
+        });
+    }
+    keys
+}
+
+/// `ADD COLUMN ... [PRIMARY KEY] [AUTO_INCREMENT]`, and `MODIFY` or `CHANGE` to `AUTO_INCREMENT`,
+/// as the steps that make them up: the rows are numbered before the keys are built.
+fn split_columns<'a>(
     schema: &TableSchema,
     actions: &[AlterTableAction<'a>],
-) -> Result<Vec<AlterTableAction<'a>>, SqlError> {
+    start: u64,
+) -> Vec<AlterTableAction<'a>> {
     let mut split = Vec::with_capacity(actions.len());
-    let mut has_auto = schema.columns.iter().any(|c| c.auto_increment);
+    let mut last = Vec::new();
+    let number = |column: &ColumnDefAst<'a>, keeps_values| AlterTableAction::NumberRows {
+        column: column.name.clone(),
+        start,
+        keeps_values,
+    };
+    // Until the rows are numbered, the column takes the values that it has.
+    let mut uncounted = |column: &mut ColumnDefAst<'a>| {
+        last.push(number(column, true));
+        last.extend(column_keys(column, column.unique));
+        column.auto_increment = false;
+        column.not_null = false;
+        column.unique = false;
+        column.primary_key = false;
+    };
     for action in actions {
-        let AlterTableAction::AddColumn(column) = action else {
-            split.push(action.clone());
-            continue;
-        };
-        let mut plain = column.clone();
-        plain.primary_key = false;
-        plain.auto_increment = false;
-        let auto = column.auto_increment;
-        if auto {
-            let name = column.name.name.as_ref();
-            let keyed = column.primary_key
-                || column.unique
-                || actions.iter().any(|a| match a {
-                    AlterTableAction::AddPrimaryKey { columns, .. } => {
-                        columns.first().is_some_and(|c| same(&c.name, name))
-                    }
-                    AlterTableAction::AddIndex { key_parts, .. } => {
-                        matches!(key_parts.first(), Some(IndexKeyPartAst::Column { ident, .. })
-                            if same(ident, name))
-                    }
-                    _ => false,
-                });
-            if has_auto || !keyed {
-                return Err(wrong_auto_key(column.name.span));
+        match action {
+            AlterTableAction::AddColumn(column) => {
+                let mut plain = column.clone();
+                plain.primary_key = false;
+                plain.auto_increment = false;
+                // The rows are numbered before the key is built.
+                plain.unique &= !column.auto_increment;
+                split.push(AlterTableAction::AddColumn(plain));
+                let unique = column.auto_increment && column.unique;
+                if column.auto_increment {
+                    split.push(number(column, false));
+                }
+                split.extend(column_keys(column, unique));
             }
-            has_auto = true;
-            // The rows are numbered before the key is built.
-            plain.unique = false;
-        }
-        split.push(AlterTableAction::AddColumn(plain));
-        if auto {
-            split.push(AlterTableAction::NumberRows(column.name.clone()));
-            if column.unique {
-                split.push(AlterTableAction::AddIndex {
-                    name: None,
-                    key_parts: vec![IndexKeyPartAst::Column {
-                        ident: column.name.clone(),
-                        prefix_len: None,
-                    }],
-                    unique: true,
-                    kind: IndexKind::BTree,
-                    span: column.name.span,
-                    extra: IndexExtra::default(),
+            AlterTableAction::ModifyColumn(column)
+                if starts_counting(schema, &column.name, column) =>
+            {
+                let mut plain = column.clone();
+                uncounted(&mut plain);
+                split.push(AlterTableAction::ModifyColumn(plain));
+            }
+            AlterTableAction::ChangeColumn { old_name, new_col }
+                if starts_counting(schema, old_name, new_col) =>
+            {
+                let mut new_col = new_col.clone();
+                uncounted(&mut new_col);
+                split.push(AlterTableAction::ChangeColumn {
+                    old_name: old_name.clone(),
+                    new_col,
                 });
             }
-        }
-        if column.primary_key {
-            split.push(AlterTableAction::AddPrimaryKey {
-                columns: vec![PrimaryKeyPart {
-                    name: column.name.clone(),
-                    prefix_len: None,
-                }],
-                span: column.name.span,
-                extra: IndexExtra::default(),
-            });
+            _ => split.push(action.clone()),
         }
     }
-    Ok(split)
+    // The option has had its say once the rows are numbered.
+    let numbered = |a: &AlterTableAction<'_>| matches!(a, AlterTableAction::NumberRows { .. });
+    split.append(&mut last);
+    if split.iter().any(numbered) {
+        split.retain(|a| !matches!(a, AlterTableAction::Option(AlterOption::AutoIncrement(_))));
+    }
+    split
 }
 
 /// Whether a column can have a `DEFAULT (expr)` after the actions.
@@ -507,6 +549,38 @@ fn order_added_columns<'a>(
     moves
 }
 
+/// Whether a changed column moves behind a name that no column of the table has yet. The column of
+/// that name may only be there after the change has run.
+fn moves_behind_new_name(schema: &TableSchema, actions: &[AlterTableAction<'_>]) -> bool {
+    actions.windows(2).any(|pair| {
+        matches!(
+            pair,
+            [
+                AlterTableAction::ModifyColumn(_) | AlterTableAction::ChangeColumn { .. },
+                AlterTableAction::MoveColumn { after: Some(after), .. },
+            ] if schema.find_column(&after.name).is_none()
+        )
+    })
+}
+
+/// The moves that put the columns in `order`.
+fn moves_into<'a>(order: &[String]) -> Vec<AlterTableAction<'a>> {
+    let ident = |name: &String| Ident {
+        name: name.clone().into(),
+        quoted: true,
+        span: Span::new(0, 0, 1, 1),
+    };
+    let previous = std::iter::once(None).chain(order.iter().map(Some));
+    order
+        .iter()
+        .zip(previous)
+        .map(|(name, after)| AlterTableAction::MoveColumn {
+            name: ident(name),
+            after: after.map(ident),
+        })
+        .collect()
+}
+
 /// Puts the dropped columns in an order in which none is gone while a generated one still reads it.
 fn drop_readers_first(schema: &TableSchema, actions: &mut [AlterTableAction<'_>]) {
     let mut dropped: Vec<&mut AlterTableAction<'_>> = actions
@@ -529,23 +603,30 @@ fn drop_readers_first(schema: &TableSchema, actions: &mut [AlterTableAction<'_>]
 pub(crate) fn plan_alter<'a>(
     schema: &TableSchema,
     actions: &[AlterTableAction<'a>],
+    counter: u64,
     config: &SessionConfig,
 ) -> Result<AlterPlan<'a>, SqlError> {
     let resolved = actions
         .iter()
         .map(|action| resolve_constraint(schema, action))
         .collect::<Result<Vec<_>, _>>()?;
+    let order = check_statement(schema, &resolved)?;
     let resolved = plan_primary_key(schema, resolved);
     let actions = resolved.as_slice();
     let copies = Work::of(schema, actions, config)?.check(actions)?;
     check_visible_after(schema, actions)?;
     check_dependencies(schema, actions)?;
     check_index_visibility(schema, actions)?;
-    let mut actions = split_added_columns(schema, actions)?;
+    let start = numbering_start(schema, actions, counter);
+    let mut actions = split_columns(schema, actions, start);
     plan_foreign_key_indexes(schema, &mut actions);
     plan_constraints(schema, &mut actions);
     drop_readers_first(schema, &mut actions);
-    let moves = order_added_columns(schema, &mut actions);
+    let mut moves = order_added_columns(schema, &mut actions);
+    if moves_behind_new_name(schema, &actions) {
+        actions.retain(|action| !matches!(action, AlterTableAction::MoveColumn { .. }));
+        moves = moves_into(&order);
+    }
     if has_default_exprs(schema, &actions) || changes_searched_table(schema, &actions) {
         actions.push(AlterTableAction::CheckTable);
     }
@@ -658,31 +739,6 @@ pub(crate) fn implicit_default(column: &ColumnDef) -> Result<Value, SqlError> {
         ColumnType::VarBinary(_) | ColumnType::Blob => Value::Bytes(Box::default()),
         _ => coerce_for_column(sql_value_to_eval_value(Value::BigInt(0)), column, 1, true)?,
     })
-}
-
-/// Turns on `AUTO_INCREMENT` of the column and numbers the rows from 1.
-pub(crate) fn number_rows(
-    schema: &TableSchema,
-    name: &Ident<'_>,
-    mut rows: Vec<Vec<Value>>,
-) -> Result<(TableSchema, Vec<Vec<Value>>, u64), SqlError> {
-    let (index, _) = schema
-        .find_column(name.name.as_ref())
-        .ok_or_else(|| SqlError::unknown_column(name.name.as_ref(), &schema.name, None))?;
-    let mut changed = schema.clone();
-    changed.columns[index].auto_increment = true;
-    changed.columns[index].not_null = true;
-    let column = changed.columns[index].clone();
-    for (row, number) in rows.iter_mut().zip(1u64..) {
-        row[index] = coerce_for_column(
-            sql_value_to_eval_value(Value::UInt(number)),
-            &column,
-            number as usize,
-            true,
-        )?;
-    }
-    let next = rows.len() as u64 + 1;
-    Ok((changed, rows, next))
 }
 
 /// Runs `change` on a stored row as the session sees it, and gives the row back as it is stored.

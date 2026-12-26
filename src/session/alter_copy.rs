@@ -2,6 +2,7 @@
 //! place or copy the rows. The rows of a copy count as affected, and `ALGORITHM` and `LOCK` refuse
 //! what they do not allow.
 
+use super::alter_statement::drops_clustered_key;
 use super::*;
 use crate::ast::{AlterAlgorithm, AlterLock, AlterOption};
 use crate::catalog::{GeneratedStorage, legacy_max_bytes};
@@ -217,10 +218,6 @@ impl Work {
         config: &SessionConfig,
     ) -> Result<Self, SqlError> {
         let mut work = Self::default();
-        let adds_primary_key = actions.iter().any(|a| {
-            matches!(a, AlterTableAction::AddPrimaryKey { .. })
-                || matches!(a, AlterTableAction::AddColumn(c) if c.primary_key)
-        });
         for (at, action) in actions.iter().enumerate() {
             match action {
                 AlterTableAction::RenameTable(_)
@@ -254,10 +251,7 @@ impl Work {
                     work.move_column(schema, name, after)
                 }
                 AlterTableAction::AddPrimaryKey { .. } => work.in_place(),
-                AlterTableAction::DropPrimaryKey(_) => {
-                    work.beyond_definition = true;
-                    work.primary_key_goes = !adds_primary_key;
-                }
+                AlterTableAction::DropPrimaryKey(_) => work.beyond_definition = true,
                 AlterTableAction::AddIndex {
                     key_parts, kind, ..
                 } => {
@@ -277,13 +271,8 @@ impl Work {
                         })
                     });
                 }
-                AlterTableAction::DropIndex(name) => {
-                    work.beyond_definition = true;
-                    if name.name.eq_ignore_ascii_case("PRIMARY") {
-                        work.primary_key_goes = !adds_primary_key;
-                    }
-                }
-                AlterTableAction::RenameIndex { .. }
+                AlterTableAction::DropIndex(_)
+                | AlterTableAction::RenameIndex { .. }
                 | AlterTableAction::SetIndexVisibility { .. }
                 | AlterTableAction::DropForeignKey(_) => work.beyond_definition = true,
                 AlterTableAction::AddForeignKey(_) => {
@@ -301,7 +290,7 @@ impl Work {
                 AlterTableAction::Option(_) | AlterTableAction::SetDefaultCollation(..) => {
                     work.in_place();
                 }
-                AlterTableAction::NumberRows(_) => work.in_place(),
+                AlterTableAction::NumberRows { .. } => work.in_place(),
                 AlterTableAction::ConvertToCharset { collation, legacy } => {
                     work.in_place();
                     work.column_type |= schema.columns.iter().enumerate().any(|(index, column)| {
@@ -319,6 +308,10 @@ impl Work {
                 }
             }
             work.changes = true;
+        }
+        if drops_clustered_key(schema, actions) {
+            work.primary_key_goes = true;
+            work.beyond_definition = true;
         }
         Ok(work)
     }
