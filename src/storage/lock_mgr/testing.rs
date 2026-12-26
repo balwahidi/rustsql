@@ -35,6 +35,26 @@ pub(super) fn entry_key(value: u8, pk: u8) -> LockKey {
 
 pub(super) const SECONDARY: LockIndex = LockIndex::Secondary(0);
 
+/// The random steps of a test, which a seed fixes.
+pub(super) struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    pub fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+}
+
 pub(super) fn owner(tx_id: u64) -> Owner {
     Owner::from(tx_id)
 }

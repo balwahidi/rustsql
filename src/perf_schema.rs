@@ -599,7 +599,7 @@ fn collect_table_id_names(cat: &Catalog) -> HashMap<u32, LockedTable> {
 
 /// `LOCK_MODE` as InnoDB writes it.
 fn lock_mode_name(shape: LockShape, mode: LockMode) -> &'static str {
-    use LockShape::{Gap, InsertIntention, NextKey, Record, Table};
+    use LockShape::{Gap, InsertAtEnd, InsertIntention, NextKey, Record, Table};
     match (shape, mode) {
         (_, LockMode::IntentExclusive) => "IX",
         (Table | NextKey, LockMode::Shared) => "S",
@@ -608,7 +608,8 @@ fn lock_mode_name(shape: LockShape, mode: LockMode) -> &'static str {
         (Record, LockMode::Exclusive) => "X,REC_NOT_GAP",
         (Gap, LockMode::Shared) => "S,GAP",
         (Gap, LockMode::Exclusive) => "X,GAP",
-        (InsertIntention, _) => "X,INSERT_INTENTION",
+        (InsertIntention, _) => "X,GAP,INSERT_INTENTION",
+        (InsertAtEnd, _) => "X,INSERT_INTENTION",
     }
 }
 

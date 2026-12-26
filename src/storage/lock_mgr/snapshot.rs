@@ -14,8 +14,10 @@ pub enum LockShape {
     Gap,
     /// A range with the keys in it.
     NextKey,
-    /// A new key that waits for the ranges over it.
+    /// A new key that waits for the ranges over it, before a record.
     InsertIntention,
+    /// The same behind all keys of the index.
+    InsertAtEnd,
 }
 
 /// Block O: bounded point-in-time row for `performance_schema.data_locks`.
@@ -160,6 +162,7 @@ impl State {
             for &(table_id, index, ref sets) in &locks.ranges {
                 let kinds = [
                     (&sets.gap, LockShape::Gap, LockMode::Exclusive),
+                    (&sets.gap_shared, LockShape::Gap, LockMode::Shared),
                     (&sets.shared, LockShape::NextKey, LockMode::Shared),
                     (&sets.exclusive, LockShape::NextKey, LockMode::Exclusive),
                 ];
@@ -187,12 +190,17 @@ impl State {
             };
             for need in needs {
                 let (index, pk_display, shape, mode) = match need {
-                    Need::Insert(index, key) => {
+                    Need::Insert(index, key, at_end) => {
                         let key = LockKey::of_index(*table, *index, key.clone());
+                        let shape = if *at_end {
+                            LockShape::InsertAtEnd
+                        } else {
+                            LockShape::InsertIntention
+                        };
                         (
                             Some(*index),
                             lock_key_display(&key).1,
-                            LockShape::InsertIntention,
+                            shape,
                             LockMode::Exclusive,
                         )
                     }
@@ -250,7 +258,7 @@ impl RowLockManager {
                 WaitOn::Key(key) => lock_key_display(key),
                 WaitOn::Ranges { table, needs } => {
                     let text = match needs.first() {
-                        Some(Need::Insert(index, key)) => {
+                        Some(Need::Insert(index, key, _)) => {
                             lock_key_display(&LockKey::of_index(*table, *index, key.clone())).1
                         }
                         Some(Need::Overlap(index, lo, hi, _)) => interval_display(*index, lo, hi),

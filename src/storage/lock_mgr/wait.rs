@@ -128,8 +128,8 @@ pub(super) fn notify(wake: Wake) {
 /// Something that is not one key and that another transaction's ranges are in the way of.
 #[derive(Clone, Debug)]
 pub(super) enum Need {
-    /// To add this key.
-    Insert(LockIndex, Key),
+    /// To add this key, and whether it is behind all others of its index.
+    Insert(LockIndex, Key, bool),
     /// To lock all from the one place to the other.
     Overlap(LockIndex, Cut, Cut, LockMode),
     /// To claim the table.
@@ -299,7 +299,9 @@ impl State {
             }
             Blocker::Ranges { table, needs } => {
                 let awaited = needs.iter().find_map(|need| match need {
-                    Need::Insert(index, key) => Some(LockKey::of_index(table, *index, key.clone())),
+                    Need::Insert(index, key, _) => {
+                        Some(LockKey::of_index(table, *index, key.clone()))
+                    }
                     _ => None,
                 });
                 let slot = slot(LockMode::Exclusive, false, false, false, awaited);
@@ -450,7 +452,7 @@ impl State {
             WaitOn::Ranges { table, needs } => {
                 for need in needs {
                     match need {
-                        Need::Insert(index, key) => self
+                        Need::Insert(index, key, _) => self
                             .range_owners(tx, *table, *index, |sets| sets.blocks_insert(key))
                             .for_each(|other| {
                                 found(other);
@@ -561,7 +563,7 @@ impl RowLockManager {
     }
 
     /// Sleeps until the waiter is granted, chosen as a victim, out of time or cancelled.
-    fn sleep(&self, slot: &WaiterSlot, wait: &mut LockWait<'_>) -> Result<(), SqlError> {
+    pub(super) fn sleep(&self, slot: &WaiterSlot, wait: &mut LockWait<'_>) -> Result<(), SqlError> {
         let start = Instant::now();
         let deadline = *wait.deadline.get_or_insert_with(|| start + wait.timeout);
         let mut interrupted = false;

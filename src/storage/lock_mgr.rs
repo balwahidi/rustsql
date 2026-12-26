@@ -10,6 +10,8 @@ use crate::fast_hash::FastState;
 mod intervals;
 #[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod promise_tests;
 mod request;
 #[cfg(test)]
 mod rules_tests;
@@ -21,6 +23,7 @@ mod state;
 mod stress_tests;
 #[cfg(test)]
 mod testing;
+mod touch;
 mod undo;
 mod wait;
 
@@ -941,9 +944,7 @@ impl RowLockManager {
             (entry.holders.iter())
                 .any(|(holder, mode)| holder != tx_id && mode == LockMode::Exclusive)
         });
-        held || key.index_key().is_some_and(|(table, index, bytes)| {
-            st.touched_by_other(tx_id, table, index, bytes).is_some()
-        })
+        held || st.touched_by_other(tx_id, key).is_some()
     }
 
     /// Takes a shared lock on a row or unique entry that a foreign key refers to. Unlike other
