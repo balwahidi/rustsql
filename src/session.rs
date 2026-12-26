@@ -46771,7 +46771,7 @@ mod tests {
             let mut d = Session::with_shared_catalog(
                 SessionConfig {
                     database: Some("appdb".to_owned()),
-                    lock_wait_timeout_ms: 400,
+                    metadata_lock_wait_timeout_secs: 1,
                     ..SessionConfig::default()
                 },
                 sc_drop,
