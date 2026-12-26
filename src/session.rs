@@ -113,6 +113,7 @@ mod unnamed_columns;
 mod upsert_names;
 mod upsert_rows;
 mod used_tables;
+mod var_rows;
 mod view_access;
 mod view_names;
 mod view_writes;

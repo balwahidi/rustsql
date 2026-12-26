@@ -113,7 +113,8 @@ report and notes on how the code works are in `docs/audit/`.
   `INSERT ... SELECT` are computed before the first trigger, as in MySQL: if the target is read, with
   `SQL_BUFFER_RESULT`, `DISTINCT`, a join with `ORDER BY`, `GROUP BY` without an index for it,
   `ORDER BY RAND()` and most windows. Where that depends on MySQL's plan they are computed first.
-  Values that read no row follow the triggers.
+  Values that read no row follow the triggers, subqueries among them. `src/session/var_rows.rs`
+  rewrites the query for what runs row by row besides the select list.
 - **Outdated plans.** A write whose definitions changed before it held its locks runs again with all
   locks taken first (`run_with_locked_definitions`), and starts over only if the plan of its own
   tables changed. A statement never takes `L0` twice; use `read_schema`.
@@ -132,7 +133,6 @@ report and notes on how the code works are in `docs/audit/`.
   rows MySQL reads the primary key instead, and so takes other rows.
 
 - Triggers: not supported in a body are labels, loops, the `CASE` statement, `DECLARE`, `CALL` and `SELECT ... INTO`.
-  User variables inside a derived table are read before the first trigger runs.
 - The warning 1287 for `@a := ...` in a `SELECT` is missing.
 - MySQL may move `AUTO_INCREMENT` one past an id that a refused row had given itself, when it opens
   the table once more (a self-join, `INSERT ... SELECT` from the same table, `FLUSH TABLES`). It
@@ -234,10 +234,17 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 - The number of decimals of `IF`, `CASE`, `UNION` and parameters; the last digit of `VAR_SAMP` and
   `STDDEV_POP` over a frame.
 
-- User variables in an `INSERT ... SELECT` into a table with triggers: joins with `ORDER BY` whose
-  plan MySQL reads row by row, `SQL_BUFFER_RESULT` with a subquery that reads a variable the query
-  assigns, and `@v` before a subquery whose derived table assigns it (first row only). Variables
-  assigned in `WHERE`, `ON` or `HAVING` are not applied row by row.
+- User variables in an `INSERT ... SELECT` into a table with triggers. A join with `ORDER BY` counts
+  as sorted, while MySQL reads some row by row: that depends on its plan (with `STRAIGHT_JOIN`,
+  `s JOIN r ... ORDER BY s.a` is read row by row and `r JOIN s ... ORDER BY s.a` is sorted). A
+  derived table that reads variables is read before the first trigger unless it is the only one in
+  `FROM` and could be part of the query. A counter in `WHERE`, `(@n := @n + 1) > 0`, and assignments
+  under `OR` or in the `ON` of an outer join are not made again row by row.
+- A subquery whose derived table assigns a variable and reads no column of the row runs once in MySQL,
+  also in a plain `SELECT`; RustSQL runs it for each row. MySQL computes the select list of
+  `ORDER BY RAND()` in the order of the scan, RustSQL in that of the result. MySQL drops a `GROUP BY`
+  that has the primary key and keeps the order of the scan, RustSQL sorts by the columns named, so
+  `INSERT ... SELECT` gives the ids in another order.
 - `LOCK TABLES ... WRITE` does not wait for a transaction whose trigger used the table, and
   `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` locks child tables of tables that it only reads.
 
