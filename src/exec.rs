@@ -15419,9 +15419,9 @@ fn is_between<'a>(
                 if !matches!(value, EvalValue::Null) {
                     // A hexadecimal literal is a string here.
                     kinds.add(value);
-                } else if !(text_range && choices::is_nullif(operand))
-                    && !is_null_of_no_type(operand, params)
+                } else if !is_null_of_no_type(operand, params)
                     && let Ok((col, _)) = type_of(operand)
+                    && !(text_range && choices::is_nullif(operand) && scan::is_temporal_type(col))
                 {
                     kinds.add_type(col);
                 }
