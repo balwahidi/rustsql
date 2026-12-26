@@ -664,7 +664,15 @@ fn store_rows(
     rows.restart()?;
 
     tx.ensure_schema_read(sc);
-    let gate = sc.checkpoint_gate().write();
+    // Not while other commits fill the room for those that wait for their log. None is added while
+    // the gate is held.
+    let gate = loop {
+        sc.wait_for_commit_room()?;
+        let gate = sc.checkpoint_gate().write();
+        if !sc.commit_room_is_full() {
+            break gate;
+        }
+    };
     let (mut overlay, staged_commits, first_slot) = {
         let mut cat = sc.lock();
         let store = cat.persistent_store_mut().expect("the catalog is on disk");

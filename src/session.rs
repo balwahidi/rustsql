@@ -1926,7 +1926,9 @@ impl ConcurrentTx {
     /// Waits until the next snapshot or read view contains every commit this transaction has met,
     /// so that it cannot see one half of a commit and miss the other. `L2` must not be held.
     fn await_seen_commits(&self, sc: &SharedCatalog) {
-        sc.mvcc().wait_published(self.seen_commit);
+        sc.mvcc().wait_published_unless(self.seen_commit, || {
+            sc.wal_coordinator().is_some_and(|wal| wal.is_halted())
+        });
     }
 }
 
@@ -14879,8 +14881,7 @@ impl Session {
 
         let mut commit_seq = 0;
         let (output, maybe_ticket) = {
-            let _cp_read = sc.checkpoint_gate().read();
-            let mut cat = sc.lock();
+            let (_cp_read, mut cat) = sc.lock_to_commit().map_err(SqlError::from)?;
             let store = cat
                 .persistent_store_mut()
                 .expect("wal implies persistent catalog");
@@ -21278,8 +21279,7 @@ fn build_information_schema_tables(
 fn drain_shared_pending_drops(sc: &SharedCatalog) -> Result<(), SqlError> {
     loop {
         let maybe_ticket = {
-            let _cp_read = sc.checkpoint_gate().read();
-            let mut cat = sc.lock();
+            let (_cp_read, mut cat) = sc.lock_to_commit().map_err(SqlError::from)?;
             if let Some(store) = cat.persistent_store_mut() {
                 if !store.can_reclaim_pending_drops() {
                     None
@@ -31800,62 +31800,72 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
     let write_buf = std::mem::take(&mut tx.write_buf);
     let write_bytes = write_buf.approx_bytes;
     let staged_epoch = tx.base_staged_epoch;
-    let stage = move |sc: &SharedCatalog, cat: &mut Catalog| {
-        let Some(store) = cat.persistent_store_mut() else {
-            let before_images = cat.apply_logical_write_buffer_in_memory(&write_buf)?;
-            if before_images.is_empty() {
-                return Ok((0, None));
+    let mut write_buf = write_buf;
+    // Commits that wait for their log keep their pages, so that only so many may wait at once.
+    let (commit_seq, maybe_ticket) = loop {
+        sc.wait_for_commit_room().map_err(SqlError::from)?;
+        let staged = match write_bytes > MAX_SHARED_COMMIT_BYTES {
+            true => {
+                let _cp_read = sc.checkpoint_gate().read();
+                stage_write_buffer(sc, &mut sc.lock(), write_buf, staged_epoch)?
             }
-            sc.mvcc().make_undo_room(&before_images);
-            return Ok((sc.mvcc().commit_immediate(before_images), None));
-        };
-        if let Some(expected_epoch) = staged_epoch {
-            check_staged_epoch(store, expected_epoch)?;
-        }
-        let mut overlay = store.begin_overlay()?;
-        let before_images = store.apply_logical_write_buffer_in_tx(&mut overlay, write_buf)?;
-        sc.mvcc().make_undo_room(&before_images);
-        let ticket = store.stage_commit(overlay)?;
-        let commit_seq = match &ticket {
-            Some(ticket) => sc.mvcc().stage_commit(ticket.commit_lsn, before_images),
-            None => 0,
-        };
-        Ok::<_, SqlError>((commit_seq, ticket))
-    };
-    // Commits that wait for their log keep their pages. All of them together may keep as many as
-    // one transaction may change before the next one waits.
-    let is_full = || {
-        let pages = sc
-            .wal_coordinator()
-            .map_or(0, |wal| wal.unpublished_pages());
-        pages.saturating_mul(crate::storage::format::PAGE_SIZE) >= sc.max_transaction_bytes()
-            && sc.mvcc().has_unpublished()
-    };
-    let wait_for_room = || sc.mvcc().wait_published(sc.mvcc().staged_seq());
-    let (commit_seq, maybe_ticket) = {
-        while is_full() {
-            wait_for_room();
-        }
-        match write_bytes > MAX_SHARED_COMMIT_BYTES {
-            // Others that waited may have come first.
-            true => loop {
-                let cp_read = sc.checkpoint_gate().read();
-                let mut cat = sc.lock();
-                if !is_full() {
-                    break stage(sc, &mut cat)?;
-                }
-                drop(cat);
-                drop(cp_read);
-                wait_for_room();
-            },
             false => {
                 let _cp_read = sc.checkpoint_gate().read();
-                sc.run_locked(false, stage)?
+                // The thread that runs this may have the work of others to do: it never waits.
+                sc.run_locked(false, move |sc, cat| {
+                    stage_write_buffer(sc, cat, write_buf, staged_epoch)
+                })?
             }
+        };
+        match staged {
+            Staged::Commit(commit_seq, ticket) => break (commit_seq, ticket),
+            // Others came first.
+            Staged::NoRoom(back) => write_buf = *back,
         }
     }; // L2 and L1.5 released!
 
     finish_concurrent_commit(tx, sc, commit_seq, maybe_ticket)
+}
+
+/// What [`stage_write_buffer`] did.
+enum Staged {
+    /// Handed to the log, or nothing to hand over: the number of the commit and what to wait with.
+    Commit(u64, Option<StagedCommitTicket>),
+    /// The commits that wait for their log hold too much: nothing was done.
+    NoRoom(Box<TxWriteBuffer>),
+}
+
+/// Stores what a transaction wrote and hands it to the log, with the catalog locked.
+fn stage_write_buffer(
+    sc: &SharedCatalog,
+    cat: &mut Catalog,
+    write_buf: TxWriteBuffer,
+    staged_epoch: Option<u64>,
+) -> Result<Staged, SqlError> {
+    if sc.commit_room_is_full() {
+        return Ok(Staged::NoRoom(Box::new(write_buf)));
+    }
+    let Some(store) = cat.persistent_store_mut() else {
+        let before_images = cat.apply_logical_write_buffer_in_memory(&write_buf)?;
+        if before_images.is_empty() {
+            return Ok(Staged::Commit(0, None));
+        }
+        sc.mvcc().make_undo_room(&before_images);
+        let commit_seq = sc.mvcc().commit_immediate(before_images);
+        return Ok(Staged::Commit(commit_seq, None));
+    };
+    if let Some(expected_epoch) = staged_epoch {
+        check_staged_epoch(store, expected_epoch)?;
+    }
+    let mut overlay = store.begin_overlay()?;
+    let before_images = store.apply_logical_write_buffer_in_tx(&mut overlay, write_buf)?;
+    sc.mvcc().make_undo_room(&before_images);
+    let ticket = store.stage_commit(overlay)?;
+    let commit_seq = match &ticket {
+        Some(ticket) => sc.mvcc().stage_commit(ticket.commit_lsn, before_images),
+        None => 0,
+    };
+    Ok(Staged::Commit(commit_seq, ticket))
 }
 
 /// Ends a transaction whose commit was handed to the log, unless it had no effect.
