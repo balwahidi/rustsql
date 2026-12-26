@@ -5410,6 +5410,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A log that ends in its checkpoint and waits for the archive has every commit, and so does
+    /// a backup taken then.
+    #[test]
+    fn a_backup_while_the_log_waits_for_the_archive_has_every_commit() {
+        use crate::{Catalog, Session, SessionConfig, catalog::SharedCatalog};
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_held_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::storage::PersistentStoreConfig {
+            wal_archive_dir: Some(dir.join("archive")),
+            ..Default::default()
+        };
+        let catalog = Catalog::open_with_config(dir.join("data"), config).unwrap();
+        let catalog = SharedCatalog::from_catalog(catalog);
+        let mut session = Session::with_shared_catalog(SessionConfig::default(), catalog.clone());
+        session.execute_one("CREATE TABLE t (id INT)").unwrap();
+        session.execute_one("INSERT INTO t VALUES (1)").unwrap();
+
+        ARCHIVE_DISK_IS_FULL.set(true);
+        let err = catalog.checkpoint().expect_err("the archive is full");
+        assert!(matches!(err, StorageError::DiskFull(_)), "{err}");
+        session
+            .execute_one("INSERT INTO t VALUES (2)")
+            .expect_err("nothing can be written");
+        let backup = dir.join("backup");
+        crate::admin::hot_backup_shared_catalog(&catalog, None, &backup, None, None).unwrap();
+        ARCHIVE_DISK_IS_FULL.set(false);
+        let restored = crate::admin::restore_backup(&backup, dir.join("restored")).unwrap();
+        assert_eq!(restored.total_rows, 1);
+        crate::admin::seed_replica_from_backup(&backup, dir.join("replica")).unwrap();
+
+        catalog.checkpoint().unwrap();
+        session.execute_one("INSERT INTO t VALUES (3)").unwrap();
+        // And the archive goes on from it.
+        catalog.checkpoint().unwrap();
+        let latest = crate::admin::restore_backup_pitr(
+            &backup,
+            dir.join("archive"),
+            dir.join("latest"),
+            &crate::admin::PitrRestoreOptions::latest(),
+        )
+        .unwrap();
+        assert_eq!(latest.total_rows, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A sync can only fail for real on something that is not a file: here the log is
     /// `/dev/null`, which takes all writes and no sync.
     #[cfg(target_os = "linux")]
