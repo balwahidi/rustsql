@@ -44238,7 +44238,7 @@ impl Session {
             let (mut planned_deletes, active_keys) = match &mut sess.catalog {
                 CatalogBackend::Owned(cat) => {
                     let eff_default = cat.effective_default_db().to_owned();
-                    let (scope, jrows, target_slots) = if let Some(store) =
+                    let (scope, jrows, target_slots, slot_rows) = if let Some(store) =
                         cat.persistent_store_mut()
                     {
                         let ActiveTxState::Persistent { ref overlay } =
@@ -44294,7 +44294,7 @@ impl Session {
                             &stmt.targets,
                             ctx.config.database.as_deref(),
                         )?;
-                        (scope, jrows, target_slots)
+                        (scope, jrows, target_slots, slot_rows)
                     } else {
                         let (_, views, databases, default_db) =
                             cat.in_memory_all_parts().expect("in-memory catalog");
@@ -44358,7 +44358,7 @@ impl Session {
                             &stmt.targets,
                             ctx.config.database.as_deref(),
                         )?;
-                        (scope, jrows, target_slots)
+                        (scope, jrows, target_slots, slot_rows)
                     };
                     let mut keys = Vec::new();
                     for &slot_idx in &target_slots {
@@ -44389,12 +44389,15 @@ impl Session {
                     }
                     keys.sort();
                     keys.dedup();
-                    let rows: Vec<_> = grouped
+                    let mut rows: Vec<_> = grouped
                         .into_iter()
                         .map(|((skey, ck), (tdb, schema, old_r))| {
                             (skey, 0u32, tdb, schema, ck, old_r)
                         })
                         .collect();
+                    let reading =
+                        Reading::new(scope, jrows, &target_slots, &slot_rows, stmt, ctx, params)?;
+                    reading.put_in_order(&mut rows, |row| (&row.0, &row.4));
                     (rows, keys)
                 }
                 CatalogBackend::Shared(sc) => {
@@ -44602,12 +44605,22 @@ impl Session {
                             }
                             keys.sort();
                             keys.dedup();
-                            let rows: Vec<_> = grouped
+                            let mut rows: Vec<_> = grouped
                                 .into_iter()
                                 .map(|((skey, ck), (tid, tdb, schema, old_r))| {
                                     (skey, tid, tdb, schema, ck, old_r)
                                 })
                                 .collect();
+                            let reading = Reading::new(
+                                scope,
+                                jrows,
+                                &target_slots,
+                                &slot_rows,
+                                stmt,
+                                ctx,
+                                params,
+                            )?;
+                            reading.put_in_order(&mut rows, |row| (&row.0, &row.4));
                             Ok::<_, SqlError>((rows, keys, non_target_verify, missing))
                         }?;
                         if !missing.is_empty() {

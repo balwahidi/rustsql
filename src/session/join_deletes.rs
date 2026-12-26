@@ -66,6 +66,36 @@ impl<'x> Reading<'x> {
         })
     }
 
+    /// Puts the rows that the statement deletes in the order in which MySQL deletes them, for one
+    /// that deletes them one by one. `key` gives the storage key of the table of a row and the key
+    /// of the row.
+    pub(super) fn put_in_order<R>(&self, rows: &mut [R], key: impl Fn(&R) -> (&str, &[u8])) {
+        let mut places: HashMap<(&str, &[u8]), usize> = HashMap::new();
+        let keys_of = |slot: usize| {
+            let table = self.slots[slot].as_deref().unwrap_or_default();
+            (self.rows.iter())
+                .filter_map(move |joined| Some((table, joined.keys[slot].as_deref()?)))
+        };
+        let (at_once, later): (Vec<usize>, Vec<usize>) =
+            (self.targets.iter()).partition(|slot| self.order.immediate.contains(slot));
+        for joined in &self.rows {
+            for &slot in &at_once {
+                let table = self.slots[slot].as_deref().unwrap_or_default();
+                if let Some(key) = joined.keys[slot].as_deref() {
+                    let next = places.len();
+                    places.entry((table, key)).or_insert(next);
+                }
+            }
+        }
+        for slot in later {
+            for place in keys_of(slot).collect::<BTreeSet<_>>() {
+                let next = places.len();
+                places.entry(place).or_insert(next);
+            }
+        }
+        rows.sort_by_cached_key(|row| places.get(&key(row)).copied());
+    }
+
     /// Deletes the rows of the join as MySQL does, and returns how many the statement deleted
     /// itself.
     pub(super) fn walk(
