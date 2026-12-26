@@ -812,6 +812,58 @@ fn strict_ranges_and_lists_reject_invalid_conversions_before_deleting() {
 }
 
 #[test]
+fn strict_update_conversions_preserve_every_row_on_error() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("SET sql_mode='STRICT_TRANS_TABLES'");
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY,d DATE,dt DATETIME,tm TIME(3),bi BIGINT,dc DECIMAL(20,3),db DOUBLE,s VARCHAR(8))");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-06','2024-01-05','10:00:00',1,2,3,'a'),(2,'2024-01-07','2024-01-06','12:30:00.250',2,3,4,'b')");
+    let snapshot = "SELECT GROUP_CONCAT(CONCAT_WS('/',id,d,dt,tm,bi,dc,db,s) ORDER BY id) FROM t";
+    let before = client.cell(snapshot);
+    let cases: &[(&str, &[&str], u16)] = &[
+        ("dt=+NULLIF(tm,?)", &["TIME'10:00:00'"], 1292),
+        ("bi=GREATEST(?,d+20240105e0)", &["'2024-01-06'"], 1292),
+        ("tm=IF(id=1,d,?)", &["7"], 1292),
+        (
+            "tm=IF(id=1,GREATEST(d,d)+INTERVAL 1 DAY,?)",
+            &["100000.5"],
+            1292,
+        ),
+        (
+            "s='hit' WHERE DATE(NULLIF(dt,d)) NOT BETWEEN GREATEST(NULLIF(tm,db),d) AND DATE '2024-02-29'",
+            &[],
+            1292,
+        ),
+        ("dc=NULLIF(dt,bi)+INTERVAL 1 DAY", &[], 1366),
+        (
+            "db=CASE tm WHEN DATE '2023-12-31' THEN TIMESTAMP '2023-12-31 23:59:59' ELSE id END",
+            &[],
+            1292,
+        ),
+    ];
+    for indexed in [false, true] {
+        if indexed {
+            client.ok("CREATE INDEX ix ON t(dt,d)");
+        }
+        for &(assignment, params, code) in cases {
+            let sql = format!("UPDATE t SET {assignment}");
+            if params.is_empty() {
+                client.command(COM_QUERY, sql.as_bytes());
+            } else {
+                let (id, _) = prepare(&mut client, &sql);
+                execute_params(&mut client, id, params);
+            }
+            let reply = client.reply().0;
+            assert!(
+                matches!(reply, Reply::Err(ServerError(n,..)) if n==code),
+                "{sql}: {reply:?}"
+            );
+            assert_eq!(client.cell(snapshot), before, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn a_time_bound_does_not_extend_a_datetime_range_to_today() {
     let server = server();
     let mut client = connect(&server);

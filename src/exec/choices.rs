@@ -1046,6 +1046,12 @@ impl<'a> Row<'_, 'a, '_> {
             let (of_operand, of_item) = (collation(operand)?, collation(when)?);
             let [operand, when] = [operand, when].map(|expr| named(expr, self.aliases));
             let (mut value, mut item) = together((operand, value), (when, item));
+            if self.ctx.config.functions.strict_writes()
+                && matches!(value, EvalValue::Time(_))
+                && matches!(item, EvalValue::Date(_))
+            {
+                listed::as_text(&mut item);
+            }
             // Not even a column reads a number as a date here.
             if is_temporal(&value) && is_number_beside(when, &item, operand) {
                 value = convert::temporal_number(&value);

@@ -2338,6 +2338,7 @@ pub fn assigned_value<'a>(
     if column.col_type == ColumnType::Year {
         return year_source::Source::of(expr).convert(value);
     }
+    let expr = choices::selected(expr, None);
     // A choice supplies the text of its TIME, not a time on today's date.
     // For example, '12:01:02' is read by a date column as 2012-01-02.
     if matches!(
@@ -2351,7 +2352,8 @@ pub fn assigned_value<'a>(
     // A number column takes a date or time that a function chose as its text.
     if column.col_type.is_number()
         && scan::is_temporal(&value)
-        && year_source::Source::of(expr) == year_source::Source::Choice
+        && (year_source::Source::of(expr) == year_source::Source::Choice
+            || matches!(&expr.kind, ExprKind::DateAddSub {base, ..} if choices::is_typed_as_text(base)))
     {
         return match value {
             EvalValue::Date(_) => EvalValue::Text(Cow::Owned(eval_value_to_string(&value))),
@@ -16429,6 +16431,23 @@ fn eval_scalar_func_loosely<'a>(
             let is_true = branch_truth(&cond, ctx, args[0].span)?.is_true();
             let chosen = if is_true { 1 } else { 2 };
             let val = call.value(chosen)?;
+            // A bound result takes its type from the other IF branch. Defer
+            // conversion errors until that parameter is actually selected.
+            if ctx.config.functions.strict_writes()
+                && matches!(args[chosen].kind, ExprKind::Placeholder(_))
+                && convert::is_plain_number(&val)
+                && convert::stored_moment(&val).is_none()
+                && matches!(
+                    call.arg_types()?[3 - chosen].col,
+                    ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                )
+            {
+                convert::truncated(
+                    ctx,
+                    format!("Incorrect datetime value: '{}'", eval_value_to_string(&val)),
+                    args[chosen].span,
+                )?;
+            }
             call.result(val, chosen, 1, Digits::OfBranch)
         }
         ScalarFunc::Lower | ScalarFunc::Upper => {
