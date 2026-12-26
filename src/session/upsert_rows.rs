@@ -278,6 +278,22 @@ impl Session {
         Ok(())
     }
 
+    /// An upsert beside triggers has written `row` over the one that was in the way.
+    pub(super) fn upserted(
+        &mut self,
+        schema: &TableSchema,
+        table_id: u32,
+        storage_key: &str,
+        row: &[Value],
+        has_changed: bool,
+    ) -> Result<(), SqlError> {
+        let ctx = self.make_eval_ctx();
+        if let Some(to) = auto_ids::row_updated(ctx, schema, row, has_changed)? {
+            self.raise_auto_inc(table_id, storage_key, to)?;
+        }
+        Ok(())
+    }
+
     /// The new `row` of `INSERT IGNORE` was not inserted because of `error`: the next one gets its
     /// value. `mark` is from before it.
     pub(super) fn skipped_new_row(&mut self, schema: &TableSchema, row: &[Value], mark: u128) {

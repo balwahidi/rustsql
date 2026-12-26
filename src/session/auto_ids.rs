@@ -261,12 +261,17 @@ pub(super) fn check_update(
     row: &[Value],
     made: Option<u64>,
 ) -> Result<(), SqlError> {
-    let (Some(column), Some(made)) = (schema.auto_increment_index(), made) else {
+    let Some(column) = schema.auto_increment_index() else {
+        return Ok(());
+    };
+    // The OK packet names it even if the row is refused now.
+    let id = id_in_row(schema, row);
+    (ctx.config.functions).auto_values(|auto| auto.last_value = id);
+    let Some(made) = made else {
         return Ok(());
     };
     let name = &schema.columns[column].name;
     let is_assigned = (assignments.iter()).any(|a| a.column.name.eq_ignore_ascii_case(name));
-    let id = id_in_row(schema, row);
     if is_assigned && !(ctx.config.functions).auto_values(|auto| auto.may_update_to(made, id)) {
         return Err(SqlError::auto_inc_conflict());
     }

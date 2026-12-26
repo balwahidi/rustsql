@@ -368,3 +368,26 @@ fn one_statement_gets_consecutive_values() {
         }
     }
 }
+
+/// The insert id of an upsert whose update is refused.
+#[test]
+fn a_refused_update_of_an_upsert() {
+    dml_support::check(
+        "a_refused_update_of_an_upsert",
+        r#"
+        -- The OK packet names the value of the row as the update leaves it, also if it is refused, and no
+        -- value if nothing was inserted or changed.
+        0: CREATE TABLE p (id INT PRIMARY KEY) -> 0
+        0: CREATE TABLE plain (id INT PRIMARY KEY AUTO_INCREMENT, pid INT, v INT, FOREIGN KEY (pid) REFERENCES p (id)) -> 0
+        0: CREATE TABLE trg (id INT PRIMARY KEY AUTO_INCREMENT, pid INT, v INT, FOREIGN KEY (pid) REFERENCES p (id)) -> 0
+        0: CREATE TRIGGER trg_bu BEFORE UPDATE ON trg FOR EACH ROW SET @x = NEW.id -> 0
+        A: INSERT INTO plain (id, v) VALUES (3, 1) -> 1 id=3
+        A: INSERT IGNORE INTO plain (id, v) VALUES (3, 2) ON DUPLICATE KEY UPDATE pid = 1 -> 1 | 1452 Cannot add or update a child row: a foreign key constraint fails (`app`.`plain`, CONSTRAINT `plain_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)) id=0
+        A: INSERT IGNORE INTO plain (id, v) VALUES (3, 2), (14, 3), (14, 4) ON DUPLICATE KEY UPDATE id = 11 -> 4 | 1062 Duplicate entry '11' for key 'plain.PRIMARY' id=11
+        A: INSERT INTO trg (id, v) VALUES (3, 1) -> 1 id=3
+        A: INSERT IGNORE INTO trg (id, v) VALUES (3, 2) ON DUPLICATE KEY UPDATE pid = 1 -> 1 | 1452 Cannot add or update a child row: a foreign key constraint fails (`app`.`trg`, CONSTRAINT `trg_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)) id=0
+        A: INSERT IGNORE INTO trg (id, v) VALUES (3, 2), (14, 3), (14, 4) ON DUPLICATE KEY UPDATE id = 11 -> 4 | 1062 Duplicate entry '11' for key 'trg.PRIMARY' id=11
+        A: INSERT IGNORE INTO trg (id, v) VALUES (11, 9), (20, 5) ON DUPLICATE KEY UPDATE pid = 1, id = LAST_INSERT_ID(id) -> 2 | 1452 Cannot add or update a child row: a foreign key constraint fails (`app`.`trg`, CONSTRAINT `trg_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)) id=20
+        "#,
+    );
+}

@@ -43653,15 +43653,9 @@ impl Session {
                                 let _rule = ctx.config.functions.assign_nulls();
                                 dml_syntax::settle_nulls(&schema, &mut upd_row, ctx, |_| false)?;
                             }
-                            let is_changed = upd_row != old_row;
                             let ctx = sess.make_eval_ctx();
                             let on_duplicate = &eff_stmt.on_duplicate;
                             auto_ids::check_update(ctx, &schema, on_duplicate, &upd_row, made)?;
-                            if let Some(to) =
-                                auto_ids::row_updated(ctx, &schema, &upd_row, is_changed)?
-                            {
-                                sess.raise_auto_inc(table_id, &storage_key, to)?;
-                            }
                             if eff_stmt.mode == InsertMode::Ignore {
                                 let row_sp = capture_savepoint_snapshot(
                                     &sess.active_tx.as_ref().expect("active tx").state,
@@ -43685,6 +43679,13 @@ impl Session {
                                         } else if sess.config.found_rows {
                                             affected_rows = affected_rows.saturating_add(1);
                                         }
+                                        sess.upserted(
+                                            &schema,
+                                            table_id,
+                                            &storage_key,
+                                            &final_upd,
+                                            chg,
+                                        )?;
                                         if !trigs.after_update.is_empty() {
                                             let _ = sess.fire_triggers(
                                                 &target_db,
@@ -43722,6 +43723,7 @@ impl Session {
                                 } else if sess.config.found_rows {
                                     affected_rows = affected_rows.saturating_add(1);
                                 }
+                                sess.upserted(&schema, table_id, &storage_key, &final_upd, chg)?;
                                 if !trigs.after_update.is_empty() {
                                     let _ = sess.fire_triggers(
                                         &target_db,
