@@ -462,3 +462,109 @@ fn pages_of_a_dropped_table_are_freed_after_the_last_reader() {
     promptly(&sc, "DROP TABLE t2");
     wait_until("pages are freed", || !sc.has_pending_drops());
 }
+
+/// A table that takes `CHECK TABLE` far longer than the statements of the tests below.
+fn setup_long_check(sc: &SharedCatalog) {
+    let mut s = session(sc);
+    exec(
+        &mut s,
+        "CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, s VARCHAR(80), KEY (v), KEY (s))",
+    );
+    for chunk in 0..12 {
+        let rows: Vec<String> = (chunk * 5000..(chunk + 1) * 5000)
+            .map(|i| format!("({i},{},'{i:064}')", i % 100))
+            .collect();
+        exec(
+            &mut s,
+            &format!("INSERT INTO big VALUES {}", rows.join(",")),
+        );
+    }
+}
+
+#[test]
+fn check_table_does_not_block_other_sessions() {
+    let dir = TempDir::new();
+    let sc = SharedCatalog::open(&dir.0).unwrap();
+    setup(&sc);
+    setup_long_check(&sc);
+    for attempt in 1.. {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let check = {
+            let (sc, cancel) = (sc.clone(), Arc::clone(&cancel));
+            thread::spawn(move || {
+                session(&sc)
+                    .with_cancel_flag(cancel)
+                    .execute_one("CHECK TABLE big")
+            })
+        };
+        wait_until("CHECK TABLE has its lock", || {
+            sc.metadata_locks().locked_tables() > 0 || check.is_finished()
+        });
+        let mut s = session(&sc);
+        exec(&mut s, "SELECT v FROM big WHERE id = 3");
+        exec(&mut s, "UPDATE big SET v = v + 1 WHERE id = 3");
+        exec(&mut s, "BEGIN");
+        exec(&mut s, "INSERT INTO big VALUES (-1, -1, 'new')");
+        exec(&mut s, "DELETE FROM big WHERE id = -1");
+        exec(&mut s, "COMMIT");
+        exec(&mut s, "ALTER TABLE t2 ADD COLUMN extra INT");
+        exec(&mut s, "ALTER TABLE t2 DROP COLUMN extra");
+        // Its definition has to stay.
+        let ddl = spawn_sql(&sc, "ALTER TABLE big COMMENT 'changed'");
+        wait_until("DDL waits for CHECK TABLE", || {
+            sc.metadata_locks().waiting_ddl() > 0 || ddl.is_finished()
+        });
+        let ddl_waited = !ddl.is_finished();
+        // Only a statement that still runs can be killed: all of the above did not wait for it.
+        cancel.store(true, Ordering::Relaxed);
+        let checked = check.join().unwrap();
+        ddl.join().unwrap().unwrap();
+        match checked {
+            Err(e) if e.errno == 1317 && ddl_waited => break,
+            // A machine that is busy can be done with the check before the others.
+            checked => assert!(attempt < 5, "blocked, or DDL did not wait: {checked:?}"),
+        }
+    }
+    assert_eq!(sc.metadata_locks().locked_tables(), 0);
+}
+
+#[test]
+fn check_table_finds_nothing_wrong_while_others_write() {
+    let dir = TempDir::new();
+    let sc = SharedCatalog::open(&dir.0).unwrap();
+    setup(&sc);
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..3)
+        .map(|w: i64| {
+            let (sc, stop) = (sc.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut s = session(&sc);
+                let mut n = 0i64;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    let id = 1000 + w * 1_000_000 + n;
+                    exec(&mut s, &format!("INSERT INTO t1 VALUES ({id}, {n})"));
+                    exec(
+                        &mut s,
+                        &format!("UPDATE t1 SET v = v + 1 WHERE id = {}", n % 200),
+                    );
+                    exec(&mut s, &format!("DELETE FROM t1 WHERE id = {}", id - 20));
+                }
+                n
+            })
+        })
+        .collect();
+    let mut s = session(&sc);
+    let mut checks = 0;
+    while checks < 30 {
+        let QueryOutput::Rows { rows, .. } = exec(&mut s, "CHECK TABLE t1") else {
+            panic!("no rows");
+        };
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0][3], Value::Text("OK".to_owned()));
+        checks += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let written: i64 = writers.into_iter().map(|w| w.join().unwrap()).sum();
+    assert!(written > 0);
+}

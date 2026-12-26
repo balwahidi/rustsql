@@ -150,7 +150,6 @@ report and notes on how the code works are in `docs/audit/`.
 - `LOAD DATA` reports only the first bad column of a row that fails, counts at most 1,024 warnings in its
   answer, and mixes 1062 with conversion warnings in another order. Some 1292 warnings of comparisons are
   missing.
-- `CHECK TABLE` holds the schema and catalog locks while it reads, so other sessions wait.
 - `--max-transaction-bytes` stays: recovery and replicas read a transaction from the log as a whole. Beyond
   it a statement fails with 1197.
 - The first start of an older database drops an index whose keys got too long, a unique one too, with an
