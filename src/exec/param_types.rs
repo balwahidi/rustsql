@@ -520,10 +520,18 @@ impl ParamType {
         }
     }
 
-    /// Whether a string is not wholly a value of the type.
+    /// Whether a string is not wholly a value of the type, or a number is no date.
     fn cannot_read(self, value: &Value) -> bool {
         let Value::Text(text) = value else {
-            return false;
+            return matches!(self.kind, ParamKind::Date | ParamKind::DateTime)
+                && !matches!(value, Value::Time(_))
+                && number(value).is_some_and(|n| {
+                    let written = match n.abs() < 1e8 {
+                        true => EvalValue::Int(n.trunc() as i128),
+                        false => value_to_eval(value),
+                    };
+                    n != 0.0 && convert::place_of_number(&written).is_none()
+                });
         };
         match self.kind {
             ParamKind::Date | ParamKind::DateTime => {
