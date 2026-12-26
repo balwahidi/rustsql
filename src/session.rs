@@ -42233,8 +42233,11 @@ impl Session {
         if !self.config.foreign_key_checks || schema.foreign_keys.is_empty() {
             return Ok(());
         }
+        // A row whose `AUTO_INCREMENT` value is still to be made has no primary key of its own.
+        let has_key = schema.has_pk()
+            && (schema.auto_increment_index()).is_none_or(|column| row[column] != Value::Null);
         let is_same_primary =
-            schema.has_pk() && encode_raw_pk(schema, row)? == encode_raw_pk(schema, in_the_way)?;
+            has_key && encode_raw_pk(schema, row)? == encode_raw_pk(schema, in_the_way)?;
         let mut shared = None;
         if !is_same_primary {
             for (position, key) in schema.indexes.iter().enumerate().filter(|(_, k)| k.unique) {

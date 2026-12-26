@@ -469,3 +469,21 @@ fn subqueries_keep_table_definitions() {
         "#,
     );
 }
+
+/// With triggers and a foreign key, a new row that is in the way of another one before it has its
+/// `AUTO_INCREMENT` value.
+#[test]
+fn a_row_without_a_value_yet_beside_a_foreign_key() {
+    dml_support::check_everywhere(
+        "a_row_without_a_value_yet_beside_a_foreign_key",
+        r#"
+        0: CREATE TABLE p (id INT PRIMARY KEY) -> 0
+        0: CREATE TABLE c (id INT PRIMARY KEY AUTO_INCREMENT, pid INT, s VARCHAR(6) UNIQUE, n INT DEFAULT 0, FOREIGN KEY (pid) REFERENCES p (id)) -> 0
+        0: CREATE TRIGGER c_bu BEFORE UPDATE ON c FOR EACH ROW SET NEW.n = OLD.n + 1 -> 0
+        A: INSERT INTO c (id, s) VALUES (1, 'a'), (1, 'a'), (NULL, 'a') ON DUPLICATE KEY UPDATE s = VALUES(s) -> 5 | 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead id=1
+        A: SELECT id, s, n FROM c -> 1,a,2
+        A: INSERT INTO c (s) VALUES ('a') ON DUPLICATE KEY UPDATE n = 7 -> 2 id=1
+        A: SELECT id, s, n FROM c -> 1,a,3
+        "#,
+    );
+}
