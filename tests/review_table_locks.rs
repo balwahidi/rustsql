@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog, SqlError, Value};
 
+#[path = "support/waits.rs"]
+mod support;
+use support::wait_until;
+
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDir(PathBuf);
@@ -242,7 +246,7 @@ fn a_rename_takes_the_lock_along() {
             ],
         );
         assert_eq!(errno(&mut s, "SELECT * FROM t"), 1100);
-        run(&mut other, "SET innodb_lock_wait_timeout = 1");
+        run(&mut other, "SET lock_wait_timeout = 1");
         assert_eq!(errno(&mut other, "INSERT INTO t2 VALUES (2)"), 1205);
         // The old name is free again.
         run(&mut other, "CREATE TABLE t (id INT)");
@@ -317,7 +321,7 @@ fn databases_cannot_be_changed_under_a_lock() {
 fn a_savepoint_gives_back_what_was_locked_since() {
     on_both_catalogs("savepoint", |sc| {
         let (mut a, mut b) = (session(sc), session(sc));
-        run(&mut b, "SET innodb_lock_wait_timeout = 1");
+        run(&mut b, "SET lock_wait_timeout = 1");
         run_all(
             &mut a,
             &[
@@ -432,10 +436,16 @@ fn lock_tables_waits_for_what_a_transaction_used() {
     ];
     on_both_catalogs("used", |sc| {
         run_all(&mut session(sc), TABLES);
-        // The first round runs each statement as text, the second one a `SELECT` by its cached plan.
+        // The first round runs each statement as text, the second one a `SELECT` by the plan that
+        // its session has cached.
         for (begin, round) in [("BEGIN", 1), ("SET autocommit = 0", 2)] {
             for &(statement, read_waits) in USES {
                 let mut a = session(sc);
+                let cached =
+                    round == 2 && matches!(statement, "SELECT * FROM t" | "SELECT * FROM v");
+                if cached {
+                    run(&mut a, statement);
+                }
                 run(&mut a, begin);
                 let failed = a.execute_one(statement).is_err();
                 assert_eq!(
@@ -443,6 +453,9 @@ fn lock_tables_waits_for_what_a_transaction_used() {
                     statement.contains("nothing") || statement == "INSERT INTO t VALUES (1, 1)",
                     "{statement}"
                 );
+                if cached {
+                    assert!(cache_hits(&mut a) > 0, "{statement}");
+                }
                 let read = if read_waits {
                     Some(waits(sc, session(sc), "LOCK TABLES t READ"))
                 } else {
@@ -465,6 +478,255 @@ fn lock_tables_waits_for_what_a_transaction_used() {
     });
 }
 
+fn cache_hits(session: &mut Session) -> u64 {
+    let status = run(session, "SHOW SESSION STATUS LIKE 'Plan_cache_hits'");
+    let QueryOutput::Rows { rows, .. } = status else {
+        panic!("{status:?}");
+    };
+    let Value::Text(hits) = &rows[0][1] else {
+        panic!("{rows:?}");
+    };
+    hits.parse().unwrap()
+}
+
+/// Whether `LOCK TABLES` of another session waits for the transaction of `holder`, which then ends.
+#[track_caller]
+fn lock_waits(sc: &SharedCatalog, holder: &mut Session, lock: &str) -> bool {
+    let waiters = sc.table_lock_mgr().active_waiters();
+    let mut other = session(sc);
+    let text = lock.to_owned();
+    let running = std::thread::spawn(move || other.execute_one(&text));
+    wait_until("the lock, or a wait for it", || {
+        running.is_finished() || sc.table_lock_mgr().active_waiters() > waiters
+    });
+    let waited = !running.is_finished();
+    run(holder, "ROLLBACK");
+    succeeds((running, lock.to_owned()));
+    waited
+}
+
+/// Which locks a transaction keeps after statements that fail, explain or go back to a savepoint.
+#[test]
+fn a_transaction_keeps_the_locks_that_mysql_keeps() {
+    // The statements of a transaction, and whether `t READ`, `t WRITE` and `s WRITE` wait for it.
+    type Case = (&'static [&'static str], [bool; 3]);
+    const NONE: [bool; 3] = [false, false, false];
+    const READ: [bool; 3] = [false, true, false];
+    const WRITTEN: [bool; 3] = [true, true, false];
+    const CASES: &[Case] = &[
+        // What could not open its tables keeps nothing, also no stronger lock than before.
+        (&["SELECT * FROM t JOIN bad"], NONE),
+        (&["UPDATE t JOIN bad ON 1 SET t.v = 1"], NONE),
+        (&["SELECT * FROM t, nope"], NONE),
+        (&["SELECT * FROM t", "UPDATE t, nope SET t.v = 1"], READ),
+        (&["SELECT * FROM t", "UPDATE t, bad SET t.v = 1"], READ),
+        (&["UPDATE t SET v = v", "SELECT * FROM t, nope"], WRITTEN),
+        (&["SELECT nothing FROM t"], READ),
+        (&["UPDATE t SET v = (SELECT MAX(v) FROM t)"], WRITTEN),
+        (&["DELETE FROM t WHERE id IN (SELECT id FROM t)"], WRITTEN),
+        (&["EXPLAIN UPDATE t SET v = 1"], WRITTEN),
+        (&["EXPLAIN DELETE FROM t"], WRITTEN),
+        (&["EXPLAIN INSERT INTO t VALUES (9, 9)"], WRITTEN),
+        (
+            &["EXPLAIN INSERT INTO s SELECT id + 9, v FROM t"],
+            [false, true, true],
+        ),
+        (&["CHECKSUM TABLE t"], READ),
+        (
+            &[
+                "SELECT * FROM s",
+                "SAVEPOINT p",
+                "SELECT * FROM t",
+                "ROLLBACK TO p",
+            ],
+            [false, false, true],
+        ),
+        // The row locks of a transaction keep it from giving anything back.
+        (
+            &[
+                "SELECT * FROM t",
+                "SAVEPOINT p",
+                "UPDATE t SET v = v WHERE id = 99",
+                "ROLLBACK TO p",
+            ],
+            WRITTEN,
+        ),
+        (
+            &[
+                "SELECT * FROM s",
+                "SAVEPOINT p",
+                "SELECT * FROM t WHERE id = 99 FOR UPDATE",
+                "ROLLBACK TO p",
+            ],
+            [true, true, true],
+        ),
+        (
+            &[
+                "UPDATE s SET v = v + 1 WHERE id = 1",
+                "SAVEPOINT p",
+                "SELECT * FROM t",
+                "ROLLBACK TO p",
+            ],
+            [false, true, true],
+        ),
+        (
+            &[
+                "SELECT * FROM s",
+                "SAVEPOINT p",
+                "SELECT * FROM t",
+                "RELEASE SAVEPOINT p",
+            ],
+            [false, true, true],
+        ),
+    ];
+    on_both_catalogs("kept", |sc| {
+        run_all(
+            &mut session(sc),
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+                "CREATE TABLE s (id INT PRIMARY KEY, v INT)",
+                "INSERT INTO t VALUES (1, 1), (2, 2)",
+                "INSERT INTO s VALUES (1, 1), (2, 2)",
+                "CREATE TABLE gone (x INT)",
+                "CREATE VIEW bad AS SELECT * FROM gone",
+                "DROP TABLE gone",
+            ],
+        );
+        for &(statements, expected) in CASES {
+            let locks = ["t READ", "t WRITE", "s WRITE"];
+            for (lock, expected) in locks.into_iter().zip(expected) {
+                // Without autocommit, the first statement starts the transaction.
+                for begin in ["BEGIN", "SET autocommit = 0"] {
+                    let mut a = session(sc);
+                    run(&mut a, begin);
+                    for statement in statements {
+                        let _ = a.execute_one(statement);
+                    }
+                    let waited = lock_waits(sc, &mut a, &format!("LOCK TABLES {lock}"));
+                    assert_eq!(waited, expected, "{begin}, {statements:?}, {lock}");
+                }
+            }
+        }
+    });
+}
+
+/// DDL waits for what a transaction keeps, and for no more.
+#[test]
+fn ddl_waits_for_a_failed_statement_and_not_past_a_savepoint() {
+    on_both_catalogs("ddl_kept", |sc| {
+        let mut a = session(sc);
+        let mut b = session(sc);
+        run(&mut b, "SET lock_wait_timeout = 1");
+        run(&mut a, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+        run(&mut a, "CREATE TABLE s (id INT PRIMARY KEY)");
+        run_all(
+            &mut a,
+            &[
+                "BEGIN",
+                "SELECT * FROM s",
+                "SAVEPOINT p",
+                "SELECT * FROM t",
+                "ROLLBACK TO p",
+            ],
+        );
+        run(&mut b, "ALTER TABLE t ADD COLUMN w INT");
+        assert_eq!(errno(&mut b, "ALTER TABLE s ADD COLUMN w INT"), 1205);
+        run_all(&mut a, &["ROLLBACK", "BEGIN"]);
+        let sql = "UPDATE t SET v = (SELECT MAX(v) FROM t)";
+        assert_eq!(errno(&mut a, sql), 1093);
+        assert_eq!(errno(&mut b, "ALTER TABLE t ADD COLUMN x INT"), 1205);
+        run(&mut a, "ROLLBACK");
+    });
+}
+
+#[test]
+fn checksum_table_does_not_commit() {
+    on_both_catalogs("checksum", |sc| {
+        let mut a = session(sc);
+        run(&mut a, "CREATE TABLE t (id INT PRIMARY KEY)");
+        for begin in ["BEGIN", "SET autocommit = 0"] {
+            run_all(
+                &mut a,
+                &[
+                    begin,
+                    "INSERT INTO t VALUES (1)",
+                    "CHECKSUM TABLE t",
+                    "ROLLBACK",
+                ],
+            );
+            assert!(numbers(&mut a, "SELECT id FROM t").is_empty(), "{begin}");
+        }
+    });
+}
+
+/// A circle of waits over table locks and DDL is found, and the statement of the transaction is the
+/// one that gives up, as in MySQL.
+#[test]
+fn a_deadlock_over_table_locks_and_ddl_is_found() {
+    for (ddl, lock) in [
+        ("ALTER TABLE t ADD COLUMN v INT", "LOCK TABLES t READ"),
+        ("RENAME TABLE t TO t2", "LOCK TABLES t READ"),
+        (
+            "ALTER TABLE t ADD COLUMN v INT",
+            "LOCK TABLES t READ, s WRITE",
+        ),
+    ] {
+        on_both_catalogs("circle", |sc| {
+            let mut a = session(sc);
+            run_all(
+                &mut a,
+                &[
+                    "CREATE TABLE t (id INT PRIMARY KEY)",
+                    "CREATE TABLE s (id INT PRIMARY KEY)",
+                    "CREATE TABLE u (id INT PRIMARY KEY)",
+                    "SET lock_wait_timeout = 30",
+                    "BEGIN",
+                    "INSERT INTO u VALUES (1)",
+                    "SELECT * FROM t",
+                ],
+            );
+            // The DDL waits for the transaction, and `LOCK TABLES` for the DDL.
+            let mut d = session(sc);
+            let text = ddl.to_owned();
+            let changing = std::thread::spawn(move || d.execute_one(&text));
+            wait_until("the DDL", || sc.metadata_locks().waiting_ddl() > 0);
+            let locking = waits(sc, session(sc), lock);
+            // To write `t` now, the transaction would have to wait for `LOCK TABLES`.
+            let err = errno(&mut a, "INSERT INTO t VALUES (1)");
+            assert_eq!(err, 1213, "{ddl}, {lock}");
+            // All of it is gone, and the others go on.
+            succeeds((changing, ddl.to_owned()));
+            match ddl.starts_with("RENAME") {
+                // There is no table of that name any more.
+                true => assert_eq!(locking.0.join().unwrap().unwrap_err().errno, 1146),
+                false => succeeds(locking),
+            }
+            assert!(numbers(&mut a, "SELECT id FROM u").is_empty());
+        });
+    }
+}
+
+/// A circle that `LOCK TABLES` closes: the statement of the transaction gives up, not it.
+#[test]
+fn a_deadlock_with_lock_tables_ends_the_transaction() {
+    on_both_catalogs("lock_circle", |sc| {
+        let mut a = session(sc);
+        run_all(
+            &mut a,
+            &[
+                "CREATE TABLE s (id INT PRIMARY KEY)",
+                "CREATE TABLE t (id INT PRIMARY KEY)",
+                "BEGIN",
+                "SELECT * FROM t",
+            ],
+        );
+        // It has `s`, and waits for `t`.
+        let locking = waits(sc, session(sc), "LOCK TABLES s WRITE, t WRITE");
+        assert_eq!(errno(&mut a, "SELECT * FROM s"), 1213);
+        succeeds(locking);
+    });
+}
+
 #[test]
 fn a_table_that_was_only_read_can_be_read_again_while_a_lock_waits() {
     on_both_catalogs("upgrade", |sc| {
@@ -481,7 +743,7 @@ fn a_table_that_was_only_read_can_be_read_again_while_a_lock_waits() {
         // The transaction has the table already, another session comes after the lock.
         run(&mut a, "SELECT * FROM t");
         let mut c = session(sc);
-        run(&mut c, "SET innodb_lock_wait_timeout = 1");
+        run(&mut c, "SET lock_wait_timeout = 1");
         assert_eq!(errno(&mut c, "SELECT * FROM t"), 1205);
         // To write it now would wait for the lock, which waits for this transaction.
         assert_eq!(errno(&mut a, "INSERT INTO t VALUES (1)"), 1213);

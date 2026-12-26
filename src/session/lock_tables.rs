@@ -211,6 +211,7 @@ impl Session {
             owner_id: self.table_lock_owner_id,
             held_keys,
             lease_keys: Vec::new(),
+            upgraded: Vec::new(),
         })
     }
 

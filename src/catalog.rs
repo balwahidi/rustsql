@@ -4559,10 +4559,13 @@ impl SharedCatalog {
                 ),
                 None => (Arc::new(WriteGate::new()), None, None, None, None, None),
             };
+        let metadata_locks = Arc::new(MetadataLocks::default());
         Self {
             inner: Arc::new(Mutex::new(catalog)),
-            metadata_locks: Arc::new(MetadataLocks::default()),
-            table_lock_mgr: Arc::new(TableLockManager::new()),
+            table_lock_mgr: Arc::new(TableLockManager::with_metadata_locks(Arc::clone(
+                &metadata_locks,
+            ))),
+            metadata_locks,
             schema_lock: Arc::new(SchemaLock::new()),
             checkpoint_gate: Arc::new(SchemaLock::new()),
             checkpoint_running: Arc::default(),

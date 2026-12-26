@@ -238,8 +238,8 @@ const METADATA_LOCK_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Default)]
 struct MetadataLockEntry {
-    /// Open transactions that used the table.
-    shared: usize,
+    /// The sessions whose open transaction used the table, and how often each holds it.
+    shared: HashMap<u64, usize>,
     /// DDL statement currently changing the table.
     exclusive: bool,
     /// DDL statements waiting for `shared` to drain.
@@ -250,16 +250,27 @@ struct MetadataLockEntry {
 
 impl MetadataLockEntry {
     fn is_unused(&self) -> bool {
-        self.shared == 0 && !self.exclusive && self.waiting_exclusive == 0
+        self.shared.is_empty() && !self.exclusive && self.waiting_exclusive == 0
     }
 }
 
 #[derive(Debug, Default)]
 struct MetadataLockState {
     tables: HashMap<String, MetadataLockEntry>,
-    /// The tables that each waiting DDL statement needs.
-    waiting_ddl: Vec<Arc<[String]>>,
+    /// The DDL statements that wait, with the tables that each needs.
+    waiting_ddl: Vec<Arc<MetadataWaiter>>,
+    /// The transactions that wait.
+    waiting_shared: Vec<Arc<MetadataWaiter>>,
     waiters: usize,
+}
+
+/// A session that waits for metadata locks.
+#[derive(Debug)]
+struct MetadataWaiter {
+    owner_id: u64,
+    names: Vec<String>,
+    /// What its transaction holds already.
+    held: Vec<String>,
 }
 
 impl MetadataLockState {
@@ -269,10 +280,71 @@ impl MetadataLockState {
         self.tables
             .get(name)
             .is_some_and(|entry| entry.waiting_exclusive > 0)
-            && self.waiting_ddl.iter().any(|tables| {
-                tables.iter().any(|table| table == name)
-                    && !tables.iter().any(|table| held.contains_key(table))
+            && self.waiting_ddl.iter().any(|ddl| {
+                ddl.names.iter().any(|table| table == name)
+                    && !ddl.names.iter().any(|table| held.contains_key(table))
             })
+    }
+
+    /// Who waits for whom: a DDL statement for the transactions that used its tables, and a
+    /// transaction for the DDL that goes first.
+    fn add_waits_to(&self, graph: &mut WaitGraph) {
+        for ddl in &self.waiting_ddl {
+            let holders = (ddl.names.iter())
+                .filter_map(|name| self.tables.get(name))
+                .flat_map(|entry| entry.shared.keys().copied());
+            graph.add(ddl.owner_id, holders, false);
+        }
+        for waiter in &self.waiting_shared {
+            let first = (self.waiting_ddl.iter()).filter(|ddl| {
+                !ddl.names.iter().any(|table| waiter.held.contains(table))
+                    && ddl.names.iter().any(|table| waiter.names.contains(table))
+            });
+            graph.add(waiter.owner_id, first.map(|ddl| ddl.owner_id), true);
+        }
+    }
+}
+
+/// The waits of sessions for each other, over table locks, metadata locks and DDL. Waits for rows
+/// are not in it: MySQL does not see circles between the two either, they end by timeout.
+#[derive(Default)]
+struct WaitGraph {
+    waits_for: HashMap<u64, Vec<u64>>,
+    /// The sessions that wait for a statement or in a transaction, rather than for `LOCK TABLES`
+    /// or DDL. In a circle, one of these gives up.
+    giving_way: HashSet<u64>,
+}
+
+impl WaitGraph {
+    fn add(&mut self, waiter: u64, others: impl Iterator<Item = u64>, gives_way: bool) {
+        let waits_for = self.waits_for.entry(waiter).or_default();
+        waits_for.extend(others.filter(|other| *other != waiter));
+        if gives_way {
+            self.giving_way.insert(waiter);
+        }
+    }
+
+    /// Everyone that `owner_id` waits for, directly or through others.
+    fn awaited_by(&self, owner_id: u64) -> HashSet<u64> {
+        let mut seen = HashSet::new();
+        let mut next = self.waits_for.get(&owner_id).cloned().unwrap_or_default();
+        while let Some(other) = next.pop() {
+            if seen.insert(other) {
+                next.extend(self.waits_for.get(&other).into_iter().flatten());
+            }
+        }
+        seen
+    }
+
+    /// Whether `owner_id` has to give up: it waits for itself, and it is one that gives way, or
+    /// nobody in the circle is.
+    fn must_give_up(&self, owner_id: u64) -> bool {
+        let awaited = self.awaited_by(owner_id);
+        awaited.contains(&owner_id)
+            && (self.giving_way.contains(&owner_id)
+                || !(awaited.iter()).any(|other| {
+                    self.giving_way.contains(other) && self.awaited_by(*other).contains(&owner_id)
+                }))
     }
 }
 
@@ -280,8 +352,8 @@ impl MetadataLockState {
 /// (`shared`), and DDL waits for those transactions (`exclusive`). Unrelated tables never wait.
 ///
 /// Lock order: metadata locks -> `L0`. A DDL statement holds its locks only while it runs, and
-/// gives up and retries when it cannot get all of them within a short window, so a wait can never
-/// turn into a permanent deadlock.
+/// gives up and retries when it cannot get all of them within a short window. Circles through these
+/// locks and table locks are found by [`TableLockManager`].
 #[derive(Debug, Default)]
 pub struct MetadataLocks {
     state: Mutex<MetadataLockState>,
@@ -297,19 +369,36 @@ impl MetadataLocks {
     /// commit sequence of each. DDL that already waits goes first, so that it gets its turn.
     fn acquire_shared(
         &self,
+        owner_id: u64,
         names: &[String],
         held: &HashMap<String, u64>,
         interrupted: &dyn Fn() -> Result<(), SqlError>,
     ) -> Result<Vec<u64>, SqlError> {
         let mut st = self.lock();
-        loop {
+        let mut waiting: Option<Arc<MetadataWaiter>> = None;
+        let outcome = loop {
             let blocked = names.iter().any(|n| {
                 st.tables.get(n).is_some_and(|entry| entry.exclusive) || st.ddl_goes_first(n, held)
             });
             if !blocked {
-                break;
+                break Ok(());
             }
-            interrupted()?;
+            if waiting.is_none() {
+                let waiter = Arc::new(MetadataWaiter {
+                    owner_id,
+                    names: names.to_vec(),
+                    held: held.keys().cloned().collect(),
+                });
+                st.waiting_shared.push(Arc::clone(&waiter));
+                waiting = Some(waiter);
+            }
+            // It may look at the other waiters.
+            drop(st);
+            let stop = interrupted();
+            st = self.lock();
+            if let Err(err) = stop {
+                break Err(err);
+            }
             st.waiters += 1;
             st = self
                 .cvar
@@ -317,7 +406,12 @@ impl MetadataLocks {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
             st.waiters -= 1;
+        };
+        if let Some(waiter) = &waiting {
+            st.waiting_shared
+                .retain(|other| !Arc::ptr_eq(other, waiter));
         }
+        outcome?;
         Ok(names
             .iter()
             .map(|n| {
@@ -325,17 +419,22 @@ impl MetadataLocks {
                     st.tables.insert(n.clone(), MetadataLockEntry::default());
                 }
                 let entry = st.tables.get_mut(n).expect("inserted above");
-                entry.shared += 1;
+                *entry.shared.entry(owner_id).or_default() += 1;
                 entry.changed_at
             })
             .collect())
     }
 
-    fn release_shared<'a>(&self, names: impl Iterator<Item = &'a String>) {
+    fn release_shared<'a>(&self, owner_id: u64, names: impl Iterator<Item = &'a String>) {
         let mut st = self.lock();
         for n in names {
             if let Some(entry) = st.tables.get_mut(n) {
-                entry.shared = entry.shared.saturating_sub(1);
+                if let Some(count) = entry.shared.get_mut(&owner_id) {
+                    *count -= 1;
+                    if *count == 0 {
+                        entry.shared.remove(&owner_id);
+                    }
+                }
                 if entry.is_unused() && entry.changed_at == 0 {
                     st.tables.remove(n);
                 }
@@ -353,12 +452,17 @@ impl MetadataLocks {
     /// the window, so one that it waits for in turn gets on when the window ends.
     pub fn try_exclusive(
         self: &Arc<Self>,
+        owner_id: u64,
         names: Vec<String>,
         window: Duration,
         interrupted: &dyn Fn() -> Result<(), SqlError>,
     ) -> Result<Option<MetadataWriteGuard>, SqlError> {
         let deadline = Instant::now() + window;
-        let waiting: Arc<[String]> = names.as_slice().into();
+        let waiting = Arc::new(MetadataWaiter {
+            owner_id,
+            names: names.clone(),
+            held: Vec::new(),
+        });
         let mut st = self.lock();
         for n in &names {
             st.tables.entry(n.clone()).or_default().waiting_exclusive += 1;
@@ -368,7 +472,7 @@ impl MetadataLocks {
             let free = names.iter().all(|n| {
                 st.tables
                     .get(n)
-                    .is_none_or(|e| e.shared == 0 && !e.exclusive)
+                    .is_none_or(|e| e.shared.is_empty() && !e.exclusive)
             });
             if free {
                 break Ok(true);
@@ -389,8 +493,7 @@ impl MetadataLocks {
             st.waiters -= 1;
         };
         let granted = matches!(outcome, Ok(true));
-        st.waiting_ddl
-            .retain(|tables| !Arc::ptr_eq(tables, &waiting));
+        st.waiting_ddl.retain(|other| !Arc::ptr_eq(other, &waiting));
         for n in &names {
             if let Some(entry) = st.tables.get_mut(n) {
                 entry.waiting_exclusive = entry.waiting_exclusive.saturating_sub(1);
@@ -481,6 +584,8 @@ impl Drop for MetadataWriteGuard {
 #[derive(Debug)]
 pub struct TxMetadataLocks {
     locks: Arc<MetadataLocks>,
+    /// The session, once it holds a lock.
+    owner_id: u64,
     /// Table -> commit sequence of its last DDL when the lock was taken.
     held: HashMap<String, u64>,
 }
@@ -489,7 +594,25 @@ impl TxMetadataLocks {
     pub fn new(locks: Arc<MetadataLocks>) -> Self {
         Self {
             locks,
+            owner_id: 0,
             held: HashMap::new(),
+        }
+    }
+
+    /// The names of the tables that are locked.
+    pub fn names(&self) -> Vec<String> {
+        self.held.keys().cloned().collect()
+    }
+
+    /// Gives back the locks on all tables but `keep`.
+    pub fn release_except(&mut self, keep: &[String]) {
+        let given_up: Vec<String> = (self.held.keys())
+            .filter(|name| !keep.contains(name))
+            .cloned()
+            .collect();
+        self.locks.release_shared(self.owner_id, given_up.iter());
+        for name in &given_up {
+            self.held.remove(name);
         }
     }
 
@@ -504,6 +627,7 @@ impl TxMetadataLocks {
     /// Locks every table of `names` that this transaction does not hold yet.
     pub fn lock(
         &mut self,
+        owner_id: u64,
         names: &[String],
         interrupted: &dyn Fn() -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
@@ -515,9 +639,10 @@ impl TxMetadataLocks {
         if missing.is_empty() {
             return Ok(());
         }
+        self.owner_id = owner_id;
         let changed = self
             .locks
-            .acquire_shared(&missing, &self.held, interrupted)?;
+            .acquire_shared(owner_id, &missing, &self.held, interrupted)?;
         self.held.extend(missing.into_iter().zip(changed));
         Ok(())
     }
@@ -532,7 +657,7 @@ impl TxMetadataLocks {
     pub fn release(&mut self) {
         if !self.held.is_empty() {
             let held = std::mem::take(&mut self.held);
-            self.locks.release_shared(held.keys());
+            self.locks.release_shared(self.owner_id, held.keys());
         }
     }
 }
@@ -1988,9 +2113,7 @@ struct TableLockManagerState {
 }
 
 impl TableLockManagerState {
-    /// Whether `owner_id`, which has begun to wait, waits for itself through others.
-    fn is_deadlocked(&self, owner_id: u64) -> bool {
-        let mut waits_for: HashMap<u64, Vec<u64>> = HashMap::new();
+    fn add_waits_to(&self, graph: &mut WaitGraph) {
         for entry in self.locks.values() {
             for (i, waiter) in entry.waiters.iter().enumerate() {
                 let holders = (entry.holders.iter())
@@ -1998,24 +2121,13 @@ impl TableLockManagerState {
                     .map(|(owner, _)| *owner);
                 // They get the lock in the order in which they came.
                 let earlier = (entry.waiters.iter().take(i)).map(|earlier| earlier.owner_id);
-                (waits_for.entry(waiter.owner_id).or_default()).extend(
-                    holders
-                        .chain(earlier)
-                        .filter(|other| *other != waiter.owner_id),
+                graph.add(
+                    waiter.owner_id,
+                    holders.chain(earlier),
+                    !waiter.mode.is_explicit() && waiter.mode != TableLockMode::Ddl,
                 );
             }
         }
-        let mut seen = HashSet::new();
-        let mut next = waits_for.get(&owner_id).cloned().unwrap_or_default();
-        while let Some(other) = next.pop() {
-            if other == owner_id {
-                return true;
-            }
-            if seen.insert(other) {
-                next.extend(waits_for.get(&other).into_iter().flatten());
-            }
-        }
-        false
     }
 }
 
@@ -2024,6 +2136,8 @@ impl TableLockManagerState {
 pub struct TableLockManager {
     state: Mutex<TableLockManagerState>,
     next_owner_id: AtomicU64,
+    /// The waits for these can be part of a circle.
+    metadata_locks: Arc<MetadataLocks>,
 }
 
 impl Default for TableLockManager {
@@ -2034,10 +2148,49 @@ impl Default for TableLockManager {
 
 impl TableLockManager {
     pub fn new() -> Self {
+        Self::with_metadata_locks(Arc::default())
+    }
+
+    pub fn with_metadata_locks(metadata_locks: Arc<MetadataLocks>) -> Self {
         Self {
             state: Mutex::new(TableLockManagerState::default()),
             next_owner_id: AtomicU64::new(1),
+            metadata_locks,
         }
+    }
+
+    /// Whether `owner_id` waits in a circle and is the one to give up. Takes the lock on the
+    /// metadata locks, and takes a transaction that waits for them out of their queue.
+    fn must_give_up(&self, st: &TableLockManagerState, owner_id: u64) -> bool {
+        let mut metadata = self.metadata_locks.lock();
+        let mut graph = WaitGraph::default();
+        st.add_waits_to(&mut graph);
+        metadata.add_waits_to(&mut graph);
+        let give_up = graph.must_give_up(owner_id);
+        if give_up {
+            (metadata.waiting_shared).retain(|waiter| waiter.owner_id != owner_id);
+        }
+        give_up
+    }
+
+    /// For a transaction that waits for metadata locks: fails if it has to give up.
+    pub fn check_metadata_wait(&self, owner_id: u64) -> Result<(), SqlError> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.must_give_up(&st, owner_id) {
+            true => Err(SqlError::deadlock()),
+            false => Ok(()),
+        }
+    }
+
+    /// The mode in which `owner_id` holds `key`.
+    pub fn held_mode(&self, owner_id: u64, key: &TableLockKey) -> Option<TableLockMode> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.locks.get(key)?.holders.get(&owner_id).copied()
+    }
+
+    /// Takes back an upgrade: `owner_id` holds `key` in `mode` again.
+    pub fn downgrade(&self, owner_id: u64, key: &TableLockKey, mode: TableLockMode) {
+        self.rollback_acquired(owner_id, &[(key.clone(), Some(mode))]);
     }
 
     /// Allocates a unique monotonic session owner ID (never collides with embedded `conn_id = 0`).
@@ -2131,7 +2284,9 @@ impl TableLockManager {
 
     fn holds_any(&self, owner_id: u64) -> bool {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let metadata = self.metadata_locks.lock();
         (st.locks.values()).any(|entry| entry.holders.contains_key(&owner_id))
+            || (metadata.tables.values()).any(|entry| entry.shared.contains_key(&owner_id))
     }
 
     fn acquire_one(
@@ -2181,7 +2336,7 @@ impl TableLockManager {
 
             let slot = Arc::new(TableWaiterSlot::new(owner_id, mode));
             entry.waiters.push_back(Arc::clone(&slot));
-            if st.is_deadlocked(owner_id) {
+            if self.must_give_up(&st, owner_id) {
                 // Nobody has been let past this waiter yet, so taking it out wakes nobody.
                 if let Some(entry) = st.locks.get_mut(key) {
                     entry.waiters.pop_back();
@@ -2192,6 +2347,7 @@ impl TableLockManager {
         };
 
         let mut outcome_guard = slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next_look = Instant::now();
         loop {
             match *outcome_guard {
                 TableWaitOutcome::Granted { prior } => {
@@ -2202,9 +2358,21 @@ impl TableLockManager {
             }
             let cancelled = cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed));
             let now = Instant::now();
+            // Strict lock order: drop `slot.outcome` BEFORE acquiring `self.state`.
+            drop(outcome_guard);
+            // Others may have closed a circle since this began to wait. The one that gives up
+            // leaves the queue before anybody else looks. Looking costs more with every waiter,
+            // so it is not done each time round.
+            if now >= next_look {
+                next_look = now + Duration::from_millis(100);
+                if let Some(wake_list) = self.give_up_if_deadlocked(owner_id, key, &slot) {
+                    for w in wake_list {
+                        w.cvar.notify_one();
+                    }
+                    return Err(SqlError::deadlock());
+                }
+            }
             if cancelled || now >= deadline {
-                // Strict lock order: drop `slot.outcome` BEFORE acquiring `self.state`.
-                drop(outcome_guard);
                 let granted_prior = {
                     let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     let slot_out = *slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2237,12 +2405,37 @@ impl TableLockManager {
             let wait_slice = deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(25));
+            outcome_guard = slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+            if *outcome_guard != TableWaitOutcome::Waiting {
+                continue;
+            }
             let (next_guard, _) = slot
                 .cvar
                 .wait_timeout(outcome_guard, wait_slice)
                 .unwrap_or_else(PoisonError::into_inner);
             outcome_guard = next_guard;
         }
+    }
+
+    /// Takes the waiter `slot` for `key` out of the queue if it has to give up, and returns whom
+    /// that lets through.
+    fn give_up_if_deadlocked(
+        &self,
+        owner_id: u64,
+        key: &TableLockKey,
+        slot: &Arc<TableWaiterSlot>,
+    ) -> Option<Vec<Arc<TableWaiterSlot>>> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = *slot.outcome.lock().unwrap_or_else(PoisonError::into_inner)
+            == TableWaitOutcome::Waiting;
+        if !waiting || !self.must_give_up(&st, owner_id) {
+            return None;
+        }
+        let _ = slot.set_outcome(TableWaitOutcome::Aborted);
+        if let Some(entry) = st.locks.get_mut(key) {
+            entry.waiters.retain(|w| !Arc::ptr_eq(w, slot));
+        }
+        Some(grant_eligible_table_waiters_locked(&mut st, key))
     }
 
     fn rollback_acquired(&self, owner_id: u64, acquired: &[(TableLockKey, Option<TableLockMode>)]) {
