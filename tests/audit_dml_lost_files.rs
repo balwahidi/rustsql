@@ -529,3 +529,114 @@ fn a_database_whose_creation_was_cut_short_opens() {
         assert_eq!(rows(&dir, None), 1);
     }
 }
+
+/// The log after a checkpoint has no commit that would show the database to be an older copy. The
+/// archive does.
+#[test]
+fn an_older_database_beside_a_new_log_is_refused_with_an_archive() {
+    let tmp = TempDir::new("old_db_archive");
+    let dir = tmp.0.join("data");
+    let archive = tmp.0.join("archive");
+    insert(&dir, Some(&archive), 1);
+    checkpoint(&dir, Some(&archive));
+    let old = fs::read(dir.join(DB)).unwrap();
+    insert(&dir, Some(&archive), 2);
+    checkpoint(&dir, Some(&archive));
+    let new = fs::read(dir.join(DB)).unwrap();
+
+    fs::write(dir.join(DB), old).unwrap();
+    refused(
+        &dir,
+        Some(&archive),
+        "rustsql.db is older than its WAL archive",
+    );
+    fs::write(dir.join(DB), new).unwrap();
+    assert_eq!(rows(&dir, Some(&archive)), 2);
+}
+
+/// So does the history of the segments kept for replicas.
+#[test]
+fn an_older_database_is_refused_with_the_log_kept_for_replicas() {
+    let tmp = TempDir::new("old_db_replwal");
+    let dir = tmp.0.as_path();
+    insert(dir, None, 1);
+    rustsql::storage::replwal::enable(dir, 1 << 30).unwrap();
+    checkpoint(dir, None);
+    let old = [DB, LOG].map(|name| fs::read(dir.join(name)).unwrap());
+    insert(dir, None, 2);
+    checkpoint(dir, None);
+    let new = [DB, LOG].map(|name| fs::read(dir.join(name)).unwrap());
+
+    // Beside the log of now, and with its own log of then.
+    for log in [&new[1], &old[1]] {
+        fs::write(dir.join(DB), &old[0]).unwrap();
+        fs::write(dir.join(LOG), log).unwrap();
+        refused(dir, None, "older than rustsql.replwal");
+    }
+    fs::write(dir.join(DB), &new[0]).unwrap();
+    fs::write(dir.join(LOG), &new[1]).unwrap();
+    assert_eq!(rows(dir, None), 2);
+}
+
+/// A replica notes in its marker how far it got. An older database beside it lacks commits that
+/// it confirmed, and would take its place with a promotion.
+#[test]
+fn a_replica_with_an_older_database_is_refused() {
+    let tmp = TempDir::new("old_db_replica");
+    let [data, backup, replica] = ["data", "backup", "replica"].map(|name| tmp.0.join(name));
+    let primary = || {
+        let config = ServerConfig::new(0, "root", "root", "app")
+            .with_data_dir(&data)
+            .with_replication_port(0);
+        LoopbackServer::bind(config).unwrap()
+    };
+    let standby = |port: u16| {
+        let config = ServerConfig::new(0, "root", "root", "app")
+            .with_data_dir(&replica)
+            .with_replica_of(format!("127.0.0.1:{port}"), "root", "root");
+        LoopbackServer::bind(config).map_err(|err| err.to_string())
+    };
+    let wait = |done: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "the replica does not catch up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let caught_up = |server: &LoopbackServer| {
+        let mut client = Login::new("root", "root").connect(server.port()).unwrap();
+        wait(&mut || client.cell("SELECT COUNT(*) FROM app.t") == "2");
+    };
+    let seeded = {
+        let server = primary();
+        let mut root = Login::new("root", "root").connect(server.port()).unwrap();
+        root.ok("CREATE TABLE app.t (id INT PRIMARY KEY)");
+        server.hot_backup(&backup).unwrap();
+        seed_replica_from_backup(&backup, &replica).unwrap();
+        let seeded = fs::read(replica.join(DB)).unwrap();
+        root.ok("INSERT INTO app.t VALUES (1)");
+        root.ok("INSERT INTO app.t VALUES (2)");
+        caught_up(&standby(server.replication_port().unwrap()).unwrap());
+        seeded
+    };
+    checkpoint(&data, None);
+    let server = primary();
+    let port = server.replication_port().unwrap();
+    {
+        let copy = standby(port).unwrap();
+        caught_up(&copy);
+        // The replica follows the checkpoint and starts its next log.
+        wait(&mut || fs::metadata(replica.join(LOG)).unwrap().len() == 32);
+    }
+    // As it is, it starts.
+    caught_up(&standby(port).unwrap());
+
+    fs::write(replica.join(DB), seeded).unwrap();
+    for message in [
+        standby(port).err().expect("refused"),
+        promote_replica_offline(&replica).unwrap_err().to_string(),
+    ] {
+        assert!(message.contains("older than rustsql.standby"), "{message}");
+        assert!(message.contains("replica-init"), "{message}");
+    }
+}

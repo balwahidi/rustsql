@@ -834,6 +834,43 @@ pub struct RecoveryMetrics {
 /// Refuses a data directory whose database file is missing or empty while files that are only
 /// written beside a database remain: opening it would start an empty database over the old one.
 /// A log that still holds everything ever committed is let through: recovery rebuilds the database.
+/// Refuses files that are behind what was written only once the database had got further: they are
+/// older copies. `log_end` is the last LSN in the log, 0 in one without records.
+pub(crate) fn check_not_behind(
+    dir: &Path,
+    superblock: &Superblock,
+    log_end: u64,
+    standby_mode: bool,
+) -> Result<(), StorageError> {
+    let reached = log_end.max(superblock.checkpoint_lsn);
+    let retained = replwal::last_retained_lsn(dir).map(|lsn| {
+        let remedy = "or give the commits after it up: remove rustsql.replwal, and set the replicas up again";
+        (lsn, "rustsql.replwal", remedy)
+    });
+    // Of this database, and not left over from before a promotion.
+    let marked = standby_mode
+        .then(|| standby::read_standby_marker(dir))
+        .transpose()?
+        .flatten()
+        .filter(|marker| marker.timeline_id == superblock.timeline_id)
+        .and_then(|marker| match marker.history {
+            standby::HistoryPoint::Commit { lsn, .. } => Some((
+                lsn,
+                "rustsql.standby",
+                "or set the replica up again with `rustsql replica-init`",
+            )),
+            _ => None,
+        });
+    for (lsn, witness, remedy) in [retained, marked].into_iter().flatten() {
+        if lsn > reached {
+            return Err(StorageError::CorruptWal(format!(
+                "rustsql.db and rustsql.wal are older than {witness}: they end at LSN {reached}, but {witness} knows of a commit at LSN {lsn}. Put back the files that belong together, {remedy}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_database_file_present(dir: &Path) -> Result<(), StorageError> {
     let db = dir.join(crate::storage::pager::DB_FILE_NAME);
     if std::fs::metadata(&db).is_ok_and(|m| m.len() > 0) {
@@ -1299,6 +1336,29 @@ impl PersistentStore {
                 wal_store,
                 WalArchiveConfig::new(dir.clone()),
             )?);
+        }
+
+        if let Some(dir) = data_dir {
+            check_not_behind(
+                dir,
+                pager.superblock(),
+                report.last_lsn,
+                config.standby_mode,
+            )?;
+        }
+        // The archive has a segment only once the database has all of it. A log that has no
+        // commit yet does not show an older database; the archive does.
+        let sb = pager.superblock();
+        if !report.needs_wal_init
+            && sb.checkpoint_lsn > 0
+            && let Some(last) = existing_archived.as_ref().and_then(|a| a.last())
+            && last.wal_generation < report.wal_generation
+            && last.last_commit_lsn > report.last_lsn.max(sb.checkpoint_lsn)
+        {
+            return Err(StorageError::CorruptWal(format!(
+                "rustsql.db is older than its WAL archive: it was checkpointed at LSN {}, but the archive has commits up to LSN {}. Restore a backup and replay the archive",
+                sb.checkpoint_lsn, last.last_commit_lsn
+            )));
         }
 
         let mut wal_generation = report.wal_generation;
