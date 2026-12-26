@@ -3117,9 +3117,7 @@ impl<'c> Compiler<'c> {
         // To a year, a column of an outer query is a number like any other.
         if matches!(expr.kind, ExprKind::ScalarSubquery(_))
             || col_type == ColumnType::Year
-                && (expr_reads_columns(expr)
-                    || matches!(expr.kind, ExprKind::Placeholder(_))
-                        && matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_)))
+                && (expr_reads_columns(expr) || convert::parameterized_date(expr, value))
         {
             return;
         }

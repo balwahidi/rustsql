@@ -1980,6 +1980,13 @@ pub(super) fn beside_no_date(date: &mut EvalValue<'_>, constant: &EvalValue<'_>)
     }
 }
 
+/// A date containing a parameter compares with YYYY-00-00, even inside a cast.
+/// Neither the scan nor its index range may fold it into a YEAR.
+pub(super) fn parameterized_date(expr: &Expr<'_>, value: &EvalValue<'_>) -> bool {
+    matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_))
+        && super::listed::has_parameter(std::iter::once(expr))
+}
+
 /// What a comparison makes of one operand because of the other one: a hexadecimal literal next to
 /// a number is a number, and a constant next to a `YEAR` is read as a year.
 pub(super) fn beside<'a>(
@@ -1998,8 +2005,7 @@ pub(super) fn beside<'a>(
     }
     if constant
         && matches!(other, EvalValue::Year(_))
-        && !(matches!(expr.kind, ExprKind::Placeholder(_))
-            && matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_)))
+        && !parameterized_date(expr, value)
         && let (Some(year), _) = converted(ColumnType::Year, value)
     {
         *value = year;

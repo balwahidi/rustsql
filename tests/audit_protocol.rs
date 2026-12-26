@@ -692,6 +692,18 @@ fn year_filter_in_a_prepared_delete_with_and_without_an_index() {
         if indexed {
             client.ok("CREATE INDEX iy ON t(y)");
         }
+        for predicate in ["y < TIMESTAMP(?)", "DATE(?) > y", "y < CAST(? AS DATETIME)"] {
+            client.ok("BEGIN");
+            let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
+            let reply = execute_one(&mut client, id, "DATE'1970-01-02'");
+            assert!(matches!(reply, Reply::Ok { .. }), "{predicate}: {reply:?}");
+            assert_eq!(
+                client.cell("SELECT GROUP_CONCAT(id ORDER BY id) FROM t"),
+                "1,2,4",
+                "{predicate}, indexed={indexed}"
+            );
+            client.ok("ROLLBACK");
+        }
         for predicate in ["? > y", "IF(? > y,1,0)", "IF(id > 0,? > y,0)"] {
             client.ok("BEGIN");
             let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));

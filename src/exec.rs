@@ -19786,6 +19786,7 @@ fn bound_for_column(
 ) -> Result<BoundConst, SqlError> {
     if matches!(constant.kind, ExprKind::Placeholder(_))
         && param_types::has_no_bound(column.col_type, value)
+        || column.col_type == ColumnType::Year && convert::parameterized_date(constant, value)
     {
         return Ok(BoundConst::NonIndexable);
     }
