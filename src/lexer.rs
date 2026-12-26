@@ -516,6 +516,85 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Moves past what is plainly written inside a parenthesized list, `depth` parentheses deep,
+    /// without making tokens of it: numbers, words and strings without a backslash, commas,
+    /// signs and parentheses. Returns the depth where it stops, which is 0 after the `)` that
+    /// closes the list. What it stops before is for [`Self::next_token`]. `line` and `column` of
+    /// what comes after are not kept right, so this is for a caller that has no use for them.
+    pub(crate) fn skip_plain_list(&mut self, mut depth: u32) -> u32 {
+        let bytes = self.bytes;
+        let mut at = self.pos;
+        // A number or word ends here, not in the middle of something longer.
+        let ends = |at: usize| {
+            matches!(
+                bytes.get(at),
+                Some(b',' | b')' | b' ' | b'\n' | b'\r' | b'\t')
+            )
+        };
+        while depth > 0 {
+            let Some(&b) = bytes.get(at) else { break };
+            match b {
+                b',' | b' ' | b'\n' | b'\r' | b'\t' => at += 1,
+                b'(' => {
+                    depth += 1;
+                    at += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    at += 1;
+                }
+                b'-' if bytes.get(at + 1).is_some_and(u8::is_ascii_digit) => at += 1,
+                b'0'..=b'9' => {
+                    let digits = |mut end: usize| {
+                        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                            end += 1;
+                        }
+                        end
+                    };
+                    let mut end = digits(at);
+                    if bytes.get(end) == Some(&b'.') {
+                        end = digits(end + 1);
+                    }
+                    if !ends(end) {
+                        break;
+                    }
+                    at = end;
+                }
+                b'a'..=b'z' | b'A'..=b'Z' => {
+                    let mut end = at + 1;
+                    while bytes.get(end).is_some_and(u8::is_ascii_alphabetic) {
+                        end += 1;
+                    }
+                    if !ends(end) {
+                        break;
+                    }
+                    at = end;
+                }
+                b'\'' | b'"' => {
+                    let mut end = at + 1;
+                    let closed = loop {
+                        match bytes.get(end) {
+                            Some(&c) if c == b && bytes.get(end + 1) == Some(&b) => end += 2,
+                            Some(&c) if c == b => break true,
+                            Some(&b'\\') | None => break false,
+                            Some(_) => end += 1,
+                        }
+                    };
+                    if !closed {
+                        break;
+                    }
+                    at = end + 1;
+                }
+                _ => break,
+            }
+        }
+        if at != self.pos {
+            self.pos = at;
+            self.part_next = false;
+        }
+        depth
+    }
+
     /// The name right after the `@` of an account, which needs no quotes even where it is no
     /// name otherwise, as in `root@127.0.0.1`.
     pub(crate) fn next_host_name(&mut self) -> Option<Token<'a>> {

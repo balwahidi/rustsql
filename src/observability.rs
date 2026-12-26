@@ -768,6 +768,12 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
     // `max_digest_length` bounds its digests.
     let mut rows = RowList::Outside;
     loop {
+        if let RowList::Skipping(depth) = rows {
+            rows = match lexer.skip_plain_list(depth) {
+                0 => RowList::Between,
+                depth => RowList::Skipping(depth),
+            };
+        }
         match lexer.next_token() {
             Ok(tok) => {
                 if matches!(tok.kind, TokenKind::Eof) || tokens.len() >= MAX_DIGEST_TOKENS {
@@ -1870,6 +1876,30 @@ mod tests {
 
         let (_, hex_upper) = normalize_sql_digest("CREATE USER 'u' IDENTIFIED BY 0X736563726574");
         assert!(!hex_upper.contains("736563726574"), "leaked: {hex_upper}");
+    }
+
+    #[test]
+    fn digest_skips_further_rows_however_they_are_written() {
+        let (digest, text) = normalize_sql_digest("INSERT INTO t VALUES (1, 'a') ; SELECT 2");
+        for further in [
+            "(2,'b')",
+            "(-2.50, 'it''s ) , ( '), (NULL, \"a\"\"(\"), (DEFAULT, ''), (TRUE, 'é(')",
+            "(1e5, 0x1F), (1.2.3, 1abc), (.5, 5.), (x'41', b'1'), (_utf8mb4'a)', N'b')",
+            "(concat('a)', (1)), - 1), (1 -- )\n, 2 /* ) */), (`a)b`, t.1e2, @v, a . b)",
+            "('back\\slash \\') (', \"\\\"\"), ('a' 'b', 3 +4)",
+        ] {
+            let sql = format!("INSERT INTO t VALUES (1, 'a'), {further}; SELECT 2");
+            let (d, t) = normalize_sql_digest(&sql);
+            assert_eq!((d, t.as_str()), (digest.clone(), text.as_str()), "{sql}");
+        }
+        // A list that does not end as the lexer reads it stays unreadable.
+        for open in ["(2,'b", "(2, 'b\\')", "(1, /* )", "(1, X'4)')"] {
+            let sql = format!("INSERT INTO t VALUES (1, 'a'), {open}");
+            assert_eq!(normalize_sql_digest(&sql).1, "<unparseable>", "{sql}");
+        }
+        // Without backslash escapes the same quote ends the string.
+        let sql = "INSERT INTO t VALUES (1, 'a'), (2, 'b\\') ; SELECT 2";
+        assert_eq!(normalize_sql_digest_with_mode(sql, true).1, text);
     }
 
     #[test]
