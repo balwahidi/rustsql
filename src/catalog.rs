@@ -136,19 +136,23 @@ pub struct ColumnExtra {
     pub coercibility: Option<crate::collation::Coercibility>,
     /// What such a column is in a table with a full-text index.
     pub searched: Option<Arc<SearchedColumn>>,
+    /// A merged IF/CASE whose temporal branches retain their numeric value.
+    pub temporal_choice: bool,
 }
 
 impl ColumnSource {
     /// What there is to tell about `column`.
     pub fn of(column: &ColumnDef) -> Option<Arc<Self>> {
         let extra = column.extra.as_deref()?;
-        (!extra.comment.is_empty() || extra.legacy_collation.is_some()).then(|| {
-            Arc::new(Self {
-                comment: extra.comment.clone(),
-                legacy_collation: extra.legacy_collation,
-                searched: None,
+        (!extra.comment.is_empty() || extra.legacy_collation.is_some() || extra.temporal_choice)
+            .then(|| {
+                Arc::new(Self {
+                    comment: extra.comment.clone(),
+                    legacy_collation: extra.legacy_collation,
+                    temporal_choice: extra.temporal_choice,
+                    searched: None,
+                })
             })
-        })
     }
 
     /// What is left for a value of the column that is not the column itself.
@@ -157,6 +161,7 @@ impl ColumnSource {
             Arc::new(Self {
                 comment: String::new(),
                 legacy_collation: self.legacy_collation,
+                temporal_choice: false,
                 searched: None,
             })
         })

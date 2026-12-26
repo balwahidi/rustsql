@@ -59,6 +59,38 @@ fn check(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn merged_date_choices_compare_calendar_digits_but_text_stays_text() {
+    check(&[
+        ("CREATE TABLE t(d DATE, dt DATETIME, y YEAR)", "OK 0"),
+        (
+            "INSERT INTO t VALUES ('1970-01-02','2024-02-29 12:30:00',2024)",
+            "OK 1",
+        ),
+        ("SELECT d < '00:00:00', d < '10:00:00' FROM t", "0|1"),
+        (
+            "SELECT IF(0,NULLIF(dt,d),CAST(dt AS TIME))=CASE WHEN 0 THEN dt ELSE TIME '12:30:00' END FROM t",
+            "1",
+        ),
+        (
+            "SELECT NULLIF(IF(1,CAST(dt AS CHAR),'x'),2024),NULLIF(IF(1,dt,y),2024) FROM t",
+            "NULL|2024-02-29 12:30:00",
+        ),
+        (
+            "WITH q AS (SELECT IF(0,NULLIF(dt,d),d) a,CAST('1970-01-02' AS DOUBLE) b FROM t) SELECT a,a<=>b FROM q",
+            "1970-01-02|0",
+        ),
+        (
+            "SELECT a,a<=>b FROM (SELECT IF(0,NULLIF(dt,d),d) a,CAST('1970-01-02' AS DOUBLE) b FROM t LIMIT 1) q",
+            "1970-01-02|1",
+        ),
+        (
+            "WITH q AS (SELECT IF(0,NULLIF(CAST(dt AS CHAR),d),CAST(d AS CHAR)) a,CAST('1970-01-02' AS DOUBLE) b FROM t) SELECT a,a<=>b FROM q",
+            "1970-01-02|1",
+        ),
+    ]);
+}
+
+#[test]
 fn nullif_in_lists_and_choices_preserves_the_selected_branch() {
     check(&[
         ("CREATE TABLE t(d DATE, dt DATETIME(3), tm TIME)", "OK 0"),

@@ -53,6 +53,8 @@ pub(super) struct Operand<'a> {
     /// A TIME parameter promoted to DATETIME has no calendar day when
     /// compared to another TIME parameter.
     time_param: Option<i64>,
+    /// A choice formatted a temporal branch as text for display.
+    temporal_text: bool,
 }
 
 impl<'a> From<EvalValue<'a>> for Operand<'a> {
@@ -61,6 +63,7 @@ impl<'a> From<EvalValue<'a>> for Operand<'a> {
             value,
             date: None,
             time_param: None,
+            temporal_text: false,
         }
     }
 }
@@ -82,6 +85,8 @@ impl<'a> Operand<'a> {
             .time_param
             .filter(|_| matches!(value, EvalValue::DateTime(_)));
         Self {
+            temporal_text: matches!(value, EvalValue::Text(_))
+                && (self.temporal_text || scan::is_temporal(&self.value)),
             value,
             date,
             time_param,
@@ -260,12 +265,18 @@ pub(super) fn nullif<'a>(
     }
     let [first, second] = [0, 1].map(|i| named(&args[i], call.aliases));
     let (mut x, mut y) = together((first, given.clone()), (second, call.operand(1)?));
-    if has_nullif_branch(first)
-        && constants::is_year_function(second)
+    if given.temporal_text
+        && is_choice(first)
+        && convert::is_plain_number(&y)
         && let EvalValue::Text(text) = &x
-        && let Some(moment) = convert::compared_moment(text)
+        && let Some(moment) = convert::parse_moment(text).filter(|m| !m.truncated)
     {
-        x = convert::temporal_number(&EvalValue::DateTime(moment.micros));
+        let date = if moment.has_time {
+            EvalValue::DateTime(moment.micros)
+        } else {
+            EvalValue::Date(moment.micros.div_euclid(MICROS_PER_DAY) as i32)
+        };
+        x = convert::temporal_number(&date);
     }
     if matches!(first.kind, ExprKind::Placeholder(_))
         && let EvalValue::DateTime(micros) = x
@@ -1197,7 +1208,7 @@ fn value_of_nullif<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
 }
 
 /// The branches of an `IF` or `CASE`.
-fn branches<'x, 'e>(expr: &'x Expr<'e>) -> Vec<&'x Expr<'e>> {
+pub(super) fn branches<'x, 'e>(expr: &'x Expr<'e>) -> Vec<&'x Expr<'e>> {
     match &expr.kind {
         ExprKind::Case {
             when_clauses,

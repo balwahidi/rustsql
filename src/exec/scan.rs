@@ -2771,6 +2771,7 @@ impl<'c> Compiler<'c> {
                 if self.is_read_beside(left, right)
                     || self.is_read_beside(right, left)
                     || self.is_column_pair_to_interpret(&l, &r)
+                    || [&l, &r].iter().any(|node| matches!(node, Node::Column(idx) if derived::temporal_choice(self.env.scope, *idx)))
                     || self.is_day_of_outer_row([left, right], [&l, &r])
                     || self.is_result_to_interpret(left, &l, &r)
                     || self.is_result_to_interpret(right, &r, &l)

@@ -357,7 +357,7 @@ enum Reading {
 
 fn moment(parts: [u32; 6], year_digits: usize, micros: u32, reading: Reading) -> Option<i64> {
     let [mut year, month, day, hour, minute, second] = parts;
-    if year_digits == 2 {
+    if year_digits == 2 && (year != 0 || month != 0 || day != 0) {
         year += if year < 70 { 2000 } else { 1900 };
     }
     if year > 9999 || hour > 23 || minute > 59 || second > 59 {

@@ -3781,6 +3781,7 @@ fn schema_from_column_metas(
             extra: col.source.as_deref().map(|source| {
                 Box::new(crate::catalog::ColumnExtra {
                     searched: source.searched.clone(),
+                    temporal_choice: source.temporal_choice,
                     ..source.to_extra()
                 })
             }),
@@ -14693,7 +14694,9 @@ fn eval_bool_with_upsert(
                     !matches!(e.kind, ExprKind::Column { .. })
                         || choices::is_stored_column(e, scope, aliases)
                 });
-            listed.as_moments = listed.as_texts
+            listed.as_moments = (listed.as_texts
+                || list.len() > 1
+                    && matches!(target.kind, ExprKind::FuncCall { ref name, .. } if name.eq_ignore_ascii_case("TIME LITERAL")))
                 && listed::compares_as_moments(compared, list, &|e| {
                     operand_type(e, scope, ctx, params, subq.as_deref())
                 });
@@ -14746,7 +14749,11 @@ fn eval_bool_with_upsert(
                     });
                 }
                 // Only an operand whose type is a string compares so: a date can come as its text.
-                if listed.as_texts
+                if (listed.as_texts
+                    || list.len() > 1
+                        && listed.has_parameter()
+                        && matches!(item.kind, ExprKind::Column { .. })
+                        && !choices::is_stored_column(item, scope, aliases))
                     && !listed.as_moments
                     && convert::is_string(&v)
                     && scan::is_temporal(&iv)
@@ -15161,6 +15168,13 @@ fn eval_bool_with_upsert(
             let [left, right] = [(left, right), (right, left)]
                 .map(|(operand, other)| choices::named_beside(operand, other, aliases));
             let (mut l, mut r) = choices::together((left, l), (right, r));
+            if let Some(scope) = scope {
+                if convert::is_plain_number(&l) {
+                    derived::numeric_choice(scope, right, &mut r);
+                } else if convert::is_plain_number(&r) {
+                    derived::numeric_choice(scope, left, &mut l);
+                }
+            }
             let digits = |column: &Expr<'_>| {
                 exact_time::fraction_digits(column, scope, aliases, ctx, params, subq.as_deref())
             };
@@ -15269,6 +15283,30 @@ fn compare_operands<'a>(
             && let EvalValue::Year(year) = *value
         {
             *value = EvalValue::Int(year.into());
+        }
+    }
+    if choices::is_choice(left) && choices::is_choice(right) {
+        for (expr, value) in [(left, &mut l), (right, &mut r)] {
+            if choices::has_nullif_branch(expr)
+                && listed::is_only_a_time(value)
+                && let EvalValue::Text(text) = value
+                && let Some(time) = convert::time_of_text(text)
+            {
+                *value = EvalValue::Time(time);
+            }
+        }
+    }
+    if !ctx.config.functions.strict_writes() {
+        for (expr, own, other, value) in [(left, &l, right, &r), (right, &r, left, &l)] {
+            if matches!(own, EvalValue::Date(_) | EvalValue::DateTime(_))
+                && matches!(expr.kind, ExprKind::DateAddSub { .. })
+                && matches!(other.kind, ExprKind::Placeholder(_))
+                && let EvalValue::Text(text) = value
+                && convert::compared_moment(text).is_none()
+                && matches!(op, BinaryOp::Eq | BinaryOp::Neq)
+            {
+                return Ok(TriBool::Unknown);
+            }
         }
     }
     dates::cut_times((left, &mut l), (right, &mut r), ctx, span)?;
@@ -25451,6 +25489,27 @@ fn expand_select_projection<'a>(
                                 apply_registry_meta(
                                     &mut meta, expr, scope, store, outer, ctes, ctx, params, depth,
                                 )?;
+                                if col_type.is_text_like()
+                                    && choices::has_nullif_branch(expr)
+                                    && choices::branches(expr).iter().all(|branch| {
+                                        infer_expr_type(
+                                            branch, scope, store, outer, ctes, ctx, params, depth,
+                                        )
+                                        .is_ok_and(
+                                            |(ty, _)| {
+                                                matches!(
+                                                    ty,
+                                                    ColumnType::Date
+                                                        | ColumnType::DateTime
+                                                        | ColumnType::Timestamp
+                                                )
+                                            },
+                                        )
+                                    })
+                                {
+                                    Arc::make_mut(meta.source.get_or_insert_with(Arc::default))
+                                        .temporal_choice = true;
+                                }
                                 let is_untyped_null = is_untyped_null_expr(expr, params);
                                 let derived_collation = if is_untyped_null {
                                     DerivedCollation::ignorable()
