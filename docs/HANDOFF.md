@@ -160,7 +160,6 @@ report and notes on how the code works are in `docs/audit/`.
 - If the disk gets full while a checkpoint writes the pages, the log goes on, and the checkpoint is tried
   again after 5 seconds. Writes still stop until the restart if there is no room for the checkpoint's own
   record in the log or for the next log file, or if a sync fails. No commit is lost then either.
-- `ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id), MODIFY id INT AUTO_INCREMENT` gives 1075; MySQL accepts it.
 
 - Locks: no gap locks for ranges. Full scans, tables without a primary key and more than 10,000 rows lock the
   whole table. `UPDATE` and `FOR UPDATE` do not wait for a row of which only another transaction's
