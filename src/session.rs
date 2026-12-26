@@ -26107,11 +26107,22 @@ fn validate_set_null_unique_and_keys(
     Ok(())
 }
 
+/// Whether a delete of a row of the table can take other rows of it, which then do not count to
+/// the `LIMIT` of the statement.
+fn cascades_to_itself(schema: &TableSchema, ctx: EvalCtx<'_>) -> bool {
+    ctx.config.foreign_key_checks
+        && schema.foreign_keys.iter().any(|fk| {
+            fk.on_delete == OnDeleteAction::Cascade
+                && fk.ref_table.eq_ignore_ascii_case(&schema.name)
+        })
+}
+
 fn plan_delete_with_fks_in_memory(
     tables: &BTreeMap<String, Table>,
     target_key: &str,
     matched: Vec<KeyedRow>,
     eff_default: &str,
+    order: Order<'_>,
     ctx: EvalCtx<'_>,
 ) -> Result<DeleteFkPlan, SqlError> {
     if matched.is_empty() {
@@ -26121,7 +26132,7 @@ fn plan_delete_with_fks_in_memory(
         tables,
         vec![(target_key.to_owned(), matched)],
         eff_default,
-        Order::AsGiven,
+        order,
         ctx,
     )
 }
@@ -26166,6 +26177,7 @@ fn plan_delete_with_fks_persistent(
     overlay: &TxOverlay,
     target_key: &str,
     matched: Vec<KeyedRow>,
+    order: Order<'_>,
     ctx: EvalCtx<'_>,
 ) -> Result<DeleteFkPlan, SqlError> {
     if matched.is_empty() {
@@ -26175,7 +26187,7 @@ fn plan_delete_with_fks_persistent(
         store,
         overlay,
         vec![(target_key.to_owned(), matched)],
-        Order::AsGiven,
+        order,
         ctx,
     )
 }
@@ -30698,18 +30710,23 @@ fn exec_delete_in_memory(
         params,
         user_filter,
     )?;
+    let cascades = cascades_to_itself(&schema, ctx);
+    let order = match resolved_limit {
+        Some(limit) if cascades => Order::Limited(limit),
+        _ => Order::AsGiven,
+    };
     sort_and_limit_dml_rows(
         &mut matched,
         &schema,
         &stmt.order_by,
-        resolved_limit,
+        resolved_limit.filter(|_| !cascades),
         ctx,
         params,
     )?;
     let mut count = matched.len() as u64;
     if count > 0 {
         let fk_plan =
-            plan_delete_with_fks_in_memory(tables, &storage_key, matched, eff_default, ctx)?;
+            plan_delete_with_fks_in_memory(tables, &storage_key, matched, eff_default, order, ctx)?;
         count -= fk_plan.cascaded_matches;
         for (tbl_key, preps) in fk_plan.set_null_updates {
             let ops: Vec<crate::catalog::TableUpdateOp> = preps
@@ -30864,18 +30881,23 @@ fn exec_delete_persistent(
         params,
         user_filter,
     )?;
+    let cascades = cascades_to_itself(&schema, ctx);
+    let order = match resolved_limit {
+        Some(limit) if cascades => Order::Limited(limit),
+        _ => Order::AsGiven,
+    };
     sort_and_limit_dml_rows(
         &mut matched,
         &schema,
         &stmt.order_by,
-        resolved_limit,
+        resolved_limit.filter(|_| !cascades),
         ctx,
         params,
     )?;
     let mut count = matched.len() as u64;
     if count > 0 {
         let fk_plan =
-            plan_delete_with_fks_persistent(store, &*overlay, &storage_key, matched, ctx)?;
+            plan_delete_with_fks_persistent(store, &*overlay, &storage_key, matched, order, ctx)?;
         count -= fk_plan.cascaded_matches;
         for (tbl_key, preps) in fk_plan.set_null_updates {
             let ops: Vec<RowUpdateOp> = preps
@@ -33586,6 +33608,7 @@ fn delete_with_cascades_concurrent(
     table_id: u32,
     storage_key: &str,
     to_delete: Vec<KeyedRow>,
+    order: Order<'_>,
     ctx: EvalCtx<'_>,
     lock_timeout: Duration,
 ) -> Result<u64, SqlError> {
@@ -33608,6 +33631,7 @@ fn delete_with_cascades_concurrent(
                 table_id,
                 storage_key,
                 to_delete.clone(),
+                order,
                 ctx,
             )?;
             let mut need_locks: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -34277,6 +34301,11 @@ fn exec_delete_concurrent(
     }
 
     let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
+    let cascades = cascades_to_itself(&schema, ctx);
+    let order = match resolved_limit {
+        Some(limit) if cascades => Order::Limited(limit),
+        _ => Order::AsGiven,
+    };
     let to_delete = select_and_lock_dml_rows_concurrent(
         tx,
         sc,
@@ -34287,7 +34316,7 @@ fn exec_delete_concurrent(
         layout_mode,
         stmt.where_clause.as_ref(),
         &stmt.order_by,
-        resolved_limit,
+        resolved_limit.filter(|_| !cascades),
         has_subquery,
         ctx,
         params,
@@ -34310,6 +34339,7 @@ fn exec_delete_concurrent(
                     table_id,
                     &storage_key,
                     to_delete,
+                    order,
                     ctx,
                     lock_timeout,
                 )?;
@@ -34320,6 +34350,9 @@ fn exec_delete_concurrent(
     let count = if stmt.ignore && has_referencing_fks {
         let mut deleted = 0;
         for row in to_delete {
+            if cascades && resolved_limit.is_some_and(|limit| deleted >= limit as u64) {
+                break;
+            }
             // A row before may have taken this one along.
             let own = tx.write_buf.get_mutation(table_id, &row.0);
             if matches!(own, Some(RowMutation::Delete)) {
@@ -35456,6 +35489,7 @@ fn plan_delete_with_fks_concurrent(
     target_tid: u32,
     target_key: &str,
     matched: Vec<(Vec<u8>, Vec<Value>)>,
+    order: Order<'_>,
     ctx: EvalCtx<'_>,
 ) -> Result<ConcurrentDeleteFkPlan, SqlError> {
     if matched.is_empty() {
@@ -35466,7 +35500,7 @@ fn plan_delete_with_fks_concurrent(
         sc,
         tx,
         vec![(target_tid, target_key.to_owned(), matched)],
-        Order::AsGiven,
+        order,
         ctx,
     )
 }
@@ -41491,6 +41525,7 @@ impl Session {
                         &*overlay,
                         storage_key,
                         matched,
+                        Order::AsGiven,
                         ctx,
                     )?;
                     for (tbl_key, preps) in fk_plan.set_null_updates {
@@ -41525,6 +41560,7 @@ impl Session {
                         storage_key,
                         matched,
                         &eff_default,
+                        Order::AsGiven,
                         ctx,
                     )?;
                     for (tbl_key, preps) in fk_plan.set_null_updates {
@@ -41582,6 +41618,7 @@ impl Session {
                         table_id,
                         storage_key,
                         matched,
+                        Order::AsGiven,
                         ctx,
                         lock_timeout,
                     )?;
@@ -43277,6 +43314,7 @@ impl Session {
                     affected_rows: 0,
                 });
             }
+            let cascades = cascades_to_itself(&schema, sess.make_eval_ctx());
             let matched = sess.read_and_lock(|sess| {
                 sess.collect_single_table_matches_in_active_tx(
                     &storage_key,
@@ -43292,7 +43330,7 @@ impl Session {
                         None => eff_stmt.where_clause.as_ref(),
                     },
                     &eff_stmt.order_by,
-                    resolved_limit.filter(|_| live.is_none()),
+                    resolved_limit.filter(|_| live.is_none() && !cascades),
                     params,
                 )
             })?;
@@ -43305,11 +43343,11 @@ impl Session {
                     else {
                         continue;
                     };
+                    if resolved_limit.is_some_and(|limit| count >= limit as u64) {
+                        break;
+                    }
                     // The foreign keys may have changed what the condition reads.
                     if live.is_some() {
-                        if resolved_limit.is_some_and(|limit| count >= limit as u64) {
-                            break;
-                        }
                         let condition = eff_stmt.where_clause.as_ref().expect("live read");
                         if !sess.holds_now(condition, &target_db, &schema, &old_row, params)? {
                             continue;

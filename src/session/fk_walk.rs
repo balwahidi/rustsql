@@ -38,6 +38,9 @@ pub(super) trait FkRows {
 pub(super) enum Order<'r> {
     /// All of them as given.
     AsGiven,
+    /// As given until the statement has deleted this many itself: the ones that the keys have
+    /// taken do not count to its `LIMIT`.
+    Limited(usize),
     /// Those of a statement of several tables, as its join reads them.
     Joined(&'r Reading<'r>),
     /// As given, those that still share a unique key with the row `REPLACE` puts in: the keys
@@ -79,6 +82,10 @@ pub(super) fn plan_deletes<'a>(
         return Ok(plan);
     }
     let mut seen: HashSet<(usize, Vec<u8>)> = HashSet::new();
+    let mut left = match order {
+        Order::Limited(limit) => limit,
+        _ => usize::MAX,
+    };
     for (key, rows) in seeds {
         let Some(table) = walk.position(&key) else {
             plan.deletes.entry(key).or_default().extend(rows);
@@ -94,7 +101,9 @@ pub(super) fn plan_deletes<'a>(
                 }
                 _ => false,
             };
-            if moved || !walk.delete(table, &row_key, &row)? {
+            if left > 0 && !moved && walk.delete(table, &row_key, &row)? {
+                left -= 1;
+            } else {
                 plan.cascaded_matches += 1;
             }
         }
