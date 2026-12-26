@@ -2336,6 +2336,16 @@ pub fn assigned_value<'a>(
     if column.col_type == ColumnType::Year {
         return year_source::Source::of(expr).convert(value);
     }
+    // A number column takes a date or time that a function chose as its text.
+    if column.col_type.is_number()
+        && scan::is_temporal(&value)
+        && year_source::Source::of(expr) == year_source::Source::Choice
+    {
+        return match value {
+            EvalValue::Date(_) => EvalValue::Text(Cow::Owned(eval_value_to_string(&value))),
+            value => time_as_text(expr, value, scope, store, ctx, params),
+        };
+    }
     // An integer that a string column takes has no zeros of a `ZEROFILL`.
     if !stores_times_as_text(column) || matches!(value, EvalValue::Int(_) | EvalValue::UInt(_)) {
         return value;
@@ -2354,6 +2364,11 @@ pub fn assigned_value<'a>(
 pub(crate) fn queried_value(expr: &Expr<'_>, mut value: Value, column: &ColumnDef) -> Value {
     if column.col_type == ColumnType::Year {
         year_source::Source::of(expr).convert_value(&mut value);
+    } else if column.col_type.is_number()
+        && matches!(value, Value::Date(_) | Value::DateTime(_) | Value::Time(_))
+        && year_source::Source::of(expr) == year_source::Source::Choice
+    {
+        return Value::Text(eval_value_to_string(&value_to_eval(&value)));
     }
     value
 }

@@ -987,3 +987,35 @@ fn a_nullif_of_a_date_or_time_is_compared_as_a_string() {
         ),
     ]);
 }
+
+#[test]
+fn a_number_column_takes_a_date_that_a_function_chose_as_its_text() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, d DATE, dt DATETIME, tm TIME, n BIGINT, c DECIMAL(20,3), f DOUBLE, y YEAR)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t (id, d, dt, tm) VALUES (1, '2024-01-05', '2024-01-05 10:00:00', '10:00:00')",
+            "OK 1",
+        ),
+        ("UPDATE t SET c = IFNULL(dt, dt)", "E1366"),
+        ("UPDATE t SET n = IFNULL(d, d)", "E1265"),
+        ("UPDATE t SET n = CASE WHEN 1 THEN d END", "E1265"),
+        ("UPDATE t SET f = +IFNULL(d, d)", "E1265"),
+        ("UPDATE t SET f = IF(1, tm, tm)", "E1265"),
+        ("UPDATE t SET n = GREATEST(d, d)", "E1265"),
+        ("UPDATE t SET y = +d", "E1264"),
+        (
+            "UPDATE t SET n = +dt, c = +d, f = dt + INTERVAL 0 DAY",
+            "OK 1",
+        ),
+        (
+            "SELECT n, c, f FROM t",
+            "20240105100000|20240105.000|20240105100000",
+        ),
+        ("SET sql_mode = ''", "OK 0"),
+        ("UPDATE t SET n = IFNULL(dt, dt), f = IF(1, d, d)", "OK 1"),
+        ("SELECT n, f FROM t", "2024|2024"),
+    ]);
+}

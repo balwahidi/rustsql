@@ -22,6 +22,7 @@ impl Source {
     pub(super) fn of(expr: &Expr<'_>) -> Self {
         match &expr.kind {
             ExprKind::Column { .. } => Self::Column,
+            ExprKind::UnaryPos(operand) => Self::of(operand),
             ExprKind::Case { .. }
             | ExprKind::ScalarSubquery(_)
             | ExprKind::Aggregate {
