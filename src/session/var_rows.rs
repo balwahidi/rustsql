@@ -2,7 +2,7 @@
 //! user variables in it follow the triggers as they do in MySQL.
 
 use super::*;
-use crate::ast::BinaryOp;
+use crate::ast::{BinaryOp, JoinType};
 use crate::exec::{any_part, expr_any, expr_has_user_var_assign, is_merged, query_has_part};
 
 /// `select` with the derived table that it reads taken apart, as MySQL merges one, if the values of
@@ -156,7 +156,10 @@ pub(super) fn assignments_of_conditions(select: &SelectStmt<'_>) -> Vec<Expr<'st
         }
     }
     let mut found = Vec::new();
-    let joined = select.joins.iter().filter_map(|join| join.on.as_ref());
+    // A row without a match in an outer join has not passed its condition.
+    let joined = (select.joins.iter())
+        .filter(|join| matches!(join.join_type, JoinType::Inner | JoinType::Cross))
+        .filter_map(|join| join.on.as_ref());
     for condition in joined.chain(&select.where_clause).chain(&select.having) {
         walk(condition, &mut found);
     }

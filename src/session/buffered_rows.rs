@@ -256,18 +256,45 @@ impl Session {
         }
     }
 
-    /// Whether the value of `expr` can be another one for each row. For MySQL that is not so if it
-    /// only reads user variables that the query does not assign, and no table. A subquery is not in
-    /// the temporary table: it runs when the row is taken from it.
+    /// Whether the value of `expr` can be another one for each row, so that it is in the temporary
+    /// table. For MySQL that is not so if it only reads user variables that the query does not
+    /// assign, and no table. A subquery without a table and without a column of the row is not in
+    /// the temporary table: it runs when the row is taken from it, even if it assigns variables.
     fn depends_on_row(&self, expr: &Expr<'_>, assigned: &[String]) -> bool {
         let reads_row = |part: &Expr<'_>| match &part.kind {
             ExprKind::Column { .. }
             | ExprKind::MatchAgainst { .. }
             | ExprKind::AssignUserVar { .. } => true,
             ExprKind::UserVar(name) => assigned.contains(&name.to_lowercase()),
+            ExprKind::ScalarSubquery(query) => match selected(query) {
+                Some(selected) => any_part(selected, &|part| match &part.kind {
+                    ExprKind::Column { .. } => true,
+                    kind => is_random_call(kind),
+                }),
+                None => query_has_part(query, &is_user_var) || self.reads_outer_columns(part),
+            },
+            ExprKind::Exists { query, .. }
+            | ExprKind::InSubquery { query, .. }
+            | ExprKind::QuantifiedSubquery { query, .. } => {
+                query_has_part(query, &is_user_var) || self.reads_outer_columns(part)
+            }
             kind => is_random_call(kind),
         };
         any_part(expr, &reads_row)
+    }
+
+    /// Whether `expr` is a subquery that MySQL runs for the first row only, and whose derived table
+    /// assigns variables: the row sees them from there on, so it has to run then.
+    pub(super) fn assigns_once(&self, expr: &Expr<'_>, buffering: &Buffering) -> bool {
+        let ExprKind::ScalarSubquery(query) = &expr.kind else {
+            return false;
+        };
+        buffering.mode == Buffered::Nothing
+            && query_has_part(query, &|kind| {
+                matches!(kind, ExprKind::AssignUserVar { .. })
+            })
+            && !self.reads_outer_columns(expr)
+            && buffering.reads_vars_once(expr, self)
     }
 
     pub(super) fn reads_outer_columns(&self, subquery: &Expr<'_>) -> bool {
