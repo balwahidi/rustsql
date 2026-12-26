@@ -1006,6 +1006,11 @@ fn is_extremum(name: &str) -> bool {
     name.eq_ignore_ascii_case("GREATEST") || name.eq_ignore_ascii_case("LEAST")
 }
 
+/// Whether an expression is a `GREATEST` or `LEAST`.
+pub(super) fn is_extremum_call(expr: &Expr<'_>) -> bool {
+    matches!(&expr.kind, ExprKind::FuncCall { name, .. } if is_extremum(name))
+}
+
 /// Whether an expression gives the value of an argument, as a `DATETIME` if others have that type.
 pub(super) fn passes_a_date_on(expr: &Expr<'_>) -> bool {
     let ExprKind::FuncCall { name, args } = &expr.kind else {

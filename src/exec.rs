@@ -15272,6 +15272,11 @@ fn conform<'a>(
     right: (&Expr<'_>, &mut EvalValue<'a>),
     digits: impl Fn(usize) -> u8,
 ) {
+    // What `YEAR()` gives compares with a date as a `YEAR` does.
+    if is_year_of_function(left.0, left.1, right.1) || is_year_of_function(right.0, right.1, left.1)
+    {
+        return;
+    }
     // Next to a column a constant is not read as a `DOUBLE`.
     let is_exact = |constant: &Expr<'_>, other: &Expr<'_>| {
         expr_is_deterministic_const(constant) && matches!(other.kind, ExprKind::Column { .. })
@@ -15344,6 +15349,23 @@ fn conform<'a>(
         let constant = !expr_has_any_column(right.0);
         convert::beside(right.0, constant, right.1, left.1);
     }
+}
+
+/// Makes what `YEAR()` gives a `YEAR` next to a date.
+fn is_year_of_function(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) -> bool {
+    let number = match *value {
+        EvalValue::Int(number) => u16::try_from(number).ok(),
+        EvalValue::UInt(number) => u16::try_from(number).ok(),
+        _ => None,
+    };
+    if matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_))
+        && let Some(year) = number
+        && constants::is_year_function(expr)
+    {
+        *value = EvalValue::Year(year);
+        return true;
+    }
+    false
 }
 
 /// Whether a `TIME` is its text if `other` is a string. Only next to a column of type `TIME` a

@@ -1238,3 +1238,42 @@ fn a_date_or_time_beside_a_number_column_is_a_number() {
         ("SELECT id FROM t WHERE db >= CURDATE()", "7"),
     ]);
 }
+
+#[test]
+fn greatest_and_least_of_dates_stay_dates_inside_a_choice() {
+    check(&[
+        (
+            "CREATE TABLE t (d DATE, dt DATETIME, dt3 DATETIME(3), bi BIGINT)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES ('2024-01-06','2023-12-31 23:59:59','2024-01-06 00:00:00',2024)",
+            "OK 1",
+        ),
+        (
+            "SELECT COALESCE(GREATEST(d, d), d) + 0, IFNULL(GREATEST(dt3, dt), d) + 0, IF(1, GREATEST(d, d), d) + 0 FROM t",
+            "20240106|20240106000000.000|20240106",
+        ),
+        (
+            "SELECT COALESCE(GREATEST(dt3, dt3), d) = bi, COALESCE(GREATEST(dt3, dt3), d) = 20240106000000 FROM t",
+            "0|1",
+        ),
+    ]);
+}
+
+#[test]
+fn year_of_a_date_compares_with_a_date_as_a_year() {
+    check(&[
+        ("CREATE TABLE t (id INT, d DATE, dt DATETIME)", "OK 0"),
+        (
+            "INSERT INTO t VALUES (1,'1970-01-02','2024-01-05 00:00:00')",
+            "OK 1",
+        ),
+        (
+            "SELECT YEAR(dt) < d, +YEAR(dt) < d, MAX(YEAR(dt)) < d, YEAR(dt) < DATE '1970-01-02', (SELECT YEAR(dt)) < d FROM t GROUP BY dt, d",
+            "0|0|0|0|0",
+        ),
+        ("SELECT id FROM t WHERE YEAR(dt) < d", ""),
+        ("SELECT id FROM t WHERE d < YEAR(dt)", "1"),
+    ]);
+}
