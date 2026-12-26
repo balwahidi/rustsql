@@ -314,7 +314,7 @@ impl Session {
         read_locks::lock_table_for_write(tx, sc, target.table_id, lock_timeout, ctx.cancel_flag)?;
         let conflicts = loop {
             let held = sc.lock_mgr().claim_table(
-                tx.tx_id,
+                lock_owner(tx),
                 target.table_id,
                 lock_timeout,
                 ctx.cancel_flag,
@@ -328,7 +328,8 @@ impl Session {
             }
             sc.lock_mgr().release_claim(tx.tx_id, target.table_id);
             for key in conflicts.locked.drain(..) {
-                acquire_tx_lock(tx, sc, key, lock_timeout)?;
+                let mode = LockMode::Exclusive;
+                acquire_tx_lock_mode(tx, sc, key, mode, lock_timeout, ctx.cancel_flag)?;
             }
         };
         let rows = &mut places[0];

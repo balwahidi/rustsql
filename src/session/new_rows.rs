@@ -258,12 +258,6 @@ impl<'a> NewRowChecks<'a> {
             reference.new_parents.extend(parent);
         }
     }
-
-    /// Whether a row before has the primary key of `new`.
-    pub(super) fn has_primary_key_of(&self, new: &NewRow<'_>) -> bool {
-        new.raw_pk
-            .is_some_and(|raw_pk| self.new_keys[0].contains(raw_pk))
-    }
 }
 
 /// Checks the rows of a statement that inserts all of them or none.
