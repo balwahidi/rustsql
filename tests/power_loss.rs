@@ -41,3 +41,8 @@ fn checkpoint() {
 fn creation() {
     assert_no_loss(&workloads::CREATION);
 }
+
+#[test]
+fn full_disk_log() {
+    assert_no_loss(&workloads::FULL_DISK_LOG);
+}

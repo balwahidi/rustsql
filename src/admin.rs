@@ -51,7 +51,7 @@ use crate::storage::pager::{
 use crate::storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, FileWalStore, PitrRecoveryReport, PitrTarget,
     RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore,
-    check_log_present, inspect_wal_bytes, list_archived_segments, mark_wal_archive,
+    check_log_present, inspect_wal_bytes, is_empty_log, list_archived_segments, mark_wal_archive,
     prune_wal_archive, read_wal_archive_marker, verify_wal_archive,
 };
 use crate::storage::{
@@ -5918,7 +5918,7 @@ fn read_wal_file_generation(wal_path: &Path) -> Result<Option<u64>, SqlError> {
             wal_path.display()
         ))
     })?;
-    if bytes.is_empty() {
+    if is_empty_log(&bytes) {
         return Ok(None);
     }
     let hdr = WalHeader::decode_and_verify(&bytes).map_err(SqlError::from)?;

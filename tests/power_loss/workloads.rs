@@ -1,14 +1,17 @@
 //! The workloads. See the comment of `harness.rs` on how to add one.
 
+use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rustsql::catalog::SharedCatalog;
-use rustsql::{Session, SessionConfig};
+use rustsql::storage::disk::{self, DiskObserver, Go, Observing, Op};
+use rustsql::{Catalog, PersistentStoreConfig, Session, SessionConfig};
 
 use crate::disk_model::Rng;
-use crate::harness::{Ledger, Workload};
+use crate::harness::{Ledger, State, Workload};
 use crate::sql::{self, DATA_DIR, Steps, row_fact, row_key, run};
 
 /// A workload of SQL on the data directory `root/db`.
@@ -282,4 +285,108 @@ fn creation(root: &Path, ledger: &Ledger, _seed: u64) {
     steps.step(&["INSERT INTO t VALUES (1, 'the first row')"]);
     catalog.checkpoint().expect("checkpoint");
     steps.step(&["INSERT INTO t VALUES (2, 'the second row')"]);
+}
+
+// Checkpoints on a disk with no room for a second log, which cut the log where it is, with a
+// WAL archive that checks the numbering.
+
+pub const FULL_DISK_LOG: Workload = Workload {
+    recover: full_disk_recover,
+    go_on: full_disk_go_on,
+    // The database names its archive by an absolute path.
+    in_place: true,
+    ..sql_workload("full_disk_log", full_disk_setup, full_disk)
+};
+
+/// No next log can be made, and now and then there is no block for the header of the cut log.
+#[derive(Default)]
+struct NoRoomForALog {
+    headers: AtomicUsize,
+}
+
+impl DiskObserver for NoRoomForALog {
+    fn before(&self, _: u64, op: &Op<'_>) -> io::Result<Go> {
+        let refused = match *op {
+            Op::Create { path, .. } => path.ends_with("rustsql.wal.new"),
+            Op::Write {
+                path, offset, data, ..
+            } => {
+                offset == 0
+                    && data.len() == 32
+                    && path.to_string_lossy().contains("rustsql.wal")
+                    && self.headers.fetch_add(1, Ordering::Relaxed) % 3 == 0
+            }
+            _ => false,
+        };
+        match refused {
+            true => Err(io::ErrorKind::StorageFull.into()),
+            false => Ok(Go::All),
+        }
+    }
+
+    fn after(&self, _: u64, _: &Op<'_>, _: bool) {}
+}
+
+fn no_room_for_a_log(root: &Path) -> Observing {
+    disk::observe(root, Arc::new(NoRoomForALog::default())).expect("observe")
+}
+
+fn archived(root: &Path) -> SharedCatalog {
+    let config = PersistentStoreConfig {
+        wal_archive_dir: Some(root.join("arch")),
+        ..PersistentStoreConfig::default()
+    };
+    let catalog = Catalog::open_with_config(root.join(DATA_DIR), config).expect("open");
+    SharedCatalog::from_catalog(catalog)
+}
+
+fn full_disk_setup(root: &Path) {
+    std::fs::create_dir(root.join("arch")).expect("the archive");
+    let catalog = archived(root);
+    run(
+        &mut session(&catalog),
+        "CREATE TABLE g (id INT PRIMARY KEY, th INT NOT NULL, v VARCHAR(2000) NOT NULL, KEY th_idx (th))",
+    );
+}
+
+fn full_disk(root: &Path, ledger: &Ledger, seed: u64) {
+    let catalog = archived(root);
+    let _full = no_room_for_a_log(root);
+    let mut steps = Steps::new(session(&catalog), ledger);
+    for id in 1..=2 {
+        steps.step(&[format!("INSERT INTO g VALUES ({id}, 0, '{}')", text(id, 600))]);
+        catalog.checkpoint().expect("the log is cut where it is");
+    }
+    drop(steps);
+
+    // Commits go on while checkpoints run.
+    std::thread::scope(|scope| {
+        let catalog = &catalog;
+        scope.spawn(move || committer(catalog, ledger, 1, 2, seed));
+        for _ in 0..2 {
+            catalog.checkpoint().expect("checkpoint");
+        }
+    });
+}
+
+fn archive_is_whole(root: &Path) -> Result<(), String> {
+    match rustsql::verify_wal_archive_for(root.join("arch"), root.join(DATA_DIR)) {
+        Ok(report) if report.verified => Ok(()),
+        other => Err(format!("archive-verify: {other:?}")),
+    }
+}
+
+/// Recovers on a disk that is as full as before.
+fn full_disk_recover(root: &Path) -> Result<State, String> {
+    let _full = no_room_for_a_log(root);
+    let state = sql::recover(root)?;
+    archive_is_whole(root)?;
+    Ok(state)
+}
+
+/// And there is room again. The archive must take the next logs without a gap.
+fn full_disk_go_on(root: &Path, ledger: &Ledger, found: &State) -> Result<(), String> {
+    sql::go_on(root, ledger, found)?;
+    archived(root).checkpoint().map_err(|err| err.to_string())?;
+    archive_is_whole(root)
 }
