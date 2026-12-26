@@ -41,23 +41,118 @@ impl Constants<'_> {
                 self.beside(left, &[right], expr.span, true)?;
                 self.beside(right, &[left], expr.span, true)
             }
+            // NULLIF converts a constant beside a date column before a strict
+            // write reads rows, even in a branch that is never chosen.
+            ExprKind::FuncCall { args, .. }
+                if self.ctx.config.functions.strict_writes()
+                    && choices::is_nullif(expr)
+                    && args.len() == 2 =>
+            {
+                for (column, constant) in [(&args[0], &args[1]), (&args[1], &args[0])] {
+                    if self.column(column).is_some_and(|(ty, _)| {
+                        matches!(
+                            ty,
+                            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                        )
+                    }) {
+                        self.beside(column, &[constant], expr.span, true)?;
+                    }
+                }
+                Ok(())
+            }
             ExprKind::InSubquery { expr: x, query, .. }
             | ExprKind::QuantifiedSubquery { expr: x, query, .. } => match selected(query) {
                 Some(constant) => self.beside(x, &[constant], expr.span, true),
                 None => Ok(()),
             },
+            // With one item it is `=`.
+            ExprKind::InList { expr: x, list, .. } if list.len() == 1 => {
+                self.beside(x, &[&list[0]], expr.span, true)?;
+                self.beside(&list[0], &[x], expr.span, true)
+            }
             ExprKind::InList { expr: x, list, .. } => {
                 let items: Vec<&Expr<'_>> = list.iter().collect();
+                // A constant list beside a date, or a text choice compared
+                // with a date in its list, reads string literals as dates.
+                if self.ctx.config.functions.strict_writes()
+                    && (choices::is_choice(x) || list.iter().all(is_constant))
+                    && let Some(column) = std::iter::once(x.as_ref()).chain(list.iter()).find(|e| {
+                        self.column(e).is_some_and(|(ty, _)| {
+                            matches!(
+                                ty,
+                                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                            )
+                        })
+                    })
+                {
+                    for item in &items {
+                        if matches!(item.kind, ExprKind::StrLit(_)) {
+                            self.beside(column, &[item], expr.span, false)?;
+                        }
+                    }
+                }
                 if !matches!(x.kind, ExprKind::Column { .. }) || !are_of_one_kind(&items) {
                     return Ok(());
                 }
-                self.beside(x, &items, expr.span, list.len() == 1)
+                self.beside(x, &items, expr.span, false)
+            }
+            ExprKind::Between {
+                expr: x,
+                low,
+                high,
+                negated: false,
+            } if matches!(low.kind, ExprKind::StrLit(_) | ExprKind::HexLit(_))
+                && low.kind == high.kind =>
+            {
+                self.beside(x, &[low], expr.span, true)
             }
             ExprKind::Between {
                 expr: x, low, high, ..
             } => self.bounds(x, [low, high], expr.span),
             _ => Ok(()),
         }
+    }
+
+    /// A constant DATETIME list in a conjunction is converted even when another
+    /// filter rejects every row. Do not descend into unevaluated IF branches.
+    fn check_list(&self, expr: &Expr<'_>) -> Result<(), SqlError> {
+        let ExprKind::InList {
+            expr: target, list, ..
+        } = &expr.kind
+        else {
+            return Ok(());
+        };
+        if list.len() <= 1
+            || self.ctx.config.functions.is_folded_away(expr.span)
+            || !list
+                .iter()
+                .all(|e| matches!(e.kind, ExprKind::Placeholder(_)) || is_constant(e))
+        {
+            return Ok(());
+        }
+        let Some((col, name)) = self.column(target) else {
+            return Ok(());
+        };
+        let ty = match col {
+            ColumnType::Timestamp => "TIMESTAMP",
+            ColumnType::DateTime => "DATETIME",
+            _ => return Ok(()),
+        };
+        for item in list {
+            if let ExprKind::Placeholder(i) = item.kind
+                && matches!(self.params.get(i), Some(Value::Text(_)))
+            {
+                self.convert_one(
+                    Kind::Moment("datetime", ty),
+                    &name,
+                    item,
+                    expr.span,
+                    false,
+                    true,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn is_condition(&self) -> bool {
@@ -86,6 +181,13 @@ impl Constants<'_> {
                 break;
             }
         }
+        if *op == BinaryOp::And
+            && self.ctx.config.functions.strict_writes()
+            && !self.params.is_empty()
+        {
+            self.check_list(left)?;
+            self.check_list(right)?;
+        }
         Ok(())
     }
 
@@ -100,9 +202,122 @@ impl Constants<'_> {
         Ok(truth)
     }
 
+    /// Check predicates eligible for an index range, not a range used
+    /// as a value inside a CASE or another function.
+    pub(super) fn write_ranges(&self, predicate: &Expr<'_>) -> Result<(), SqlError> {
+        match &passed_on(predicate).kind {
+            ExprKind::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                left,
+                right,
+            } => {
+                self.write_ranges(left)?;
+                self.write_ranges(right)
+            }
+            ExprKind::Not(inner) => self.write_ranges(inner),
+            ExprKind::Binary {
+                op: BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+                left,
+                right,
+            } => {
+                self.check_order(left, right, predicate.span)?;
+                self.check_order(right, left, predicate.span)
+            }
+            ExprKind::Between {
+                expr, low, high, ..
+            } => self.check_range(expr, [low, high], predicate.span, true),
+            _ => Ok(()),
+        }
+    }
+
+    // MySQL may replace these expressions with indexed generated columns.
+    // Their native type then changes how the other operand is converted.
+    fn check_order(&self, expr: &Expr<'_>, bound: &Expr<'_>, span: Span) -> Result<(), SqlError> {
+        let bound = passed_on(bound);
+        match &passed_on(expr).kind {
+            ExprKind::FuncCall { name, args }
+                if (name.eq_ignore_ascii_case("IFNULL")
+                    || name.eq_ignore_ascii_case("COALESCE"))
+                    && matches!(bound.kind, ExprKind::Placeholder(i) if matches!(self.params.get(i), Some(Value::Time(_))))
+                    && args.iter().any(|arg| {
+                        matches!(self.column(passed_on(arg)), Some((ColumnType::Date, _)))
+                    })
+                    && args.iter().any(|arg| {
+                        matches!(
+                            self.column(passed_on(arg)),
+                            Some((ColumnType::DateTime | ColumnType::Timestamp, _))
+                        )
+                    }) =>
+            {
+                Err(SqlError::unsupported(
+                    "Ambiguous TIME bound for a date choice; bind a complete DATETIME",
+                    Some(span),
+                ))
+            }
+            ExprKind::Cast {
+                target: CastType::Time(_),
+                expr,
+            } if self.column(passed_on(expr)).is_some()
+                && matches!(&bound.kind, ExprKind::StrLit(text) if ambiguous_time_text(text)) =>
+            {
+                Err(SqlError::unsupported(
+                    "Ambiguous string beside a TIME cast; compare with a typed TIME value",
+                    Some(span),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_range(
+        &self,
+        x: &Expr<'_>,
+        bounds: [&Expr<'_>; 2],
+        span: Span,
+        direct: bool,
+    ) -> Result<(), SqlError> {
+        let calendar = |e: &Expr<'_>| {
+            self.column(e).is_some_and(|(ty, _)| {
+                ty == ColumnType::DateTime || direct && ty == ColumnType::Date
+            })
+        };
+        let bound = |e: &Expr<'_>| match e.kind {
+            ExprKind::Placeholder(i) => self.params.get(i),
+            _ => None,
+        };
+        let [low, high] = bounds.map(passed_on);
+        let clock = |e| matches!(bound(e), Some(Value::Time(_)));
+        let dated = |e: &Expr<'_>| {
+            calendar(e)
+                || direct
+                    && (bound(e).is_some_and(|v| !matches!(v, Value::Null))
+                        || matches!(e.kind, ExprKind::StrLit(_))
+                        || listed::is_date_constant(e) && !matches!(e.kind, ExprKind::NullLit))
+        };
+        // A TIME parameter supplies no calendar date. MySQL's range scan and
+        // row comparison disagree on either bound, even for the same rows.
+        if self.ctx.dml_target_db.is_some()
+            && self.is_condition()
+            && calendar(passed_on(x))
+            && (clock(low) && dated(high) || direct && clock(high) && dated(low))
+        {
+            return Err(SqlError::unsupported(
+                "Ambiguous TIME bound in date write range; bind a complete DATETIME",
+                Some(span),
+            ));
+        }
+        Ok(())
+    }
+
     /// `x BETWEEN low AND high`: strings next to a date are compared one by one.
     fn bounds(&self, x: &Expr<'_>, bounds: [&Expr<'_>; 2], span: Span) -> Result<(), SqlError> {
-        let Some((col_type, _)) = self.column(x) else {
+        self.check_range(x, bounds, span, false)?;
+        let target = if self.ctx.config.functions.strict_writes() {
+            passed_on(x)
+        } else {
+            x
+        };
+        let Some((col_type, _)) = self.column(target) else {
             return Ok(());
         };
         let is_text = |e: &Expr<'_>| matches!(e.kind, ExprKind::StrLit(_));
@@ -115,6 +330,22 @@ impl Constants<'_> {
         };
         if converts && bounds.into_iter().all(|bound| is_constant(bound)) {
             self.beside(x, &bounds, span, false)?;
+        } else if self.ctx.config.functions.strict_writes()
+            && matches!(
+                col_type,
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        {
+            // A numeric literal is checked before a write even when the
+            // opposite bound is a parameter or a column.
+            for bound in bounds {
+                if matches!(
+                    bound.kind,
+                    ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::UnaryNeg(_)
+                ) {
+                    self.beside(x, &[bound], span, false)?;
+                }
+            }
         }
         Ok(())
     }
@@ -131,7 +362,17 @@ impl Constants<'_> {
         if !constants.iter().all(|constant| is_constant(constant)) {
             return Ok(());
         }
-        let Some((col_type, name)) = self.column(column) else {
+        let is_date = |(col_type, _): &(ColumnType, String)| {
+            matches!(
+                col_type,
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        };
+        // A date column after a plus sign, or selected by a subquery, is still read as one.
+        let found = self
+            .column(column)
+            .or_else(|| self.column(passed_on(column)).filter(is_date));
+        let Some((col_type, name)) = found else {
             // Other values are read when a row is compared, but no more than once.
             for constant in constants {
                 if let ExprKind::StrLit(text) = &constant.kind
@@ -167,11 +408,19 @@ impl Constants<'_> {
     /// Fails if `text` is no date but is compared with what an expression gives as one.
     fn beside_result(&self, expr: &Expr<'_>, text: &str, span: Span) -> Result<(), SqlError> {
         let (ctx, params) = (self.ctx, self.params);
+        // A column of a derived table is not looked at here: its type does not tell whether it
+        // is a `NULLIF`, which is compared as a text.
         let is_computed = matches!(
             expr.kind,
-            ExprKind::FuncCall { .. } | ExprKind::Cast { .. } | ExprKind::DateAddSub { .. }
+            ExprKind::FuncCall { .. }
+                | ExprKind::Cast { .. }
+                | ExprKind::DateAddSub { .. }
+                | ExprKind::UnaryPos(_)
+                | ExprKind::ScalarSubquery(_)
+                | ExprKind::Aggregate { .. }
+                | ExprKind::Window { .. }
         );
-        if !is_computed || convert::compared_moment(text).is_some() {
+        if !is_computed || is_nullif_value(expr) || convert::compared_moment(text).is_some() {
             return Ok(());
         }
         let inferred = infer_expr_type(expr, self.scope, None, self.outer, None, ctx, params, 0);
@@ -229,7 +478,9 @@ impl Constants<'_> {
                 }
                 parsed.is_none_or(|m| m.truncated).then_some(name)
             }
-            (Kind::Moment(name, _), None) => convert::is_no_moment(&value).then_some(name),
+            (Kind::Moment(name, type_name), None) => {
+                convert::is_wrong_for_column(&value, type_name == "TIMESTAMP").then_some(name)
+            }
             (Kind::Time, Some(text)) => {
                 (!text.is_empty() && parse_time_str(text).is_err()).then_some("time")
             }
@@ -324,8 +575,53 @@ impl Constants<'_> {
     }
 }
 
+/// Whether an expression is what a `NULLIF` gives, moved by an interval or not.
+fn is_nullif_value(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::UnaryPos(operand) => is_nullif_value(operand),
+        ExprKind::DateAddSub { base, .. } => is_nullif_value(base),
+        _ => choices::is_typed_as_text(expr),
+    }
+}
+
+/// Whether an expression gives a `YEAR` by its type: `YEAR()`, also after a plus sign, as the
+/// `MIN` or `MAX` of it or selected by a subquery.
+pub(super) fn is_year_function(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::FuncCall { name, .. } => name.eq_ignore_ascii_case("YEAR"),
+        ExprKind::UnaryPos(operand) => is_year_function(operand),
+        ExprKind::Aggregate {
+            func: AggFunc::Min | AggFunc::Max,
+            args,
+            ..
+        } => args.first().is_some_and(is_year_function),
+        _ => selected_constant(expr).is_some_and(is_year_function),
+    }
+}
+
+// The date parser also accepts colons. Only a one- or two-digit hour
+// is unambiguous here: MySQL can compare longer hours lexically unless
+// it substitutes a functional index and reads the string as TIME.
+fn ambiguous_time_text(text: &str) -> bool {
+    if let Some((hour, _)) = text.split_once(':')
+        && convert::time_of_text(text).is_some()
+    {
+        let hour = hour.strip_prefix('-').unwrap_or(hour);
+        return hour.len() > 2 || !hour.bytes().all(|b| b.is_ascii_digit());
+    }
+    convert::parse_moment(text).is_some_and(|m| !m.truncated)
+}
+
+/// What a plus sign or a subquery without tables passes on.
+fn passed_on<'e>(expr: &'e Expr<'e>) -> &'e Expr<'e> {
+    match &expr.kind {
+        ExprKind::UnaryPos(operand) => passed_on(operand),
+        _ => selected_constant(expr).map_or(expr, passed_on),
+    }
+}
+
 /// The error for a constant that a `SELECT` cannot compare with a date.
-fn wrong_value(type_name: &str, text: &str, span: Span) -> SqlError {
+pub(super) fn wrong_value(type_name: &str, text: &str, span: Span) -> SqlError {
     let message = format!("Incorrect {type_name} value: '{text}'");
     SqlError::new(ErrorCategory::TypeError, 1525, "HY000", message, Some(span))
 }
@@ -371,26 +667,33 @@ enum Kind {
     Later,
 }
 
+fn is_number_literal(expr: &Expr<'_>) -> bool {
+    let number = match &expr.kind {
+        ExprKind::UnaryNeg(inner) => &inner.kind,
+        kind => kind,
+    };
+    matches!(
+        number,
+        ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::BoolLit(_)
+    )
+}
+
 /// Whether the constants are all strings or all numbers. Others are compared one by one.
 fn are_of_one_kind(constants: &[&Expr<'_>]) -> bool {
-    let is_text = |e: &&Expr<'_>| matches!(e.kind, ExprKind::StrLit(_));
-    let is_number = |e: &&Expr<'_>| {
-        let number = match &e.kind {
-            ExprKind::UnaryNeg(inner) => &inner.kind,
-            kind => kind,
-        };
+    let is_text = |e: &&Expr<'_>| {
         matches!(
-            number,
-            ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::BoolLit(_)
+            e.kind,
+            ExprKind::StrLit(_) | ExprKind::HexLit(_) | ExprKind::BitLit(_)
         )
     };
+    let is_number = |e: &&Expr<'_>| is_number_literal(e);
     let others = |e: &&&Expr<'_>| !matches!(e.kind, ExprKind::NullLit);
     let values = || constants.iter().filter(others).copied();
     values().all(|e| is_text(&e)) || values().all(|e| is_number(&e))
 }
 
 /// The expression that a subquery without tables selects.
-fn selected_constant<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
+pub(super) fn selected_constant<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
     match &expr.kind {
         ExprKind::ScalarSubquery(query) => selected(query),
         _ => None,
@@ -420,7 +723,10 @@ pub(super) fn rounded(
     constant: &Expr<'_>,
     value: &EvalValue<'_>,
 ) -> Option<EvalValue<'static>> {
-    if !convert::has_digits_to_round(column, value) || !is_constant(constant) {
+    if !convert::has_digits_to_round(column, value)
+        || !is_constant(constant)
+        || matches!(&constant.kind, ExprKind::FuncCall { name,.. } if matches!(name.as_ref(), "ROW DATE LITERAL" | "ROW TIMESTAMP LITERAL" | "ROW TEMPORAL"))
+    {
         return None;
     }
     convert::rounded(column, fsp(), value)
@@ -435,7 +741,12 @@ pub(super) struct InItems<'e> {
     are_numbers: OnceCell<bool>,
     are_alike: OnceCell<bool>,
     has_column: OnceCell<bool>,
-    has_parameter: OnceCell<bool>,
+    are_constant_numbers: OnceCell<bool>,
+    /// Whether strings and times compare as in a list of two or more that is only read and has no
+    /// parameter.
+    pub(super) as_texts: bool,
+    /// Whether everything is compared as dates and times, see [`listed::compares_as_moments`].
+    pub(super) as_moments: bool,
 }
 
 impl<'e> InItems<'e> {
@@ -447,7 +758,9 @@ impl<'e> InItems<'e> {
             are_numbers: OnceCell::new(),
             are_alike: OnceCell::new(),
             has_column: OnceCell::new(),
-            has_parameter: OnceCell::new(),
+            are_constant_numbers: OnceCell::new(),
+            as_texts: false,
+            as_moments: false,
         }
     }
 
@@ -493,19 +806,51 @@ impl<'e> InItems<'e> {
         })
     }
 
+    /// Whether all are numbers written in the statement or `NULL`.
+    pub(super) fn are_constant_numbers(&self) -> bool {
+        *self.are_constant_numbers.get_or_init(|| {
+            (self.items.iter())
+                .all(|item| matches!(item.kind, ExprKind::NullLit) || is_number_literal(item))
+        })
+    }
+
+    /// Whether a column that has the value `stored` reads `item` as a value of its type.
+    pub(super) fn is_of_type_of(&self, stored: &EvalValue<'_>, item: &Expr<'_>) -> bool {
+        let column = match stored {
+            EvalValue::Time(_) => ColumnType::Time,
+            EvalValue::Date(_) => ColumnType::Date,
+            _ => ColumnType::DateTime,
+        };
+        convert::is_literal_of(column, item)
+    }
+
+    pub(super) fn has_parameter(&self) -> bool {
+        (self.items.iter()).any(|item| matches!(item.kind, ExprKind::Placeholder(_)))
+    }
+
     pub(super) fn has_number(&self) -> bool {
         (self.items.iter())
             .any(|item| matches!(item.kind, ExprKind::IntLit(_) | ExprKind::DecLit(_)))
     }
 
-    /// Whether all are expressions of the same kind.
+    /// Whether all but `NULL` are expressions of the same kind. A hexadecimal literal is a string.
     pub(super) fn are_alike(&self) -> bool {
         *self.are_alike.get_or_init(|| {
-            let Some(first) = self.items.first() else {
+            let is_string = |item: &Expr<'_>| {
+                matches!(
+                    item.kind,
+                    ExprKind::StrLit(_) | ExprKind::HexLit(_) | ExprKind::BitLit(_)
+                )
+            };
+            let mut items =
+                (self.items.iter()).filter(|item| !matches!(item.kind, ExprKind::NullLit));
+            let Some(first) = items.next() else {
                 return true;
             };
-            let kind = std::mem::discriminant(&first.kind);
-            (self.items.iter()).all(|item| std::mem::discriminant(&item.kind) == kind)
+            items.all(|item| {
+                std::mem::discriminant(&item.kind) == std::mem::discriminant(&first.kind)
+                    || is_string(item) && is_string(first)
+            })
         })
     }
 
@@ -513,12 +858,6 @@ impl<'e> InItems<'e> {
         *self
             .has_column
             .get_or_init(|| self.items.iter().any(expr_has_any_column))
-    }
-
-    pub(super) fn has_parameter(&self) -> bool {
-        *self.has_parameter.get_or_init(|| {
-            (self.items.iter()).any(|item| matches!(item.kind, ExprKind::Placeholder(_)))
-        })
     }
 }
 
@@ -531,10 +870,11 @@ pub(super) fn result_as_number(
     if matches!(
         value,
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
-    ) && choices::is_number_beside(other, number, expr)
+    ) && !matches!(number, EvalValue::Year(_))
+        && choices::is_number_beside(other, number, expr)
         && !matches!(
             selected_constant(expr).unwrap_or(expr).kind,
-            ExprKind::Column { .. } | ExprKind::Placeholder(_)
+            ExprKind::Column { .. }
         )
     {
         *value = convert::temporal_number(value);

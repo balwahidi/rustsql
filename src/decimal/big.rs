@@ -47,7 +47,7 @@ impl Big {
 
     pub(super) fn to_le_bytes(self) -> [u8; 8 * Self::LIMBS] {
         let mut bytes = [0; 8 * Self::LIMBS];
-        for (part, limb) in bytes.chunks_exact_mut(8).zip(self.0) {
+        for (part, limb) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.0) {
             part.copy_from_slice(&limb.to_le_bytes());
         }
         bytes
@@ -183,7 +183,7 @@ impl Big {
         const DIGITS: usize = 2 * Big::LIMBS;
         let split = |n: Self| {
             let mut digits = [0u64; DIGITS + 1];
-            for (pair, limb) in digits.chunks_exact_mut(2).zip(n.0) {
+            for (pair, limb) in digits.as_chunks_mut::<2>().0.iter_mut().zip(n.0) {
                 pair[0] = limb & 0xFFFF_FFFF;
                 pair[1] = limb >> 32;
             }
@@ -191,7 +191,7 @@ impl Big {
         };
         let join = |digits: &[u64; DIGITS + 1]| {
             let mut limbs = [0; Self::LIMBS];
-            for (limb, pair) in limbs.iter_mut().zip(digits.chunks_exact(2)) {
+            for (limb, pair) in limbs.iter_mut().zip(digits.as_chunks::<2>().0) {
                 *limb = pair[1] << 32 | pair[0];
             }
             Self(limbs)

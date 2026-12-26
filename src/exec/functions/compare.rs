@@ -120,7 +120,18 @@ fn extreme_moment(
     keep_if: BinaryOp,
 ) -> Result<Option<i64>, SqlError> {
     let mut best = None;
-    for value in values {
+    for (arg, value) in call.args.iter().zip(values) {
+        // A TIME returned as text is parsed as a date, not attached to today.
+        let text;
+        let value = if call.ctx.config.functions.strict_writes()
+            && matches!(value, EvalValue::Time(_))
+            && choices::is_typed_as_text(arg)
+        {
+            text = EvalValue::Text(Cow::Owned(eval_value_to_string(value)));
+            &text
+        } else {
+            value
+        };
         let place = convert::place_among_dates(value, is_date, call.ctx, call.span)?;
         best = Some(match best {
             Some(best) if keep_if == BinaryOp::Gt => place.max(best),
@@ -141,7 +152,19 @@ pub(in crate::exec) fn number_of_dates<'a>(
         name if name.eq_ignore_ascii_case("LEAST") => BinaryOp::Lt,
         _ => return Ok(None),
     };
-    let Some(is_date) = compared_as_dates(&call.arg_types()?) else {
+    let types = call.arg_types()?;
+    let Some(is_date) = compared_as_dates(&types) else {
+        // In numeric context a YEAR makes MySQL read even the losing
+        // string argument as a number.
+        if call.ctx.config.functions.strict_writes()
+            && types.iter().any(|arg| arg.col == ColumnType::Year)
+        {
+            for arg in types {
+                if let ExprKind::StrLit(text) = &arg.expr.kind {
+                    convert::double_of_text(text, call.ctx, arg.expr.span)?;
+                }
+            }
+        }
         return Ok(None);
     };
     let Some(values) = call.non_null_values()? else {
@@ -190,6 +213,19 @@ fn extremum(
     };
     let types = call.arg_types()?;
     let kind = kind_of(&types);
+    if call.ctx.config.functions.strict_writes() {
+        for (arg, value) in types.iter().zip(&values) {
+            if matches!(arg.expr.kind, ExprKind::Placeholder(_))
+                && let EvalValue::Text(text) = value
+                && types
+                    .iter()
+                    .all(|t| t.col.is_number() || matches!(t.expr.kind, ExprKind::Placeholder(_)))
+                && types.iter().any(|t| t.col.is_number())
+            {
+                convert::double_of_text(text, call.ctx, arg.expr.span)?;
+            }
+        }
+    }
     if let Some(is_date) = compared_as_dates(&types)
         && let Some(us) = extreme_moment(call, &values, is_date, keep_if)?
     {

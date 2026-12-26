@@ -83,9 +83,14 @@ impl Session {
     ) -> Result<(usize, Vec<ColumnMeta>, ParamTypes), SqlError> {
         // Read first, so that a change while the statement is checked counts as a later one.
         let schema = self.settled_schema();
-        let (num_params, columns) = self.prepare_statement(sql)?;
+        let (num_params, columns, writes) = self.prepare_statement_info(sql)?;
         let types = self.config.functions.take_param_types();
-        Ok((num_params, columns, ParamTypes { types, schema }))
+        let types = ParamTypes {
+            types,
+            schema,
+            writes,
+        };
+        Ok((num_params, columns, types))
     }
 
     /// The version of the schema, if all tables that this session can see belong to it.
@@ -122,7 +127,11 @@ impl Session {
             }
             self.config.database = database;
         }
-        bind_param_types(&types.types, params);
+        bind_param_types(
+            &types.types,
+            params,
+            types.writes && self.config.strict_mode,
+        );
         found
     }
 

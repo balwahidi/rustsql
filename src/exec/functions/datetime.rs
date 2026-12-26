@@ -247,6 +247,23 @@ fn truncated_time(call: &Call<'_, '_, '_, '_, '_>, text: &str) {
     call.warn(1292, format!("Truncated incorrect time value: '{text}'"));
 }
 
+/// Whether a function reads its argument as a duration or a time of day.
+pub(super) fn reads_times(name: &str) -> bool {
+    [
+        "TIME",
+        "HOUR",
+        "MINUTE",
+        "SECOND",
+        "MICROSECOND",
+        "TIME_TO_SEC",
+        "ADDTIME",
+        "SUBTIME",
+        "TIMEDIFF",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
+}
+
 /// The duration or time of day that `v` stands for.
 fn time_of(call: &Call<'_, '_, '_, '_, '_>, v: &EvalValue<'_>) -> Option<ParsedTime> {
     let whole = |micros| ParsedTime {
@@ -1909,8 +1926,12 @@ pub(in crate::exec) fn cast_time<'a>(
         EvalValue::DateTime(us) => Some(us.rem_euclid(MICROS_PER_DAY)),
         EvalValue::Date(_) => Some(0),
         v => {
+            // A number above the range is no time; a string is clipped to the range.
+            let above = |n: i128, t: &temporal::ParsedTime| {
+                t.truncated && n.unsigned_abs() > (temporal::MAX_TIME_NUMBER)
+            };
             let t = match split_number(v) {
-                Some((n, micro)) => temporal::time_from_number(n, micro),
+                Some((n, micro)) => temporal::time_from_number(n, micro).filter(|t| !above(n, t)),
                 None => temporal::parse_time(&eval_value_to_string(v)),
             };
             if t.is_none_or(|t| t.truncated) {

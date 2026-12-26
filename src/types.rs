@@ -629,6 +629,8 @@ pub struct ColumnSource {
     pub legacy_collation: Option<&'static str>,
     /// Set if the table has a full-text index.
     pub searched: Option<Arc<SearchedColumn>>,
+    /// Whether a derived column can supply calendar digits instead of its text.
+    pub temporal_choice: bool,
 }
 
 /// The text column of a table with a full-text index that a column of a view, a derived table or a

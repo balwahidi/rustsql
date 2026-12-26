@@ -61,7 +61,41 @@ pub(super) fn keep_details(
         schema.extra.get_or_insert_default().kept = true;
         for extra in schema.columns.iter_mut().flat_map(|c| &mut c.extra) {
             extra.searched = None;
+            extra.temporal_choice = false;
         }
+    }
+}
+
+pub(super) fn temporal_choice(scope: &QueryScope, idx: usize) -> bool {
+    find_col_def_by_global(scope, idx).is_some_and(|(_, col)| {
+        col.extra
+            .as_ref()
+            .is_some_and(|extra| extra.temporal_choice)
+    })
+}
+
+pub(super) fn numeric_choice(scope: &QueryScope, expr: &Expr<'_>, value: &mut EvalValue<'_>) {
+    if let EvalValue::Text(text) = value
+        && let ExprKind::Column {
+            schema,
+            table,
+            column,
+        } = &expr.kind
+        && let Ok(ResolvedCol::Physical { global_idx, .. }) = scope.resolve_column_or_coalesced(
+            schema.as_deref(),
+            table.as_ref(),
+            column,
+            "field list",
+        )
+        && temporal_choice(scope, global_idx)
+        && let Some(moment) = convert::parse_moment(text).filter(|m| !m.truncated)
+    {
+        let date = if moment.has_time {
+            EvalValue::DateTime(moment.micros)
+        } else {
+            EvalValue::Date(moment.micros.div_euclid(MICROS_PER_DAY) as i32)
+        };
+        *value = convert::temporal_number(&date);
     }
 }
 

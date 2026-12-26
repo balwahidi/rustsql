@@ -8,7 +8,7 @@ use crate::log::{self, LogLevel};
 /// The results that the keys of indexes on expressions and `VIRTUAL` columns are made with. It goes
 /// up when an expression gets another result that such a key can hold: `PersistentStore` then
 /// builds these indexes again the first time it opens a database of an older build.
-pub(super) const INDEX_KEY_REVISION: u32 = 8;
+pub(super) const INDEX_KEY_REVISION: u32 = 10;
 
 /// The same for the keys of texts with a collation that does not compare bytes, in all indexes and
 /// primary keys: [`Collation::sort_key`], [`text_key`] and the words of full-text indexes.
@@ -292,6 +292,18 @@ impl PersistentStore {
             }
             // The last one first, so that one that is dropped does not move the others.
             for (position, index) in schema.indexes.iter().enumerate().rev() {
+                // Check the entire catalog before rebuilding any tree. A fixed day
+                // could silently turn previously distinct values into duplicates.
+                if let Err(error) = crate::exec::check_unique_day_key(schema, index) {
+                    let name = name.replace('\0', ".");
+                    let message = format!(
+                        "{} on table '{name}'; use the previous build on a backup to replace or drop this index before upgrading (see RECOVERY.md)",
+                        error.message
+                    );
+                    return Err(StorageError::IndexExpression(Box::new(
+                        SqlError::unsupported(message, None),
+                    )));
+                }
                 if old.is_index_old(schema, index) {
                     trees.push((name.clone(), Tree::Index(position)));
                 }
@@ -630,6 +642,63 @@ mod tests {
         store.persist_catalog_in_tx(&mut overlay).unwrap();
         store.commit_overlay_owned(overlay).unwrap();
         assert!(store.check_table(table).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unsafe_unique_key_stops_the_upgrade_before_rebuilding() {
+        for (revision, columns) in [
+            (
+                8,
+                "g DATETIME AS (LEAST(CAST(TIME(dt) AS DATETIME),d)) VIRTUAL",
+            ),
+            (
+                9,
+                "v DATETIME AS (CAST(TIME(dt) AS DATETIME)) VIRTUAL, g DATETIME AS (LEAST(v,d)) VIRTUAL",
+            ),
+        ] {
+            unsafe_upgrade(revision, columns);
+        }
+    }
+
+    fn unsafe_upgrade(revision: u32, columns: &str) {
+        let dir = TempDir::new("day_key");
+        let mut session = Session::open(&dir.0).unwrap();
+        run(
+            &mut session,
+            &format!(
+                "CREATE TABLE t (id INT PRIMARY KEY, dt DATETIME, d DATETIME, {columns}, KEY k(g))"
+            ),
+        );
+        run(
+            &mut session,
+            "INSERT INTO t(id,dt,d) VALUES (1,'2023-01-01 10:00','2023-01-01'),(2,'2023-01-01 11:00','2023-01-01')",
+        );
+        drop(session);
+        // Simulate the unique flag accepted by an earlier build.
+        let mut store = PersistentStore::open(&dir.0).unwrap();
+        store.key_revisions.computed = revision;
+        let mut overlay = store.begin_overlay().unwrap();
+        let entries = Arc::make_mut(&mut overlay.staged_entries);
+        let entry = Arc::make_mut(entries.get_mut("t").unwrap());
+        Arc::make_mut(&mut entry.schema).indexes[0].unique = true;
+        overlay.catalog_dirty = true;
+        store.persist_catalog_in_tx(&mut overlay).unwrap();
+        store.commit_overlay_owned(overlay).unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let Err(StorageError::IndexExpression(error)) = PersistentStore::open(&dir.0) else {
+                panic!("unsafe upgrade was not refused");
+            };
+            assert_eq!(error.errno, 1235);
+            assert!(error.message.contains("table 't'"));
+            assert!(error.message.contains("index 'k'"));
+        }
+        let (catalog, _) = crate::admin::open_readonly_catalog(&dir.0).unwrap();
+        let mut session = Session::with_owned_catalog(crate::SessionConfig::default(), catalog);
+        assert_eq!(
+            run(&mut session, "SELECT id FROM t ORDER BY id"),
+            ["Int(1)", "Int(2)"]
+        );
     }
 
     #[test]

@@ -457,10 +457,15 @@ impl SessionFunctions {
 
     /// Gives types to the parameters that `validate` comes across.
     pub(crate) fn collect_param_types<R>(&self, count: usize, validate: impl FnOnce() -> R) -> R {
+        // PREPARE must not inherit strict conversion failures from the last
+        // write. The executable statement sets its own rules at execution.
+        let previous = self.write_rules();
+        self.set_write_rules((false, false));
         self.data().param_types = vec![None; count];
         self.0.preparing.store(true, Ordering::Relaxed);
         let result = validate();
         self.0.preparing.store(false, Ordering::Relaxed);
+        self.set_write_rules(previous);
         result
     }
 

@@ -1256,12 +1256,18 @@ struct Operands<'e, const N: usize> {
     exprs: [&'e Expr<'e>; N],
     /// What the constant strings among them are next to a date, in microseconds since 1970.
     moments: [Option<i64>; N],
+    /// Whether one is a `NULLIF`, whose dates and times are texts next to strings.
+    has_nullif: bool,
+    /// The fraction digits of their types, for a time that is compared as a text.
+    digits: [u8; N],
 }
 
 impl<'e, const N: usize> Operands<'e, N> {
     fn new(exprs: [&'e Expr<'e>; N], nodes: [&Node<'_>; N]) -> Self {
         Self {
             exprs,
+            digits: [0; N],
+            has_nullif: exprs.iter().any(|e| choices::is_nullif(e)),
             moments: nodes.map(|node| match node {
                 Node::Const(EvalValue::Text(text)) => whole_moment(text),
                 _ => None,
@@ -1272,6 +1278,9 @@ impl<'e, const N: usize> Operands<'e, N> {
     /// All values as microseconds, if each is a date or a string that is one.
     #[inline]
     fn as_moments(&self, values: [&EvalValue<'_>; N]) -> Option<[i64; N]> {
+        if self.has_nullif {
+            return None;
+        }
         let mut all = [0; N];
         for (i, value) in values.into_iter().enumerate() {
             all[i] = match value {
@@ -1595,12 +1604,14 @@ impl Pred<'_> {
                     }));
                 }
                 match operands {
-                    Some(operands) if mixes_kinds(&left, &right) => {
+                    Some(operands) if mixes_kinds(&left, &right) || operands.has_nullif => {
                         if let Some([left, right]) = operands.as_moments([&left, &right]) {
                             return Ok(TriBool::from_bool(holds(*op, left.cmp(&right))));
                         }
                         let [l, r] = operands.exprs;
-                        compare_operands((l, left), (r, right), *op, *collation, env.ctx, *span)?
+                        let digits = |i: usize| operands.digits[i];
+                        let (l, r) = ((l, left), (r, right));
+                        compare_operands([l, r], *op, *collation, env.ctx, *span, digits, None)?
                     }
                     _ => compare_eval_values_collated(
                         &left, &right, *op, *collation, env.ctx, *span,
@@ -1659,7 +1670,24 @@ impl Pred<'_> {
                     };
                     let is_stored = || false;
                     return is_between(
-                        values, *collation, env.ctx, env.params, *span, type_of, is_stored,
+                        values,
+                        *collation,
+                        env.ctx,
+                        env.params,
+                        *span,
+                        type_of,
+                        |e| {
+                            exact_time::fraction_digits(
+                                e,
+                                Some(env.scope),
+                                None,
+                                env.ctx,
+                                env.params,
+                                None,
+                            )
+                        },
+                        is_stored,
+                        None,
                     );
                 }
                 convert::between_operands(
@@ -2077,6 +2105,33 @@ impl<'c> Compiler<'c> {
         }
     }
 
+    /// The type of a column, also of a derived table, which [`Self::column_type`] leaves out.
+    fn declared_type(&self, node: &Node<'_>) -> Option<ColumnType> {
+        match node {
+            Node::Column(idx) => {
+                find_col_def_by_global(self.env.scope, *idx).map(|(_, column)| column.col_type)
+            }
+            _ => None,
+        }
+    }
+
+    fn static_type(&self, expr: &Expr<'_>) -> Option<ColumnType> {
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        let (scope, ctx) = (Some(self.env.scope), self.env.ctx);
+        infer_expr_type(
+            expr,
+            scope,
+            None,
+            outer.as_ref(),
+            None,
+            ctx,
+            self.env.params,
+            0,
+        )
+        .ok()
+        .map(|(col_type, _)| col_type)
+    }
+
     /// Whether an operand is computed for each row (see [`is_computed`]) or a column of a table
     /// that has no stored types, as the result of a subquery.
     fn compares_by_row<const N: usize>(&self, operands: [&Node<'_>; N]) -> bool {
@@ -2279,9 +2334,24 @@ impl<'c> Compiler<'c> {
         exprs: [&'e Expr<'e>; 2],
         span: Span,
     ) -> Pred<'e> {
-        let operands = self.compares_by_row([&left, &right]).then(|| {
+        // A `TIME` that is compared as a text has all fraction digits of its type.
+        let digits = exprs.map(|expr| {
+            let scope = Some(self.env.scope);
+            let (ctx, params) = (Some(self.env.ctx), self.env.params);
+            infer_expr_temporal_fsp(expr, scope, None, None, None, None, ctx, params, 0)
+        });
+        let has_digits = [(&left, digits[0]), (&right, digits[1])]
+            .iter()
+            .any(|&(node, digits)| {
+                let is_time = matches!(node, Node::Const(EvalValue::Time(_)))
+                    || self.column_type(node) == Some(ColumnType::Time);
+                digits > 0 && is_time
+            });
+        let operands = (has_digits || self.compares_by_row([&left, &right])).then(|| {
             let exprs = exprs.map(|e| choices::named(e, None));
-            Box::new(Operands::new(exprs, [&left, &right]))
+            let mut operands = Operands::new(exprs, [&left, &right]);
+            operands.digits = digits;
+            Box::new(operands)
         });
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
@@ -2370,7 +2440,8 @@ impl<'c> Compiler<'c> {
                             target: CastType::Signed
                                 | CastType::Unsigned
                                 | CastType::Decimal { .. }
-                                | CastType::Double,
+                                | CastType::Double
+                                | CastType::Float,
                             ..
                         }
                 );
@@ -2689,11 +2760,18 @@ impl<'c> Compiler<'c> {
                 left,
                 right,
             } => {
+                if *op != BinaryOp::NullSafeEq
+                    && is_untyped_null_expr(left, self.env.params)
+                    && self.env.ctx.config.functions.strict_writes()
+                {
+                    return Some(Pred::Const(TriBool::Unknown));
+                }
                 let collation = self.collation(&[left, right], expr.span)?;
                 let (mut l, mut r) = (self.node(left)?, self.node(right)?);
                 if self.is_read_beside(left, right)
                     || self.is_read_beside(right, left)
                     || self.is_column_pair_to_interpret(&l, &r)
+                    || [&l, &r].iter().any(|node| matches!(node, Node::Column(idx) if derived::temporal_choice(self.env.scope, *idx)))
                     || self.is_day_of_outer_row([left, right], [&l, &r])
                     || self.is_result_to_interpret(left, &l, &r)
                     || self.is_result_to_interpret(right, &r, &l)
@@ -2754,9 +2832,16 @@ impl<'c> Compiler<'c> {
                             && constants::is_constant(high_expr)
                             && convert::are_bounds_apart(column, [low, high])
                     }
-                    (Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Time), _, _) => {
-                        constants::is_constant(low_expr) != constants::is_constant(high_expr)
-                    }
+                    (
+                        Some(
+                            ColumnType::Date
+                            | ColumnType::DateTime
+                            | ColumnType::Timestamp
+                            | ColumnType::Time,
+                        ),
+                        _,
+                        _,
+                    ) => constants::is_constant(low_expr) != constants::is_constant(high_expr),
                     _ => false,
                 };
                 if is_apart {
@@ -2764,13 +2849,29 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
-                if !expr_has_any_column(low_expr) && !expr_has_any_column(high_expr) {
+                // A date bound on a derived TIME retains its day. Rounding
+                // each bound to TIME can even reverse the range.
+                let dated_time = self.declared_type(&value) == Some(ColumnType::Time)
+                    && self.column_type(&value).is_none()
+                    && [&low, &high].into_iter().any(|node| {
+                        matches!(
+                            node,
+                            Node::Const(EvalValue::Date(_) | EvalValue::DateTime(_))
+                        )
+                    });
+                if !dated_time && !expr_has_any_column(low_expr) && !expr_has_any_column(high_expr)
+                {
                     self.round_constant(low_expr, &mut low, &value);
                     self.round_constant(high_expr, &mut high, &value);
                 }
-                let mixed = if self
-                    .column_type(&value)
-                    .is_some_and(convert::reads_constants)
+                // A parameter has its type from when it was bound.
+                let has_parameter = [low_expr, high_expr]
+                    .iter()
+                    .any(|e| matches!(e.kind, ExprKind::Placeholder(_)));
+                let mixed = if !has_parameter
+                    && self
+                        .column_type(&value)
+                        .is_some_and(convert::reads_constants)
                     && !expr_has_any_column(low_expr)
                     && !expr_has_any_column(high_expr)
                 {
@@ -2821,7 +2922,16 @@ impl<'c> Compiler<'c> {
                 list,
                 negated,
             } => {
-                if self.depends_on_use(value) {
+                if self.depends_on_use(value) || choices::is_nullif(value) {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted_pred(expr));
+                }
+                let as_moments = list.len() > 1
+                    && listed::compares_as_moments(choices::named(value, None), list, &|e| {
+                        self.static_type(e)
+                    });
+                if as_moments {
                     return self
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
@@ -2870,6 +2980,15 @@ impl<'c> Compiler<'c> {
                         return None;
                     };
                     items.push(constant);
+                }
+                // Next to what is no date or time, a date in a list is a text or a number.
+                if list.len() > 1
+                    && items.iter().any(is_temporal)
+                    && !(self.declared_type(&node)).is_some_and(is_temporal_type)
+                {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted_pred(expr));
                 }
                 let pred = self.int_in(&node, &items).unwrap_or_else(|| {
                     let mut in_list = InList::new(items, collation, expr.span);
@@ -2992,12 +3111,31 @@ impl<'c> Compiler<'c> {
             return;
         };
         if is_string_type(col_type) {
-            convert::time_as_text(value);
+            if matches!(value, EvalValue::Time(_)) {
+                let scope = Some(self.env.scope);
+                let (ctx, params) = (Some(self.env.ctx), self.env.params);
+                let digits =
+                    infer_expr_temporal_fsp(expr, scope, None, None, None, None, ctx, params, 0);
+                convert::time_with_digits(value, digits);
+            } else {
+                convert::time_as_text(value);
+            }
+        }
+        if col_type == ColumnType::Time && matches!(expr.kind, ExprKind::Placeholder(_)) {
+            convert::time_parameter(value);
+        }
+        // A parameter that is still a number next to a date keeps its time of day.
+        if matches!(expr.kind, ExprKind::Placeholder(_))
+            && col_type == ColumnType::Date
+            && convert::has_time_of_day(value)
+        {
+            return;
         }
         // Only what is written in the statement is a constant to the comparison.
         // To a year, a column of an outer query is a number like any other.
         if matches!(expr.kind, ExprKind::ScalarSubquery(_))
-            || col_type == ColumnType::Year && expr_reads_columns(expr)
+            || col_type == ColumnType::Year
+                && (expr_reads_columns(expr) || convert::parameterized_date(expr, value))
         {
             return;
         }
@@ -3013,7 +3151,13 @@ impl<'c> Compiler<'c> {
     }
 
     /// See [`constants::rounded`].
-    fn round_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+    fn round_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, mut other: &Node<'_>) {
+        // A plus sign leaves a column what it is.
+        while let Node::Unary(outer, _, inner) = other
+            && matches!(outer.kind, ExprKind::UnaryPos(_))
+        {
+            other = inner;
+        }
         if let (Node::Const(value), Node::Column(idx)) = (constant, other)
             && let Some((_, column)) = find_col_def_by_global(self.env.scope, *idx)
             && let Some(rounded) =
@@ -3054,7 +3198,8 @@ impl<'c> Compiler<'c> {
     }
 
     /// Whether the result of a subquery compares with a column as another column would and only one
-    /// of them is a date or time. A `TIME` next to a string is converted instead.
+    /// of them is a date or time. A `TIME` next to a string is converted instead, and next to a date
+    /// it is read as a date.
     fn is_result_to_interpret(&self, expr: &Expr<'_>, value: &Node<'_>, other: &Node<'_>) -> bool {
         let temporal = |v: &EvalValue<'_>| {
             matches!(
@@ -3064,10 +3209,15 @@ impl<'c> Compiler<'c> {
         };
         matches!(expr.kind, ExprKind::ScalarSubquery(_))
             && matches!(
-                (value, self.column_type(other)),
+                (value, self.declared_type(other)),
                 (Node::Const(v), Some(col)) if !matches!(v, EvalValue::Null)
-                    && temporal(v) != is_temporal_type(col)
-                    && !(matches!(v, EvalValue::Time(_)) && is_string_type(col))
+                    && (temporal(v) != is_temporal_type(col)
+                        && !(matches!(v, EvalValue::Time(_)) && is_string_type(col))
+                        || matches!(v, EvalValue::Time(_))
+                            && matches!(
+                                col,
+                                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                            ))
             )
     }
 
@@ -3112,26 +3262,39 @@ impl<'c> Compiler<'c> {
         binary(column) && number(other)
     }
 
-    /// Whether `constant` next to the column `other` is an error that the interpreter reports.
+    /// Whether `constant` next to `other`, a date column or the date of a subquery, is an error that
+    /// the interpreter reports.
     fn is_invalid_date(&self, constant: &Node<'_>, other: &Node<'_>) -> bool {
-        matches!(
-            self.column_type(other),
-            Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
-        ) && match constant {
-            Node::Const(EvalValue::Text(text)) => convert::compared_moment(text).is_none(),
-            Node::Const(value) => convert::is_no_moment(value),
-            _ => false,
-        }
-    }
-
-    /// Whether a parameter next to a date column is no date, which the interpreter handles.
-    fn is_no_date_parameter(&self, expr: &Expr<'_>, value: &Node<'_>, other: &Node<'_>) -> bool {
-        matches!(expr.kind, ExprKind::Placeholder(_))
-            && matches!(
+        let is_date = match other {
+            Node::Const(value) => matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_)),
+            _ => matches!(
                 self.column_type(other),
                 Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
-            )
-            && matches!(value, Node::Const(v) if convert::stored_moment(v).is_none())
+            ),
+        };
+        is_date
+            && match constant {
+                Node::Const(value) => match convert::numeric_text(value) {
+                    Some(text) if !convert::is_plain_number(value) => {
+                        convert::compared_moment(&text).is_none()
+                    }
+                    _ => convert::is_no_moment(value),
+                },
+                _ => false,
+            }
+    }
+
+    /// Whether a parameter next to a date column is no date, which the interpreter handles. A
+    /// `TIME` is none next to any date.
+    fn is_no_date_parameter(&self, expr: &Expr<'_>, value: &Node<'_>, other: &Node<'_>) -> bool {
+        if !matches!(expr.kind, ExprKind::Placeholder(_)) {
+            return false;
+        }
+        matches!(value, Node::Const(EvalValue::Time(_))) && self.column_type(other).is_none()
+            || matches!(
+                self.column_type(other),
+                Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
+            ) && matches!(value, Node::Const(v) if convert::stored_moment(v).is_none())
     }
 
     /// `column op constant` for integers.

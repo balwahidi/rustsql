@@ -6,6 +6,9 @@
 //! an index have to be the same whoever writes, updates or deletes the row, so they are computed
 //! with the default settings, in UTC. A session with other settings does not read such an index.
 //! (MySQL 8.4 writes the session's values into the index and corrupts it.)
+//!
+//! It can also depend on the current day ([`day_keys`]): the keys are then made with one fixed day,
+//! and the index is not read.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -145,7 +148,7 @@ pub(super) fn context(config: &SessionConfig) -> EvalCtx<'_> {
         cancel_flag: None,
         deadline: None,
         last_insert_id: 0,
-        now_utc_us: 0,
+        now_utc_us: stmt_env::get().now_us,
         active_views: &[],
         string_wire_params: &[],
         user_vars: None,
@@ -378,6 +381,15 @@ fn compute(
             continue;
         }
         let sql = &generated.expr_sql;
+        // A `STORED` value that reads a `TIME` as a date keeps its day while what it reads stays.
+        if let Origin::Updated { old, .. } = origin
+            && !col.is_virtual()
+            && day_keys::column_reads_today(schema, i)
+            && !reads_changed(schema, i, |c| old.get(c) != row.get(c))
+        {
+            row[i] = old[i].clone();
+            continue;
+        }
         let store = |raw| coerce_dml(raw, col, 1, config.strict_mode, context(config));
         let unseen = col.is_virtual() && matches!(origin, Origin::Altered { .. } | Origin::Added);
         let strict = is_strict(config) && !unseen;
@@ -466,6 +478,7 @@ pub(crate) fn check_index_parts(
     config: &SessionConfig,
 ) -> Result<(), SqlError> {
     for index in &schema.indexes {
+        day_keys::check_unique_day_key(schema, index)?;
         if index.is_plain_col_index() || index.is_fulltext() {
             continue;
         }
@@ -524,8 +537,14 @@ fn is_default(env: StmtEnv) -> bool {
         && env.week_format == StmtEnv::DEFAULT.week_format
 }
 
-/// Whether the expression can have another value than with the default settings.
+/// Whether the expression can have another value than the one that index keys are made of.
 fn varies(schema: &TableSchema, sql: &str, env: StmtEnv) -> bool {
+    if day_keys::reads_today(schema, sql) {
+        return true;
+    }
+    if is_default(env) {
+        return false;
+    }
     if env.div_increment != StmtEnv::DEFAULT.div_increment && sql.contains('/') {
         return true;
     }
@@ -565,23 +584,33 @@ fn uses_week_format(expr: &Expr<'_>) -> bool {
 /// Whether `col` is computed when it is read, with another value than with the default settings.
 fn column_varies(schema: &TableSchema, col: &ColumnDef, env: StmtEnv) -> bool {
     // An expression only uses generated columns before its own.
+    let reads_today = || {
+        let at = schema.columns.iter().position(|c| c.name == col.name);
+        at.is_some_and(|at| day_keys::column_reads_today(schema, at))
+    };
     col.is_virtual()
         && col
             .generated
             .as_ref()
-            .is_some_and(|generated| varies(schema, &generated.expr_sql, env))
+            .is_some_and(|generated| varies(schema, &generated.expr_sql, env) || reads_today())
 }
 
 /// Whether this session computes other keys for the index than the ones it holds.
 pub(super) fn index_varies(schema: &TableSchema, index: &IndexDef) -> bool {
     let env = stmt_env::get();
-    !is_default(env)
-        && index.key_parts.iter().any(|part| match part {
-            IndexKeyPart::Column { col_idx, .. } => {
-                column_varies(schema, &schema.columns[*col_idx], env)
-            }
-            IndexKeyPart::Expr { expr_sql, .. } => varies(schema, expr_sql, env),
-        })
+    index.key_parts.iter().any(|part| match part {
+        IndexKeyPart::Column { col_idx, .. } => {
+            column_varies(schema, &schema.columns[*col_idx], env)
+        }
+        IndexKeyPart::Expr {
+            expr_sql,
+            inferred_type,
+            ..
+        } => {
+            varies(schema, expr_sql, env)
+                || day_keys::stored_reads_today(schema, expr_sql, *inferred_type)
+        }
+    })
 }
 
 /// Whether a key of the index is made from the text of a time with a fraction. Keys keep the form
@@ -645,6 +674,7 @@ fn default_settings() -> StmtEnv {
         tz_offset_us: 0,
         div_increment: StmtEnv::DEFAULT.div_increment,
         week_format: StmtEnv::DEFAULT.week_format,
+        now_us: day_keys::KEY_NOW_US,
         ..stmt_env::get()
     }
 }
@@ -652,7 +682,7 @@ fn default_settings() -> StmtEnv {
 /// The virtual columns of which this session sees other values than the default ones.
 fn varying_columns(schema: &TableSchema) -> Option<u64> {
     let env = stmt_env::get();
-    if is_default(env) || !schema.has_virtual_column() {
+    if !schema.has_virtual_column() {
         return None;
     }
     let columns = schema.columns.iter().take(64).enumerate();
@@ -733,7 +763,7 @@ pub(crate) fn session_row(
     Ok(row)
 }
 
-/// The table's columns, if rows from the version store look different in this session.
-pub(super) fn needs_session_row() -> bool {
-    !is_default(stmt_env::get())
+/// Whether rows of `schema` from the version store can look different in this session.
+pub(super) fn needs_session_row(schema: &TableSchema) -> bool {
+    !is_default(stmt_env::get()) || schema.has_virtual_column()
 }

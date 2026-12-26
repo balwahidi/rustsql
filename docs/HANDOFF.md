@@ -120,6 +120,29 @@ report and notes on how the code works are in `docs/audit/`.
 - **`KILL QUERY`.** It does nothing between `CancelGuard::end_command` and `begin_command`, and the
   statements in `ignores_kill_query` always run.
 
+## Unfinished: comparisons of mixed types (stopped on 2026-12-26)
+
+Only on `work/b1-compare`. Three pieces of work are merged there and have not been reviewed together: the values of dates and times
+(`src/exec/day_keys.rs`), lists, `BETWEEN`, `CASE` and subqueries (`src/exec/listed.rs`), and the types of parameters
+(`src/exec/param_types.rs`). Do not release it before the first two points are done.
+
+- **Loses data:** `UPDATE t SET d = GREATEST(?, d)` with the number 0 sent as a parameter stores `NULL` in every row; MySQL and the build
+  before keep `d`. The place gives the parameter the type of a date in `src/exec/param_types.rs` (`"GREATEST"`), and 0 is none.
+- Three tests fail: `a_parameter_next_to_a_date_that_is_no_date_matches_nothing` (`tests/audit_convert.rs`: `d > ?` with 'abc'),
+  `between_with_times_and_equal_bounds` (`tests/audit_lists.rs`: error 1525 is missing for `d BETWEEN 'b' AND 'b'` if no row is read), and
+  `times_beside_numbers` (`tests/audit_generated_and_indexes.rs`).
+- In 5,000 random date statements about 82 to 88 gave other rows than MySQL (about 265 before), 33 to 41 failed only in MySQL and
+  6 to 14 only here. 12 and 18 of 5,000 were right before (`ADDED` in `datefuzz.cjs`, base `e7a574c` and `9a34046`). Most are
+  a `YEAR` next to a `DATE` or `DATETIME` parameter (`y IN (?)`, `y <=> ?`) or `YEAR(..)` next to a `NULLIF`, rows such as
+  `(tm3, YEAR(ts)) < (date, number)`, and `BETWEEN` with a number at one end (`d NOT BETWEEN ? AND '2024-1-5'`). They have to go first.
+- `matrix.cjs`: `IN`, `CASE`, comparisons and joins have no difference left; `BETWEEN` 6, subqueries 80, scalar subqueries 10, `CAST` 10,
+  `NULLIF` 14, `COALESCE` and the like 66, as a condition 40, compared 36. Some of these are faults of MySQL (`NULLIF(5, y)` gives 2005).
+- `INDEX_KEY_REVISION` is 9 for this work. Raise it again only if a build of it was released.
+- Not begun: `BIT` and `ENUM` in `ROLLUP`, `MAX` and windows, `LATERAL` with `LIMIT`, JSON next to other types, collations of `CAST`,
+  `CONVERT` and `GROUP_CONCAT`, and what `fuzz.cjs` and `idxfuzz.cjs` find (35 of 750 and 9 of 382, not sorted).
+- The entries below that this work touches are still in the list, except the index over a `TIME` read as a date. Try each before you remove it.
+- Finish a fix with seeds that you have not used: with the seeds that were used to find a bug the numbers were too good each time.
+
 ## Known problems
 
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
@@ -180,7 +203,6 @@ report and notes on how the code works are in `docs/audit/`.
   - `BETWEEN` of a date with parameters of two kinds, such as `+d BETWEEN ? AND 99999999`; `TIME` parameters next to
     dates (MySQL reads `10:00:00` as `2010-00-00`); lists of `IN` where only some constants are dates, such as
     `d IN (20240105, NULL)`; rows in `IN` with numbers that have a time of day next to a date.
-  - An index on an expression that reads a `TIME` as a date, such as `CAST(LEAST(d, tm) AS DATETIME)`, can miss rows.
   - Dates next to numbers: a date expression that is a column of a derived table or a view, `DATE '..'` or
     `STR_TO_DATE(..)` next to an integer column, `20240101 IN (date_column, 5)`, and `COALESCE(date, datetime)`
     in `/`, `DIV`, `SUM` and `AVG`.

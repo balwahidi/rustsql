@@ -545,6 +545,7 @@ pub enum CastType {
     Char(Option<u32>),
     Binary(Option<u32>),
     Double,
+    Float,
     Date,
     DateTime(u8),
     Time(u8),

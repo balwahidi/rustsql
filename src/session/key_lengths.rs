@@ -97,6 +97,7 @@ pub(crate) fn limit_index(
     config: &SessionConfig,
     span: Span,
 ) -> Result<(), SqlError> {
+    crate::exec::check_unique_day_key(schema, index)?;
     if index.key_parts.len() > MAX_PARTS {
         return Err(too_many_parts(span));
     }
