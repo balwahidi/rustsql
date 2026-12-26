@@ -534,3 +534,21 @@ fn replaced_rows_count_for_the_server() {
     second.ok("COMMIT");
     assert_eq!(other.cell(large), "7000001");
 }
+
+/// The hash table of a join counts for its query, and spills when there is no room for it.
+#[test]
+fn the_table_of_a_hash_join_counts() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE k (i INT PRIMARY KEY, s VARCHAR(20))");
+    client.ok("CREATE TABLE n (i INT PRIMARY KEY)");
+    client.ok("INSERT INTO n WITH RECURSIVE r (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 250) SELECT i FROM r");
+    for part in 0..6 {
+        client.ok(&format!("INSERT INTO k SELECT a.i * 10000 + b.i, CONCAT('k', a.i * 10000 + b.i) FROM n a, n b WHERE a.i BETWEEN {} AND {}", part * 40 + 1, part * 40 + 40));
+    }
+    let join = "SELECT COUNT(*) FROM k a JOIN k b ON a.s = b.s";
+    // 2 MB of rows and 10 MB of table.
+    assert_eq!(client.cell(join), "60000");
+    let plan = client.cell(&format!("EXPLAIN ANALYZE {join}"));
+    assert!(plan.contains("spilled"), "{plan}");
+}
