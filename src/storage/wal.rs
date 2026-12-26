@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
+use crate::storage::disk::{self, File, OpenOptions};
 use crate::storage::format::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     format_timeline_id_hex, parse_timeline_id_hex, verify_page,
 };
-use crate::storage::pager::{PageStore, PageWriter, open_private_file};
+use crate::storage::pager::{PageStore, PageWriter, is_disk_full, open_private_file};
 
 /// WAL file name inside a RustSQL data directory.
 pub const WAL_FILE_NAME: &str = "rustsql.wal";
@@ -631,7 +632,16 @@ pub trait WalStore: Send {
     /// Truncates the WAL to exactly `new_len` bytes.
     fn truncate(&mut self, new_len: u64) -> Result<(), StorageError>;
 
+    /// Takes the room that [`Self::reset`] to `header` needs, so that a store which cannot do
+    /// without it says so before anything depends on it. After [`StorageError::DiskFull`] the log
+    /// is as it was.
+    fn prepare_reset(&mut self, _header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Recycles the WAL to a fresh 32-byte header and syncs metadata durably.
+    /// [`StorageError::DiskFull`]: the log is as it was, and this can be tried again. After any
+    /// other error nobody knows what the log holds.
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError>;
 
     /// Returns `true` if `reset_with_wal_observer` buffers the completed WAL once and invokes
@@ -657,6 +667,13 @@ const WAL_PREALLOC_INITIAL_BYTES: u64 = 64 * 1024;
 const WAL_PREALLOC_MAX_STEP: u64 = 4 * 1024 * 1024;
 #[cfg(not(target_os = "macos"))]
 const WAL_ZERO_BUF_LEN: usize = 64 * 1024;
+/// Room that a full disk leaves behind the last commit in the log, for the record of a checkpoint:
+/// only a checkpoint gets the space of the log back.
+#[cfg(not(target_os = "macos"))]
+const CHECKPOINT_ROOM: usize = 64;
+/// Nothing is preallocated on APFS, and writing needs new blocks anyway.
+#[cfg(target_os = "macos")]
+const CHECKPOINT_ROOM: usize = 0;
 
 /// OS file-backed `WalStore` managing `<data_dir>/rustsql.wal`.
 ///
@@ -671,6 +688,20 @@ pub struct FileWalStore {
     write_pos: u64,
     allocated_len: u64,
     cursor_at_write_pos: bool,
+    /// The next log, made and synced but not yet under the log's name.
+    next: Option<NextLog>,
+    /// The header of a log that was cut in place, where the disk had no room to write it. It is
+    /// written before the next append; until then the file holds no complete header, and opens
+    /// as an empty log does.
+    unwritten_header: Option<[u8; WAL_HEADER_SIZE]>,
+}
+
+/// `rustsql.wal.new` with `header`, and the name it is to take.
+struct NextLog {
+    header: [u8; WAL_HEADER_SIZE],
+    file: File,
+    new_path: PathBuf,
+    path: PathBuf,
 }
 
 impl fmt::Debug for FileWalStore {
@@ -694,6 +725,8 @@ impl FileWalStore {
             write_pos: file_len,
             allocated_len: file_len,
             cursor_at_write_pos: false,
+            next: None,
+            unwritten_header: None,
         })
     }
 
@@ -706,16 +739,17 @@ impl FileWalStore {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
-            File::open(parent)?.sync_all()?;
+            disk::sync_dir(parent)?;
         }
         Ok(())
     }
 
-    /// Puts a new file holding only `header` in place of the log, so that a crash leaves either the
-    /// completed log or the new one. Cutting the log in place can leave an empty file, and that has
-    /// lost its generation number. `false`: no second file could be made (a full disk, say), and
-    /// the log is as it was.
-    fn replace_file(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<bool, StorageError> {
+    /// Makes the file that is to take the log's place. `None` when no second file can be made
+    /// here, in a directory that takes none, say.
+    fn make_next_log(
+        &self,
+        header: &[u8; WAL_HEADER_SIZE],
+    ) -> Result<Option<NextLog>, StorageError> {
         // The log itself, where the name in the data directory is a link to it.
         let path = fs::canonicalize(&self.path)?;
         let new_path = path.with_extension("wal.new");
@@ -725,22 +759,84 @@ impl FileWalStore {
             file.write_all(header)?;
             Ok(file)
         });
-        let Ok(file) = made else {
-            let _ = fs::remove_file(&new_path);
-            return Ok(false);
+        let failed = |err: io::Error| {
+            let _ = disk::remove_file(&new_path);
+            match is_disk_full(&err) {
+                true => StorageError::DiskFull(err.to_string()),
+                false => StorageError::Io(err),
+            }
         };
-        file.sync_all()?;
-        if fs::rename(&new_path, &path).is_err() {
-            let _ = fs::remove_file(&new_path);
+        let file = match made {
+            Ok(file) => file,
+            Err(err) => {
+                return match failed(err) {
+                    err @ StorageError::DiskFull(_) => Err(err),
+                    _ => Ok(None),
+                };
+            }
+        };
+        // A failed sync of a file that is thrown away does no harm.
+        file.sync_all().map_err(failed)?;
+        Ok(Some(NextLog {
+            header: *header,
+            file,
+            new_path,
+            path,
+        }))
+    }
+
+    /// Puts a new file holding only `header` in place of the log, so that a crash leaves either the
+    /// completed log or the new one. `false`: no second file could be made, for lack of room or
+    /// because the directory takes none, and the log is as it was.
+    fn replace_file(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<bool, StorageError> {
+        let next = match self.next.take().filter(|next| next.header == *header) {
+            Some(next) => next,
+            None => match self.make_next_log(header) {
+                Ok(Some(next)) => next,
+                Ok(None) | Err(StorageError::DiskFull(_)) => return Ok(false),
+                Err(err) => return Err(err),
+            },
+        };
+        if disk::rename(&next.new_path, &next.path).is_err() {
+            let _ = disk::remove_file(&next.new_path);
             return Ok(false);
         }
-        self.file = file;
+        self.file = next.file;
         self.set_only_header();
         #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
+        if let Some(parent) = next.path.parent() {
+            disk::sync_dir(parent)?;
         }
         Ok(true)
+    }
+
+    /// Cuts the log to nothing and writes `header` into it, for a disk that has no room for a
+    /// second file: the log may be all that fills it. A crash in between can leave the log empty
+    /// or with a part of the header. That opens as the database of Page 0 does, so the caller
+    /// must have all of the log in the database file, and the new generation in its Page 0.
+    fn cut_in_place(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.file.set_len(0)?;
+        // Or the header could be on disk and the cut not: a new header before old frames.
+        self.file.sync_all()?;
+        self.unwritten_header = Some(*header);
+        self.set_only_header();
+        self.cursor_at_write_pos = false;
+        match self.write_header() {
+            // The blocks that the cut gave back were taken at once.
+            Err(err) if is_disk_full(&err) => {}
+            written => written?,
+        }
+        self.sync_all()
+    }
+
+    fn write_header(&mut self) -> io::Result<()> {
+        if let Some(header) = self.unwritten_header {
+            self.cursor_at_write_pos = false;
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.write_all(&header)?;
+            self.unwritten_header = None;
+        }
+        Ok(())
     }
 
     fn set_only_header(&mut self) {
@@ -754,6 +850,8 @@ impl FileWalStore {
     ///
     /// Disabled on macOS APFS (Copy-on-Write), where zero-filling extents adds extra
     /// `F_FULLFSYNC`s and zero-writes without avoiding block allocation.
+    ///
+    /// Fails only if a sync failed. Without room for the zeros the log just grows as it is written.
     #[cfg(not(target_os = "macos"))]
     fn preallocate_for(&mut self, needed_end: u64) -> Result<(), StorageError> {
         let mut target = WAL_PREALLOC_INITIAL_BYTES;
@@ -775,15 +873,19 @@ impl FileWalStore {
         let mut remaining = target - self.allocated_len;
         while remaining > 0 {
             let chunk = (remaining as usize).min(ZERO_BUF.len());
-            if let Err(err) = self.file.write_all(&ZERO_BUF[..chunk]) {
+            if self.file.write_all(&ZERO_BUF[..chunk]).is_err() {
                 let _ = self.file.set_len(self.allocated_len);
-                return Err(StorageError::Io(err));
+                return Ok(());
             }
             remaining -= chunk as u64;
         }
+        // The system reports a failed write-back only once: the next sync would succeed without
+        // what was lost.
         if let Err(err) = self.file.sync_all() {
             let _ = self.file.set_len(self.allocated_len);
-            return Err(StorageError::Io(err));
+            return Err(StorageError::WalHalted(format!(
+                "{WAL_FILE_NAME} could not be synced: {err}"
+            )));
         }
         self.allocated_len = target;
         Ok(())
@@ -796,6 +898,14 @@ impl WalStore for FileWalStore {
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        if let Some(header) = &self.unwritten_header
+            && let Some(part) = header
+                .get(offset as usize..)
+                .and_then(|rest| rest.get(..buf.len()))
+        {
+            buf.copy_from_slice(part);
+            return Ok(());
+        }
         self.cursor_at_write_pos = false;
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.read_exact(buf)?;
@@ -803,28 +913,46 @@ impl WalStore for FileWalStore {
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+        if self.unwritten_header.is_some() {
+            self.write_header()?;
+            // Before anything goes behind it, or a crash could leave zeros in front of that.
+            self.file.sync_data().map_err(|err| {
+                StorageError::WalHalted(format!("{WAL_FILE_NAME} could not be synced: {err}"))
+            })?;
+        }
         let needed_end = self
             .write_pos
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| StorageError::Io(io::Error::other("WAL append offset overflow")))?;
+        // A record that fits in the room may take it: that is the checkpoint's.
+        let kept_end = match bytes.len() > CHECKPOINT_ROOM {
+            true => needed_end.saturating_add(CHECKPOINT_ROOM as u64),
+            false => needed_end,
+        };
         // Pre-allocate zeroed extents once per geometric chunk after the 32-byte header exists
         // on Linux ext4 and Windows NTFS. Skip on macOS APFS (Copy-on-Write), where zero-filling
         // extents adds extra `F_FULLFSYNC`s and zero-writes without avoiding block allocation.
         // If speculative preallocation hits ENOSPC, fall back cleanly to writing just `bytes`.
         #[cfg(not(target_os = "macos"))]
-        if self.write_pos >= WAL_HEADER_SIZE as u64 && needed_end > self.allocated_len {
-            let _ = self.preallocate_for(needed_end);
+        if self.write_pos >= WAL_HEADER_SIZE as u64 && kept_end > self.allocated_len {
+            self.preallocate_for(kept_end)?;
         }
         if !self.cursor_at_write_pos {
             self.file.seek(SeekFrom::Start(self.write_pos))?;
         }
-        if let Err(err) = self.file.write_all(bytes) {
+        let mut written = self.file.write_all(bytes);
+        self.cursor_at_write_pos = written.is_ok();
+        // Where the disk had no room to preallocate, the commit takes the room with it.
+        if written.is_ok() && kept_end > needed_end && kept_end > self.allocated_len {
+            written = self.file.write_all(&[0; CHECKPOINT_ROOM]);
+            self.cursor_at_write_pos = false;
+        }
+        if let Err(err) = written {
             self.cursor_at_write_pos = false;
             return Err(StorageError::Io(err));
         }
         self.write_pos = needed_end;
-        self.allocated_len = self.allocated_len.max(needed_end);
-        self.cursor_at_write_pos = true;
+        self.allocated_len = self.allocated_len.max(kept_end);
         Ok(self.write_pos)
     }
 
@@ -848,16 +976,24 @@ impl WalStore for FileWalStore {
         Ok(())
     }
 
+    /// Makes the next log while the disk has room for it. Without, the log is cut in place.
+    fn prepare_reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        if self.next.as_ref().is_none_or(|next| next.header != *header) {
+            self.next = None;
+            self.next = match self.make_next_log(header) {
+                Err(StorageError::DiskFull(_)) => None,
+                made => made?,
+            };
+        }
+        Ok(())
+    }
+
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.unwritten_header = None;
         if self.replace_file(header)? {
             return Ok(());
         }
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(header)?;
-        self.set_only_header();
-        self.sync_all()?;
-        Ok(())
+        self.cut_in_place(header)
     }
 }
 
@@ -1023,7 +1159,9 @@ pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
     let Some((superblock, _)) = superblock else {
         return Ok(()); // no database yet, or a damaged one, which its own checks report
     };
-    if superblock.checkpoint_lsn == 0 && !is_archived && !dir.join("rustsql.auth").exists() {
+    // `log_generation` says that the log was there, from the time the database was created.
+    let may_have_had_none = superblock.checkpoint_lsn == 0 && superblock.log_generation == 0;
+    if may_have_had_none && !is_archived && !dir.join("rustsql.auth").exists() {
         return Ok(());
     }
     let remedy = if super::standby::read_standby_marker(dir).is_ok_and(|marker| marker.is_some()) {
@@ -1037,6 +1175,12 @@ pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
         "{WAL_FILE_NAME} is missing in '{}': it held the commits since the last checkpoint. Put it back, or {remedy}. To give those commits up and open the database as of its last checkpoint, create an empty {WAL_FILE_NAME}",
         dir.display()
     )))
+}
+
+/// `true` for a log that holds nothing: none of a header, a part of one, or zeros in its place.
+/// A crash while the log is cut in place or its header is first written can leave any of these.
+pub(crate) fn is_empty_log(wal: &[u8]) -> bool {
+    wal.len() < WAL_HEADER_SIZE || wal.len() == WAL_HEADER_SIZE && wal.iter().all(|&b| b == 0)
 }
 
 /// `true` if `wal` is a never-recycled first generation starting at LSN 1, so replaying it onto an
@@ -1247,20 +1391,24 @@ fn is_torn_last_transaction(
     open_tx: Option<u64>,
     last_tx_id: u64,
 ) -> bool {
-    if !holds_unwritten_sector(wal, pos, wal_generation) {
-        return false;
-    }
+    // Any damaged frame of it can show the unwritten sector: what one lost may say too little.
+    let mut unwritten = holds_unwritten_sector(wal, pos, wal_generation);
     let magic = WAL_FRAME_MAGIC.to_le_bytes();
     let mut tx = open_tx.or((last_tx_id > 0).then_some(last_tx_id + 1));
     let mut lsn = prev_lsn;
     let mut committed = false;
     let mut at = pos + 1;
     while at < wal.len() {
-        let frame = match wal[at..].starts_with(&magic) {
+        let starts = wal[at..].starts_with(&magic);
+        let frame = match starts {
             true => try_parse_frame(wal, at, wal_generation),
             false => FrameParse::Truncated,
         };
         let FrameParse::Valid(frame) = frame else {
+            unwritten = unwritten
+                || (starts
+                    && is_header_of(wal, at, tx, lsn)
+                    && holds_unwritten_sector(wal, at, wal_generation));
             at += 1;
             continue;
         };
@@ -1276,7 +1424,17 @@ fn is_torn_last_transaction(
         committed = is_commit;
         at += frame.total_len;
     }
-    true
+    unwritten
+}
+
+/// Whether the header at `at`, of a frame that does not check out, names transaction `tx` and
+/// comes after `lsn`. Data of a row can look like the start of a frame.
+fn is_header_of(wal: &[u8], at: usize, tx: Option<u64>, lsn: u64) -> bool {
+    let number = |from: usize| {
+        wal.get(at + from..at + from + 8)
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+    };
+    number(4).is_some_and(|found| found > lsn) && tx.is_some() && number(12) == tx
 }
 
 /// Whether a disk sector of the damaged frame at `pos` was never written: it is all zero, and the
@@ -1449,7 +1607,7 @@ pub fn recover_with_expected_timeline(
     }
 
     let wal_len = wal_store.len()?;
-    if wal_len == 0 {
+    if wal_len <= WAL_HEADER_SIZE as u64 && is_empty_log(&wal_store.read_all()?) {
         return Ok(RecoveryReport {
             wal_generation: read_superblock(page_store)?
                 .map_or(1, |(sb, _)| sb.log_generation.max(1)),
@@ -2654,8 +2812,7 @@ pub fn sync_dir_best_effort(dir: &Path) -> Result<(), StorageError> {
         } else {
             dir
         };
-        let f = File::open(target)?;
-        f.sync_all()?;
+        disk::sync_dir(target)?;
     }
     #[cfg(not(unix))]
     {
@@ -2701,10 +2858,10 @@ pub fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
     }
 
     for target in missing.into_iter().rev() {
-        let mut builder = fs::DirBuilder::new();
+        let mut builder = disk::DirBuilder::new();
         // They hold what all accounts wrote.
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.mode(0o700);
         match builder.create(target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -2762,10 +2919,7 @@ pub(crate) fn replace_file_before_dir_sync(
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
 
     // Create the temp file before registering error cleanup so a failed `create_new`
     // can never delete an unrelated pre-existing file.
@@ -2780,12 +2934,12 @@ pub(crate) fn replace_file_before_dir_sync(
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp_path, &final_path)?;
+        disk::rename(&tmp_path, &final_path)?;
         Ok(())
     })();
 
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = disk::remove_file(&tmp_path);
     }
     write_res
 }
@@ -3163,7 +3317,7 @@ pub fn save_persisted_wal_archive_config(
 /// Returns `Ok(true)` if the file was removed, or `Ok(false)` if it did not exist.
 pub fn remove_persisted_wal_archive_config(data_dir: &Path) -> Result<bool, StorageError> {
     let path = data_dir.join(WAL_ARCHIVE_CONFIG_FILE);
-    match fs::remove_file(&path) {
+    match disk::remove_file(&path) {
         Ok(()) => {
             sync_dir_best_effort(data_dir)?;
             Ok(true)
@@ -3233,7 +3387,7 @@ fn finish_interrupted_prune(archive_dir: &Path) -> Result<(), StorageError> {
         if let Some(wal_gen) = seg_gen
             && wal_gen <= max_pruned_gen
         {
-            match fs::remove_file(entry.path()) {
+            match disk::remove_file(entry.path()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(StorageError::Io(e)),
@@ -3241,7 +3395,7 @@ fn finish_interrupted_prune(archive_dir: &Path) -> Result<(), StorageError> {
         }
     }
     sync_dir_best_effort(archive_dir)?;
-    match fs::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
+    match disk::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(StorageError::Io(e)),
@@ -4527,7 +4681,7 @@ fn archive_wal_bytes_with_summary(
         }
         if !meta_path.exists() {
             let meta_json = serialize_segment_meta_json(&meta);
-            write_file_atomic_replace(archive_dir, &meta_name, meta_json.as_bytes())?;
+            write_archive_file(archive_dir, &meta_name, meta_json.as_bytes())?;
         } else if parse_segment_meta_json(&fs::read_to_string(&meta_path)?)? != meta {
             return Err(StorageError::CorruptWal(format!(
                 "archived WAL metadata differs for generation {}",
@@ -4545,10 +4699,32 @@ fn archive_wal_bytes_with_summary(
         )));
     }
 
-    write_file_atomic_replace(archive_dir, &file_name, clean_bytes)?;
+    write_archive_file(archive_dir, &file_name, clean_bytes)?;
     let meta_json = serialize_segment_meta_json(&meta);
-    write_file_atomic_replace(archive_dir, &meta_name, meta_json.as_bytes())?;
+    write_archive_file(archive_dir, &meta_name, meta_json.as_bytes())?;
     Ok(meta)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands for a full disk under the archive.
+    static ARCHIVE_DISK_IS_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`write_file_atomic_replace`], with [`StorageError::DiskFull`] when there was no room: nothing
+/// is in the archive then, and the log can be kept and archived later.
+fn write_archive_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
+    let written = replace_file_before_dir_sync(dir, name, bytes);
+    #[cfg(test)]
+    let written = match ARCHIVE_DISK_IS_FULL.get() {
+        true => Err(io::Error::from(io::ErrorKind::StorageFull).into()),
+        false => written,
+    };
+    written.map_err(|err| match err {
+        StorageError::Io(err) if is_disk_full(&err) => StorageError::DiskFull(err.to_string()),
+        err => err,
+    })?;
+    sync_dir_best_effort(dir)
 }
 
 /// Tells an archive that holds no segment yet from any empty directory. It names the timeline of
@@ -4568,7 +4744,7 @@ pub fn mark_wal_archive(
     }
     create_dir_all_durable(archive_dir)?;
     let marker = format!("{timeline}\n{generation}\n");
-    write_file_atomic_replace(archive_dir, WAL_ARCHIVE_MARKER_FILE, marker.as_bytes())
+    write_archive_file(archive_dir, WAL_ARCHIVE_MARKER_FILE, marker.as_bytes())
 }
 
 /// The `(timeline, generation)` of the marker, `None` if there is none that can be read.
@@ -4613,7 +4789,8 @@ pub fn list_archived_segments(
 
 /// Comprehensively verifies every segment in `archive_dir`:
 /// - Strictly read-only (ignores generations covered by an interrupted `.prune-in-progress` marker).
-/// - Ensures every `.wal` has a matching `.meta.json` and vice versa.
+/// - Ensures every `.wal` has a matching `.meta.json` and vice versa, but for a newest `.wal`
+///   whose archiving did not finish, which it leaves out.
 /// - Recomputes SHA-256 of every archived `.wal` and checks exact match against `.meta.json`.
 /// - Runs `inspect_wal_bytes` on every segment to verify header + frame CRCs + LSN monotonicity.
 /// - Checks strict generation, cross-segment LSN, and cross-segment timeline consistency.
@@ -4646,6 +4823,16 @@ pub fn verify_wal_archive(archive_dir: &Path) -> Result<WalArchiveReport, Storag
             }
             meta_gens.insert(wal_gen, entry.path());
         }
+    }
+
+    // A segment gets its sidecar after it has its name. A crash between the two leaves the newest
+    // segment without one: that log is not archived yet, and the database writes the sidecar at
+    // its next start. Until then, and if that disk is lost, the archive is what it was before.
+    if let Some((&newest, _)) = wal_gens.last_key_value()
+        && meta_gens.keys().all(|&wal_gen| wal_gen < newest)
+        && !meta_gens.contains_key(&newest)
+    {
+        wal_gens.remove(&newest);
     }
 
     for &wal_gen in wal_gens.keys() {
@@ -4878,12 +5065,12 @@ pub fn prune_wal_archive(
         let meta_len = fs::metadata(&meta_path).map_or(0, |m| m.len());
         // Remove sidecar BEFORE segment (inverse of publish order); ignore NotFound for crash
         // recovery idempotency.
-        match fs::remove_file(&meta_path) {
+        match disk::remove_file(&meta_path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::Io(e)),
         }
-        match fs::remove_file(&wal_path) {
+        match disk::remove_file(&wal_path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::Io(e)),
@@ -4895,7 +5082,7 @@ pub fn prune_wal_archive(
     }
     let retained_segments = report.segments.len().saturating_sub(prune_prefix_len);
     sync_dir_best_effort(archive_dir)?;
-    match fs::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
+    match disk::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(StorageError::Io(e)),
@@ -4951,6 +5138,10 @@ impl WalStore for ArchivingWalStore {
 
     fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
         self.inner.truncate(new_len)
+    }
+
+    fn prepare_reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.inner.prepare_reset(header)
     }
 
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
@@ -5259,6 +5450,175 @@ mod tests {
         // A flipped bit is no unwritten sector: the commit may have been acknowledged.
         let mut flipped = wal.clone();
         flipped[first_end + WAL_FRAME_HEADER_SIZE + 40] ^= 1;
+        open(&flipped).expect_err("a commit is damaged");
+    }
+
+    #[test]
+    fn a_full_archive_disk_keeps_the_log_to_be_archived_later() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_full_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let archive = dir.join("archive");
+        let mut log = MemWalStore::new();
+        log.reset(&WalHeader::new(1).encode()).unwrap();
+        let config = WalArchiveConfig::new(&archive);
+        let mut store = ArchivingWalStore::new(Box::new(log), config).unwrap();
+        let mut frames = Vec::new();
+        encode_checkpoint_frame(&mut frames, 1, 1, 0);
+        store.append(&frames).unwrap();
+        let before = store.read_all().unwrap();
+
+        ARCHIVE_DISK_IS_FULL.set(true);
+        let next = WalHeader::new(2).encode();
+        let err = store.reset(&next).expect_err("the archive is full");
+        assert!(matches!(err, StorageError::DiskFull(_)), "{err}");
+        assert_eq!(store.read_all().unwrap(), before);
+
+        ARCHIVE_DISK_IS_FULL.set(false);
+        store.reset(&next).unwrap();
+        assert_eq!(store.len().unwrap(), WAL_HEADER_SIZE as u64);
+        assert!(archive.join(wal_archive_file_name(1)).exists());
+        assert!(archive.join(wal_archive_meta_name(1)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_opens_while_its_wal_archive_is_full() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_open_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::storage::PersistentStoreConfig {
+            wal_archive_dir: Some(dir.join("archive")),
+            ..Default::default()
+        };
+        let open =
+            || crate::storage::PersistentStore::open_with_config(dir.join("data"), config.clone());
+        drop(open().unwrap());
+        // The second start marks the archive, which has no segment yet.
+        ARCHIVE_DISK_IS_FULL.set(true);
+        let opened = open().map(drop);
+        ARCHIVE_DISK_IS_FULL.set(false);
+        opened.expect("the marker can wait");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A log that ends in its checkpoint and waits for the archive has every commit, and so does
+    /// a backup taken then.
+    #[test]
+    fn a_backup_while_the_log_waits_for_the_archive_has_every_commit() {
+        use crate::{Catalog, Session, SessionConfig, catalog::SharedCatalog};
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_held_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::storage::PersistentStoreConfig {
+            wal_archive_dir: Some(dir.join("archive")),
+            ..Default::default()
+        };
+        let catalog = Catalog::open_with_config(dir.join("data"), config).unwrap();
+        let catalog = SharedCatalog::from_catalog(catalog);
+        let mut session = Session::with_shared_catalog(SessionConfig::default(), catalog.clone());
+        session.execute_one("CREATE TABLE t (id INT)").unwrap();
+        session.execute_one("INSERT INTO t VALUES (1)").unwrap();
+
+        ARCHIVE_DISK_IS_FULL.set(true);
+        let err = catalog.checkpoint().expect_err("the archive is full");
+        assert!(matches!(err, StorageError::DiskFull(_)), "{err}");
+        session
+            .execute_one("INSERT INTO t VALUES (2)")
+            .expect_err("nothing can be written");
+        let backup = dir.join("backup");
+        crate::admin::hot_backup_shared_catalog(&catalog, None, &backup, None, None).unwrap();
+        ARCHIVE_DISK_IS_FULL.set(false);
+        let restored = crate::admin::restore_backup(&backup, dir.join("restored")).unwrap();
+        assert_eq!(restored.total_rows, 1);
+        crate::admin::seed_replica_from_backup(&backup, dir.join("replica")).unwrap();
+
+        catalog.checkpoint().unwrap();
+        session.execute_one("INSERT INTO t VALUES (3)").unwrap();
+        // And the archive goes on from it.
+        catalog.checkpoint().unwrap();
+        let latest = crate::admin::restore_backup_pitr(
+            &backup,
+            dir.join("archive"),
+            dir.join("latest"),
+            &crate::admin::PitrRestoreOptions::latest(),
+        )
+        .unwrap();
+        assert_eq!(latest.total_rows, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sync can only fail for real on something that is not a file: here the log is
+    /// `/dev/null`, which takes all writes and no sync.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_sync_while_making_room_in_the_log_is_reported() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = FileWalStore::open(&dir).unwrap();
+        store.reset(&WalHeader::new(1).encode()).unwrap();
+        store.file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        store.cursor_at_write_pos = false;
+        let err = store.append(&[1; 100]).expect_err("the sync failed");
+        assert!(matches!(err, StorageError::WalHalted(_)), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where the first damaged frame lost only a sector that says little about it (here the end
+    /// of the header of a free page), a later frame of the same commit can still tell.
+    #[test]
+    fn a_later_frame_of_the_last_commit_shows_that_it_was_torn() {
+        const SECTOR: usize = 512;
+        // A sector starts at this byte of the page in the free page's frame.
+        const BOUNDARY: usize = 20;
+        let mut sb = Superblock::new_empty();
+        sb.total_pages = 4;
+        let mut wal = WalHeader::new(1).encode().to_vec();
+        encode_fpi_frame(&mut wal, 1, 1, 1, 0, &sb.encode_page_with_lsn(3));
+        // Enough frames that the frame after the commit record puts the boundary there.
+        let mut lsn = 1;
+        while !(wal.len() + WAL_FRAME_OVERHEAD + WAL_FRAME_HEADER_SIZE + BOUNDARY)
+            .is_multiple_of(SECTOR)
+        {
+            lsn += 1;
+            encode_fpi_frame(&mut wal, 1, lsn, 1, 1, &make_valid_leaf(1, 3, 0x33));
+        }
+        let mut free = [0u8; PAGE_SIZE];
+        let mut header = PageHeader::new(PageType::FreeList, 2);
+        header.aux0 = 4;
+        header.encode(&mut free);
+        crate::storage::format::stamp_page_checksum(&mut free);
+        encode_commit_frame(&mut wal, 1, lsn + 1, 1);
+        let free_at = wal.len();
+        encode_fpi_frame(&mut wal, 1, lsn + 2, 2, 2, &free);
+        let leaf_at = wal.len();
+        encode_fpi_frame(&mut wal, 1, lsn + 3, 2, 3, &make_valid_leaf(3, 6, 0x55));
+        encode_commit_timed_frame(&mut wal, 1, lsn + 4, 2, 2_000);
+        wal.resize(wal.len().next_multiple_of(SECTOR) + SECTOR, 0);
+        let open = |log: &[u8]| {
+            let mut store = MemWalStore::new();
+            store.append(log).unwrap();
+            recover(&mut MemPageStore::new(), &mut store).map(|report| report.last_lsn)
+        };
+        assert_eq!(open(&wal).unwrap(), lsn + 4);
+
+        let lost = (free_at + WAL_FRAME_HEADER_SIZE + BOUNDARY) / SECTOR * SECTOR;
+        assert_eq!(lost, free_at + WAL_FRAME_HEADER_SIZE + BOUNDARY);
+        // And one in the middle of the next frame.
+        let other = (leaf_at + 2 * SECTOR).next_multiple_of(SECTOR);
+        let mut torn = wal.clone();
+        torn[lost..lost + SECTOR].fill(0);
+        assert_ne!(torn, wal);
+        torn[other..other + SECTOR].fill(0);
+        assert_eq!(open(&torn).unwrap(), lsn + 1);
+        assert_eq!(inspect_wal_bytes(&torn).unwrap().last_lsn, lsn + 1);
+
+        // Two flipped bits are no unwritten sectors.
+        let mut flipped = wal.clone();
+        flipped[free_at + WAL_FRAME_HEADER_SIZE + BOUNDARY] ^= 1;
+        flipped[other] ^= 1;
         open(&flipped).expect_err("a commit is damaged");
     }
 

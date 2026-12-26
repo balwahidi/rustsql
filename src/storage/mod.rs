@@ -6,6 +6,7 @@ mod column_extras;
 mod database_charsets;
 mod ddl_extras;
 pub(crate) mod decimal_codec;
+pub mod disk;
 pub mod format;
 mod index_flags;
 mod index_rebuild;
@@ -63,16 +64,16 @@ use crate::collation::Collation;
 use crate::stats::{TableStats, decode_table_stats_section, encode_table_stats_section};
 use crate::storage::btree::{BTree, BTreeStats, ScanBounds, ScanStep};
 use crate::storage::format::{
-    DecodedLocator, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader,
-    PageType, RawColSpan, RowColFilter, StorageError, Superblock,
-    compare_raw_encoded_col_with_collation, decode_f32_key, decode_f64_key, decode_i8_key,
-    decode_i16_key, decode_i32_key, decode_i64_key, decode_i128_key, decode_index_row, decode_row,
-    decode_row_projected, decode_secondary_index_key_for_def, decode_u16_key, decode_u64_key,
-    encode_f32_key, encode_f64_key, encode_i8_key, encode_i16_key, encode_i32_key, encode_i64_key,
-    encode_i128_key, encode_index_col_with_prefix, encode_index_prefix, encode_pk_locator,
-    encode_raw_row_text_cells, encode_row, encode_u16_key, encode_u64_key, leading_index_col_slice,
-    next_prefix_key, pack_row_id, reconstruct_enum_label, reconstruct_set_label,
-    scan_raw_row_spans,
+    DecodedLocator, FILE_MAGIC, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE,
+    PageHeader, PageType, RawColSpan, RowColFilter, SUPERBLOCK_MAGIC_OFFSET, StorageError,
+    Superblock, compare_raw_encoded_col_with_collation, decode_f32_key, decode_f64_key,
+    decode_i8_key, decode_i16_key, decode_i32_key, decode_i64_key, decode_i128_key,
+    decode_index_row, decode_row, decode_row_projected, decode_secondary_index_key_for_def,
+    decode_u16_key, decode_u64_key, encode_f32_key, encode_f64_key, encode_i8_key, encode_i16_key,
+    encode_i32_key, encode_i64_key, encode_i128_key, encode_index_col_with_prefix,
+    encode_index_prefix, encode_pk_locator, encode_raw_row_text_cells, encode_row, encode_u16_key,
+    encode_u64_key, leading_index_col_slice, next_prefix_key, pack_row_id, reconstruct_enum_label,
+    reconstruct_set_label, scan_raw_row_spans,
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
@@ -80,9 +81,9 @@ use crate::storage::pager::{
     PageStore, Pager,
 };
 use crate::storage::tx::{
-    DEFAULT_CHECKPOINT_WAL_BYTES, DEFAULT_MAX_TX_DIRTY_PAGES, OverlayPager, ReadOverlayPager,
-    ReadStagedPager, StagedCommitTicket, TxOverlay, WalCoordinator, WalMetrics, WalPublishAction,
-    WriteGate,
+    DEFAULT_CHECKPOINT_WAL_BYTES, DEFAULT_MAX_TX_DIRTY_PAGES, OverlayPager,
+    PreparedCheckpointRecycle, ReadOverlayPager, ReadStagedPager, StagedCommitTicket, TxOverlay,
+    WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
 };
 use crate::storage::wal::{
     ArchivingWalStore, FileWalStore, MemWalStore, RecoveryReport, WAL_HEADER_SIZE,
@@ -834,6 +835,48 @@ pub struct RecoveryMetrics {
 /// Refuses a data directory whose database file is missing or empty while files that are only
 /// written beside a database remain: opening it would start an empty database over the old one.
 /// A log that still holds everything ever committed is let through: recovery rebuilds the database.
+/// Refuses files that are behind what was written only once the database had got further: they are
+/// older copies. `log_end` is the last LSN in the log, 0 in one without records, and `replica_log`
+/// the generation of the log of a replica.
+pub(crate) fn check_not_behind(
+    dir: &Path,
+    superblock: &Superblock,
+    log_end: u64,
+    replica_log: Option<u64>,
+) -> Result<(), StorageError> {
+    let reached = log_end.max(superblock.checkpoint_lsn);
+    let retained = replwal::last_retained_lsn(dir).map(|lsn| {
+        let remedy = "or give the commits after it up: remove rustsql.replwal, and set the replicas up again";
+        (lsn, "rustsql.replwal", remedy)
+    });
+    // The marker counts beside a log beyond the one that Page 0 names, as an older database is
+    // left with. An empty log put in place of a lost one, to give its commits up, takes Page 0's
+    // own number, and the marker still knows of them then. It must be of this database, and not
+    // left over from before a promotion.
+    let marked = replica_log
+        .filter(|log| superblock.log_generation != 0 && *log > superblock.log_generation)
+        .map(|_| standby::read_standby_marker(dir))
+        .transpose()?
+        .flatten()
+        .filter(|marker| marker.timeline_id == superblock.timeline_id)
+        .and_then(|marker| match marker.history {
+            standby::HistoryPoint::Commit { lsn, .. } => Some((
+                lsn,
+                "rustsql.standby",
+                "or set the replica up again with `rustsql replica-init`",
+            )),
+            _ => None,
+        });
+    for (lsn, witness, remedy) in [retained, marked].into_iter().flatten() {
+        if lsn > reached {
+            return Err(StorageError::CorruptWal(format!(
+                "rustsql.db and rustsql.wal are older than {witness}: they end at LSN {reached}, but {witness} knows of a commit at LSN {lsn}. Put back the files that belong together, {remedy}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_database_file_present(dir: &Path) -> Result<(), StorageError> {
     let db = dir.join(crate::storage::pager::DB_FILE_NAME);
     if std::fs::metadata(&db).is_ok_and(|m| m.len() > 0) {
@@ -868,6 +911,45 @@ fn check_database_file_present(dir: &Path) -> Result<(), StorageError> {
             left.join(", "),
         ),
     )))
+}
+
+/// A power failure during the first start can leave Page 0 in part, or as zeros of its length, and
+/// no later start would get past it. Nothing was committed to such a database: the log is written
+/// only after that page is synced, and nothing else is beside it yet. It is emptied, to be made
+/// again. Anything else is left for the checks to report.
+fn discard_half_made_database(
+    dir: &Path,
+    pages: &mut FilePageStore,
+    log: &FileWalStore,
+) -> Result<(), StorageError> {
+    let len = pages.raw_len()?;
+    let beside = [
+        "rustsql.auth",
+        crate::runtime_config::AUTO_CNF_FILE,
+        crate::storage::wal::WAL_ARCHIVE_CONFIG_FILE,
+        replwal::REPLICATION_WAL_DIR,
+        standby::STANDBY_MARKER_FILE,
+    ];
+    if len == 0
+        || len > PAGE_SIZE as u64
+        || !log.is_empty()?
+        || beside.iter().any(|name| dir.join(name).exists())
+    {
+        return Ok(());
+    }
+    let mut page = std::fs::read(dir.join(crate::storage::pager::DB_FILE_NAME))?;
+    let whole = page.len() == PAGE_SIZE;
+    page.resize(PAGE_SIZE, 0);
+    // What is there is of a new database, or was never written: the magic, and no second page.
+    let magic = &page[SUPERBLOCK_MAGIC_OFFSET..SUPERBLOCK_MAGIC_OFFSET + 8];
+    let ours = magic.iter().zip(FILE_MAGIC).all(|(&b, m)| b == 0 || b == m);
+    let alone = u32::from_le_bytes(page[48..52].try_into().expect("four bytes")) <= 1;
+    let zeros = page.iter().all(|&b| b == 0);
+    if zeros || (!whole && ours && alone) {
+        pages.truncate_pages(0)?;
+        pages.sync_all()?;
+    }
+    Ok(())
 }
 
 /// What is left to do to flush the pages of a checkpoint.
@@ -1116,6 +1198,7 @@ impl PersistentStore {
         let effective_archive_dir = config.wal_archive_dir.clone();
         wal::check_log_present(dir)?;
         let wal_store = FileWalStore::open(dir)?;
+        discard_half_made_database(dir, &mut page_store, &wal_store)?;
         let (mut store, _report) = Self::open_with_stores_inner(
             Box::new(page_store),
             Box::new(wal_store),
@@ -1141,11 +1224,14 @@ impl PersistentStore {
             // Not on the first binding: until then a new archive is an empty directory.
             if persisted.is_some() {
                 let (generation, ..) = store.wal.wal_generation_and_len();
-                wal::mark_wal_archive(
-                    arch_dir,
-                    store_tid_hex.as_deref().unwrap_or_default(),
-                    generation,
-                )?;
+                let timeline = store_tid_hex.as_deref().unwrap_or_default();
+                match wal::mark_wal_archive(arch_dir, timeline, generation) {
+                    // The next start writes it.
+                    Err(StorageError::DiskFull(reason)) => crate::log::storage_error(&format!(
+                        "the WAL archive is full, it could not be marked: {reason}"
+                    )),
+                    marked => marked?,
+                }
             }
             let need_save = match &persisted {
                 None => true,
@@ -1298,8 +1384,28 @@ impl PersistentStore {
             )?);
         }
 
+        if let Some(dir) = data_dir {
+            let replica_log = config.standby_mode.then_some(report.wal_generation);
+            check_not_behind(dir, pager.superblock(), report.last_lsn, replica_log)?;
+        }
+        // The archive has a segment only once the database has all of it. A log that has no
+        // commit yet does not show an older database; the archive does.
+        let sb = pager.superblock();
+        if !report.needs_wal_init
+            && sb.checkpoint_lsn > 0
+            && let Some(last) = existing_archived.as_ref().and_then(|a| a.last())
+            && last.wal_generation < report.wal_generation
+            && last.last_commit_lsn > report.last_lsn.max(sb.checkpoint_lsn)
+        {
+            return Err(StorageError::CorruptWal(format!(
+                "rustsql.db is older than its WAL archive: it was checkpointed at LSN {}, but the archive has commits up to LSN {}. Restore a backup and replay the archive",
+                sb.checkpoint_lsn, last.last_commit_lsn
+            )));
+        }
+
         let mut wal_generation = report.wal_generation;
         let mut seed_commit_ts_us = report.last_commit_ts_us;
+        let mut unfinished = None;
         if report.needs_wal_init {
             if let Some(ref archived) = existing_archived
                 && pager.superblock().checkpoint_lsn > 0
@@ -1347,10 +1453,38 @@ impl PersistentStore {
             if let Some(dir) = data_dir.filter(|dir| replwal::is_enabled(dir)) {
                 replwal::retain_segment(dir, wal_generation, &wal_store.read_all()?);
             }
-            wal_generation = wal_generation
+            let next = wal_generation
                 .checked_add(1)
                 .ok_or_else(|| StorageError::CorruptWal("WAL generation exhausted".into()))?;
-            wal_store.reset(&WalHeader::new(wal_generation).encode())?;
+            // Page 0 first: the LSN of the checkpoint's frame would be given out again if the
+            // new log were all that told how far the database had come.
+            let lsn = report.last_lsn.max(pager.superblock().checkpoint_lsn);
+            pager.superblock_mut().log_generation = next;
+            let header = WalHeader::new(next).encode();
+            let recycled = pager
+                .checkpoint_flush(lsn)
+                .and_then(|()| wal_store.prepare_reset(&header))
+                .and_then(|()| wal_store.reset(&header));
+            match recycled {
+                Ok(()) => wal_generation = next,
+                // The database opens, and reads; the rest is done once there is room.
+                Err(StorageError::DiskFull(reason)) => {
+                    let prep = PreparedCheckpointRecycle::found_in_log(wal_generation, next, lsn);
+                    unfinished = Some((prep, reason));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        // Page 0 notes that the database has a log, once that is durably there. From then on a
+        // start without one is refused, also before the first checkpoint.
+        let sb = pager.superblock();
+        if !config.standby_mode && sb.checkpoint_lsn == 0 && sb.log_generation == 0 {
+            wal_store.sync_all()?;
+            pager.superblock_mut().log_generation = wal_generation;
+            match pager.checkpoint_flush(0) {
+                Ok(()) | Err(StorageError::DiskFull(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
         if seed_commit_ts_us.is_none()
             && let Some(ref archived) = existing_archived
@@ -1419,6 +1553,10 @@ impl PersistentStore {
             data_dir: None,
             standby_mode: config.standby_mode,
         };
+        if let Some((prep, reason)) = unfinished {
+            store.wal.defer_checkpoint(prep, &reason);
+            store.checkpoint_deferred(prep);
+        }
         if !config.standby_mode
             && store.has_pending_drops()
             && let Err(err) = store.reclaim_all_pending_drops()
@@ -6108,6 +6246,10 @@ impl PersistentStore {
                 self.wal.complete_disk_full_abort(ticket_ids, reason);
                 Ok(false)
             }
+            WalPublishAction::FinishCheckpoint => {
+                self.finish_unfinished_checkpoint()?;
+                Ok(false)
+            }
             WalPublishAction::Halt { ticket_ids, reason } => {
                 self.mark_halted(reason.clone());
                 self.staged.clear();
@@ -6370,14 +6512,15 @@ impl PersistentStore {
 
     /// Performs a complete crash-safe checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint`
     /// frame + sync -> Page 0 `checkpoint_lsn = cp_frame_lsn` + sync -> WAL recycle) on a
-    /// single-owner `&mut PersistentStore`.
+    /// single-owner `&mut PersistentStore`. [`StorageError::DiskFull`] leaves the store usable.
     pub fn checkpoint(&mut self) -> Result<(), StorageError> {
         self.check_halted()?;
+        self.finish_unfinished_checkpoint()?;
         let synced_lsn = self.wal.synced_lsn();
         let did_flush = match self.checkpoint_flush_only(synced_lsn) {
             Ok(flushed) => flushed,
             Err(err) => {
-                if !matches!(err, StorageError::WalHalted(_)) {
+                if !matches!(err, StorageError::WalHalted(_) | StorageError::DiskFull(_)) {
                     let reason = err.to_string();
                     self.mark_halted(reason.clone());
                     self.wal.complete_halt(Vec::new(), reason);
@@ -6391,22 +6534,66 @@ impl PersistentStore {
         let prep = match self.wal.append_checkpoint_frame_and_sync(synced_lsn) {
             Ok(prep) => prep,
             Err(err) => {
-                self.mark_halted(err.to_string());
+                if !matches!(err, StorageError::DiskFull(_)) {
+                    self.mark_halted(err.to_string());
+                }
                 return Err(err);
             }
         };
-        if let Err(err) = self.checkpoint_flush_replicated(prep.cp_frame_lsn, prep.new_gen) {
-            let reason = err.to_string();
-            self.mark_halted(reason.clone());
-            self.wal.complete_halt(Vec::new(), reason);
-            return Err(err);
-        }
-        if let Err(err) = self.wal.finish_checkpoint_recycle(prep) {
-            self.mark_halted(err.to_string());
+        if let Err(err) = self.write_page0_and_recycle(prep) {
+            if matches!(err, StorageError::DiskFull(_)) {
+                self.checkpoint_deferred(prep);
+            }
             return Err(err);
         }
         self.mark_wal_recycled();
         Ok(())
+    }
+
+    /// The last steps of a checkpoint. Without room for them the coordinator keeps the log, and
+    /// this can be called again; any other failure halts it.
+    fn write_page0_and_recycle(
+        &mut self,
+        prep: PreparedCheckpointRecycle,
+    ) -> Result<(), StorageError> {
+        match self.checkpoint_flush_replicated(prep.cp_frame_lsn, prep.new_gen) {
+            Ok(()) => {}
+            Err(StorageError::DiskFull(reason)) => {
+                self.wal.defer_checkpoint(prep, &reason);
+                return Err(StorageError::DiskFull(reason));
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                self.mark_halted(reason.clone());
+                self.wal.complete_halt(Vec::new(), reason);
+                return Err(err);
+            }
+        }
+        self.wal.finish_checkpoint_recycle(prep).inspect_err(|err| {
+            if !matches!(err, StorageError::DiskFull(_)) {
+                self.mark_halted(err.to_string());
+            }
+        })
+    }
+
+    /// Finishes a checkpoint that found no room for Page 0 or for the next log before.
+    fn finish_unfinished_checkpoint(&mut self) -> Result<(), StorageError> {
+        match self.wal.unfinished_checkpoint() {
+            Some(prep) => {
+                self.check_halted()?;
+                self.write_page0_and_recycle(prep)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Notes in memory that the commits from here on go to the log after the checkpoint, which
+    /// is not there yet: see [`WalCoordinator::defer_checkpoint`].
+    pub(crate) fn checkpoint_deferred(&mut self, prep: PreparedCheckpointRecycle) {
+        let superblock = self.pager.superblock_mut();
+        superblock.checkpoint_lsn = prep.cp_frame_lsn;
+        superblock.log_generation = prep.new_gen;
+        self.mark_wal_recycled();
     }
 
     /// Creates a new persistent table with its own B+ tree root page and commits it durably via WAL.

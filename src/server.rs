@@ -743,7 +743,7 @@ impl LoopbackServer {
         }
         // A stop file left from before is not a request. The catalog holds the directory's lock.
         if let Some(dir) = &config.data_dir {
-            let _ = std::fs::remove_file(dir.join(STOP_FILE_NAME));
+            let _ = crate::storage::disk::remove_file(dir.join(STOP_FILE_NAME));
         }
         Self::bind_configured(config, catalog, tls_config)
     }
@@ -839,11 +839,14 @@ impl LoopbackServer {
                 "--wal-archive-dir cannot be used on a standby replica (--replica-of)",
             ));
         }
-        // A seeded standby has no accounts before its first start.
+        // A seeded standby has no accounts before its first start, and its Page 0 is its
+        // primary's: its marker says whether it had them.
         if let Some(dir) = &config.data_dir
-            && !standby_mode
             && !config.new_accounts
-            && catalog.has_accounts()
+            && match standby_mode {
+                true => crate::storage::standby::had_accounts(dir),
+                false => catalog.has_accounts(),
+            }
             && !dir.join("rustsql.auth").exists()
         {
             return Err(io::Error::new(
@@ -911,10 +914,12 @@ impl LoopbackServer {
                 );
             }
         }
-        if config.data_dir.is_some() && !standby_mode {
-            catalog
-                .note_accounts()
-                .map_err(|err| io::Error::other(err.to_string()))?;
+        if let Some(dir) = &config.data_dir {
+            match standby_mode {
+                true => crate::storage::standby::note_accounts(dir),
+                false => catalog.note_accounts(),
+            }
+            .map_err(|err| io::Error::other(err.to_string()))?;
         }
 
         let tls_enabled = tls_config.is_some();
@@ -1317,7 +1322,7 @@ impl LoopbackServer {
                 return requested_by;
             }
             if let Some(file) = stop_file.as_ref().filter(|file| file.exists()) {
-                let _ = std::fs::remove_file(file);
+                let _ = crate::storage::disk::remove_file(file);
                 return format!("{STOP_FILE_NAME} in the data directory");
             }
             thread::sleep(Duration::from_millis(100));

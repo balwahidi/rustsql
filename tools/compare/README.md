@@ -42,6 +42,7 @@ found most of the bugs in `docs/audit/`. Nothing here is part of the product or 
 | `node perf2.cjs 34100 [filter]` | Speed of each kind of query next to MySQL (`ROWS=100000`) |
 | `./rebench.sh <binary> 34100` | The shorter benchmark for one build |
 | `probe_storage.rs` | Damaged pages and logs; see its first lines |
+| `python3 strace_disk.py [--keep]` | Whether every write, creation, rename, unlink, truncation and sync of the server's directories goes through `src/storage/disk.rs`, which the power-loss tests watch: compares what that sees with `strace -f` of the real binary. Needs only Linux, `strace` and Python |
 
 A fuzzer that finds something prints the seed and the query. Reduce the query, then add it to `tests/`
 with the result that MySQL gives.

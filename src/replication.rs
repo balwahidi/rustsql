@@ -3759,6 +3759,8 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
         .read_page(0, &mut page0)
         .map_err(SqlError::from)?;
     let (mut sb, hdr) = Superblock::decode_without_size_check(&page0).map_err(SqlError::from)?;
+    crate::storage::check_not_behind(dir, &sb, report.last_lsn, Some(report.wal_generation))
+        .map_err(SqlError::from)?;
     let promoted_lsn = report.last_lsn.max(sb.checkpoint_lsn).max(hdr.lsn);
     // Pre-check WAL generation overflow BEFORE modifying Page 0 or WAL.
     let new_wal_gen = report
@@ -3790,7 +3792,8 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
     sb.timeline_id = new_tid;
     sb.log_generation = new_wal_gen;
     // The accounts of a standby are its own, and it has none before its first start.
-    sb.has_accounts = dir.join("rustsql.auth").exists();
+    sb.has_accounts =
+        dir.join("rustsql.auth").exists() || crate::storage::standby::had_accounts(dir);
     sb.generation = sb.generation.saturating_add(1);
     let new_page0 = sb.encode_page();
     page_store
