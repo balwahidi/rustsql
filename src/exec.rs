@@ -5187,7 +5187,12 @@ fn coerce_eval_to_i128_int(
             .trim()
             .parse::<i128>()
             .or_else(|_| DecimalVal::parse_str(s.trim()).map(DecimalVal::to_i128_rounded))
-            .map_err(|_| ignore::no_number(s, col, row_num)),
+            // Too large for any column, so out of the range of this one.
+            .or_else(|problem| match problem {
+                crate::decimal::OVERFLOW if s.trim_start().starts_with('-') => Ok(i128::MIN),
+                crate::decimal::OVERFLOW => Ok(i128::MAX),
+                _ => Err(ignore::no_number(s, col, row_num)),
+            }),
         EvalValue::Bytes(b) => bytes_to_u64_be(b)
             .map(i128::from)
             .ok_or_else(|| SqlError::out_of_range(&col.name, row_num)),
@@ -5501,7 +5506,14 @@ fn finalize_decimal_for_col(
     strict_mode: bool,
 ) -> Result<Value, SqlError> {
     match d.rescale(precision, scale) {
-        Ok(rescaled) => Ok(Value::Decimal(rescaled)),
+        Ok(rescaled) => {
+            // MySQL notes that digits were rounded off.
+            if d.scale() > scale && rescaled.cmp_numeric(d) != std::cmp::Ordering::Equal {
+                let note = SqlError::data_truncated(&col.name, row_num);
+                crate::stmt_env::note(note.errno, note.message);
+            }
+            Ok(Value::Decimal(rescaled))
+        }
         Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
         Err(_) => {
             let most = DecimalVal::most(precision, scale, d.is_negative());
@@ -5854,6 +5866,14 @@ fn coerce_to_column_type(
             }
             EvalValue::Text(ref s) => match DecimalVal::parse_str(s) {
                 Ok(d) => finalize_decimal_for_col(d, precision, scale, col, row_num, strict_mode),
+                Err(crate::decimal::OVERFLOW) if strict_mode => {
+                    Err(SqlError::out_of_range(&col.name, row_num))
+                }
+                Err(crate::decimal::OVERFLOW) => {
+                    let negative = s.trim_start().starts_with('-');
+                    let most = DecimalVal::most(precision, scale, negative);
+                    Ok(Value::Decimal(most))
+                }
                 Err(_) => Err(SqlError::type_error(
                     format!(
                         "Incorrect decimal value: '{s}' for column '{}' at row {row_num}",

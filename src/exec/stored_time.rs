@@ -1,7 +1,7 @@
 //! What a `TIME`, `DATE`, `DATETIME`, `TIMESTAMP` or `YEAR` column stores of a value.
 
 use super::functions::datetime::round_to;
-use super::temporal_delimiters::has_exponent;
+use super::temporal_delimiters::{LongNumber, has_exponent, long_number};
 use super::{
     EvalValue, bytes_to_u64_be, coerce_eval_to_i128_int, convert, datetime_to_ymdhms_us,
     days_to_ymd,
@@ -66,7 +66,6 @@ pub(super) fn time(
     };
     // Whether a value that is no time looks like one, with parts that are too large.
     let mut like_time = true;
-    let mut negative = false;
     let parsed = match value {
         EvalValue::Time(us) => return stored(*us),
         EvalValue::DateTime(us) => return stored(us.rem_euclid(MICROS_PER_DAY)),
@@ -89,11 +88,18 @@ pub(super) fn time(
             if text.trim().is_empty() || has_exponent(&text) {
                 return Ok(Value::Time(0));
             }
-            negative = text.trim_start().starts_with('-');
             like_time = text
                 .trim_start()
                 .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | ':'));
-            parse_time(&text)
+            match long_number(&text) {
+                Some(LongNumber::Nothing) => return Ok(Value::Time(0)),
+                Some(LongNumber::Time(parsed)) => parsed,
+                Some(LongNumber::Moment) => {
+                    like_time = false;
+                    parse_time(&text).filter(|p| p.micros.abs() < MAX_TIME)
+                }
+                None => parse_time(&text),
+            }
         }
     };
     match parsed {
@@ -127,7 +133,6 @@ pub(super) fn time(
         (Some(p), _) => p.micros,
         (None, Some(true)) => -MAX_TIME,
         (None, Some(false)) => MAX_TIME,
-        (None, None) if negative && too_large => -MAX_TIME,
         (None, None) => 0,
     })
 }
@@ -155,13 +160,7 @@ pub(super) fn moment(
     // The fraction of the last second can round past the last day.
     let us = with_digits(us, col);
     if us >= END_OF_TIME_US {
-        return Err(SqlError::new(
-            ErrorCategory::TypeError,
-            1441,
-            "22008",
-            "Datetime function: datetime field overflow".to_owned(),
-            None,
-        ));
+        return Err(SqlError::datetime_overflow());
     }
     if date {
         return Ok(Value::Date(us.div_euclid(MICROS_PER_DAY) as i32));

@@ -183,7 +183,7 @@ async function run(c, temp, from, value, to, strict) {
     if (m.source !== r.source) {
       // Not a matter of `ALTER TABLE`, but it must not go unnoticed.
       inserts++;
-    } else if (/0000-00-00|'[0-9]{4}-00|-00 /.test(m.outcome)) {
+    } else if (/0000-00-00|'[0-9]{4}-00|-00[ ']/.test(m.outcome)) {
       zeroDates++;
       return;
     }

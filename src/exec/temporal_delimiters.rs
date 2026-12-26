@@ -3,8 +3,9 @@
 
 use super::{EvalValue, convert};
 use crate::catalog::ColumnDef;
+use crate::error::SqlError;
 use crate::stmt_env;
-use crate::temporal::parse_time;
+use crate::temporal::{ParsedTime, parse_datetime, parse_time, time_from_number};
 use crate::types::{ColumnType, MICROS_PER_DAY};
 
 /// Whether a time is written as a number with an exponent, such as `12e5`.
@@ -17,6 +18,37 @@ pub(super) fn has_exponent(text: &str) -> bool {
     };
     let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
     exponent.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// A time of ten digits or more without delimiters.
+pub(super) enum LongNumber {
+    /// Beyond 32 bits, and too short for a date: zero, with nothing said.
+    Nothing,
+    /// `HHHHHHMMSS`, which is more than any time.
+    Time(Option<ParsedTime>),
+    /// Twelve digits and more are a date with a time.
+    Moment,
+}
+
+pub(super) fn long_number(text: &str) -> Option<LongNumber> {
+    let text = text.trim();
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = &unsigned[digits..];
+    if digits < 10 || !(rest.is_empty() || rest.starts_with('.')) {
+        return None;
+    }
+    if digits >= 12 {
+        return Some(LongNumber::Moment);
+    }
+    let Ok(number) = unsigned[..digits].parse::<u32>() else {
+        return Some(LongNumber::Nothing);
+    };
+    let sign = if text.starts_with('-') { -1 } else { 1 };
+    Some(LongNumber::Time(time_from_number(
+        sign * i128::from(number),
+        0,
+    )))
 }
 
 /// A delimiter that MySQL deprecates.
@@ -123,6 +155,25 @@ pub(super) fn for_column<'a>(
         // The fraction of the last second of a day rounds to `24:00:00`, not to midnight.
         EvalValue::Time(0) if parse_time(&text).is_some_and(|p| p.micros == MICROS_PER_DAY) => {
             EvalValue::Time(MICROS_PER_DAY)
+        }
+        // A date of at most ten characters is not converted, but can have a time.
+        EvalValue::Text(text) if col.col_type == T::Date => {
+            let timed = parse_datetime(&text)
+                .is_some_and(|p| !p.truncated && (p.hour, p.minute, p.second) != (0, 0, 0));
+            if timed {
+                let (code, message) = if strict {
+                    let message = format!(
+                        "Incorrect date value: '{text}' for column '{}' at row {row}",
+                        col.name
+                    );
+                    (1292, message)
+                } else {
+                    let note = SqlError::data_truncated(&col.name, row);
+                    (note.errno, note.message)
+                };
+                stmt_env::note(code, message);
+            }
+            EvalValue::Text(text)
         }
         value => value,
     }

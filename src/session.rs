@@ -54,6 +54,7 @@ mod alter_numbering;
 mod alter_plan;
 mod alter_statement;
 mod alter_syntax;
+mod alter_text;
 mod alter_trial;
 mod bulk_load;
 mod column_access;

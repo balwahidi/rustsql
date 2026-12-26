@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use super::alter_copy::copies_varchar;
+use super::alter_text;
 use super::sql_value_to_eval_value;
 use crate::catalog::ColumnDef;
 use crate::error::{ErrorCategory, SqlError};
@@ -12,7 +13,24 @@ use crate::exec::ignore::{ignored_default, numeric_prefix};
 use crate::exec::{EvalValue, coerce_for_column, stores_times_as_text, temporal_text};
 use crate::json::{JsonValue, parse_json};
 use crate::stmt_env;
-use crate::types::{ColumnType, DecimalVal, Value, bit_to_be_bytes, format_f64, normalize_f64};
+use crate::temporal::parse_datetime;
+use crate::types::{
+    ColumnType, DecimalVal, MICROS_PER_DAY, Value, bit_to_be_bytes, format_f64, normalize_f64,
+};
+
+/// `10000-01-01 00:00:00`, the first moment that no `DATETIME` holds.
+const END_OF_TIME_US: i64 = 253_402_300_800_000_000;
+
+/// The text of a number for a date column. `101112.7` is read here as a date and a time.
+fn packed(text: String) -> EvalValue<'static> {
+    let timed = parse_datetime(&text)
+        .filter(|p| p.has_time && !p.truncated && text.contains('.'))
+        .and_then(|p| p.micros());
+    match timed {
+        Some(us) => EvalValue::DateTime(us),
+        None => EvalValue::Text(Cow::Owned(text)),
+    }
+}
 
 /// What column `to` holds after the change for a value that column `from` holds. `copies` says
 /// whether MySQL copies the rows, or could change the table in place.
@@ -78,8 +96,72 @@ fn field_value<'v>(
 ) -> Result<EvalValue<'v>, SqlError> {
     use ColumnType as T;
     let plain = || sql_value_to_eval_value(value.clone());
+    if let Value::DateTime(us) = value
+        && (to.col_type.is_integer() || matches!(to.col_type, T::Year | T::Bit(_)))
+        && us.saturating_add(500_000) >= END_OF_TIME_US
+    {
+        // Rounded to a number, the last half second is past the last day, and the time is lost.
+        let error = SqlError::datetime_overflow();
+        if strict {
+            return Err(error);
+        }
+        stmt_env::warn(error.errno, error.message);
+        let midnight = Value::DateTime(us - us.rem_euclid(MICROS_PER_DAY));
+        let number = time_for_number_column(sql_value_to_eval_value(midnight), T::BigInt);
+        return Ok(number);
+    }
     let digits = |s: String| EvalValue::Text(Cow::Owned(s));
     Ok(match (value, to.col_type) {
+        (Value::Text(_) | Value::Bytes(_), T::Decimal { .. }) => {
+            alter_text::decimal(text.unwrap_or_default(), from, to, row, strict)?
+        }
+        (Value::Text(_) | Value::Bytes(_), T::Bit(_)) => {
+            alter_text::bit(text.unwrap_or_default(), from, strict)?
+        }
+        (Value::Bytes(bytes), t)
+            if !matches!(t, T::Binary(_) | T::VarBinary(_) | T::Blob | T::Json) =>
+        {
+            alter_text::of_binary(bytes, to, row, strict)?
+        }
+        // A fraction after the digits of a date is the time.
+        (
+            Value::Float(_) | Value::Float32(_) | Value::Decimal(_),
+            T::Date | T::DateTime | T::Timestamp,
+        ) => packed(value.to_string()),
+        // Numbers and members are copied into moments and times as their text.
+        (
+            Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::UInt(_)
+            | Value::Decimal(_)
+            | Value::Float32(_)
+            | Value::Float(_)
+            | Value::Enum { .. }
+            | Value::Set { .. },
+            T::Date | T::DateTime | T::Timestamp | T::Time,
+        ) => digits(value.to_string()),
+        (Value::Bit { value, .. }, T::Date | T::DateTime | T::Timestamp) => {
+            digits(value.to_string())
+        }
+        (Value::Bit { value, .. }, T::Time) => EvalValue::UInt(*value),
+        // The day of that time of today, the last half second counting for the next.
+        (Value::Time(time), T::Date) => {
+            let now = stmt_env::get().now_us;
+            let us = now - now.rem_euclid(MICROS_PER_DAY) + time + 500_000;
+            if us.rem_euclid(MICROS_PER_DAY) >= 1_000_000 {
+                let note = SqlError::data_truncated(&to.name, row);
+                stmt_env::note(note.errno, note.message);
+            }
+            EvalValue::Date(us.div_euclid(MICROS_PER_DAY) as i32)
+        }
+        // A negative time keeps its bits.
+        (Value::Time(_), T::Bit(_)) => match time_for_number_column(plain(), T::BigInt) {
+            EvalValue::Int(number) => EvalValue::UInt(number as u64),
+            number => number,
+        },
+        (Value::Date(_), T::Enum | T::Set) => digits(value.to_string()),
         // The number that the digits spell, and not the year of the date.
         (Value::Date(_) | Value::DateTime(_) | Value::Time(_), T::Year | T::Bit(_)) => {
             time_for_number_column(plain(), T::BigInt)
@@ -92,15 +174,6 @@ fn field_value<'v>(
             digits(from.format_value_text(value))
         }
         (Value::Year(year), T::Time | T::Bit(_)) => EvalValue::Int(i128::from(*year)),
-        (Value::Float(_) | Value::Float32(_), T::Time) => {
-            let number = match value {
-                Value::Float(f) => *f,
-                Value::Float32(f) => f64::from(*f),
-                _ => 0.0,
-            };
-            DecimalVal::parse_str(&format_f64(normalize_f64(number)))
-                .map_or_else(|_| plain(), EvalValue::Decimal)
-        }
         (Value::Decimal(number), T::Enum | T::Set) => digits(number.to_string()),
         (
             Value::TinyInt(_)
@@ -127,7 +200,6 @@ fn field_value<'v>(
         (Value::Bit { value, width }, T::Blob | T::Text) => {
             EvalValue::RawStringBytes(Cow::Owned(bit_to_be_bytes(*value, *width)))
         }
-        (Value::Bit { value, .. }, T::Time) => EvalValue::UInt(*value),
         (Value::Bit { value, .. }, T::Char(_) | T::Varchar(_) | T::Binary(_) | T::VarBinary(_)) => {
             digits(value.to_string())
         }
