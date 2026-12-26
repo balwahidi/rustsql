@@ -217,7 +217,7 @@ fn date_of(kind: ParamKind, place: Option<Place>, value: &Value) -> Option<Value
                     } else {
                         value_to_eval(value)
                     };
-                    if n == 0.0 {
+                    if n.trunc() == 0.0 {
                         i64::MIN
                     } else {
                         convert::place_of_number(&value)?
@@ -272,6 +272,26 @@ fn time_of(value: &Value) -> Option<Value> {
 /// list what is no year matches nothing. A bound of `BETWEEN` is not wrapped, but a negative
 /// integer is a very large one.
 fn year(value: &Value, place: Place) -> Option<Value> {
+    // A fraction is cut off, but nothing below the year 1 or so becomes the year 0.
+    if !matches!(value, Value::Text(_))
+        && let Some(n) = number(value).filter(|n| n.fract() != 0.0)
+    {
+        let whole = n.trunc();
+        let year = if n < 0.0 || whole > 2155.0 {
+            return None;
+        } else if whole >= 1901.0 {
+            match place {
+                Place::Low => n.ceil() as i64,
+                Place::Item => -1,
+                _ => whole as i64,
+            }
+        } else if whole == 0.0 && place == Place::Order {
+            0
+        } else {
+            NO_YEAR
+        };
+        return Some(Value::BigInt(year));
+    }
     let n = match value {
         Value::Text(text) => convert::number_prefix(text).value as i64,
         value => number(value)? as i64,
@@ -323,8 +343,12 @@ impl ParamKind {
             | Value::UInt(_)
             | Value::Year(_)
             | Value::Bit { .. } => !(is_integer || is_number || is_temporal),
-            Value::Decimal(_) => !(self == Self::Decimal || self == Self::Double || is_temporal),
-            Value::Float(_) | Value::Float32(_) => !(self == Self::Double || is_temporal),
+            Value::Decimal(_) => {
+                !(matches!(self, Self::Decimal | Self::Double | Self::Year) || is_temporal)
+            }
+            Value::Float(_) | Value::Float32(_) => {
+                !(matches!(self, Self::Double | Self::Year) || is_temporal)
+            }
             Value::Date(_) => !matches!(self, Self::Date | Self::DateTime),
             Value::DateTime(_) => !matches!(self, Self::DateTime | Self::Time),
             Value::Time(_) => !matches!(self, Self::DateTime | Self::Time),
@@ -447,8 +471,9 @@ impl ParamType {
             }
             // Prepared again, a result does not read it as a time either.
             (ParamKind::Time, _) if !again => match time_of(value) {
-                // In a list it equals no time.
+                // In a list it equals no time, and a string compares as one that is written.
                 None if place == Some(Place::Item) => Some(Value::Time(NO_TIME)),
+                Some(_) if place == Some(Place::Item) && matches!(value, Value::Text(_)) => None,
                 read => or_null(read),
             },
             (ParamKind::Year, _) if !again => year(value, place?),
