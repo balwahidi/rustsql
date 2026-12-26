@@ -373,6 +373,38 @@ fn old_snapshots_read_rows_that_later_commits_changed() {
 }
 
 #[test]
+fn a_row_with_the_key_of_an_earlier_row_of_its_insert() {
+    on_both(|sc| {
+        let mut s = session(sc);
+        let primary = "INSERT INTO t VALUES ('a',1), ('b',2), ('a',3)";
+        let unique = "INSERT INTO t VALUES ('c',4), ('d',5), ('e',4)";
+        check(
+            &mut s,
+            &[
+                (
+                    "CREATE TABLE t (id VARCHAR(5) PRIMARY KEY, a INT, UNIQUE KEY (a))",
+                    "0/",
+                ),
+                (primary, "E1062"),
+                (unique, "E1062"),
+                ("BEGIN", "0/"),
+                (primary, "E1062"),
+                (unique, "E1062"),
+                ("SELECT COUNT(*) FROM t", "0"),
+                ("COMMIT", "0/"),
+                ("CREATE TABLE u (id INT PRIMARY KEY, a INT)", "0/"),
+                ("INSERT INTO u VALUES (1,1), (2,2), (1,3)", "E1062"),
+                (
+                    "INSERT INTO u SELECT a, a FROM u",
+                    "0/Records: 0  Duplicates: 0  Warnings: 0",
+                ),
+                ("SELECT COUNT(*) FROM u", "0"),
+            ],
+        );
+    });
+}
+
+#[test]
 fn a_unique_key_over_a_column_that_is_not_assigned_is_checked() {
     on_both(|sc| {
         let mut s = session(sc);
