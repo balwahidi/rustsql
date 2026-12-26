@@ -13,7 +13,7 @@ pub const DATA_DIR: &str = "db";
 /// The table that [`go_on`] writes to.
 const PROBE: &str = "pl_probe";
 
-fn rows(session: &mut Session, sql: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+pub fn rows(session: &mut Session, sql: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     match session.execute_one(sql) {
         Ok(QueryOutput::Rows { columns, rows, .. }) => Ok((
             columns.iter().map(|c| c.name.clone()).collect(),
@@ -93,12 +93,21 @@ fn quoted(columns: &[String]) -> String {
     quoted.join(", ")
 }
 
-/// Each table of the current database: its definition and its rows by primary key. With
-/// `checked`, also that every index finds the same rows and that `CHECK TABLE` is content.
+/// The views and triggers of the current database, and each table: its definition and its rows
+/// by primary key. With `checked`, also that every index finds the same rows and that
+/// `CHECK TABLE` is content.
 pub fn state(session: &mut Session, checked: bool) -> Result<State, String> {
     let mut state = State::new();
-    for table in rows(session, "SHOW TABLES")?.1 {
-        let table = &table[0];
+    for trigger in rows(session, "SHOW TRIGGERS")?.1 {
+        state.insert(format!("trigger {}", trigger[0]), trigger[1..5].join("|"));
+    }
+    for table in rows(session, "SHOW FULL TABLES")?.1 {
+        let (table, kind) = (&table[0], &table[1]);
+        if kind == "VIEW" {
+            let view = rows(session, &format!("SHOW CREATE VIEW `{table}`"))?.1;
+            state.insert(format!("view {table}"), view[0][1].clone());
+            continue;
+        }
         state.insert(format!("table {table}"), definition(session, table)?);
         let indexes = indexes(session, table)?;
         let primary = indexes
@@ -168,7 +177,7 @@ pub fn state(session: &mut Session, checked: bool) -> Result<State, String> {
     Ok(state)
 }
 
-fn open(dir: &Path) -> Result<Session, String> {
+pub fn open(dir: &Path) -> Result<Session, String> {
     Session::open(dir).map_err(|err| format!("the database does not open: {err}"))
 }
 
@@ -187,15 +196,29 @@ pub struct Steps<'a> {
     ledger: &'a Ledger,
     /// What the database holds after the last step.
     pub state: State,
+    read: ReadState,
+}
+
+/// Reads the facts that the steps of a workload are about.
+pub type ReadState = fn(&mut Session) -> Result<State, String>;
+
+fn all_of_it(session: &mut Session) -> Result<State, String> {
+    state(session, false)
 }
 
 impl<'a> Steps<'a> {
-    pub fn new(mut session: Session, ledger: &'a Ledger) -> Self {
-        let state = state(&mut session, false).expect("read the database");
+    pub fn new(session: Session, ledger: &'a Ledger) -> Self {
+        Steps::reading(session, ledger, all_of_it)
+    }
+
+    /// Steps of which `read` tells what they changed.
+    pub fn reading(mut session: Session, ledger: &'a Ledger, read: ReadState) -> Self {
+        let state = read(&mut session).expect("read the database");
         Steps {
             session,
             ledger,
             state,
+            read,
         }
     }
 
@@ -206,7 +229,7 @@ impl<'a> Steps<'a> {
         for sql in statements {
             run(&mut self.session, sql.as_ref());
         }
-        let after = state(&mut self.session, false).expect("read the database");
+        let after = (self.read)(&mut self.session).expect("read the database");
         let change = difference(&self.state, &after);
         self.ledger.confirm(step, change);
         self.state = after;

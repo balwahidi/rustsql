@@ -10,6 +10,8 @@ mod disk_model;
 mod harness;
 #[path = "power_loss/negative.rs"]
 mod negative;
+#[path = "power_loss/schema.rs"]
+mod schema;
 #[path = "power_loss/sql.rs"]
 mod sql;
 #[path = "power_loss/workloads.rs"]
@@ -40,4 +42,19 @@ fn checkpoint() {
 #[test]
 fn creation() {
     assert_no_loss(&workloads::CREATION);
+}
+
+#[test]
+fn ddl() {
+    assert_no_loss(&schema::DDL);
+}
+
+#[test]
+fn alter() {
+    assert_no_loss(&schema::ALTER);
+}
+
+#[test]
+fn load_data() {
+    assert_no_loss(&schema::LOAD_DATA);
 }

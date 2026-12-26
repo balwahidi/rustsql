@@ -12,7 +12,7 @@ use crate::harness::{Ledger, Normal, Workload};
 use crate::sql::{self, DATA_DIR, Steps, row_fact, row_key, run};
 
 /// A workload of SQL on the data directory `root/db`.
-const fn sql_workload(
+pub const fn sql_workload(
     name: &'static str,
     setup: fn(&Path),
     work: fn(&Path, &Ledger, u64),
@@ -32,16 +32,16 @@ const fn sql_workload(
     }
 }
 
-fn session(catalog: &SharedCatalog) -> Session {
+pub fn session(catalog: &SharedCatalog) -> Session {
     Session::with_shared_catalog(SessionConfig::default(), catalog.clone())
 }
 
-fn open(root: &Path) -> SharedCatalog {
+pub fn open(root: &Path) -> SharedCatalog {
     SharedCatalog::open(root.join(DATA_DIR)).expect("open the database")
 }
 
 /// Creates the database with what these statements make, before the recording.
-fn prepare(root: &Path, statements: &[&str]) {
+pub fn prepare(root: &Path, statements: &[&str]) {
     let catalog = open(root);
     let mut session = session(&catalog);
     for sql in statements {
@@ -51,7 +51,7 @@ fn prepare(root: &Path, statements: &[&str]) {
 
 /// A text of `len` bytes in which each part says where it belongs, so that a mix of old and new
 /// shows.
-fn text(tag: u64, len: usize) -> String {
+pub fn text(tag: u64, len: usize) -> String {
     let mut text = String::with_capacity(len + 16);
     let mut part = 0;
     while text.len() < len {
@@ -137,7 +137,13 @@ fn group_commit(root: &Path, ledger: &Ledger, seed: u64) {
 }
 
 /// Commits `transactions` transactions of one to three rows of its own to `g`.
-fn committer(catalog: &SharedCatalog, ledger: &Ledger, thread: u64, transactions: u64, seed: u64) {
+pub fn committer(
+    catalog: &SharedCatalog,
+    ledger: &Ledger,
+    thread: u64,
+    transactions: u64,
+    seed: u64,
+) {
     let mut session = session(catalog);
     let mut rng = Rng(seed ^ (thread << 32));
     let mut own: Vec<u64> = Vec::new();
