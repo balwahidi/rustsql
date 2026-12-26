@@ -129,6 +129,12 @@ impl TempTables {
         if by_us == 0 {
             return Ok(());
         }
+        // The keys are made from the new values with the offset that these are at, which is not
+        // the one of the running statement if that rewrites a table.
+        let _env = stmt_env::enter(stmt_env::StmtEnv {
+            tz_offset_us: offset_us,
+            ..stmt_env::get()
+        });
         let shift = |table: &mut Table| {
             if !stmt_env::has_timestamp(&table.schema.columns) {
                 return Ok(());

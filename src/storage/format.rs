@@ -992,7 +992,7 @@ pub fn decode_escaped_str(bytes: &[u8], pos: &mut usize) -> Result<String, Stora
 
 /// A `DATETIME`-shaped value of a column of type `col_type` as stored: `TIMESTAMP` is kept in UTC.
 #[inline]
-fn stored_us(col_type: ColumnType, us: i64) -> i64 {
+pub(crate) fn stored_us(col_type: ColumnType, us: i64) -> i64 {
     if col_type == ColumnType::Timestamp {
         us.saturating_sub(crate::stmt_env::tz_offset_us())
     } else {

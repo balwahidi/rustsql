@@ -72,7 +72,7 @@ use crate::storage::format::{
     encode_i128_key, encode_index_col_with_prefix, encode_index_prefix, encode_pk_locator,
     encode_raw_row_text_cells, encode_row, encode_u16_key, encode_u64_key, leading_index_col_slice,
     next_prefix_key, pack_row_id, reconstruct_enum_label, reconstruct_set_label,
-    scan_raw_row_spans,
+    scan_raw_row_spans, session_us, stored_us,
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
@@ -293,7 +293,8 @@ fn encode_pk_cols(schema: &TableSchema, row: &[Value]) -> Result<Vec<u8>, Storag
     Ok(bytes)
 }
 
-/// Encodes a single typed primary key `Value` into raw B+ tree key bytes.
+/// Encodes a single typed primary key `Value` into raw B+ tree key bytes. The value is one of the
+/// session: the key of a `TIMESTAMP` is in UTC, as in all other keys.
 pub fn encode_raw_pk_val(col: &ColumnDef, val: &Value) -> Result<Vec<u8>, StorageError> {
     let col_type = col.col_type;
     match (col_type, val) {
@@ -318,7 +319,7 @@ pub fn encode_raw_pk_val(col: &ColumnDef, val: &Value) -> Result<Vec<u8>, Storag
         }
         (ColumnType::Date, Value::Date(days)) => Ok(encode_i32_key(*days).to_vec()),
         (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(us)) => {
-            Ok(encode_i64_key(*us).to_vec())
+            Ok(encode_i64_key(stored_us(col_type, *us)).to_vec())
         }
         (ColumnType::Time, Value::Time(us)) => Ok(encode_i64_key(*us).to_vec()),
         (ColumnType::Year, Value::Year(y)) => Ok(encode_u16_key(*y).to_vec()),
@@ -351,7 +352,7 @@ pub fn encode_raw_pk_val(col: &ColumnDef, val: &Value) -> Result<Vec<u8>, Storag
     }
 }
 
-/// Decodes raw primary B+ tree key bytes back into a typed `Value`.
+/// Decodes raw primary B+ tree key bytes back into a typed `Value`, as the session sees it.
 pub fn decode_raw_pk(col: &ColumnDef, bytes: &[u8]) -> Result<Value, StorageError> {
     let col_type = col.col_type;
     match col_type {
@@ -370,7 +371,10 @@ pub fn decode_raw_pk(col: &ColumnDef, bytes: &[u8]) -> Result<Value, StorageErro
             bytes, precision, scale,
         )?)),
         ColumnType::Date => Ok(Value::Date(decode_i32_key(bytes)?)),
-        ColumnType::DateTime | ColumnType::Timestamp => Ok(Value::DateTime(decode_i64_key(bytes)?)),
+        ColumnType::DateTime | ColumnType::Timestamp => Ok(Value::DateTime(session_us(
+            col_type,
+            decode_i64_key(bytes)?,
+        ))),
         ColumnType::Time => Ok(Value::Time(decode_i64_key(bytes)?)),
         ColumnType::Year => Ok(Value::Year(decode_u16_key(bytes)?)),
         ColumnType::Bit(width) => Ok(Value::Bit {

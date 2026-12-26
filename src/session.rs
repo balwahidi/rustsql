@@ -30736,7 +30736,10 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
     let write_buf = std::mem::take(&mut tx.write_buf);
     let write_bytes = write_buf.approx_bytes;
     let staged_epoch = tx.base_staged_epoch;
+    // The buffered rows are values of this session, and another thread may run `stage`.
+    let env = crate::stmt_env::get();
     let stage = move |sc: &SharedCatalog, cat: &mut Catalog| {
+        let _env = crate::stmt_env::enter(env);
         let Some(store) = cat.persistent_store_mut() else {
             let before_images = cat.apply_logical_write_buffer_in_memory(&write_buf)?;
             if before_images.is_empty() {

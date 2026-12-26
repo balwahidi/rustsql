@@ -1,5 +1,5 @@
-//! `CHECK TABLE` and `rustsql check`: every row can be read, and every index holds exactly the
-//! entries of the rows.
+//! `CHECK TABLE` and `rustsql check`: every row can be read and is stored under its primary key,
+//! and every index holds exactly the entries of the rows.
 
 use ring::digest::{Context, SHA256};
 
@@ -99,6 +99,10 @@ fn compare_indexes<P: PageAccess + ?Sized>(
     let has_row_ids = entry.layout_mode == TableLayoutMode::RowId;
     let has_pk_map = entry.pk_index_root_page != INVALID_PAGE_ID && !skipped.contains(&OLD_PRIMARY);
     let mut pk_map = Entries::default();
+    // In a clustered table the rows are stored under their primary keys.
+    let keys_rows =
+        entry.layout_mode == TableLayoutMode::Clustered && !skipped.contains(&OLD_PRIMARY);
+    let mut wrong_key = false;
     let mut indexes: Vec<(&IndexDef, Words)> = (schema.indexes.iter())
         .enumerate()
         .filter(|(position, _)| !skipped.contains(position))
@@ -110,6 +114,9 @@ fn compare_indexes<P: PageAccess + ?Sized>(
         let row_id = has_row_ids
             .then(|| decode_u64_key(primary_key))
             .transpose()?;
+        if keys_rows && encode_raw_pk(schema, &row)?.as_deref() != Some(primary_key) {
+            wrong_key = true;
+        }
         if has_pk_map {
             pk_map.add(
                 &encode_raw_pk(schema, &row)?.unwrap_or_default(),
@@ -134,7 +141,9 @@ fn compare_indexes<P: PageAccess + ?Sized>(
         Ok(true)
     };
     BTree::visit_range(pager, entry.root_page_id, None, true, None, true, visit)?;
-    if has_pk_map && Entries::of_tree(pager, entry.pk_index_root_page, visited)? != pk_map {
+    if wrong_key
+        || has_pk_map && Entries::of_tree(pager, entry.pk_index_root_page, visited)? != pk_map
+    {
         return Ok(Some("The primary key does not match the rows".to_owned()));
     }
     for (index, words) in indexes {
@@ -239,7 +248,10 @@ mod tests {
         };
         let position = index.map(position);
         let mut pager = OverlayPager::new(&mut store.pager, &store.staged_pages, &mut overlay);
+        // A clustered table has no tree of its own for the primary key: the rows are in it.
+        let clustered = entry.pk_index_root_page == INVALID_PAGE_ID;
         let old_root = match position {
+            None if clustered => entry.root_page_id,
             None => entry.pk_index_root_page,
             Some(n) => entry.schema.indexes[n].root_page_id,
         };
@@ -254,6 +266,7 @@ mod tests {
         let entries = Arc::make_mut(&mut overlay.staged_entries);
         let entry = Arc::make_mut(entries.get_mut(table).unwrap());
         match position {
+            None if clustered => entry.root_page_id = root,
             None => entry.pk_index_root_page = root,
             Some(n) => Arc::make_mut(&mut entry.schema).indexes[n].root_page_id = root,
         }
@@ -273,6 +286,8 @@ mod tests {
             "CREATE TABLE r (a VARCHAR(20) PRIMARY KEY, b INT, KEY b (b))",
             "INSERT INTO t (id, v, x) VALUES (1, 'abc', 'some words'), (2, NULL, NULL), (3, '', 'words')",
             "INSERT INTO r VALUES ('first name', 1), ('next name', 2), ('last name', 2)",
+            "CREATE TABLE c (at TIMESTAMP PRIMARY KEY, b INT, KEY b (b))",
+            "INSERT INTO c VALUES ('2024-01-01', 1), ('2024-01-02', 2)",
         ];
         let create = || {
             let mut session = Session::open(&dir).unwrap();
@@ -293,6 +308,8 @@ mod tests {
             ("t", Some("f")),
             ("r", None),
             ("r", Some("b")),
+            ("c", None),
+            ("c", Some("b")),
         ] {
             create();
             assert!(crate::admin::integrity_check(&dir).unwrap().ok);
