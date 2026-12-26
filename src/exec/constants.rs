@@ -534,7 +534,7 @@ pub(super) fn result_as_number(
     ) && choices::is_number_beside(other, number, expr)
         && !matches!(
             selected_constant(expr).unwrap_or(expr).kind,
-            ExprKind::Column { .. } | ExprKind::Placeholder(_)
+            ExprKind::Column { .. }
         )
     {
         *value = convert::temporal_number(value);

@@ -2768,9 +2768,14 @@ impl<'c> Compiler<'c> {
                     self.round_constant(low_expr, &mut low, &value);
                     self.round_constant(high_expr, &mut high, &value);
                 }
-                let mixed = if self
-                    .column_type(&value)
-                    .is_some_and(convert::reads_constants)
+                // A parameter has its type from when it was bound.
+                let has_parameter = [low_expr, high_expr]
+                    .iter()
+                    .any(|e| matches!(e.kind, ExprKind::Placeholder(_)));
+                let mixed = if !has_parameter
+                    && self
+                        .column_type(&value)
+                        .is_some_and(convert::reads_constants)
                     && !expr_has_any_column(low_expr)
                     && !expr_has_any_column(high_expr)
                 {
@@ -2994,6 +2999,13 @@ impl<'c> Compiler<'c> {
         if is_string_type(col_type) {
             convert::time_as_text(value);
         }
+        // A parameter that is still a number next to a date keeps its time of day.
+        if matches!(expr.kind, ExprKind::Placeholder(_))
+            && col_type == ColumnType::Date
+            && convert::has_time_of_day(value)
+        {
+            return;
+        }
         // Only what is written in the statement is a constant to the comparison.
         // To a year, a column of an outer query is a number like any other.
         if matches!(expr.kind, ExprKind::ScalarSubquery(_))
@@ -3124,14 +3136,17 @@ impl<'c> Compiler<'c> {
         }
     }
 
-    /// Whether a parameter next to a date column is no date, which the interpreter handles.
+    /// Whether a parameter next to a date column is no date, which the interpreter handles. A
+    /// `TIME` is none next to any date.
     fn is_no_date_parameter(&self, expr: &Expr<'_>, value: &Node<'_>, other: &Node<'_>) -> bool {
-        matches!(expr.kind, ExprKind::Placeholder(_))
-            && matches!(
+        if !matches!(expr.kind, ExprKind::Placeholder(_)) {
+            return false;
+        }
+        matches!(value, Node::Const(EvalValue::Time(_))) && self.column_type(other).is_none()
+            || matches!(
                 self.column_type(other),
                 Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
-            )
-            && matches!(value, Node::Const(v) if convert::stored_moment(v).is_none())
+            ) && matches!(value, Node::Const(v) if convert::stored_moment(v).is_none())
     }
 
     /// `column op constant` for integers.

@@ -1,12 +1,45 @@
-//! The types of the parameters of a prepared statement.
+//! The types of the parameters of a prepared statement, and what a value that is sent becomes.
 //!
 //! As in MySQL, the place of a `?` gives it a type when the statement is prepared, which the client
-//! is told. Some clients choose by it how they send a value.
+//! is told (some clients choose by it how they send a value). In a comparison, `BETWEEN` or `IN`
+//! (also of rows), in `CASE`, `IF`, `IFNULL`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` and in a
+//! function it is the type of the first operand that has one; parameters alone are text, and a
+//! condition is an integer. Arithmetic has rules of its own.
 //!
-//! A string bound to a number is read as one where that changes a result: `'2.50' + id` is a
-//! `DOUBLE`, but `? + id` with the same string is an exact number. Those places are arithmetic,
-//! `ROUND`, `TRUNCATE`, the functions that return one of their arguments, and `LIMIT`. A parameter
-//! that is compared with a column also reads some numbers in another way than a constant does.
+//! A value of another kind than the type makes MySQL prepare the statement again, with the types
+//! of the values that are sent. A string or `NULL` does so only for a `DATE`:
+//!
+//! | type of the place        | prepared again for a value that is                      |
+//! |--------------------------|---------------------------------------------------------|
+//! | integer, `YEAR`          | `DECIMAL`, `DOUBLE`, date, datetime, time               |
+//! | `DECIMAL`                | `DOUBLE`, date, datetime, time                          |
+//! | `DOUBLE`                 | date, datetime, time                                    |
+//! | `DATE`                   | datetime, time, a string or number with a time of day   |
+//! | `DATETIME`, `TIMESTAMP`  | (nothing)                                               |
+//! | `TIME`                   | date                                                    |
+//! | text, binary             | integer, `DECIMAL`, `DOUBLE`, date, datetime, time      |
+//!
+//! Otherwise each value is converted to the type of its place:
+//!
+//! - To a number: a string is the number that it starts with, or 0.
+//! - To a date: a number or a string is the date that it spells, or `NULL` if it spells none. For
+//!   `<=>` such a value equals nothing. A day after the end of its month keeps its place in an
+//!   order and equals no date. A `TIME` is the zero date (the comparison does that).
+//! - To a time: a number or a string is the time that it spells, or `NULL`; a date and time is its
+//!   time of day.
+//! - To a `YEAR`: see [`year`].
+//!
+//! Prepared again, the values stay what they are and compare as such constants would, but: a date
+//! and time next to a `DATE` keeps its time of day, a `TIME` next to a date is the zero date, a
+//! date next to a number is the number of its digits, and a whole `DOUBLE` next to an integer
+//! column is that integer. Where the other operands of a comparison are of different kinds (a
+//! date and a number, a date and a time), the values are read as they are. Results of `CASE`, `IF` and the like still read whole dates as dates.
+//! For a `BETWEEN` of dates see `dates_of_parameters`.
+//!
+//! In a strict session a statement that stores rows fails for a string that is not wholly a value
+//! of its type, where it reads it. Such a string stays as it is.
+//!
+//! Arithmetic takes the value as it is sent. A value that is stored is converted by its column.
 
 use super::*;
 use crate::ast::{LimitClause, LimitParam};
@@ -66,25 +99,31 @@ impl From<ColumnType> for ParamKind {
 const INTEGER: ParamKind = ParamKind::Integer { unsigned: false };
 const COUNT: ParamKind = ParamKind::Integer { unsigned: true };
 
-/// What a string that is bound to a parameter becomes.
+/// How the value that is sent for a parameter is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TextAs {
-    Text,
-    /// The number, if it is one. MySQL uses the number that other text starts with, or 0, and
-    /// warns.
-    Number,
-    /// The integer that it starts with, or 0.
+enum Reads {
+    /// As it is sent: a value that is stored, or read as text.
+    Sent,
+    /// The integer that a string starts with, or 0: `LIMIT`.
     Count,
+    /// By arithmetic: a string that is a number is that number if the type is exact.
+    Number,
+    /// As a value of its type, in the result of `IF`, `CASE`, `COALESCE` and the like.
+    Result,
+    /// By `NULLIF`, which gives what it cannot read, and a date as a date.
+    Nullif,
+    /// As a value of its type, in a comparison.
+    Compared(Place),
 }
 
-/// Where a parameter is compared with a column.
+/// Where a parameter is in a comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     /// `=` or `<>`.
     Equality,
     /// `<=>`.
     NullSafe,
-    /// `<`, `<=`, `>` or `>=`.
+    /// `<`, `<=`, `>` or `>=`, and what a `BETWEEN` compares.
     Order,
     /// The bounds of a `BETWEEN`.
     Low,
@@ -96,7 +135,7 @@ enum Place {
 }
 
 impl Place {
-    /// Whether the parameter is all that the column is compared with.
+    /// Whether the parameter is all that the other operand is compared with.
     fn is_alone(self) -> bool {
         matches!(
             self,
@@ -154,86 +193,150 @@ fn end_of_month_before(value: &Value) -> Option<i64> {
     Some((i64::from(last) + 1) * MICROS_PER_DAY - 1)
 }
 
-/// What a number, or a string of one, that is bound to a parameter stands for next to a column,
-/// if that is not what the same constant in the statement stands for:
-///
-/// - Next to a `YEAR` one or two digits are no year, and a string of zeros is the year 0.
-/// - Next to a `DATE` a number keeps its time, and a day after the end of its month stands there.
-///   Eight digits or less have no time, which only `IN` sees for a fraction.
-/// - Next to a `TIME` a number that is no time matches nothing.
-/// - Next to an integer a whole `DOUBLE` is that integer, as in the statement.
-fn compared_value(column: ColumnType, place: Place, value: &Value) -> Option<Value> {
-    let is_text = matches!(value, Value::Text(_));
-    match column {
-        ColumnType::Year => {
-            let n = number(value)?;
-            let whole = n.trunc();
-            if n < 0.0 || whole > 2155.0 {
-                None
-            } else if whole >= 1901.0 {
-                let year = match place {
-                    Place::Low => n.ceil(),
-                    Place::Item if n != whole => return None,
-                    _ => whole,
-                };
-                Some(Value::BigInt(year as i64))
-            } else if n == 0.0 || whole == 0.0 && place == Place::Order {
-                Some(Value::BigInt(0))
-            } else {
-                Some(Value::BigInt(NO_YEAR))
-            }
-        }
-        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
-            if let Some(end) = end_of_month_before(value) {
-                return match place {
-                    Place::Item => None,
-                    Place::Equality | Place::NullSafe | Place::OnlyItem => Some(Value::BigInt(0)),
-                    _ => Some(Value::DateTime(end)),
-                };
-            }
-            if is_text {
+/// The date that a value spells, for a parameter of type `DATE` or `DATETIME` (`kind`). A date
+/// with a zero month or day is the moment before its month.
+fn date_of(kind: ParamKind, place: Option<Place>, value: &Value) -> Option<Value> {
+    let micros = match value {
+        Value::Date(days) => i64::from(*days) * MICROS_PER_DAY,
+        Value::DateTime(micros) => *micros,
+        _ => match end_of_month_before(value) {
+            Some(end) => match place? {
+                Place::Item => return None,
+                Place::Equality | Place::NullSafe | Place::OnlyItem => i64::MIN,
+                _ => end,
+            },
+            None => match value {
+                Value::Text(text) => convert::compared_moment(text)?.micros,
+                value => {
+                    let n = number(value)?;
+                    // A number of eight digits or less has no time.
+                    let value = if n.abs() < 1e8 {
+                        EvalValue::Int(n.trunc() as i128)
+                    } else {
+                        value_to_eval(value)
+                    };
+                    if n == 0.0 {
+                        i64::MIN
+                    } else {
+                        convert::place_of_number(&value)?
+                    }
+                }
+            },
+        },
+    };
+    // A result shows no date with a zero month or day.
+    if place.is_none() && !convert::is_moment(micros) {
+        return None;
+    }
+    let is_day = micros != i64::MIN && micros.rem_euclid(MICROS_PER_DAY) == 0;
+    Some(if kind == ParamKind::Date && is_day {
+        Value::Date(micros.div_euclid(MICROS_PER_DAY) as i32)
+    } else {
+        Value::DateTime(micros)
+    })
+}
+
+/// Beyond the range of `TIME`.
+const NO_TIME: i64 = 1000 * 3_600_000_000;
+
+/// The time that a value spells, for a parameter of type `TIME`.
+fn time_of(value: &Value) -> Option<Value> {
+    let time = match value {
+        Value::Time(time) => *time,
+        Value::DateTime(micros) => micros.rem_euclid(MICROS_PER_DAY),
+        Value::Date(_) => 0,
+        Value::Text(text) => {
+            if !text.bytes().any(|b| b.is_ascii_digit()) || text.contains(['e', 'E']) {
                 return None;
             }
-            let n = number(value)?;
-            if (0.0..1.0).contains(&n) {
-                return place.is_alone().then_some(Value::BigInt(0));
-            }
-            // A number of eight digits or less has no time.
-            let value = match column {
-                ColumnType::Date if n < 1e8 && !matches!(place, Place::Item | Place::OnlyItem) => {
-                    return None;
-                }
-                _ if n < 1e8 => EvalValue::Int(n as i128),
-                _ => value_to_eval(value),
-            };
-            convert::stored_moment(&value).map(Value::DateTime)
+            crate::temporal::parse_time(text)?.micros
         }
-        ColumnType::Time => {
-            let n = number(value)?;
-            let time = match value {
-                Value::Text(text) if text.contains(['e', 'E']) => None,
-                Value::Text(text) => crate::temporal::parse_time(text).map(|t| t.micros),
-                _ if place.is_alone() => convert::time_of_number(n),
-                _ => return None,
-            };
-            match (time, value) {
-                (Some(time), Value::Text(_)) => Some(Value::Time(time)),
-                (Some(_), _) => None,
-                // `NULL <=> NULL` is true.
-                (None, _) => (place != Place::NullSafe).then_some(Value::Null),
+        value => {
+            let number = number(value)?;
+            let time = convert::time_of_number(number)?;
+            // The fraction of a date and time written as a number.
+            match number >= 1e10 {
+                true => time + (number.fract() * 1e6).round() as i64,
+                false => time,
             }
         }
-        column if column.is_integer() => match value {
-            Value::Float(f) if f.fract() == 0.0 && place.is_alone() => {
-                let whole = *f as i128;
-                i64::try_from(whole)
-                    .map(Value::BigInt)
-                    .or_else(|_| u64::try_from(whole).map(Value::UInt))
-                    .ok()
+    };
+    Some(Value::Time(time))
+}
+
+/// What an integer or a string that is bound to a `YEAR` stands for. One and two digits are no
+/// year, and only the number 0 is the year 0. Alone against a year, MySQL compares the value times
+/// 13 in the 18 bits that its packed dates have for year and month, so large numbers wrap. In a
+/// list what is no year matches nothing. A bound of `BETWEEN` is not wrapped, but a negative
+/// integer is a very large one.
+fn year(value: &Value, place: Place) -> Option<Value> {
+    let n = match value {
+        Value::Text(text) => convert::number_prefix(text).value as i64,
+        value => number(value)? as i64,
+    };
+    let is_year = |n: i64| n == 0 || (1901..=2155).contains(&n);
+    let year = match place {
+        Place::Low | Place::High if n < 0 && !matches!(value, Value::Text(_)) => i64::MAX,
+        Place::Low | Place::High if n < 0 || n > 2155 || is_year(n) => n,
+        Place::Low | Place::High => NO_YEAR,
+        Place::Item if is_year(n) => n,
+        Place::Item => -1,
+        _ => {
+            let packed = (n.wrapping_mul(13) << 46) >> 46;
+            let year = packed / 13;
+            if packed < 0 {
+                -1
+            } else if packed % 13 != 0 && (1901..2155).contains(&year) {
+                return Some(Value::Float(packed as f64 / 13.0));
+            } else if year > 2155 || packed % 13 == 0 && is_year(year) {
+                year
+            } else {
+                NO_YEAR
             }
-            _ => None,
-        },
-        _ => None,
+        }
+    };
+    Some(Value::BigInt(year))
+}
+
+impl ParamKind {
+    /// Whether a value makes MySQL prepare the statement again, see the table above.
+    fn refuses(self, value: &Value) -> bool {
+        if self == Self::Date && has_time_of_day(value) {
+            return true;
+        }
+        let is_number = matches!(self, Self::Decimal | Self::Double);
+        let is_integer = matches!(self, Self::Integer { .. } | Self::Year);
+        let is_temporal = matches!(self, Self::Date | Self::DateTime | Self::Time);
+        match value {
+            Value::Null
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::Json(_)
+            | Value::Enum { .. }
+            | Value::Set { .. } => false,
+            Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::UInt(_)
+            | Value::Year(_)
+            | Value::Bit { .. } => !(is_integer || is_number || is_temporal),
+            Value::Decimal(_) => !(self == Self::Decimal || self == Self::Double || is_temporal),
+            Value::Float(_) | Value::Float32(_) => !(self == Self::Double || is_temporal),
+            Value::Date(_) => !matches!(self, Self::Date | Self::DateTime),
+            Value::DateTime(_) => !matches!(self, Self::DateTime | Self::Time),
+            Value::Time(_) => !matches!(self, Self::DateTime | Self::Time),
+        }
+    }
+}
+
+/// Whether a string or a number is read as a date and time.
+fn has_time_of_day(value: &Value) -> bool {
+    match value {
+        Value::Text(text) => convert::compared_moment(text).is_some_and(|m| m.has_time),
+        // More digits than a date has.
+        value => number(value)
+            .is_some_and(|n| n >= 1e8 && convert::place_of_number(&value_to_eval(value)).is_some()),
     }
 }
 
@@ -241,35 +344,150 @@ fn compared_value(column: ColumnType, place: Place, value: &Value) -> Option<Val
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParamType {
     pub kind: ParamKind,
-    text_as: TextAs,
-    /// The column that it is compared with, see [`compared_value`].
-    beside: Option<(ColumnType, Place)>,
+    reads: Reads,
+    /// The column that it is compared with.
+    column: Option<ColumnType>,
 }
 
 impl ParamType {
-    /// Whether the parameter is the one of a `LIMIT`.
-    pub(crate) fn is_count(self) -> bool {
-        self.text_as == TextAs::Count
+    fn new(kind: ParamKind, reads: Reads) -> Self {
+        Self {
+            kind,
+            reads,
+            column: None,
+        }
     }
 
-    fn bind(self, value: &mut Value) {
-        if let Some((column, place)) = self.beside {
-            if let Some(compared) = compared_value(column, place, value) {
-                *value = compared;
+    /// Whether the parameter is the one of a `LIMIT`.
+    pub(crate) fn is_count(self) -> bool {
+        self.reads == Reads::Count
+    }
+
+    /// Gives `value` what it stands for. `again`: the statement is prepared again. `strict`: a
+    /// statement that fails for a value that cannot be read, which therefore stays.
+    fn bind(self, value: &mut Value, again: bool, strict: bool) {
+        let place = match self.reads {
+            Reads::Sent => return,
+            Reads::Count => {
+                if let Value::Text(text) = value {
+                    *value = Value::UInt(leading_count(text));
+                }
+                return;
             }
-            return;
-        }
-        let Value::Text(text) = value else {
-            return;
-        };
-        match self.text_as {
-            TextAs::Text => {}
-            TextAs::Number => {
-                if let Ok(number) = DecimalVal::parse_str(text) {
+            Reads::Number => {
+                if let Value::Text(text) = value
+                    && let Ok(number) = DecimalVal::parse_str(text)
+                {
                     *value = self.number(number);
                 }
+                return;
             }
-            TextAs::Count => *value = Value::UInt(leading_count(text)),
+            Reads::Result => None,
+            Reads::Compared(place) => Some(place),
+            Reads::Nullif if matches!(self.kind, ParamKind::Date | ParamKind::DateTime) => {
+                if let Some(date) = date_of(ParamKind::Date, None, value) {
+                    *value = date;
+                }
+                return;
+            }
+            Reads::Nullif => None,
+        };
+        if strict && self.cannot_read(value) {
+            return;
+        }
+        if let Some(converted) = self.converted(place, value, again) {
+            *value = converted;
+        }
+    }
+
+    /// The value of a parameter that is compared (`place`) or a result, if it is not as sent.
+    fn converted(self, place: Option<Place>, value: &Value, again: bool) -> Option<Value> {
+        // Prepared again, comparisons take the values as they are.
+        let as_sent = again && place.is_some();
+        let null_safe = place == Some(Place::NullSafe);
+        // What cannot be read is `NULL`. Prepared again it stays, and it does for `<=>`.
+        let or_null = |read: Option<Value>| read.or((!again && !null_safe).then_some(Value::Null));
+        match (self.kind, value) {
+            (_, Value::Null) => None,
+            // A `TIME` next to a date is for the comparison.
+            (ParamKind::Date | ParamKind::DateTime, Value::Time(_)) => None,
+            (ParamKind::Date | ParamKind::DateTime, Value::Date(_) | Value::DateTime(_))
+                if again =>
+            {
+                None
+            }
+            (ParamKind::Date | ParamKind::DateTime, _) if !as_sent => {
+                or_null(date_of(self.kind, place, value))
+            }
+            // In a list a column compares a date and time as such.
+            (ParamKind::Time, Value::DateTime(_)) if place == Some(Place::Item) => None,
+            // Prepared again, a number that writes a date and a time compares as one.
+            (ParamKind::Time, _)
+                if as_sent
+                    && !matches!(value, Value::Text(_))
+                    && number(value).is_some_and(|n| n >= 1e10) =>
+            {
+                date_of(ParamKind::DateTime, place, value)
+            }
+            // Prepared again, a result does not read it as a time either.
+            (ParamKind::Time, _) if !again => match time_of(value) {
+                // In a list it equals no time.
+                None if place == Some(Place::Item) => Some(Value::Time(NO_TIME)),
+                read => or_null(read),
+            },
+            (ParamKind::Year, _) if !again => year(value, place?),
+            (ParamKind::Integer { .. } | ParamKind::Decimal | ParamKind::Double, _) => {
+                if let Value::Float(f) = value
+                    && f.fract() == 0.0
+                    && place.is_some_and(Place::is_alone)
+                    && self.column.is_some_and(ColumnType::is_integer)
+                {
+                    let whole = *f as i128;
+                    return i64::try_from(whole)
+                        .map(Value::BigInt)
+                        .or_else(|_| u64::try_from(whole).map(Value::UInt))
+                        .ok();
+                }
+                match value {
+                    Value::Text(text) if !again => {
+                        let prefix = convert::number_prefix(text);
+                        // A comparison reads the start of a longer string by itself.
+                        if place.is_some() && (prefix.rest || prefix.digits.is_empty()) {
+                            return None;
+                        }
+                        if self.kind == ParamKind::Double {
+                            Some(Value::Float(prefix.value))
+                        } else {
+                            let number = DecimalVal::parse_str(prefix.digits)
+                                .unwrap_or_else(|_| DecimalVal::from_i128(0));
+                            Some(self.number(number))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a string is not wholly a value of the type.
+    fn cannot_read(self, value: &Value) -> bool {
+        let Value::Text(text) = value else {
+            return false;
+        };
+        match self.kind {
+            ParamKind::Date | ParamKind::DateTime => {
+                convert::compared_moment(text).is_none_or(|m| m.truncated)
+            }
+            ParamKind::Time => {
+                time_of(value).is_none()
+                    || crate::temporal::parse_time(text).is_none_or(|t| t.truncated)
+            }
+            ParamKind::Integer { .. } | ParamKind::Decimal | ParamKind::Double => {
+                let prefix = convert::number_prefix(text);
+                prefix.rest || prefix.digits.is_empty()
+            }
+            _ => false,
         }
     }
 
@@ -285,6 +503,20 @@ impl ParamType {
             _ => None,
         };
         integer.unwrap_or(Value::Decimal(number.with_wide_type()))
+    }
+}
+
+/// Whether the value of a parameter does not compare with a column as a value of its type does,
+/// so an index of the column cannot find the rows.
+pub(super) fn has_no_bound(column: ColumnType, value: &EvalValue<'_>) -> bool {
+    match (column, value) {
+        (_, EvalValue::Null) => false,
+        (ColumnType::Time, EvalValue::Time(time)) => *time == NO_TIME,
+        (ColumnType::Date, _) if convert::has_time_of_day(value) => true,
+        (ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp, _) => {
+            matches!(value, EvalValue::Time(_)) || convert::is_nowhere_among_dates(value)
+        }
+        _ => false,
     }
 }
 
@@ -314,13 +546,20 @@ pub struct ParamTypes {
     pub(crate) types: Vec<Option<ParamType>>,
     /// The version of the schema they were found with, or `None` to find them each time.
     pub(crate) schema: Option<u64>,
+    /// Whether the statement stores rows.
+    pub(crate) writes: bool,
 }
 
 /// Gives `params` the types that the statement was prepared with.
-pub(crate) fn bind_param_types(types: &[Option<ParamType>], params: &mut [Value]) {
+/// `strict`: the statement stores rows and the session is strict.
+pub(crate) fn bind_param_types(types: &[Option<ParamType>], params: &mut [Value], strict: bool) {
+    // MySQL gives an error for a value that `LIMIT` cannot take.
+    let again = types.iter().zip(params.iter()).any(|(param_type, value)| {
+        param_type.is_some_and(|t| !t.is_count() && t.kind.refuses(value))
+    });
     for (param_type, value) in types.iter().zip(params) {
         if let Some(param_type) = param_type {
-            param_type.bind(value);
+            param_type.bind(value, again, strict);
         }
     }
 }
@@ -330,12 +569,7 @@ pub(crate) fn describe_count(functions: &SessionFunctions, count: LimitParam) {
     if let LimitParam::Placeholder(index, _) = count
         && functions.collects_param_types()
     {
-        let param_type = ParamType {
-            kind: COUNT,
-            text_as: TextAs::Count,
-            beside: None,
-        };
-        functions.set_param_type(index, param_type, false);
+        functions.set_param_type(index, ParamType::new(COUNT, Reads::Count), false);
     }
 }
 
@@ -355,11 +589,7 @@ pub(super) fn check_limit(
 /// A parameter that is the value of a column has the type of the column.
 pub(crate) fn describe_value(functions: &SessionFunctions, column: &ColumnDef, value: &Expr<'_>) {
     if functions.collects_param_types() && is_open(value) {
-        let param_type = ParamType {
-            kind: column.col_type.into(),
-            text_as: TextAs::Text,
-            beside: None,
-        };
+        let param_type = ParamType::new(column.col_type.into(), Reads::Sent);
         give(functions, value, param_type, true);
     }
 }
@@ -401,7 +631,28 @@ fn give(functions: &SessionFunctions, expr: &Expr<'_>, param_type: ParamType, re
             give(functions, left, param_type, replace);
             give(functions, right, param_type, replace);
         }
+        ExprKind::FuncCall { name, args } => {
+            for value in chosen(name, args) {
+                give(functions, value, param_type, replace);
+            }
+        }
         _ => {}
+    }
+}
+
+/// The arguments of which a function gives one.
+fn chosen<'e, 'a>(name: &str, args: &'e [Expr<'a>]) -> &'e [Expr<'a>] {
+    let is = |function: &str| name.eq_ignore_ascii_case(function);
+    match args {
+        [_, values @ ..] if is("IF") => values,
+        values
+            if ["COALESCE", "IFNULL", "GREATEST", "LEAST"]
+                .into_iter()
+                .any(is) =>
+        {
+            values
+        }
+        _ => &[],
     }
 }
 
@@ -410,6 +661,36 @@ fn is_arithmetic(op: BinaryOp) -> bool {
         op,
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
     )
+}
+
+/// Dates, times, numbers and other values each compare among themselves in their own way.
+fn class(kind: ParamKind) -> u8 {
+    match kind {
+        ParamKind::Date | ParamKind::DateTime => 0,
+        ParamKind::Time => 1,
+        ParamKind::Integer { .. }
+        | ParamKind::Decimal
+        | ParamKind::Double
+        | ParamKind::Year
+        | ParamKind::Bit => 2,
+        _ => 3,
+    }
+}
+
+fn is_placeholder(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::Placeholder(_) => true,
+        ExprKind::UnaryPos(inner) => is_placeholder(inner),
+        _ => false,
+    }
+}
+
+/// The columns of a row.
+fn row<'e, 'a>(expr: &'e Expr<'a>) -> Option<&'e [Expr<'a>]> {
+    match &expr.kind {
+        ExprKind::FuncCall { name, args } if name.eq_ignore_ascii_case("ROW") => Some(args),
+        _ => None,
+    }
 }
 
 /// Whether the type of `expr` comes from what is around it: a parameter, or arithmetic with
@@ -421,6 +702,11 @@ fn is_open(expr: &Expr<'_>) -> bool {
         ExprKind::Binary { op, left, right } => {
             is_arithmetic(*op) && is_open(right) && is_open(left)
         }
+        // A function takes the type of the place for all of them.
+        ExprKind::FuncCall { name, args } => {
+            let values = chosen(name, args);
+            !values.is_empty() && values.iter().all(is_open)
+        }
         _ => false,
     }
 }
@@ -429,6 +715,7 @@ fn is_open(expr: &Expr<'_>) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct Context<'c, 's> {
     pub(super) scope: Option<&'c QueryScope>,
+    pub(super) aliases: Option<&'c AliasMap<'c>>,
     pub(super) store: Option<&'c QueryStore<'s>>,
     pub(super) outer: Option<&'c OuterScope<'c>>,
     pub(super) ctes: Option<&'c CteScope>,
@@ -441,8 +728,12 @@ pub(super) struct Context<'c, 's> {
 
 impl Context<'_, '_> {
     fn kind_of(&self, expr: &Expr<'_>) -> Option<ParamKind> {
+        let expr = choices::selected(expr, self.aliases);
         match &expr.kind {
             ExprKind::NullLit => return Some(ParamKind::Binary),
+            _ if self.gives_nullif_of_datetime(expr) => {
+                return Some(ParamKind::Text);
+            }
             ExprKind::FuncCall { name, args }
                 if rounds(name) && args.first().is_some_and(is_open) =>
             {
@@ -453,7 +744,40 @@ impl Context<'_, '_> {
         self.column_type(expr).map(ParamKind::from)
     }
 
+    /// MySQL prepares again for a datetime next to the `NULLIF` of one, as next to text, also
+    /// when another function or an interval sum gives the `NULLIF`.
+    fn gives_nullif_of_datetime(&self, expr: &Expr<'_>) -> bool {
+        let gives = |value: &Expr<'_>| self.gives_nullif_of_datetime(value);
+        match &choices::selected(expr, self.aliases).kind {
+            ExprKind::DateAddSub { base, .. } => gives(base),
+            ExprKind::Case {
+                when_clauses,
+                else_expr,
+                ..
+            } => {
+                when_clauses.iter().any(|(_, result)| gives(result))
+                    || else_expr.as_deref().is_some_and(gives)
+            }
+            ExprKind::FuncCall { name, args } if name.eq_ignore_ascii_case("NULLIF") => {
+                args.first().is_some_and(|first| {
+                    !is_open(first) && self.kind_of(first) == Some(ParamKind::DateTime)
+                })
+            }
+            ExprKind::FuncCall { name, args } => chosen(name, args).iter().any(gives),
+            _ => false,
+        }
+    }
+
     fn column_type(&self, expr: &Expr<'_>) -> Option<ColumnType> {
+        if let ExprKind::SelectRef(item) = expr.kind {
+            return match self.aliases?.items[item].kind {
+                ExpandedSelectKind::Expr(selected) => self.column_type(selected),
+                ExpandedSelectKind::ColumnGlobal(global) => {
+                    find_col_def_by_global(self.scope?, global).map(|(_, col)| col.col_type)
+                }
+                ExpandedSelectKind::Coalesced(_) => None,
+            };
+        }
         let inferred = infer_expr_type(
             expr,
             self.scope,
@@ -464,50 +788,95 @@ impl Context<'_, '_> {
             self.params,
             self.depth,
         );
-        inferred.ok().map(|(column, ..)| column)
+        match inferred {
+            Ok((column, ..)) => Some(column),
+            // A function of an alias, which cannot be inferred.
+            Err(_) => match &expr.kind {
+                ExprKind::FuncCall { name, args } => match &*name.to_ascii_uppercase() {
+                    "DATE" => Some(ColumnType::Date),
+                    "TIME" => Some(ColumnType::Time),
+                    "TIMESTAMP" => Some(ColumnType::DateTime),
+                    "COALESCE" | "IFNULL" | "GREATEST" | "LEAST" => {
+                        args.iter().find_map(|arg| self.column_type(arg))
+                    }
+                    _ => None,
+                },
+                ExprKind::UnaryPos(operand) => self.column_type(operand),
+                _ => None,
+            },
+        }
     }
 
     fn describe(&self, expr: &Expr<'_>, kind: ParamKind) {
-        self.give(expr, kind, TextAs::Text);
+        self.give(expr, ParamType::new(kind, Reads::Sent));
     }
 
-    fn give(&self, expr: &Expr<'_>, kind: ParamKind, text_as: TextAs) {
+    fn give(&self, expr: &Expr<'_>, mut param_type: ParamType) {
         if is_open(expr) {
-            let param_type = ParamType {
-                kind,
-                text_as,
-                beside: None,
-            };
+            // Arithmetic takes its values as they are sent.
+            if !is_placeholder(expr)
+                && matches!(
+                    param_type.reads,
+                    Reads::Result | Reads::Nullif | Reads::Compared(_)
+                )
+            {
+                param_type.reads = match expr.kind {
+                    ExprKind::FuncCall { .. } | ExprKind::Case { .. } => Reads::Result,
+                    _ => Reads::Sent,
+                };
+            }
             give(&self.ctx.config.functions, expr, param_type, false);
         }
     }
 
-    /// Notes the parameters that are compared with `column`, if that is a column.
-    fn compare<'e>(
-        &self,
-        column: &Expr<'_>,
-        others: impl IntoIterator<Item = &'e Expr<'e>>,
-        place: Place,
-    ) {
-        if !matches!(column.kind, ExprKind::Column { .. }) {
-            return;
-        }
-        let mut others = others
-            .into_iter()
-            .filter(|other| matches!(other.kind, ExprKind::Placeholder(_)))
-            .peekable();
-        if others.peek().is_none() {
-            return;
-        }
-        if let Some(column) = self.column_type(column) {
-            let param_type = ParamType {
-                kind: column.into(),
-                text_as: TextAs::Text,
-                beside: Some((column, place)),
-            };
-            for other in others {
-                give(&self.ctx.config.functions, other, param_type, false);
+    /// Notes the parameters among operands that are compared with each other.
+    fn compare(&self, operands: &[(&Expr<'_>, Place)]) {
+        // Rows compare their columns.
+        if let Some(width) = operands
+            .first()
+            .and_then(|(first, _)| row(first).map(<[_]>::len))
+            && (operands.iter()).all(|(e, _)| row(e).is_some_and(|row| row.len() == width))
+        {
+            for column in 0..width {
+                let operands: Vec<_> = (operands.iter())
+                    .filter_map(|&(e, place)| Some((&row(e)?[column], place)))
+                    .collect();
+                self.compare(&operands);
             }
+            return;
+        }
+        if !operands.iter().any(|(e, _)| is_open(e)) {
+            return;
+        }
+        let typed = operands.iter().map(|&(e, _)| e).find(|e| !is_open(e));
+        let kind = match typed {
+            Some(typed) => self.kind_of(typed).unwrap_or_default(),
+            None => ParamKind::Text,
+        };
+        let column = typed
+            .filter(|typed| matches!(typed.kind, ExprKind::Column { .. }))
+            .and_then(|typed| self.column_type(typed));
+        // A `BETWEEN` of operands of different kinds compares as numbers or strings, which read
+        // the values as they are.
+        let is_between = operands.iter().any(|&(_, place)| place == Place::Low);
+        let is_mixed = is_between
+            && operands.iter().any(|&(e, _)| {
+                choices::is_nullif(choices::selected(e, self.aliases))
+                    || !is_open(e)
+                        && !matches!(e.kind, ExprKind::NullLit)
+                        && class(self.kind_of(e).unwrap_or_default()) != class(kind)
+            });
+        for &(operand, place) in operands {
+            let reads = match typed {
+                Some(_) if !is_mixed => Reads::Compared(place),
+                _ => Reads::Sent,
+            };
+            let param_type = ParamType {
+                kind,
+                reads,
+                column,
+            };
+            self.give(operand, param_type);
         }
     }
 
@@ -515,7 +884,7 @@ impl Context<'_, '_> {
     fn share<'e>(
         &self,
         operands: impl Iterator<Item = &'e Expr<'e>> + Clone,
-        text_as: TextAs,
+        reads: Reads,
         otherwise: ParamKind,
     ) {
         if !operands.clone().any(is_open) {
@@ -527,13 +896,12 @@ impl Context<'_, '_> {
             None => otherwise,
         };
         let is_exact = matches!(kind, ParamKind::Integer { .. } | ParamKind::Decimal);
-        let text_as = if typed.is_some() && is_exact {
-            text_as
-        } else {
-            TextAs::Text
+        let reads = match reads {
+            Reads::Number if typed.is_none() || !is_exact => Reads::Sent,
+            reads => reads,
         };
         for operand in operands {
-            self.give(operand, kind, text_as);
+            self.give(operand, ParamType::new(kind, reads));
         }
     }
 
@@ -554,44 +922,39 @@ impl Context<'_, '_> {
             ExprKind::Not(inner) => self.describe(inner, INTEGER),
             ExprKind::Binary { op, left, right } => {
                 let operands = [left.as_ref(), right.as_ref()].into_iter();
-                match op {
+                let place = match op {
+                    BinaryOp::Eq | BinaryOp::Neq => Place::Equality,
+                    BinaryOp::NullSafeEq => Place::NullSafe,
+                    BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => Place::Order,
                     BinaryOp::And | BinaryOp::Or => {
                         operands.for_each(|operand| self.describe(operand, INTEGER));
+                        return;
                     }
-                    _ if is_arithmetic(*op) => self.share(operands, TextAs::Number, Double),
+                    _ if is_arithmetic(*op) => {
+                        self.share(operands, Reads::Number, Double);
+                        return;
+                    }
                     _ => {
-                        let place = match op {
-                            BinaryOp::Eq | BinaryOp::Neq => Some(Place::Equality),
-                            BinaryOp::NullSafeEq => Some(Place::NullSafe),
-                            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-                                Some(Place::Order)
-                            }
-                            _ => None,
-                        };
-                        if let Some(place) = place {
-                            self.compare(left, [right.as_ref()], place);
-                            self.compare(right, [left.as_ref()], place);
-                        }
-                        self.share(operands, TextAs::Text, Text);
+                        self.share(operands, Reads::Sent, Text);
+                        return;
                     }
-                }
+                };
+                self.compare(&[(left, place), (right, place)]);
             }
             ExprKind::Between {
                 expr, low, high, ..
             } => {
-                self.compare(expr, [low.as_ref()], Place::Low);
-                self.compare(expr, [high.as_ref()], Place::High);
-                let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
-                self.share(operands.into_iter(), TextAs::Text, Text);
+                self.compare(&[(expr, Place::Order), (low, Place::Low), (high, Place::High)]);
             }
             ExprKind::InList { expr, list, .. } => {
                 let place = match list.len() {
                     1 => Place::OnlyItem,
                     _ => Place::Item,
                 };
-                self.compare(expr, list, place);
-                let operands = std::iter::once(expr.as_ref()).chain(list);
-                self.share(operands, TextAs::Text, Text);
+                let operands: Vec<_> = std::iter::once((expr.as_ref(), Place::Equality))
+                    .chain(list.iter().map(|item| (item, place)))
+                    .collect();
+                self.compare(&operands);
             }
             ExprKind::Case {
                 operand,
@@ -601,13 +964,16 @@ impl Context<'_, '_> {
                 let conditions = when_clauses.iter().map(|(condition, _)| condition);
                 match operand {
                     Some(operand) => {
-                        let operands = std::iter::once(operand.as_ref()).chain(conditions);
-                        self.share(operands, TextAs::Text, Text);
+                        let operands: Vec<_> = std::iter::once(operand.as_ref())
+                            .chain(conditions)
+                            .map(|e| (e, Place::Equality))
+                            .collect();
+                        self.compare(&operands);
                     }
                     None => conditions.for_each(|c| self.describe(c, INTEGER)),
                 }
                 let results = when_clauses.iter().map(|(_, result)| result);
-                self.share(results.chain(else_expr.as_deref()), TextAs::Number, Text);
+                self.share(results.chain(else_expr.as_deref()), Reads::Result, Text);
             }
             ExprKind::Cast { expr, target } => {
                 let kind = match target {
@@ -652,7 +1018,7 @@ impl Context<'_, '_> {
                             self.describe(offset, INTEGER);
                         }
                         let values = args.iter().step_by(2);
-                        self.share(values, TextAs::Text, Text);
+                        self.share(values, Reads::Sent, Text);
                     }
                     _ => {}
                 }
@@ -668,17 +1034,23 @@ impl Context<'_, '_> {
                     self.describe(base, moved_kind(unit));
                     return;
                 }
-                if let Some((first, text_as, otherwise)) = shared_type(name) {
-                    self.share(args.iter().skip(first), text_as, otherwise);
+                if let Some((first, reads, otherwise)) = shared_type(name) {
+                    self.share(args.iter().skip(first), reads, otherwise);
                 }
                 for (index, arg) in args.iter().enumerate() {
                     if is_open(arg) {
-                        let text_as = if rounds(name) {
-                            TextAs::Number
+                        let kind = argument_kind(name, index);
+                        let reads = if rounds(name) {
+                            Reads::Number
+                        } else if matches!(
+                            kind,
+                            ParamKind::Date | ParamKind::DateTime | ParamKind::Time
+                        ) {
+                            Reads::Result
                         } else {
-                            TextAs::Text
+                            Reads::Sent
                         };
-                        self.give(arg, argument_kind(name, index), text_as);
+                        self.give(arg, ParamType::new(kind, reads));
                     }
                 }
             }
@@ -744,32 +1116,33 @@ fn rounds(name: &str) -> bool {
     name.eq_ignore_ascii_case("ROUND") || name.eq_ignore_ascii_case("TRUNCATE")
 }
 
-/// For a function whose arguments have one type: the first of them, how it reads strings, and the
+/// For a function whose arguments have one type: the first of them, how it reads values, and the
 /// type if all are parameters.
-fn shared_type(name: &str) -> Option<(usize, TextAs, ParamKind)> {
-    const SHARED: [(&str, usize, TextAs, ParamKind); 17] = [
-        ("IF", 1, TextAs::Number, ParamKind::Text),
-        ("COALESCE", 0, TextAs::Number, ParamKind::Text),
-        ("IFNULL", 0, TextAs::Number, ParamKind::Text),
-        ("GREATEST", 0, TextAs::Number, ParamKind::Text),
-        ("LEAST", 0, TextAs::Number, ParamKind::Text),
-        ("MOD", 0, TextAs::Number, ParamKind::Double),
-        ("DIV", 0, TextAs::Number, INTEGER),
-        ("NULLIF", 0, TextAs::Text, ParamKind::Text),
-        ("FIELD", 0, TextAs::Text, ParamKind::Text),
-        ("STRCMP", 0, TextAs::Text, ParamKind::Text),
-        ("TIMEDIFF", 0, TextAs::Text, ParamKind::Text),
-        ("ROW KEY", 0, TextAs::Text, ParamKind::Text),
-        ("&", 0, TextAs::Text, ParamKind::Binary),
-        ("|", 0, TextAs::Text, ParamKind::Binary),
-        ("^", 0, TextAs::Text, ParamKind::Binary),
-        ("<<", 0, TextAs::Text, ParamKind::Binary),
-        (">>", 0, TextAs::Text, ParamKind::Binary),
+fn shared_type(name: &str) -> Option<(usize, Reads, ParamKind)> {
+    use ParamKind::{Binary, Double, Text};
+    const SHARED: [(&str, usize, Reads, ParamKind); 17] = [
+        ("IF", 1, Reads::Result, Text),
+        ("COALESCE", 0, Reads::Result, Text),
+        ("IFNULL", 0, Reads::Result, Text),
+        ("GREATEST", 0, Reads::Result, Text),
+        ("LEAST", 0, Reads::Result, Text),
+        ("MOD", 0, Reads::Number, Double),
+        ("DIV", 0, Reads::Number, INTEGER),
+        ("NULLIF", 0, Reads::Nullif, Text),
+        ("FIELD", 0, Reads::Sent, Text),
+        ("STRCMP", 0, Reads::Sent, Text),
+        ("TIMEDIFF", 0, Reads::Sent, Text),
+        ("ROW KEY", 0, Reads::Sent, Text),
+        ("&", 0, Reads::Sent, Binary),
+        ("|", 0, Reads::Sent, Binary),
+        ("^", 0, Reads::Sent, Binary),
+        ("<<", 0, Reads::Sent, Binary),
+        (">>", 0, Reads::Sent, Binary),
     ];
     SHARED
         .iter()
         .find(|(function, ..)| function.eq_ignore_ascii_case(name))
-        .map(|&(_, first, text_as, otherwise)| (first, text_as, otherwise))
+        .map(|&(_, first, reads, otherwise)| (first, reads, otherwise))
 }
 
 /// The types of the arguments of the functions that read more than text. The letters after `*`
