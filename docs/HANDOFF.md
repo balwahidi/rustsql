@@ -139,6 +139,29 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Known problems
 
+Writes part of batch 1, stopped on 2026-12-26 before its reviews. None of its changes has had a complete review;
+the one of `AUTO_INCREMENT` and upserts was cut off without a result. In the order to go on:
+
+- Three tests fail, and MySQL 8.4.10 confirms what each of them expects. All come from the new code for `ALTER TABLE`:
+  - `ALTER TABLE f ADD KEY p (p)` gives 1061 if `p` is the index that a foreign key got by itself; MySQL replaces that index
+    (`a_new_key_replaces_the_index_of_a_foreign_key`, `src/session/alter_statement.rs`).
+  - `CREATE INDEX k ON t ((nosuch + 1))` where `k` exists gives 1061 before 1054, and also before 3758 and 3762
+    (`a_name_that_is_taken_is_found_before_a_wrong_column`, the same file).
+  - `MODIFY` of a `TIME` to `DATE` gives note 1265, in MySQL note 1292 (`a_time_becomes_that_time_of_today`).
+- Not tested: the conversions of `ALTER TABLE` have no tests of their own yet, only `tools/compare/alterfuzz.cjs` (34 of 21,854
+  differ, all in non-strict mode: to `ENUM`, `SET`, `JSON`, `FLOAT UNSIGNED` and `ascii`). They changed code that `INSERT`
+  and `UPDATE` use too (`src/temporal.rs`, note 1265 for a rounded `DECIMAL`): check that reads do not give that note.
+- `DELETE p, c FROM p JOIN c .. WHERE p.id < k` starts with the parent since `dc64cf3`, which has no test. Some joins of
+  equal cost still begin with another table than in MySQL.
+- `INSERT IGNORE ... SELECT ... ON DUPLICATE KEY UPDATE` whose update gives a child key without a parent: MySQL ignores
+  the row (1452 as a warning), here it is changed (`dmlfuzz.cjs --seed 9101`, round 2). Older than this part.
+- `INSERT INTO v (id) SELECT .. ` that reads no row gives 1423 for a view without a needed column; MySQL gives no error
+  (`dmlfuzz.cjs --seed 9102`, round 0). Older than this part.
+- Not begun: strict errors 1292 that depend on the rows read, `UPDATE ... LIMIT` and `UPDATE ... JOIN` with several matches,
+  which of two errors of a row is reported, `INSERT IGNORE` of a missing `NOT NULL` value into a table with a trigger (rows
+  can be lost: `dmlfuzz.cjs --seed 9003`, round 4), and `dmlfuzz.cjs` with several-table writes, deeper cascades and
+  concurrent inserts.
+
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
 
@@ -226,7 +249,6 @@ report and notes on how the code works are in `docs/audit/`.
 - One `ALTER TABLE` that renames a column of a foreign key and adds a `CHECK` over it gives 1846, not 3823.
 - Messages and warnings of DDL: 3144 for 3140 or 3156, 1264 for 1292, 1146 for 1049 or 1109 in a few places;
   warnings 124, 1356 and 1831 are missing; `COLUMN_DEFAULT` of view columns is `NULL`.
-- 18 of 743 strict conversions of `ALTER TABLE` differ, such as `DOUBLE` to `TIME` or text to `BIT`.
 - Zero dates and `SET_VAR` hints are not supported, and the planner does not use indexes over a prefix.
 - A foreign key over an `ENUM` or `SET` and a column of another kind (MySQL compares the member numbers): rows
   that an older version let in are compared by value. `MODIFY` of a `SET` of more than 32 members that a foreign
