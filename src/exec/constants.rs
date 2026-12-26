@@ -204,6 +204,22 @@ impl Constants<'_> {
 
     /// `x BETWEEN low AND high`: strings next to a date are compared one by one.
     fn bounds(&self, x: &Expr<'_>, bounds: [&Expr<'_>; 2], span: Span) -> Result<(), SqlError> {
+        // A TIME parameter supplies no calendar date. MySQL's range scan and
+        // row comparison disagree on this lower bound, even for the same rows.
+        if self.ctx.dml_target_db.is_some()
+            && self.is_condition()
+            && let ExprKind::Placeholder(i) = passed_on(bounds[0]).kind
+            && matches!(self.params.get(i), Some(Value::Time(_)))
+            && [x, bounds[1]].into_iter().all(|e| {
+                self.column(passed_on(e))
+                    .is_some_and(|(ty, _)| ty == ColumnType::DateTime)
+            })
+        {
+            return Err(SqlError::unsupported(
+                "Ambiguous TIME lower bound in DATETIME write range; bind a complete DATETIME",
+                Some(span),
+            ));
+        }
         let target = if self.ctx.config.functions.strict_writes() {
             passed_on(x)
         } else {
@@ -212,22 +228,6 @@ impl Constants<'_> {
         let Some((col_type, _)) = self.column(target) else {
             return Ok(());
         };
-        // A TIME parameter supplies no calendar date. MySQL's range scan and
-        // row comparison disagree on this lower bound, even for the same rows.
-        if self.ctx.dml_target_db.is_some()
-            && self.is_condition()
-            && col_type == ColumnType::DateTime
-            && let ExprKind::Placeholder(i) = bounds[0].kind
-            && matches!(self.params.get(i), Some(Value::Time(_)))
-            && self
-                .column(bounds[1])
-                .is_some_and(|(ty, _)| ty == ColumnType::DateTime)
-        {
-            return Err(SqlError::unsupported(
-                "Ambiguous TIME lower bound in DATETIME write range; bind a complete DATETIME",
-                Some(span),
-            ));
-        }
         let is_text = |e: &Expr<'_>| matches!(e.kind, ExprKind::StrLit(_));
         let converts = match col_type {
             ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {

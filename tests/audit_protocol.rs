@@ -686,6 +686,10 @@ fn datetime_writes_require_an_unambiguous_lower_bound() {
             for sql in [
                 "DELETE FROM t WHERE dt BETWEEN ? AND dt",
                 "UPDATE t SET id=2 WHERE dt BETWEEN ? AND dt3",
+                "DELETE FROM t WHERE +dt BETWEEN ? AND (SELECT dt)",
+                "UPDATE t SET id=2 WHERE (SELECT dt) BETWEEN ? AND +dt3",
+                "DELETE FROM t WHERE dt BETWEEN +? AND +dt",
+                "UPDATE t SET id=2 WHERE dt BETWEEN (SELECT ?) AND dt3",
             ] {
                 let (id, _) = prepare(&mut client, sql);
                 client.ok("BEGIN");
