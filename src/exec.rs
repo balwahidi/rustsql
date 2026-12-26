@@ -14573,10 +14573,15 @@ fn eval_bool_with_upsert(
             let mut acc = TriBool::False;
             let mut listed = constants::InItems::new(list);
             // What a list does to strings and times applies to a list of two or more that is only read
-            // and has no parameter.
+            // and has no parameter. It depends on what is a column, which one of a view or derived
+            // table may not be for MySQL.
             listed.as_texts = list.len() > 1
                 && !ctx.config.functions.strict_writes()
-                && !listed::has_parameter(std::iter::once(compared).chain(list));
+                && !listed::has_parameter(std::iter::once(compared).chain(list))
+                && std::iter::once(compared).chain(list).all(|e| {
+                    !matches!(e.kind, ExprKind::Column { .. })
+                        || choices::is_stored_column(e, scope, aliases)
+                });
             listed.as_moments = listed.as_texts
                 && listed::compares_as_moments(compared, list, &|e| {
                     operand_type(e, scope, ctx, params, subq.as_deref())
@@ -15238,10 +15243,9 @@ fn equals_item<'a>(
         }
         constants::result_as_number((target, &mut v), (item, &iv));
     }
-    // In a list that is only read, a string compares with a date or time as with its text, which
-    // is then what the item is here.
-    if !listed.as_texts
-        && convert::is_string(&v)
+    // A string compares with a `TIME` as with its text. In a list that is only read, an operand
+    // of strings has made its dates and times text before; this is for a date that comes as text.
+    if convert::is_string(&v)
         && (expr_has_any_column(target) || is_time_beside_text(item, &iv, target))
     {
         convert::time_as_text(&mut iv);
