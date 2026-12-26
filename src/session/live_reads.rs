@@ -747,7 +747,16 @@ fn sorts_no_rows(
         matches!(&expr.kind, ExprKind::Column { column, .. }
             if schema.find_column(&column.name).map(|(at, _)| at) == order.first().copied())
     };
-    is_limited
+    // For the order of the primary key and a `LIMIT`, MySQL still takes a range that the condition
+    // has on another index, and sorts what it finds there.
+    let has_other_range = schema.pk_cols().starts_with(&order)
+        && (terms.iter()).any(|term| {
+            range_column(term, schema).is_some_and(|at| {
+                schema.pk_cols().first() != Some(&at)
+                    && (schema.indexes.iter()).any(|index| index.columns.first() == Some(&at))
+            })
+        });
+    is_limited && !has_other_range
         || terms.iter().any(|term| match &term.kind {
             ExprKind::Binary { op, left, right } => {
                 matches!(
@@ -758,6 +767,40 @@ fn sorts_no_rows(
             ExprKind::Between { expr, .. } | ExprKind::InList { expr, .. } => is_first(expr),
             _ => false,
         })
+}
+
+/// The column of which `term` asks for a range of values.
+fn range_column(term: &Expr<'_>, schema: &TableSchema) -> Option<usize> {
+    let column = |expr: &Expr<'_>| match &expr.kind {
+        ExprKind::Column { column, .. } => schema.find_column(&column.name).map(|(at, _)| at),
+        _ => None,
+    };
+    match &term.kind {
+        ExprKind::Binary { op, left, right } => match op {
+            BinaryOp::Or => {
+                range_column(left, schema).filter(|&at| range_column(right, schema) == Some(at))
+            }
+            BinaryOp::Neq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                match (column(left), column(right)) {
+                    (Some(at), None) | (None, Some(at)) => Some(at),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        ExprKind::IsNull { expr, .. } => column(expr),
+        ExprKind::Between {
+            expr,
+            negated: false,
+            ..
+        } => column(expr),
+        ExprKind::InList {
+            expr,
+            list,
+            negated: false,
+        } if list.len() > 1 => column(expr),
+        _ => None,
+    }
 }
 
 fn and_terms<'e, 'a>(condition: &'e Expr<'a>, terms: &mut Vec<&'e Expr<'a>>) {
