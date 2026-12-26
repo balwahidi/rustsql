@@ -93,6 +93,16 @@ const NEGATIVE: u8 = 0x80;
 const OUT_OF_RANGE: &str = "decimal value out of range";
 
 impl DecimalVal {
+    /// Whether `other` also has the same digits that are hidden or were added, which `==` does not
+    /// all look at.
+    pub(crate) fn is_identical(&self, other: &Self) -> bool {
+        self.low == other.low
+            && self.high == other.high
+            && self.scale == other.scale
+            && self.hidden == other.hidden
+            && self.padding == other.padding
+    }
+
     #[inline]
     pub const fn new(unscaled: i128, scale: u8) -> Self {
         Self::with_shown(unscaled, scale, scale)

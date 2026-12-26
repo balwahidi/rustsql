@@ -180,7 +180,7 @@ impl Session {
                 ..ctx
             };
             let _kept = keep_nulls.then(|| ctx.config.functions.keep_nulls());
-            let mut new_row = row.to_vec();
+            let mut new_row = std::borrow::Cow::Borrowed(row);
             apply_set_assignments(
                 schema,
                 &single_table_scope(schema, alias, ctx),
@@ -193,7 +193,7 @@ impl Session {
                 params,
                 subquery,
             )?;
-            Ok(new_row)
+            Ok(new_row.into_owned())
         };
         if !dml_syntax::assignments_have_subquery(assignments) {
             return set(self.make_eval_ctx(), None);

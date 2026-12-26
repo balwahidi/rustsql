@@ -14888,7 +14888,7 @@ impl Session {
                     None,
                 ),
                 Some((primary_key, old_row)) => {
-                    let mut new_row = old_row.clone();
+                    let mut new_row = Cow::Borrowed(old_row.as_slice());
                     apply_set_assignments(
                         &meta.schema,
                         &single_table_scope(&meta.schema, None, ctx),
@@ -14901,6 +14901,7 @@ impl Session {
                         params,
                         None,
                     )?;
+                    let new_row = new_row.into_owned();
                     let changed = new_row != old_row;
                     let affected_rows = if ctx.config.found_rows {
                         1
@@ -30700,7 +30701,8 @@ fn apply_set_assignments(
     target_cols: &[usize],
     assignments: &[crate::ast::Assignment<'_>],
     old: &[Value],
-    row: &mut [Value],
+    // The row as it becomes, which starts as `old` and is only copied if a value is another one.
+    row: &mut Cow<'_, [Value]>,
     row_num: usize,
     ctx: EvalCtx<'_>,
     params: &[Value],
@@ -30712,7 +30714,7 @@ fn apply_set_assignments(
         if schema.columns[col_idx].is_generated() {
             continue;
         }
-        row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+        let new = if matches!(assign.value.kind, ExprKind::DefaultVal) {
             resolve_update_default_value(schema, col_idx, row, row_num, ctx)?
         } else {
             let value = match subquery.as_mut() {
@@ -30736,11 +30738,17 @@ fn apply_set_assignments(
                 ctx,
             )?
         };
+        if !row[col_idx].is_identical(&new) {
+            row.to_mut()[col_idx] = new;
+        }
     }
-    stamp_on_update(schema, old, row, |c| target_cols.contains(&c), ctx);
+    // A row that is still borrowed is as it was, and stays so.
+    if let Cow::Owned(row) = row {
+        stamp_on_update(schema, old, row, |c| target_cols.contains(&c), ctx);
+    }
     if schema.has_generated_column() {
         let is_set = |c| target_cols.contains(&c);
-        compute_updated_columns(schema, old, row, &is_set, ctx.config)?;
+        compute_updated_columns(schema, old, row.to_mut(), &is_set, ctx.config)?;
     }
     check_index_parts(schema, row, ctx.config)?;
     Ok(())
@@ -30785,7 +30793,7 @@ fn prepare_updates(
     let scope = single_table_scope(schema, alias, ctx);
 
     for (i, (old_primary_key, old_row)) in matched.into_iter().enumerate() {
-        let mut new_row = old_row.clone();
+        let mut new_row = Cow::Borrowed(old_row.as_slice());
         apply_set_assignments(
             schema,
             &scope,
@@ -30801,6 +30809,7 @@ fn prepare_updates(
                 None => None,
             },
         )?;
+        let new_row = new_row.into_owned();
 
         let old_raw_pk = encode_raw_pk(schema, &old_row).map_err(SqlError::from)?;
         let new_raw_pk = encode_raw_pk(schema, &new_row).map_err(SqlError::from)?;
@@ -34739,7 +34748,7 @@ fn exec_update_concurrent(
                 dml_syntax::with_set_subqueries(qs, &schema, alias, ctx, params, |sub| {
                     let mut rows = Vec::with_capacity(matched.len());
                     for (i, (_, old_row)) in matched.iter().enumerate() {
-                        let mut new_row = old_row.clone();
+                        let mut new_row = Cow::Borrowed(old_row.as_slice());
                         apply_set_assignments(
                             &schema,
                             &scope,
@@ -34752,7 +34761,7 @@ fn exec_update_concurrent(
                             params,
                             Some(&mut *sub),
                         )?;
-                        rows.push(new_row);
+                        rows.push(new_row.into_owned());
                     }
                     Ok(rows)
                 })
@@ -34763,18 +34772,44 @@ fn exec_update_concurrent(
         None
     };
 
+    // The only columns that a row can get another value in. A key without one of them stays.
+    let may_change = |col: usize| {
+        let column = &schema.columns[col];
+        target_cols.contains(&col) || column.on_update_now() || column.is_generated()
+    };
+    let pk_may_change = schema.pk_cols().iter().any(|&col| may_change(col));
+    // The indexes whose key has to be built for a row, to check it or to see whether it is another
+    // one: for a row that changes, and for one that stays as it is.
+    let indexes_to_look_at = |may_change: &dyn Fn(usize) -> bool| -> Vec<&IndexDef> {
+        let kept = |col: usize| !schema.columns[col].is_virtual() && !may_change(col);
+        let is_kept = |idx: &IndexDef| {
+            idx.kind == IndexKind::BTree
+                && idx.key_parts.iter().all(|part| match part {
+                    IndexKeyPart::Column { col_idx, .. } => kept(*col_idx),
+                    IndexKeyPart::Expr { .. } => false,
+                })
+                && (layout_mode == TableLayoutMode::RowId
+                    || schema.pk_cols().iter().all(|&col| kept(col)))
+        };
+        let of_keys = schema.indexes.iter().filter(|idx| !idx.is_fulltext());
+        of_keys.filter(|idx| !is_kept(idx)).collect()
+    };
+    let indexes_of_changed = indexes_to_look_at(&may_change);
+    let indexes_of_unchanged = indexes_to_look_at(&|_| false);
+
     // Checks and buffers the changes to `rows`, of which the first is matched row `first`.
     let mut apply = |tx: &mut ConcurrentTx, rows: Vec<(Vec<u8>, Vec<Value>)>, first: usize| {
-        let mut prepared: Vec<PreparedConcurrentUpdate> = Vec::with_capacity(rows.len());
+        // The rows that change.
+        let mut prepared: Vec<PreparedConcurrentUpdate> = Vec::new();
         let mut pk_changed_any = false;
         let mut unique_changed_any = false;
 
         let mut prepare =
             |i: usize, old_ck: Vec<u8>, old_row: Vec<Value>, tx: &mut ConcurrentTx| {
                 let new_row = match computed.as_mut().and_then(Iterator::next) {
-                    Some(row) => row,
+                    Some(row) => Cow::Owned(row),
                     None => {
-                        let mut new_row = old_row.clone();
+                        let mut new_row = Cow::Borrowed(old_row.as_slice());
                         apply_set_assignments(
                             &schema,
                             &scope,
@@ -34798,24 +34833,24 @@ fn exec_update_concurrent(
                     eval_check_constraints(&schema, &new_row, ctx, None)?;
                 }
 
-                let new_ck = if schema.has_pk() {
+                let changed = matches!(new_row, Cow::Owned(_)) && *new_row != *old_row;
+                // Validate secondary key sizes up front and detect UNIQUE column changes.
+                let indexes = if changed {
+                    &indexes_of_changed
+                } else {
+                    &indexes_of_unchanged
+                };
+                let new_ck = if !changed {
+                    Vec::new()
+                } else if schema.has_pk() && pk_may_change {
                     encode_raw_pk(&schema, &new_row)
                         .map_err(SqlError::from)?
                         .expect("table with PK encodes PK")
                 } else {
                     old_ck.clone()
                 };
-                let pk_changed = new_ck != old_ck;
-                if pk_changed {
-                    pk_changed_any = true;
-                }
-
-                // Validate secondary key sizes up front and detect UNIQUE column changes.
-                let changed = new_row != old_row;
-                for idx in &schema.indexes {
-                    if idx.is_fulltext()
-                        || update_keeps_index_entry(layout_mode, &schema, idx, &old_row, &new_row)
-                    {
+                for &idx in indexes {
+                    if update_keeps_index_entry(layout_mode, &schema, idx, &old_row, &new_row) {
                         continue;
                     }
                     let (_, new_prefix, new_null) = build_secondary_index_key_for_def(
@@ -34835,30 +34870,47 @@ fn exec_update_concurrent(
                         }
                     }
                 }
+                if !changed {
+                    return Ok::<_, SqlError>(None);
+                }
 
-                Ok::<_, SqlError>(PreparedConcurrentUpdate {
+                let pk_changed = new_ck != old_ck;
+                if pk_changed {
+                    pk_changed_any = true;
+                }
+                let new_row = new_row.into_owned();
+                Ok(Some(PreparedConcurrentUpdate {
                     old_ck,
                     new_ck,
                     old_row,
                     new_row,
                     changed,
                     pk_changed,
-                })
+                }))
             };
         // An error of a row counts only if the rows before it can be changed.
         let mut failed = Ok(());
+        let mut matched_rows = 0u64;
+        let mut left = rows.len();
         for (i, (old_ck, old_row)) in rows.into_iter().enumerate() {
             match prepare(i, old_ck, old_row, tx) {
-                Ok(update) => prepared.push(update),
+                Ok(Some(update)) => {
+                    if prepared.is_empty() {
+                        prepared.reserve_exact(left);
+                    }
+                    prepared.push(update);
+                }
+                Ok(None) => {}
                 Err(err) => {
                     failed = Err(err);
                     break;
                 }
             }
+            matched_rows += 1;
+            left -= 1;
         }
 
-        let matched_rows = prepared.len() as u64;
-        let changed_rows = prepared.iter().filter(|u| u.changed).count() as u64;
+        let changed_rows = prepared.len() as u64;
 
         // 5. If PK or any UNIQUE column changed, lock new keys in L1 and validate under brief L2!
         let mut keys_fault = None;
