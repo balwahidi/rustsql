@@ -215,9 +215,56 @@ impl Constants<'_> {
                 self.write_ranges(right)
             }
             ExprKind::Not(inner) => self.write_ranges(inner),
+            ExprKind::Binary {
+                op: BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+                left,
+                right,
+            } => {
+                self.check_order(left, right, predicate.span)?;
+                self.check_order(right, left, predicate.span)
+            }
             ExprKind::Between {
                 expr, low, high, ..
             } => self.check_range(expr, [low, high], predicate.span, true),
+            _ => Ok(()),
+        }
+    }
+
+    // MySQL may replace these expressions with indexed generated columns.
+    // Their native type then changes how the other operand is converted.
+    fn check_order(&self, expr: &Expr<'_>, bound: &Expr<'_>, span: Span) -> Result<(), SqlError> {
+        let bound = passed_on(bound);
+        match &passed_on(expr).kind {
+            ExprKind::FuncCall { name, args }
+                if (name.eq_ignore_ascii_case("IFNULL")
+                    || name.eq_ignore_ascii_case("COALESCE"))
+                    && matches!(bound.kind, ExprKind::Placeholder(i) if matches!(self.params.get(i), Some(Value::Time(_))))
+                    && args.iter().any(|arg| {
+                        matches!(self.column(passed_on(arg)), Some((ColumnType::Date, _)))
+                    })
+                    && args.iter().any(|arg| {
+                        matches!(
+                            self.column(passed_on(arg)),
+                            Some((ColumnType::DateTime | ColumnType::Timestamp, _))
+                        )
+                    }) =>
+            {
+                Err(SqlError::unsupported(
+                    "Ambiguous TIME bound for a date choice; bind a complete DATETIME",
+                    Some(span),
+                ))
+            }
+            ExprKind::Cast {
+                target: CastType::Time(_),
+                expr,
+            } if self.column(passed_on(expr)).is_some()
+                && matches!(&bound.kind, ExprKind::StrLit(text) if convert::parse_moment(text).is_some_and(|m| !m.truncated)) =>
+            {
+                Err(SqlError::unsupported(
+                    "Ambiguous date string beside a TIME cast; compare with a TIME value",
+                    Some(span),
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -244,6 +291,7 @@ impl Constants<'_> {
             calendar(e)
                 || direct
                     && (bound(e).is_some_and(|v| !matches!(v, Value::Null))
+                        || matches!(e.kind, ExprKind::StrLit(_))
                         || listed::is_date_constant(e) && !matches!(e.kind, ExprKind::NullLit))
         };
         // A TIME parameter supplies no calendar date. MySQL's range scan and

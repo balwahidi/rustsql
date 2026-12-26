@@ -676,7 +676,10 @@ fn a_previous_insert_does_not_make_prepare_a_strict_write() {
 fn date_writes_require_unambiguous_bounds() {
     let server = server();
     let mut client = connect(&server);
-    for key in ["", ", KEY(dt)"] {
+    for key in [
+        "",
+        ", KEY(dt), KEY(d), KEY ((IFNULL(d,dt))), KEY ((CAST(dt AS TIME)))",
+    ] {
         client.ok(&format!(
             "CREATE TABLE t(id INT PRIMARY KEY, dt DATETIME, dt3 DATETIME(3), d DATE{key})"
         ));
@@ -691,6 +694,8 @@ fn date_writes_require_unambiguous_bounds() {
                 "DELETE FROM t WHERE dt BETWEEN +? AND +dt",
                 "UPDATE t SET id=2 WHERE dt BETWEEN (SELECT ?) AND dt3",
                 "DELETE FROM t WHERE d BETWEEN ? AND DATE '2024-02-29'",
+                "DELETE FROM t WHERE IFNULL(d,dt) >= ?",
+                "UPDATE t SET id=2 WHERE ? < COALESCE(dt,d)",
             ] {
                 let (id, _) = prepare(&mut client, sql);
                 client.ok("BEGIN");
@@ -705,6 +710,26 @@ fn date_writes_require_unambiguous_bounds() {
                 assert_eq!(client.cell("SELECT COUNT(*) FROM t WHERE id=1"), "0");
                 client.ok("ROLLBACK");
             }
+            for predicate in [
+                "d BETWEEN ? AND '10:00:00.5'",
+                "d NOT BETWEEN '10:00:00.5' AND ?",
+            ] {
+                let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
+                let reply = execute_one(&mut client, id, "TIME'10:00:00'");
+                assert!(
+                    matches!(reply, Reply::Err(ServerError(1235, ..))),
+                    "{reply:?}"
+                );
+            }
+            client.command(
+                COM_QUERY,
+                b"DELETE FROM t WHERE CAST(dt AS TIME) < '2024-01-05'",
+            );
+            assert!(matches!(
+                client.reply().0,
+                Reply::Err(ServerError(1235, ..))
+            ));
+            assert_eq!(client.cell("SELECT id FROM t"), "1");
             for (predicate, values) in [
                 ("dt NOT BETWEEN ? AND ?", ["'2024-01-06'", "TIME'10:00:00'"]),
                 (
