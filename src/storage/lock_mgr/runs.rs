@@ -151,6 +151,7 @@ impl Runs {
     }
 
     /// The lowest statement that added `key`, if it is here.
+    #[cfg(test)]
     pub fn first_stmt_of(&self, key: &[u8]) -> Option<u32> {
         let head = head_of(key);
         let sorted = self.full.iter().flat_map(|run| {
@@ -163,6 +164,7 @@ impl Runs {
             .min()
     }
 
+    #[cfg(test)]
     pub fn contains(&self, key: &[u8]) -> bool {
         let is_it = |i: &Item| i.is_live() && i.key[..] == *key;
         if self.last.items.iter().any(is_it) {
@@ -341,5 +343,39 @@ mod tests {
         assert_eq!(runs.len(), 9000);
         assert!(runs.contains(&key(5)) && !runs.contains(&key(9001)));
         assert_eq!(runs.into_keys().count(), 9000);
+    }
+
+    #[test]
+    fn compaction_keeps_the_highest_statement() {
+        let mut runs = Runs::default();
+        let n = 2 * RUN_LEN as u32;
+        for i in 0..n {
+            runs.push(key(i), if i < n / 2 { 1 } else { 5 }, true);
+        }
+        // Most of both runs goes, so that what is left is merged into one.
+        for i in (0..n).filter(|i| i % 8 != 0) {
+            assert!(runs.remove(&key(i)));
+        }
+        assert_eq!(runs.full.len(), 1);
+        assert_eq!(runs.remove_from_stmt(5, true).len(), RUN_LEN / 8);
+    }
+
+    #[test]
+    fn a_key_that_was_given_back_in_a_full_run_does_not_hide_the_one_taken_again() {
+        let mut runs = Runs::default();
+        for i in 0..MIN_DEAD as u32 - 1 {
+            runs.push(key(7), 1, false);
+            runs.push(key(100 + i), 1, false);
+            // The older one, which is not the last of the run and so stays as a dead one.
+            assert!(runs.remove(&key(7)));
+            runs.push(key(100_000 + i), 1, false);
+        }
+        runs.push(key(7), 2, false);
+        for i in 0..RUN_LEN as u32 {
+            runs.push(key(200_000 + i), 2, false);
+        }
+        assert!(!runs.full.is_empty() && runs.contains(&key(7)));
+        assert!(runs.remove(&key(7)));
+        assert!(!runs.contains(&key(7)));
     }
 }

@@ -58,7 +58,11 @@ impl Request for PointRequest {
             return Ok(Attempt::Done(AcquireResult::NewlyAcquired));
         }
         let have = st.covered(tx, key);
-        if have.is_some_and(|have| have.covers(self.mode)) {
+        // A foreign range over a key that is held can only be one over a new row, for which
+        // [`WriteStage::NewKeys`] does not look: it is waited for like by anybody.
+        if have.is_some_and(|have| have.covers(self.mode))
+            && (st.indexes.is_empty() || !st.range_blocks(tx, key, self.mode))
+        {
             return Ok(Attempt::Done(AcquireResult::AlreadyHeld));
         }
         let mode = have.map_or(self.mode, |have| have.with(self.mode));
@@ -168,6 +172,9 @@ pub struct RowWrite {
     pub added: Vec<(u32, Key)>,
     /// The entries that go away, by index.
     pub removed: Vec<(u32, Key)>,
+    /// The indexes in which the key that the row gets is behind all others. Only `data_locks`
+    /// shows it, for an insert that waits.
+    pub last: Vec<LockIndex>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,8 +280,9 @@ impl<'a> WriteRequest<'a> {
 
     /// Whether `key` is as good as the write needs it.
     fn has(st: &State, tx: u64, key: &WriteKey) -> bool {
-        // The lock of a new row is always recorded, also under an own range.
-        let mode = if key.new && key.take {
+        // The lock of a new row and of each row that is written is always recorded, also under an
+        // own range: whoever takes it next has to learn of the commit that gave it up.
+        let mode = if key.take {
             st.held_mode(tx, &key.key)
         } else {
             st.covered(tx, &key.key)
@@ -335,7 +343,9 @@ impl Request for WriteRequest<'_> {
             if ranged {
                 st.give_back(tx, self.taken, wake);
                 let needs = (write.inserts())
-                    .map(|(index, key)| Need::Insert(index, key.clone()))
+                    .map(|(index, key)| {
+                        Need::Insert(index, key.clone(), write.last.contains(&index))
+                    })
                     .collect();
                 return Ok(Attempt::Wait(Blocker::Ranges { table, needs }));
             }
@@ -353,13 +363,22 @@ impl Request for WriteRequest<'_> {
             return Err(SqlError::lock_table_full());
         }
         for wanted in takes {
-            let prev = st.grant(
-                tx,
-                &wanted.key,
-                LockMode::Exclusive,
-                self.owner.stmt,
-                wanted.new,
-            );
+            // A row that a range or a touch has already is no other kind of lock.
+            let covered = !wanted.new
+                && st.held_mode(tx, &wanted.key).is_none()
+                && st.covered(tx, &wanted.key).is_some();
+            let prev = if covered {
+                st.grant_covered(tx, &wanted.key, self.owner.stmt);
+                None
+            } else {
+                st.grant(
+                    tx,
+                    &wanted.key,
+                    LockMode::Exclusive,
+                    self.owner.stmt,
+                    wanted.new,
+                )
+            };
             self.taken.keys.push((wanted.key, prev));
         }
         // An undo takes back the upgrade of a key that the row gets.
@@ -424,6 +443,7 @@ impl State {
 impl RowLockManager {
     /// The locks of the write of one row, all or nothing: see [`RowWrite`]. Duplicates are the
     /// caller's to find, after [`WriteStage::NewKeys`] and again if `wait` says that this waited.
+    /// Before he locks a duplicate that he has found, he gives back what was taken.
     /// What it has added before it waits or fails is given up, and `taken` lists what it holds.
     pub fn write_row(
         &self,

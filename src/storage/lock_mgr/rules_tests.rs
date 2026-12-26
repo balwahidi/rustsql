@@ -985,3 +985,231 @@ fn snapshots_name_ranges_gaps_and_waiting_inserts() {
     give_up_waiting(&mgr, &slot);
     release(&mgr, &[a, b]);
 }
+
+#[test]
+fn a_range_over_the_range_of_another_gets_only_the_gap() {
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    // Row 7 was committed after `a` read; `b` has locked it.
+    scan(&mgr, b, &Scan::between(5, 6, 10, 11, &[7]));
+    let stale = Scan::between(0, 1, 10, 11, &[5]);
+    assert_eq!(scan(&mgr, a, &stale).end, ScanEnd::Complete);
+    assert!(mgr.holds(a, &row(5), LockMode::Exclusive));
+    assert!(!mgr.holds(a, &row(7), LockMode::Shared));
+    assert!(!may_insert(&mgr, b, 8));
+    // It reads again, finds the row, and has to ask for it.
+    let fresh = Scan::between(0, 1, 10, 11, &[5, 7]);
+    let mut run = ScanRun::new(owner(a), fresh.request());
+    let slot = waits(start(&mgr, &mut run));
+    assert_eq!(blockers(&mgr, a), [b]);
+    mgr.release_all(b);
+    assert!(granted(&slot));
+    let end = done(resume(&mgr, &mut run)).end;
+    assert_eq!(end, ScanEnd::Waited(row(7)));
+    release(&mgr, &[a, b]);
+}
+
+#[test]
+fn a_row_written_under_an_own_range_is_recorded() {
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    scan(&mgr, a, &Scan::between(0, 1, 10, 11, &[7]));
+    let old = RowWrite {
+        table_id: 1,
+        old_row: Some(k(7)),
+        ..RowWrite::default()
+    };
+    write(&mgr, a, &old);
+    assert!(mgr.write_locked_by_other(b, &row(7)));
+    mgr.release_all_after_commit(a, 42);
+    assert_eq!(mgr.released_by_commit(&row(7)), 42);
+    release(&mgr, &[a, b]);
+}
+
+#[test]
+fn a_lock_made_from_a_touched_entry_goes_with_the_last_touch() {
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    let new = insert(1, &[5]);
+    let mut first = write(&mgr, a, &new);
+    let mut second = write(&mgr, a, &new);
+    assert_eq!(mgr.lock_state().txs[&a].touched[0].2.len(), 1);
+    let mut wanted = point(b, entry_key(5, 1), LockMode::Shared);
+    let slot = waits(start(&mgr, &mut wanted));
+    mgr.give_back(a, &mut second);
+    assert!(waiting(&slot));
+    mgr.give_back(a, &mut first);
+    assert!(granted(&slot));
+    release(&mgr, &[a, b]);
+
+    // What was held before stays, in its mode.
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    s(&mgr, a, entry_key(5, 1));
+    let mut taken = write(&mgr, a, &insert(1, &[5]));
+    let mut wanted = point(b, entry_key(5, 1), LockMode::Shared);
+    let slot = waits(start(&mgr, &mut wanted));
+    mgr.give_back(a, &mut taken);
+    assert!(granted(&slot));
+    assert!(mgr.holds(a, &entry_key(5, 1), LockMode::Shared));
+    assert!(!mgr.holds(a, &entry_key(5, 1), LockMode::Exclusive));
+    release(&mgr, &[a, b]);
+}
+
+#[test]
+fn an_entry_that_is_only_touched_any_more_is_handed_on_at_the_end() {
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    write(&mgr, a, &insert(1, &[5]));
+    let mut wanted = point(b, entry_key(5, 1), LockMode::Shared);
+    let slot = waits(start(&mgr, &mut wanted));
+    mgr.release_key(a, &entry_key(5, 1));
+    assert!(waiting(&slot));
+    mgr.release_all(a);
+    assert!(granted(&slot));
+    release(&mgr, &[a, b]);
+}
+
+#[test]
+fn a_gap_lock_forgets_the_reference_that_looked() {
+    let mgr = RowLockManager::with_max_locks_per_tx(2);
+    let [a] = txs(&mgr);
+    let (taken, _) = mgr.acquire_reference(a, row(9), Duration::ZERO, None);
+    let gap = Gap {
+        table_id: 1,
+        index: LockIndex::Clustered,
+        from: Bound::Unbounded,
+        to: Bound::Unbounded,
+        around: k(9),
+    };
+    mgr.gap_lock(owner(a), Some(&gap), Some((&row(9), taken.unwrap())))
+        .unwrap();
+    assert!(mgr.lock_state().reference_keys.is_empty());
+    // The gap is of the mode of the lock that looked.
+    assert_eq!(mgr.snapshot_active_locks(10)[0].mode, LockMode::Shared);
+    release(&mgr, &[a]);
+}
+
+#[test]
+fn a_duplicate_under_a_foreign_range_is_waited_for() {
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    scan(&mgr, a, &Scan::between(0, 1, 10, 11, &[7]));
+    let mut taken = Taken::default();
+    let new = insert(7, &[]);
+    let mut request = WriteRequest::new(owner(b), &new, WriteStage::NewKeys, &mut taken);
+    done(start(&mgr, &mut request));
+    let mut duplicate = point(b, row(7), LockMode::Shared);
+    let slot = waits(start(&mgr, &mut duplicate));
+    assert_eq!(blockers(&mgr, b), [a]);
+    mgr.release_all(a);
+    assert!(granted(&slot));
+    release(&mgr, &[a, b]);
+}
+
+#[test]
+fn snapshots_tell_the_mode_of_a_gap_and_where_an_insert_waits() {
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    let shared = Scan {
+        mode: LockMode::Shared,
+        ..Scan::between(10, 20, 20, 30, &[20])
+    };
+    scan(&mgr, a, &shared);
+    let shape_and_mode = |tx: u64| -> Vec<(LockShape, LockMode)> {
+        let locks = mgr.snapshot_active_locks(100).into_iter();
+        (locks.filter(|l| l.tx_id == tx))
+            .map(|l| (l.shape, l.mode))
+            .collect()
+    };
+    assert_eq!(
+        shape_and_mode(a),
+        [
+            (LockShape::Gap, LockMode::Shared),
+            (LockShape::NextKey, LockMode::Shared),
+        ]
+    );
+    for (last, shape) in [
+        (vec![], LockShape::InsertIntention),
+        (vec![LockIndex::Clustered], LockShape::InsertAtEnd),
+    ] {
+        let new = RowWrite {
+            last,
+            ..insert(25, &[])
+        };
+        let mut taken = Taken::default();
+        let mut request = WriteRequest::new(owner(b), &new, WriteStage::All, &mut taken);
+        let slot = waits(start(&mgr, &mut request));
+        assert_eq!(shape_and_mode(b), [(shape, LockMode::Exclusive)]);
+        give_up_waiting(&mgr, &slot);
+    }
+    release(&mgr, &[a, b]);
+}
+
+#[test]
+fn a_grant_that_comes_as_the_time_runs_out_counts() {
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    x(&mgr, a, row(1));
+    let slot = waits(start(&mgr, &mut point(b, row(1), LockMode::Exclusive)));
+    std::thread::scope(|scope| {
+        let mut st = mgr.lock_state();
+        // The sleeper runs out of time and then finds the state taken.
+        let sleeper = scope.spawn(|| {
+            let mut wait = LockWait::new(Duration::ZERO, None);
+            mgr.sleep(&slot, &mut wait)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let mut wake = Vec::new();
+        st.release_one(a, &row(1), &mut wake);
+        drop(st);
+        super::wait::notify(wake);
+        assert!(sleeper.join().unwrap().is_ok());
+    });
+    assert_eq!(mgr.metrics().lock_wait_timeouts, 0);
+    release(&mgr, &[a, b]);
+}
+
+#[test]
+fn a_wait_is_counted_once_and_a_victim_that_never_slept_not_at_all() {
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    x(&mgr, a, row(1));
+    x(&mgr, b, row(2));
+    waits(start(&mgr, &mut point(b, row(1), LockMode::Exclusive)));
+    assert_eq!(mgr.metrics().total_lock_waits, 1);
+    let mut closing = point(a, row(2), LockMode::Exclusive);
+    assert_eq!(start(&mgr, &mut closing).err().unwrap().errno, 1213);
+    assert_eq!(mgr.metrics().total_lock_waits, 1);
+    release(&mgr, &[a, b]);
+}
+
+#[test]
+fn a_scan_without_gaps_is_held_to_the_limit() {
+    let mgr = RowLockManager::with_max_locks_per_tx(3);
+    let [a] = txs(&mgr);
+    let keys = Scan {
+        gaps: false,
+        ..Scan::all(&[1, 2, 3, 4])
+    };
+    let mut run = ScanRun::new(owner(a), keys.request());
+    assert_eq!(start(&mgr, &mut run).err().unwrap().errno, 1206);
+    assert_eq!(mgr.held_locks(a), 3);
+    release(&mgr, &[a]);
+}
+
+#[test]
+fn a_point_read_does_not_look_for_a_row_of_a_claimed_table() {
+    let mgr = RowLockManager::new();
+    let [a, b] = txs(&mgr);
+    done(start(
+        &mgr,
+        &mut ClaimRequest {
+            owner: owner(b),
+            table_id: 1,
+        },
+    ));
+    scan(&mgr, b, &Scan::between(10, 20, 20, 30, &[20]));
+    assert!(!mgr.blocked_only_by_ranges(a, &row(20), LockMode::Exclusive));
+    release(&mgr, &[a, b]);
+}

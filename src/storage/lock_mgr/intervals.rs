@@ -122,6 +122,14 @@ impl Intervals {
         (self.0.range(..=lo).next_back()).is_some_and(|(_, end)| end >= hi)
     }
 
+    /// The first covered part of `lo..hi`.
+    pub fn first_part(&self, lo: &Cut, hi: &Cut) -> Option<(Cut, Cut)> {
+        let start = self.first_overlap(lo, hi, false)?;
+        let (_, end) = self.0.range(..=&start).next_back()?;
+        let end = end.min(hi).clone();
+        Some((start, end))
+    }
+
     /// Where the first covered part of `lo..hi` begins, in the order of a scan.
     pub fn first_overlap(&self, lo: &Cut, hi: &Cut, reverse: bool) -> Option<Cut> {
         if lo >= hi {

@@ -10,6 +10,7 @@ use crate::fast_hash::FastMap;
 
 use super::intervals::{Cut, Intervals, Key};
 use super::runs::Runs;
+use super::touch::Touches;
 use super::wait::{WaiterSlot, Waiting};
 use super::{LockKey, LockMode};
 
@@ -191,12 +192,31 @@ pub(super) struct Held {
 /// The ranges of one transaction in one index.
 #[derive(Debug, Default)]
 pub(super) struct RangeSets {
+    /// Gaps of what was locked `FOR UPDATE`, or by a write.
     pub gap: Intervals,
+    /// Gaps of what was locked `FOR SHARE`. Both keep the same inserts out.
+    pub gap_shared: Intervals,
     pub shared: Intervals,
     pub exclusive: Intervals,
 }
 
 impl RangeSets {
+    pub fn gaps_mut(&mut self, mode: LockMode) -> &mut Intervals {
+        if mode == LockMode::Shared {
+            &mut self.gap_shared
+        } else {
+            &mut self.gap
+        }
+    }
+
+    pub fn records_mut(&mut self, mode: LockMode) -> &mut Intervals {
+        if mode == LockMode::Shared {
+            &mut self.shared
+        } else {
+            &mut self.exclusive
+        }
+    }
+
     /// The mode in which these lock `key` itself.
     pub fn covers(&self, key: &Key) -> Option<LockMode> {
         if self.exclusive.covers(key) {
@@ -212,7 +232,10 @@ impl RangeSets {
     }
 
     pub fn blocks_insert(&self, key: &Key) -> bool {
-        self.gap.covers(key) || self.shared.covers(key) || self.exclusive.covers(key)
+        self.gap.covers(key)
+            || self.gap_shared.covers(key)
+            || self.shared.covers(key)
+            || self.exclusive.covers(key)
     }
 
     /// Where the first part of `lo..hi` begins that another transaction cannot lock in `mode`.
@@ -229,12 +252,13 @@ impl RangeSets {
     }
 
     pub fn len(&self) -> usize {
-        self.gap.len() + self.shared.len() + self.exclusive.len()
+        let gaps = self.gap.len() + self.gap_shared.len();
+        gaps + self.shared.len() + self.exclusive.len()
     }
 
     fn kinds(&self) -> u64 {
-        [&self.gap, &self.shared, &self.exclusive]
-            .iter()
+        let gaps = [&self.gap, &self.gap_shared];
+        (gaps.into_iter().chain([&self.shared, &self.exclusive]))
             .filter(|set| !set.is_empty())
             .count() as u64
     }
@@ -319,6 +343,13 @@ impl TxLocks {
             .map(|(_, _, runs)| runs)
     }
 
+    /// Notes a key of which the mode is not counted as a kind: a range or a touch of the
+    /// transaction has it already, and an undo does not give it up.
+    pub fn record_covered(&mut self, key: &LockKey, stmt: u32) {
+        let (group, bytes) = key.split();
+        self.held.of(group).runs.push(bytes, stmt, false);
+    }
+
     /// Notes a new key. A key that a write adds is not counted as a kind of its locks: as in
     /// InnoDB it is one only when somebody waits for it.
     pub fn record(&mut self, key: &LockKey, mode: LockMode, stmt: u32, by_write: bool) {
@@ -395,6 +426,8 @@ pub(super) struct State {
     pub waiting: FastMap<u64, Waiting>,
     /// Who holds [`LockKey::NewKeys`] of a table exclusively.
     pub claimed_tables: HashMap<u32, u64>,
+    /// The touched entries, by the entry.
+    pub touched: FastMap<LockKey, Touches>,
     /// Empty as long as no statement takes ranges or touches entries.
     pub indexes: FastMap<(u32, LockIndex), IndexUsers>,
     /// The keys of rows and entries that have a queue, of each table.
@@ -425,9 +458,7 @@ impl State {
         let Some(own) = self.txs.get(&tx) else {
             return held;
         };
-        let implicit = (own.touched_of(table, index))
-            .filter(|runs| runs.contains(bytes))
-            .map(|_| LockMode::Exclusive);
+        let implicit = (self.has_touched(tx, key)).then_some(LockMode::Exclusive);
         let range = own
             .ranges_of(table, index)
             .and_then(|sets| sets.covers(bytes));
@@ -437,23 +468,6 @@ impl State {
             .fold(held, |all, mode| {
                 Some(all.map_or(mode, |held| held.with(mode)))
             })
-    }
-
-    /// The other transaction that has touched `key`.
-    pub fn touched_by_other(
-        &self,
-        tx: u64,
-        table: u32,
-        index: LockIndex,
-        key: &[u8],
-    ) -> Option<u64> {
-        let users = self.indexes.get(&(table, index))?;
-        users.touched.iter().copied().find(|&other| {
-            other != tx
-                && (self.txs.get(&other))
-                    .and_then(|locks| locks.touched_of(table, index))
-                    .is_some_and(|runs| runs.contains(key))
-        })
     }
 
     /// The other transactions with ranges in an index that `test` picks.
@@ -499,7 +513,7 @@ impl State {
         if !self.indexes.is_empty()
             && let Some((table, index, bytes)) = key.index_key()
         {
-            if let Some(owner) = self.touched_by_other(tx, table, index, bytes)
+            if let Some(owner) = self.touched_by_other(tx, key)
                 && found(owner)
             {
                 return true;
@@ -520,6 +534,15 @@ impl State {
             }
         }
         false
+    }
+
+    /// Whether a range of another transaction keeps `tx` from a lock of `mode` on `key`.
+    pub fn range_blocks(&self, tx: u64, key: &LockKey, mode: LockMode) -> bool {
+        key.index_key().is_some_and(|(table, index, bytes)| {
+            let mut owners =
+                self.range_owners(tx, table, index, |sets| sets.blocks_lock(bytes, mode));
+            owners.next().is_some()
+        })
     }
 
     /// Whether a request of `tx` for `key` has to wait now. `upgrade` says that it holds the key
@@ -591,6 +614,14 @@ impl State {
         Ok(true)
     }
 
+    /// Records the `X` lock of a row that `tx` writes and has already, through a range or as a
+    /// touched entry: see [`TxLocks::record_covered`].
+    pub fn grant_covered(&mut self, tx: u64, key: &LockKey, stmt: u32) {
+        let entry = self.locks.entry(key.clone()).or_default();
+        entry.holders.insert(tx, LockMode::Exclusive);
+        self.txs.entry(tx).or_default().record_covered(key, stmt);
+    }
+
     /// Makes `tx` a holder of `key` in `mode`, and returns the mode that it held before.
     /// `by_write` says that an undo of the statement gives the key up again.
     pub fn grant(
@@ -635,24 +666,6 @@ impl State {
         }
     }
 
-    /// Records that `tx` has added or removed an entry.
-    pub fn add_touched(&mut self, tx: u64, table: u32, index: LockIndex, key: Key, stmt: u32) {
-        let touched = &mut self.txs.entry(tx).or_default().touched;
-        let at = match touched
-            .iter()
-            .position(|(t, i, _)| *t == table && *i == index)
-        {
-            Some(at) => at,
-            None => {
-                touched.push((table, index, Runs::default()));
-                let users = &mut self.indexes.entry((table, index)).or_default().touched;
-                users.push(tx);
-                touched.len() - 1
-            }
-        };
-        touched[at].2.push(key, stmt, true);
-    }
-
     /// The ranges of `tx` in an index, to add to them.
     pub fn ranges_mut(&mut self, tx: u64, table: u32, index: LockIndex) -> &mut RangeSets {
         let ranges = &mut self.txs.entry(tx).or_default().ranges;
@@ -683,39 +696,6 @@ impl State {
             if users.ranges.is_empty() && users.touched.is_empty() {
                 self.indexes.remove(&(table, index));
             }
-        }
-    }
-
-    /// Makes an entry that another transaction has touched a lock that it holds, so that one can
-    /// wait for it. It remembers what the owner held before, for an undo.
-    pub fn make_explicit(&mut self, tx: u64, key: &LockKey) {
-        let Some((table, index, bytes)) = key.index_key() else {
-            return;
-        };
-        let Some(owner) = self.touched_by_other(tx, table, index, bytes) else {
-            return;
-        };
-        let prev = self.held_mode(owner, key);
-        if prev == Some(LockMode::Exclusive) {
-            return;
-        }
-        let stmt = (self.txs.get(&owner))
-            .and_then(|locks| locks.touched_of(table, index))
-            .and_then(|runs| runs.first_stmt_of(bytes))
-            .unwrap_or_default();
-        self.grant(owner, key, LockMode::Exclusive, stmt, true);
-        self.note_mode(owner, key, LockMode::Exclusive);
-        if let Some(prev) = prev {
-            let conversion = Conversion {
-                stmt,
-                key: key.clone(),
-                prev,
-            };
-            self.txs
-                .entry(owner)
-                .or_default()
-                .conversions
-                .push(conversion);
         }
     }
 
@@ -754,13 +734,14 @@ impl State {
         best
     }
 
-    /// Adds the gap from `from` to `to`, but not beyond the keys that others have added outside of
+    /// Adds the gap from `from` to `to` for locks of `mode`, but not beyond the keys that others have added outside of
     /// `inner_from..inner_to`, which is all that was asked for.
     pub fn add_gap(
         &mut self,
         tx: u64,
         table: u32,
         index: LockIndex,
+        mode: LockMode,
         (mut from, mut to): (Cut, Cut),
         (inner_from, inner_to): (&Cut, &Cut),
     ) {
@@ -775,13 +756,15 @@ impl State {
             to = Cut::before(&key);
         }
         if from < to {
-            self.ranges_mut(tx, table, index).gap.insert(from, to);
+            let sets = self.ranges_mut(tx, table, index);
+            sets.gaps_mut(mode).insert(from, to);
         }
     }
 
-    pub fn add_gap_around(&mut self, tx: u64, gap: &Gap) {
+    pub fn add_gap_around(&mut self, tx: u64, mode: LockMode, gap: &Gap) {
         let ends = (Cut::lower(&gap.from), Cut::upper(&gap.to));
         let inner = (Cut::before(&gap.around), Cut::after(&gap.around));
-        self.add_gap(tx, gap.table_id, gap.index, ends, (&inner.0, &inner.1));
+        let inner = (&inner.0, &inner.1);
+        self.add_gap(tx, gap.table_id, gap.index, mode, ends, inner);
     }
 }

@@ -4,14 +4,16 @@ use std::sync::atomic::Ordering;
 
 use crate::error::SqlError;
 
-use super::intervals::Key;
-use super::state::{Gap, LockIndex, State};
+use super::state::{Gap, State};
 use super::wait::{WaitOutcome, Wake, notify};
 use super::{AcquireResult, LockKey, LockMode, Owner, RowLockManager};
 
 impl State {
     /// Takes `tx` out of the holders of `key` and lets on whoever waited for it.
     pub(super) fn release_one(&mut self, tx: u64, key: &LockKey, wake: &mut Wake) {
+        if !self.reference_keys.is_empty() {
+            self.forget_reference(tx, key);
+        }
         let held = (self.locks.get_mut(key)).and_then(|entry| entry.holders.remove(tx));
         if held.is_none() {
             return;
@@ -34,34 +36,6 @@ impl State {
             self.grant_key(key, wake);
         }
     }
-
-    /// Forgets one record of a touched entry.
-    pub(super) fn forget_touched(
-        &mut self,
-        tx: u64,
-        table: u32,
-        index: LockIndex,
-        key: &Key,
-        wake: &mut Wake,
-    ) {
-        let Some(locks) = self.txs.get_mut(&tx) else {
-            return;
-        };
-        let touched = &mut locks.touched;
-        let Some(at) = (touched.iter()).position(|(t, i, _)| *t == table && *i == index) else {
-            return;
-        };
-        touched[at].2.remove(key);
-        if touched[at].2.is_empty() {
-            touched.swap_remove(at);
-            self.leave_index(tx, table, index, false);
-        }
-        self.forget_if_empty(tx);
-        // Whoever waits for the key may have waited for the touch.
-        if !self.queued.is_empty() {
-            self.grant_key(&LockKey::of_index(table, index, key.clone()), wake);
-        }
-    }
 }
 
 impl RowLockManager {
@@ -70,7 +44,6 @@ impl RowLockManager {
         let mut wake = Vec::new();
         {
             let mut st = self.lock_state();
-            st.forget_reference(tx_id, key);
             st.release_one(tx_id, key, &mut wake);
         }
         notify(wake);
@@ -95,8 +68,8 @@ impl RowLockManager {
             st.reference_keys.remove(&tx_id);
             st.claimed_tables.retain(|_, holder| *holder != tx_id);
             if let Some(mut locks) = st.txs.remove(&tx_id) {
-                // Ranges go first, so that they are not in the way when the keys are handed on.
-                // The tables in which queues may move on that have no key of this transaction.
+                // Ranges and touches go first, so that they are not in the way when the keys are
+                // handed on. The tables in which ranges may have kept a queue waiting:
                 let mut also: Vec<u32> = Vec::new();
                 for (table, index, _) in &locks.ranges {
                     st.leave_index(tx_id, *table, *index, true);
@@ -104,14 +77,20 @@ impl RowLockManager {
                 }
                 let ranged = !locks.ranges.is_empty();
                 locks.ranges.clear();
+                // The touched entries that somebody may be queued for.
+                let mut touched: Vec<LockKey> = Vec::new();
                 for (table, index, runs) in locks.touched {
                     st.leave_index(tx_id, table, index, false);
-                    also.push(table);
-                    if commit_seq > 0 {
-                        for key in runs.into_keys() {
-                            let key = LockKey::of_index(table, index, key);
+                    let queued = st.queued.contains_key(&table);
+                    for key in runs.into_keys() {
+                        let key = LockKey::of_index(table, index, key);
+                        st.drop_touch(tx_id, &key);
+                        if commit_seq > 0 {
                             self.release_slot(&key)
                                 .fetch_max(commit_seq, Ordering::AcqRel);
+                        }
+                        if queued {
+                            touched.push(key);
                         }
                     }
                 }
@@ -141,6 +120,9 @@ impl RowLockManager {
                         }
                     }
                 }
+                for key in touched {
+                    st.grant_key(&key, &mut wake);
+                }
                 also.sort_unstable();
                 also.dedup();
                 for table in also {
@@ -164,7 +146,7 @@ impl RowLockManager {
             let mut st = self.lock_state();
             // The gaps first: nobody may get in between.
             for gap in gaps {
-                st.add_gap_around(tx_id, gap);
+                st.add_gap_around(tx_id, LockMode::Exclusive, gap);
             }
             let Some(locks) = st.txs.get_mut(&tx_id) else {
                 return;
@@ -197,6 +179,9 @@ impl RowLockManager {
             for (table, index) in emptied {
                 st.leave_index(tx_id, table, index, false);
             }
+            for key in &untouched {
+                st.drop_touch(tx_id, key);
+            }
             for (key, prev) in upgrades.into_iter().rev() {
                 st.downgrade(tx_id, &key, prev, &mut wake);
             }
@@ -220,7 +205,7 @@ impl RowLockManager {
 
     /// Locks a gap: around a row that a point read did not find, a parent that a foreign key
     /// misses, and the like. `row` is the lock that was taken to look, and what it brought: it is
-    /// given back. Without a gap this only does that.
+    /// given back. The gap is of its mode, or `X` without it. Without a gap this only gives back.
     pub fn gap_lock(
         &self,
         owner: Owner,
@@ -236,7 +221,8 @@ impl RowLockManager {
                     Err(SqlError::lock_table_full())
                 }
                 Some(gap) => {
-                    st.add_gap_around(tx, gap);
+                    let mode = row.and_then(|(key, _)| st.covered(tx, key));
+                    st.add_gap_around(tx, mode.unwrap_or(LockMode::Exclusive), gap);
                     Ok(())
                 }
                 None => Ok(()),

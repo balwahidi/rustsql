@@ -1,11 +1,13 @@
 //! The scan request: a part of one index, locked up to the first key that is in the way.
 
+use std::collections::BTreeSet;
 use std::ops::Bound;
 
 use crate::error::SqlError;
 
 use super::intervals::{Cut, Key};
-use super::state::{LockIndex, State};
+use super::runs::{Item, Runs};
+use super::state::{LockIndex, RangeSets, Space, State};
 use super::wait::{Attempt, Blocker, LockWait, Need, Owner, Request, Wake};
 use super::{AcquireResult, LockKey, LockMode, RowLockManager};
 
@@ -164,8 +166,44 @@ impl<'a> ScanRun<'a> {
         from + keys[from..].partition_point(|k| if reverse { k > key } else { k < key })
     }
 
-    /// The first thing in the way in `lo..hi`, of which the keys from `from` on are.
-    fn first_conflict(&self, st: &State, lo: &Cut, hi: &Cut, from: usize) -> Option<Conflict> {
+    /// The sorted runs of what others hold or have touched in the index.
+    fn foreign_runs<'s>(&self, st: &'s State) -> impl Iterator<Item = &'s Runs> {
+        let (tx, table, index) = (self.owner.tx_id, self.request.table_id, self.request.index);
+        let group = (table, Space::Rows(index));
+        (st.txs.iter())
+            .filter(move |&(&other, _)| other != tx)
+            .flat_map(move |(_, locks)| {
+                let held = locks.group(group).map(|held| &held.runs);
+                [held, locks.touched_of(table, index)]
+            })
+            .flatten()
+    }
+
+    /// The keys of others in `lo..hi` that are in the way, for a scan that skips them: it looks
+    /// for them once and not again behind each one.
+    fn foreign_keys(&self, st: &State, lo: &Cut, hi: &Cut) -> BTreeSet<Key> {
+        let (tx, mode) = (self.owner.tx_id, self.request.mode);
+        let mut keys = BTreeSet::new();
+        for runs in self.foreign_runs(st) {
+            runs.first_in(lo, hi, false, |item| {
+                if st.would_wait(tx, &self.entry(item.key.clone()), mode) {
+                    keys.insert(item.key.clone());
+                }
+                false
+            });
+        }
+        keys
+    }
+
+    /// The first thing in the way in `lo..hi`, of which the keys from `from` on are. `foreign`
+    /// is [`Self::foreign_keys`], if that was asked already.
+    fn first_conflict(
+        &self,
+        st: &State,
+        (lo, hi): (&Cut, &Cut),
+        from: usize,
+        foreign: Option<&BTreeSet<Key>>,
+    ) -> Option<Conflict> {
         let ScanRequest {
             table_id: table,
             index,
@@ -174,9 +212,26 @@ impl<'a> ScanRun<'a> {
             ..
         } = self.request;
         let tx = self.owner.tx_id;
-        let mut best = None;
+        // A key of others that was looked for already ends the search through those that were read.
+        let known = foreign.and_then(|keys| first_of(keys, lo, hi, reverse));
+        let mut best = known.map(|key| Conflict {
+            at: self.place(&key),
+            before: self.keys_before(&key, from),
+            what: Some(self.entry(key)),
+            row: false,
+        });
         for at in from..self.len() {
             let key = self.key(at);
+            if best.as_ref().is_some_and(|best| {
+                let place = self.place(key);
+                if reverse {
+                    place < best.at
+                } else {
+                    place > best.at
+                }
+            }) {
+                break;
+            }
             let entry = self.entry(key.clone());
             let conflict = |what, row| Conflict {
                 at: self.place(key),
@@ -194,6 +249,10 @@ impl<'a> ScanRun<'a> {
                 best = Some(conflict(row, true));
                 break;
             }
+        }
+
+        if foreign.is_some() {
+            return best;
         }
 
         // The keys of others that the caller has not read: uncommitted rows, and those that are
@@ -215,20 +274,11 @@ impl<'a> ScanRun<'a> {
             Some(best) => (lo.clone(), best.at.clone()),
             None => (lo.clone(), hi.clone()),
         };
-        let group = (table, super::state::Space::Rows(index));
-        for (&other, locks) in &st.txs {
-            if other == tx {
-                continue;
-            }
-            let held = locks.group(group).map(|held| &held.runs);
-            for runs in [held, locks.touched_of(table, index)].into_iter().flatten() {
-                let (lo, hi) = rest(&best);
-                let in_the_way = |item: &super::runs::Item| {
-                    st.would_wait(tx, &self.entry(item.key.clone()), mode)
-                };
-                if let Some(key) = runs.first_in(&lo, &hi, reverse, in_the_way) {
-                    consider(key, &mut best);
-                }
+        for runs in self.foreign_runs(st) {
+            let (lo, hi) = rest(&best);
+            let in_the_way = |item: &Item| st.would_wait(tx, &self.entry(item.key.clone()), mode);
+            if let Some(key) = runs.first_in(&lo, &hi, reverse, in_the_way) {
+                consider(key, &mut best);
             }
         }
         if self.request.keys.is_some() {
@@ -295,8 +345,33 @@ impl<'a> ScanRun<'a> {
         Ok(())
     }
 
+    /// The parts of `lo..hi` where ranges of others keep a lock of the mode out, in order.
+    fn foreign_parts(&self, st: &State, lo: &Cut, hi: &Cut) -> Vec<(Cut, Cut)> {
+        let (tx, table, index) = (self.owner.tx_id, self.request.table_id, self.request.index);
+        let shared = self.request.mode == LockMode::Shared;
+        let mut parts = Vec::new();
+        let mut at = lo.clone();
+        while at < *hi {
+            let first = (st.range_owners(tx, table, index, |_| true))
+                .filter_map(|other| {
+                    let sets = st.txs.get(&other)?.ranges_of(table, index)?;
+                    let exclusive = sets.exclusive.first_part(&at, hi);
+                    let shared = (!shared).then(|| sets.shared.first_part(&at, hi));
+                    exclusive.into_iter().chain(shared.flatten()).min()
+                })
+                .min();
+            let Some((from, to)) = first else {
+                break;
+            };
+            at = to.clone();
+            parts.push((from, to));
+        }
+        parts
+    }
+
     /// Adds `lo..hi` to the own ranges of the mode, and the gap around it, which reaches from
-    /// `gap.0` to `gap.1`.
+    /// `gap.0` to `gap.1`. Where ranges of others keep the keys, it gets only the gap: there may
+    /// be a row that the caller has not read, and he has to ask for it when he does.
     #[allow(clippy::too_many_arguments)]
     fn add_ranges(
         &self,
@@ -315,28 +390,39 @@ impl<'a> ScanRun<'a> {
         let tx = self.owner.tx_id;
         let own = st.txs.get(&tx).and_then(|l| l.ranges_of(table, index));
         // All that is in the mode intervals is closed to inserts already.
-        let held = |lo: &Cut, hi: &Cut, sets: &super::state::RangeSets| {
+        let held = |lo: &Cut, hi: &Cut, sets: &RangeSets| {
             sets.exclusive.contains(lo, hi)
                 || (mode == LockMode::Shared && sets.shared.contains(lo, hi))
         };
         let new_records = records && lo < hi && !own.is_some_and(|own| held(lo, hi, own));
+        let gap_held = |own: &RangeSets| {
+            held(&gap.0, &gap.1, own)
+                || own.gap.contains(&gap.0, &gap.1)
+                || (mode == LockMode::Shared && own.gap_shared.contains(&gap.0, &gap.1))
+        };
         let new_gap = gap.0 < gap.1
-            && !own
-                .is_some_and(|own| held(&gap.0, &gap.1, own) || own.gap.contains(&gap.0, &gap.1))
+            && !own.is_some_and(gap_held)
             && !(records && *lo <= gap.0 && gap.1 <= *hi);
         if (new_records || new_gap) && st.counted_locks(tx) >= self.max_locks {
             return Err(SqlError::lock_table_full());
         }
         if new_records {
+            let foreign = self.foreign_parts(st, lo, hi);
             let sets = st.ranges_mut(tx, table, index);
-            let set = match mode {
-                LockMode::Shared => &mut sets.shared,
-                _ => &mut sets.exclusive,
-            };
-            set.insert(lo.clone(), hi.clone());
+            let mut at = lo.clone();
+            for (from, to) in foreign {
+                sets.gaps_mut(mode).insert(from.clone(), to.clone());
+                if at < from {
+                    sets.records_mut(mode).insert(at, from);
+                }
+                at = to;
+            }
+            if at < *hi {
+                sets.records_mut(mode).insert(at, hi.clone());
+            }
         }
         if new_gap {
-            st.add_gap(tx, table, index, gap, predicate);
+            st.add_gap(tx, table, index, mode, gap, predicate);
         }
         Ok(())
     }
@@ -379,8 +465,9 @@ impl Request for ScanRun<'_> {
         // What is left to do, after keys that were skipped.
         let (mut rest, mut rest_gap) = ((lo.clone(), hi.clone()), gap);
         let mut from = 0;
+        let mut foreign = None;
         loop {
-            let conflict = self.first_conflict(st, &rest.0, &rest.1, from);
+            let conflict = self.first_conflict(st, (&rest.0, &rest.1), from, foreign.as_ref());
             let until = conflict.as_ref().map_or(self.len(), |c| c.before);
             let skips = request.on_conflict == OnConflict::Skip
                 && conflict.as_ref().is_some_and(|c| c.what.is_some());
@@ -495,6 +582,9 @@ impl Request for ScanRun<'_> {
                         let behind = Cut::after(&entry);
                         (rest.0, rest_gap.0) = (behind.clone(), behind);
                     }
+                    if foreign.is_none() {
+                        foreign = Some(self.foreign_keys(st, &rest.0, &rest.1));
+                    }
                 }
             }
         }
@@ -506,6 +596,31 @@ impl Request for ScanRun<'_> {
         let (key, result) = self.pending.take()?;
         self.taken.push((key.clone(), result));
         Some(self.scanned(ScanEnd::Waited(key)))
+    }
+}
+
+/// The first of `keys` in `lo..hi`, in the order of a scan.
+fn first_of(keys: &BTreeSet<Key>, lo: &Cut, hi: &Cut, reverse: bool) -> Option<Key> {
+    if lo >= hi {
+        return None;
+    }
+    let lo: Bound<&[u8]> = match lo {
+        Cut::Start => Bound::Unbounded,
+        Cut::At(key, false) => Bound::Included(&key[..]),
+        Cut::At(key, true) => Bound::Excluded(&key[..]),
+        Cut::End => return None,
+    };
+    let hi: Bound<&[u8]> = match hi {
+        Cut::End => Bound::Unbounded,
+        Cut::At(key, false) => Bound::Excluded(&key[..]),
+        Cut::At(key, true) => Bound::Included(&key[..]),
+        Cut::Start => return None,
+    };
+    let mut found = keys.range::<[u8], _>((lo, hi));
+    if reverse {
+        found.next_back().cloned()
+    } else {
+        found.next().cloned()
     }
 }
 

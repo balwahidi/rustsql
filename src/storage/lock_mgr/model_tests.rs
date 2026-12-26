@@ -195,23 +195,35 @@ struct Touch {
     tx: Tx,
     key: MKey,
     stmt: u32,
+    count: u32,
+    /// Set if an `X` lock was made from it, with the mode held before.
+    made: Option<Option<LockMode>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Ranges {
     gap: Mask,
+    gap_shared: Mask,
     shared: Mask,
     exclusive: Mask,
 }
 
 impl Ranges {
     fn all(self) -> Mask {
-        self.gap | self.shared | self.exclusive
+        self.gap | self.gap_shared | self.shared | self.exclusive
+    }
+
+    fn gaps_mut(&mut self, mode: LockMode) -> &mut Mask {
+        if mode == LockMode::Shared {
+            &mut self.gap_shared
+        } else {
+            &mut self.gap
+        }
     }
 
     /// How many intervals, and how many kinds of them.
     fn count(self) -> (usize, u64) {
-        let sets = [self.gap, self.shared, self.exclusive];
+        let sets = [self.gap, self.gap_shared, self.shared, self.exclusive];
         let intervals = sets.iter().map(|m| (m & !(m << 1)).count_ones() as usize);
         (
             intervals.sum(),
@@ -519,17 +531,57 @@ impl Model {
         }
     }
 
+    fn add_touched(&mut self, tx: Tx, key: MKey, stmt: u32) {
+        match self.touched.iter_mut().find(|t| t.tx == tx && t.key == key) {
+            Some(touch) => touch.count += 1,
+            None => self.touched.push(Touch {
+                tx,
+                key,
+                stmt,
+                count: 1,
+                made: None,
+            }),
+        }
+    }
+
     fn forget_touched(&mut self, tx: Tx, key: MKey) {
-        let Some(at) = self
-            .touched
-            .iter()
-            .rposition(|t| t.tx == tx && t.key == key)
-        else {
+        let Some(at) = (self.touched.iter()).position(|t| t.tx == tx && t.key == key) else {
             return;
         };
-        self.touched.remove(at);
+        self.touched[at].count -= 1;
+        if self.touched[at].count > 0 {
+            return;
+        }
+        let touch = self.touched.remove(at);
+        match touch.made {
+            None => {}
+            Some(None) => self.release_one(tx, key),
+            Some(Some(mode)) => {
+                (self.converts).retain(|c| !(c.tx == tx && c.stmt == touch.stmt && c.key == key));
+                self.downgrade(tx, key, mode);
+            }
+        }
         self.forget_if_empty(tx);
         self.grant_key(key);
+    }
+
+    /// Whether ranges of others keep `tx` from a lock of `mode` on `key`.
+    fn range_blocks(&self, tx: Tx, key: MKey, mode: LockMode) -> bool {
+        key.place().is_some_and(|(idx, at)| {
+            (self.ranges.iter()).any(|(&(other, i), masks)| {
+                let mut covers = masks.exclusive;
+                if mode != LockMode::Shared {
+                    covers |= masks.shared;
+                }
+                other != tx && i == idx && covers & (1 << (2 * at + 1)) != 0
+            })
+        })
+    }
+
+    /// What is held already, so that a request for it takes nothing.
+    fn has_enough(&self, tx: Tx, key: MKey, mode: LockMode) -> bool {
+        (self.covered(tx, key)).is_some_and(|have| union(have, mode) == have)
+            && !self.range_blocks(tx, key, mode)
     }
 
     fn release_all(&mut self, tx: Tx) {
@@ -570,11 +622,11 @@ impl Model {
         if prev == Some(LockMode::Exclusive) {
             return;
         }
-        let stmt = (self.touched.iter())
-            .filter(|t| t.tx == owner && t.key == key)
-            .map(|t| t.stmt)
-            .min()
+        let touch = (self.touched.iter_mut())
+            .find(|t| t.tx == owner && t.key == key)
             .unwrap();
+        touch.made = Some(prev);
+        let stmt = touch.stmt;
         self.grant(owner, key, LockMode::Exclusive, stmt, true);
         *self.modes.entry((owner, key.group())).or_default() |= EXCLUSIVE;
         if let Some(prev) = prev {
@@ -905,25 +957,49 @@ impl MScan {
         let record = span(part.0, part.1);
         let around = span(gap.0, gap.1);
         if records && record != 0 && !held(record) {
+            // Where others have the keys, only the gap.
+            let mut foreign = 0;
+            for (&(other, idx), masks) in &m.ranges {
+                if other != tx && idx == self.idx {
+                    foreign |= masks.exclusive;
+                    if self.mode != LockMode::Shared {
+                        foreign |= masks.shared;
+                    }
+                }
+            }
             let masks = m.ranges.entry((tx, self.idx)).or_default();
+            *masks.gaps_mut(self.mode) |= record & foreign;
             if self.mode == LockMode::Shared {
-                masks.shared |= record;
+                masks.shared |= record & !foreign;
             } else {
-                masks.exclusive |= record;
+                masks.exclusive |= record & !foreign;
+            }
+            // Nothing is noted that is empty.
+            if masks.all() == 0 {
+                m.ranges.remove(&(tx, self.idx));
             }
         }
+        let gap_held = own.gap & around == around
+            || (self.mode == LockMode::Shared && own.gap_shared & around == around);
         if around != 0
             && !held(around)
-            && own.gap & around != around
+            && !gap_held
             && !(records && part.0 <= gap.0 && gap.1 <= part.1)
         {
-            add_gap(m, tx, self.idx, gap, predicate);
+            add_gap(m, tx, self.idx, self.mode, gap, predicate);
         }
     }
 }
 
 /// The gap, but not beyond the keys that others have added outside of `inner`.
-fn add_gap(m: &mut Model, tx: Tx, idx: Idx, gap: (usize, usize), inner: (usize, usize)) {
+fn add_gap(
+    m: &mut Model,
+    tx: Tx,
+    idx: Idx,
+    mode: LockMode,
+    gap: (usize, usize),
+    inner: (usize, usize),
+) {
     let added = |at: &usize| {
         let key = idx.key(*at);
         m.holds
@@ -945,7 +1021,7 @@ fn add_gap(m: &mut Model, tx: Tx, idx: Idx, gap: (usize, usize), inner: (usize, 
         to = 2 * at + 1;
     }
     if span(from, to) != 0 {
-        m.ranges.entry((tx, idx)).or_default().gap |= span(from, to);
+        *m.ranges.entry((tx, idx)).or_default().gaps_mut(mode) |= span(from, to);
     }
 }
 
@@ -1137,6 +1213,7 @@ impl MWrite {
             old_row: self.old_row.map(k),
             added: entries(self.added),
             removed: entries(self.removed),
+            ..RowWrite::default()
         }
     }
 
@@ -1198,8 +1275,8 @@ fn write_attempt(
     pending: &mut Option<(MKey, Option<LockMode>)>,
 ) -> Result<(), MBlocker> {
     let x = LockMode::Exclusive;
-    let has = |m: &Model, (key, take, new): (MKey, bool, bool)| {
-        let mode = if new && take {
+    let has = |m: &Model, (key, take, _): (MKey, bool, bool)| {
+        let mode = if take {
             m.held(tx, key)
         } else {
             m.covered(tx, key)
@@ -1249,7 +1326,18 @@ fn write_attempt(
         .collect();
     for (key, _, new) in takes {
         let prev = m.held(tx, key);
-        m.grant(tx, key, x, stmt, new);
+        if !new && prev.is_none() && m.covered(tx, key).is_some() {
+            // A row that is written is recorded, but is no other kind of lock.
+            m.holds.push(Hold {
+                tx,
+                key,
+                mode: x,
+                stmt,
+                by_write: false,
+            });
+        } else {
+            m.grant(tx, key, x, stmt, new);
+        }
         taken.keys.push((key, prev));
     }
     for &(key, take, new) in &keys {
@@ -1275,7 +1363,7 @@ fn write_attempt(
             .flatten()
             .map(|(v, pk)| MKey::Entry(v, pk));
         for key in implicit.into_iter().chain(entries) {
-            m.touched.push(Touch { tx, key, stmt });
+            m.add_touched(tx, key, stmt);
             taken.touched.push(key);
         }
     }
@@ -1326,7 +1414,7 @@ fn point_attempt(
     if *for_claim {
         return Err(wait_for_claim());
     }
-    if have.is_some_and(|have| union(have, mode) == have) {
+    if m.has_enough(tx, key, mode) {
         return Ok(AcquireResult::AlreadyHeld);
     }
     let mode = have.map_or(mode, |have| union(have, mode));
@@ -1395,21 +1483,6 @@ struct Client {
     pending: Option<Pending>,
     /// What a write of new keys has left for the write of the whole row.
     staged: Option<(MWrite, Taken, MTaken)>,
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
-    }
-
-    fn one_in(&mut self, n: usize) -> bool {
-        self.below(n) == 0
-    }
 }
 
 #[derive(Default, Debug)]
@@ -1701,6 +1774,13 @@ impl Both {
                 assert!(!conflicts(h.mode, other.mode), "{h:?} {other:?}\n{log:#?}");
             }
         }
+        // Nor do the ranges of two keep the same key in modes that conflict.
+        for (&(tx, idx), masks) in &m.ranges {
+            for (&(other, i), theirs) in &m.ranges {
+                let both = masks.exclusive & (theirs.shared | theirs.exclusive);
+                assert!(tx == other || idx != i || both == 0, "{m:#?}\n{log:#?}");
+            }
+        }
         for t in &m.touched {
             let others = (m.holds.iter().any(|h| h.key == t.key && h.tx != t.tx))
                 || m.touched.iter().any(|o| o.key == t.key && o.tx != t.tx);
@@ -1788,14 +1868,15 @@ impl Both {
                     for place in 0..idx.end() {
                         let key = idx.probe(place);
                         real.gap |= Mask::from(sets.gap.covers(&key)) << place;
+                        real.gap_shared |= Mask::from(sets.gap_shared.covers(&key)) << place;
                         real.shared |= Mask::from(sets.shared.covers(&key)) << place;
                         real.exclusive |= Mask::from(sets.exclusive.covers(&key)) << place;
                     }
                 }
                 let model = m.masks(tx, idx);
                 assert_eq!(
-                    (real.gap, real.shared, real.exclusive),
-                    (model.gap, model.shared, model.exclusive),
+                    (real.gap, real.gap_shared, real.shared, real.exclusive),
+                    (model.gap, model.gap_shared, model.shared, model.exclusive),
                     "ranges of {tx} in {idx:?}\n{log:#?}"
                 );
                 let users = st.indexes.get(&(TABLE, idx.index()));
@@ -1943,7 +2024,7 @@ impl Both {
             let have = m.covered(tx, key);
             let model = if claimed {
                 TryLockResult::Contended
-            } else if have.is_some_and(|have| union(have, mode) == have) {
+            } else if m.has_enough(tx, key, mode) {
                 TryLockResult::AlreadyHeld
             } else {
                 let mode = have.map_or(mode, |have| union(have, mode));
@@ -2193,9 +2274,14 @@ impl Both {
         (gap, idx, places, around)
     }
 
-    fn model_gap(&mut self, tx: Tx, (idx, places, around): (Idx, (usize, usize), usize)) {
+    fn model_gap(
+        &mut self,
+        tx: Tx,
+        mode: LockMode,
+        (idx, places, around): (Idx, (usize, usize), usize),
+    ) {
         let inner = (2 * around + 1, 2 * around + 2);
-        add_gap(&mut self.model, tx, idx, places, inner);
+        add_gap(&mut self.model, tx, idx, mode, places, inner);
     }
 
     fn undo(&mut self, at: usize, rng: &mut Rng) {
@@ -2208,7 +2294,7 @@ impl Both {
         self.mgr.undo_statement(tx, from, &gaps);
         self.clients[at].staged = None;
         if let Some((_, idx, places, around)) = gap {
-            self.model_gap(tx, (idx, places, around));
+            self.model_gap(tx, LockMode::Exclusive, (idx, places, around));
         }
         let m = &mut self.model;
         if !m.has_any(tx) {
@@ -2248,9 +2334,10 @@ impl Both {
         let gap = (!rng.one_in(3)).then(|| Self::some_gap(rng));
         // A row is locked to look for it, and given back.
         let held = self.model.held(tx, key);
+        let mode = Self::some_mode(rng);
         let taken = self
             .mgr
-            .try_acquire_lock(owner, key.lock_key(), LockMode::Exclusive)
+            .try_acquire_lock(owner, key.lock_key(), mode)
             .unwrap();
         let taken = match taken {
             TryLockResult::Contended => return,
@@ -2259,8 +2346,9 @@ impl Both {
             TryLockResult::AlreadyHeld => AcquireResult::AlreadyHeld,
         };
         if taken != AcquireResult::AlreadyHeld {
-            self.model
-                .grant(tx, key, LockMode::Exclusive, owner.stmt, false);
+            let have = self.model.covered(tx, key);
+            let mode = have.map_or(mode, |have| union(have, mode));
+            self.model.grant(tx, key, mode, owner.stmt, false);
         }
         self.log
             .push(format!("{tx} looks at {key:?} {held:?}, gap {gap:?}"));
@@ -2271,7 +2359,9 @@ impl Both {
             .gap_lock(owner, real_gap, Some((&lock, taken)))
             .unwrap();
         if let Some((_, idx, places, around)) = gap {
-            self.model_gap(tx, (idx, places, around));
+            // The gap is of the mode of the lock that looked.
+            let mode = self.model.covered(tx, key).unwrap_or(LockMode::Exclusive);
+            self.model_gap(tx, mode, (idx, places, around));
         }
         match taken {
             AcquireResult::NewlyAcquired => self.model.release_one(tx, key),
@@ -2365,7 +2455,7 @@ fn the_manager_does_what_the_model_does() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(120);
     for seed in 1..=seeds {
-        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut rng = Rng::new(seed);
         let mut both = Both::new(2 + rng.below(4));
         for _ in 0..600 {
             both.step(&mut rng);
