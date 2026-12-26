@@ -1545,6 +1545,7 @@ pub(super) fn bounds_of_column(
     stored: &EvalValue<'_>,
     bounds: [(&Expr<'_>, &EvalValue<'_>); 2],
     is_of_moments: impl Fn(&Expr<'_>) -> bool,
+    is_timestamp: bool,
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<Bounds, SqlError> {
@@ -1587,7 +1588,7 @@ pub(super) fn bounds_of_column(
     // The value of another operand stays as it is, and if it is a date or time it is not packed.
     let read = bounds.map(|(expr, value)| {
         if !is_operand((expr, value)) {
-            return constant_of_column(stored, value, ctx);
+            return constant_of_column(stored, value, is_timestamp, ctx);
         }
         // Next to a number, a date beside a `TIME` column is its time of day.
         let operand = match value {
@@ -1651,6 +1652,7 @@ pub(super) fn bounds_of_column(
 fn constant_of_column(
     stored: &EvalValue<'_>,
     constant: &EvalValue<'_>,
+    is_timestamp: bool,
     ctx: EvalCtx<'_>,
 ) -> Option<EvalValue<'static>> {
     if matches!(stored, EvalValue::Time(_)) {
@@ -1670,6 +1672,7 @@ fn constant_of_column(
         EvalValue::Date(days) => i64::from(*days) * MICROS_PER_DAY,
         EvalValue::Time(time) => today(ctx) + time,
         number if is_plain_number(number) && double(number) == Some(0.0) => i64::MIN,
+        constant if is_timestamp => timestamp_of(constant)?,
         constant => match string_of(constant) {
             Some(text) => compared_moment(&text)?.micros,
             None => moment_at(constant)?,
@@ -1684,6 +1687,14 @@ fn constant_of_column(
     Some(EvalValue::DateTime(micros - time))
 }
 
+/// A constant as a date of a `TIMESTAMP`, which has none with a zero month or day.
+fn timestamp_of(constant: &EvalValue<'_>) -> Option<i64> {
+    match string_of(constant) {
+        Some(text) => Some(parse_moment(&text)?.micros),
+        None => exact_moment(constant),
+    }
+}
+
 /// Whether the constants of a `BETWEEN` need [`bounds_of_column`] for a column of type `col`, as
 /// converting each of them does not do.
 pub(super) fn are_bounds_apart(col: ColumnType, bounds: [&EvalValue<'_>; 2]) -> bool {
@@ -1692,6 +1703,11 @@ pub(super) fn are_bounds_apart(col: ColumnType, bounds: [&EvalValue<'_>; 2]) -> 
         ColumnType::Time => bounds.into_iter().any(is_unread),
         ColumnType::Date | ColumnType::DateTime => {
             bounds.into_iter().any(is_plain_number) && bounds.into_iter().any(is_unread)
+        }
+        ColumnType::Timestamp => {
+            bounds.into_iter().any(is_plain_number)
+                && (bounds.into_iter())
+                    .any(|bound| double(bound) != Some(0.0) && timestamp_of(bound).is_none())
         }
         _ => false,
     }

@@ -15054,7 +15054,9 @@ fn is_between<'a>(
             };
             matches!(expr.kind, ExprKind::Column { .. }) || type_of(expr).is_ok_and(is_moment)
         };
-        match convert::bounds_of_column(&v, [(low, &lo), (high, &hi)], of_moments, ctx, span)? {
+        let bounds = [(low, &lo), (high, &hi)];
+        let is_timestamp = type_of(target).is_ok_and(|(col, _)| col == ColumnType::Timestamp);
+        match convert::bounds_of_column(&v, bounds, of_moments, is_timestamp, ctx, span)? {
             convert::Bounds::Unread => {}
             convert::Bounds::Read([low, high]) => (lo, hi) = (low, high),
             convert::Bounds::Apart([low, high]) => return Ok(low.and(high)),

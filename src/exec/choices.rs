@@ -141,8 +141,7 @@ pub(super) fn named_beside<'x, 'a: 'x>(
     }
 }
 
-/// Whether an operand is a date or time column of a table, except `TIMESTAMP`, which reads short
-/// numbers in its own way.
+/// Whether an operand is a column of a table.
 pub(super) fn is_stored_column(
     expr: &Expr<'_>,
     scope: Option<&QueryScope>,
@@ -171,9 +170,7 @@ pub(super) fn is_stored_column(
         },
         _ => return false,
     };
-    find_col_def_by_global(scope, global).is_some_and(|(table, column)| {
-        table.is_user_table() && column.col_type != ColumnType::Timestamp
-    })
+    find_col_def_by_global(scope, global).is_some_and(|(table, _)| table.is_user_table())
 }
 
 /// Like [`named`], but the alias of a column of a `*` stays an alias, whose type can be found.

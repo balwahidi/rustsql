@@ -389,3 +389,37 @@ fn a_null_end_of_between_leaves_the_other_end_as_the_column_reads_it() {
         ),
     ]);
 }
+
+#[test]
+fn a_timestamp_reads_the_ends_of_a_between_as_a_datetime_does() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP NULL, KEY(ts))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2023-01-05 10:00:00'), (2,'2025-01-05 10:00:00')",
+            "OK 2",
+        ),
+        (
+            "SELECT id, ts BETWEEN 1 AND 20231231, ts BETWEEN 1 AND '2023-12-31', ts BETWEEN 100000 AND 20231231, ts BETWEEN 101 AND 20231231, ts BETWEEN 1 AND 100000, ts BETWEEN 100000.5 AND 20230101, ts BETWEEN 20240101 AND 99999999999999, ts BETWEEN 20240101 AND 20260101 FROM t ORDER BY id",
+            "1|1|1|1|1|0|1|0|0;2|1|1|1|0|0|1|0|1",
+        ),
+        (
+            "SELECT id FROM t WHERE ts BETWEEN 1 AND 20231231 ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE ts BETWEEN 100000 AND 20231231 ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE ts BETWEEN 20240101 AND 99999999999999 ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM t WHERE ts NOT BETWEEN 1 AND '2023-12-31' ORDER BY id",
+            "",
+        ),
+    ]);
+}

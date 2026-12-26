@@ -2771,9 +2771,16 @@ impl<'c> Compiler<'c> {
                             && constants::is_constant(high_expr)
                             && convert::are_bounds_apart(column, [low, high])
                     }
-                    (Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Time), _, _) => {
-                        constants::is_constant(low_expr) != constants::is_constant(high_expr)
-                    }
+                    (
+                        Some(
+                            ColumnType::Date
+                            | ColumnType::DateTime
+                            | ColumnType::Timestamp
+                            | ColumnType::Time,
+                        ),
+                        _,
+                        _,
+                    ) => constants::is_constant(low_expr) != constants::is_constant(high_expr),
                     _ => false,
                 };
                 if is_apart {
