@@ -9,7 +9,7 @@ use rustsql::catalog::SharedCatalog;
 
 use rustsql::storage::format::{PAGE_SIZE, StorageError};
 use rustsql::storage::pager::{PageStore, PageWriter};
-use rustsql::storage::wal::FaultDiskBackend;
+use rustsql::storage::wal::{FaultDiskBackend, inspect_wal_bytes};
 use rustsql::storage::{PersistentStore, PersistentStoreConfig};
 use rustsql::{Catalog, QueryOutput, Session, SessionConfig};
 
@@ -184,4 +184,36 @@ fn writes_go_on_after_a_checkpoint_on_a_full_disk() {
             server.check(count + 50);
         }
     }
+}
+
+/// A crash, or a full disk, can leave the checkpoint's record at the end of the log before Page 0
+/// notes it. The restart that recycles the log must not give its LSN out again.
+#[test]
+fn the_lsn_of_a_checkpoint_record_is_not_used_again_after_restarts() {
+    let mut server = Server::open(FaultDiskBackend::new(), 4096);
+    server.session.execute_one(TABLE).unwrap();
+    server.insert(0..50);
+    let record_lsn = {
+        let mut catalog = server.catalog.lock();
+        let store = catalog.persistent_store_mut().unwrap();
+        let wal = store.wal_coordinator();
+        store.checkpoint_flush_only(wal.synced_lsn()).unwrap();
+        let checkpoint = wal.append_checkpoint_frame_and_sync(wal.synced_lsn());
+        checkpoint.unwrap().cp_frame_lsn
+    };
+    // Killed here, and again before anything new was committed.
+    for _ in 0..2 {
+        let disk = server.disk.clone();
+        drop(server);
+        disk.simulate_power_loss();
+        server = Server::open(disk, 4096);
+    }
+    server.check(50);
+    server.insert(50..51);
+    let log = inspect_wal_bytes(&server.disk.durable_wal_bytes()).unwrap();
+    assert!(
+        log.first_lsn > record_lsn,
+        "LSN {} is used again after {record_lsn}",
+        log.first_lsn
+    );
 }

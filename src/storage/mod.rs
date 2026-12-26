@@ -1350,6 +1350,11 @@ impl PersistentStore {
             wal_generation = wal_generation
                 .checked_add(1)
                 .ok_or_else(|| StorageError::CorruptWal("WAL generation exhausted".into()))?;
+            // Page 0 first: the LSN of the checkpoint's record would be given out again if the
+            // empty new log and an older Page 0 were all that told how far the database had come.
+            let lsn = report.last_lsn.max(pager.superblock().checkpoint_lsn);
+            pager.superblock_mut().log_generation = wal_generation;
+            pager.checkpoint_flush(lsn)?;
             wal_store.reset(&WalHeader::new(wal_generation).encode())?;
         }
         if seed_commit_ts_us.is_none()
