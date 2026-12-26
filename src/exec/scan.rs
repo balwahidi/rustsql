@@ -2769,7 +2769,7 @@ impl<'c> Compiler<'c> {
                     self.round_constant(high_expr, &mut high, &value);
                 }
                 // A parameter has its type from when it was bound.
-                let has_parameter = [low_expr, high_expr]
+                let has_parameter = !super::param_types::rt('g') && [low_expr, high_expr]
                     .iter()
                     .any(|e| matches!(e.kind, ExprKind::Placeholder(_)));
                 let mixed = if !has_parameter
