@@ -1136,3 +1136,31 @@ fn a_string_that_is_no_date_beside_a_date_expression_is_an_error_without_rows() 
         ),
     ]);
 }
+
+#[test]
+fn a_date_or_time_column_refuses_a_number_that_is_neither() {
+    check(&[
+        (
+            "CREATE TABLE t (d DATE, dt DATETIME(3), tm TIME(3))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES ('2024-01-05','2024-01-05 10:00:00','10:00:00')",
+            "OK 1",
+        ),
+        ("UPDATE t SET dt = 20240105.5", "E1292"),
+        ("UPDATE t SET d = 20240105.5", "E1292"),
+        ("UPDATE t SET dt = 2.02401055e7", "E1292"),
+        ("UPDATE t SET tm = 20240125340106.5", "E1292"),
+        ("UPDATE t SET tm = 20240230100000", "E1292"),
+        (
+            "SELECT CAST(20240125340106.5 AS TIME), TIME(20240105106000), CAST(20240105100000.5 AS TIME)",
+            "NULL|NULL|10:00:01",
+        ),
+        ("UPDATE t SET d = d WHERE 99999999 > +(+dt)", "E1292"),
+        ("UPDATE t SET d = d WHERE (SELECT d) > 99999999", "E1292"),
+        ("SET sql_mode = ''", "OK 0"),
+        ("UPDATE t SET dt = 20240105.5", "OK 1"),
+        ("SELECT dt FROM t", "2024-01-05 00:00:00"),
+    ]);
+}

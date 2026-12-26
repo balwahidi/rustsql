@@ -131,7 +131,17 @@ impl Constants<'_> {
         if !constants.iter().all(|constant| is_constant(constant)) {
             return Ok(());
         }
-        let Some((col_type, name)) = self.column(column) else {
+        let is_date = |(col_type, _): &(ColumnType, String)| {
+            matches!(
+                col_type,
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        };
+        // A date column after a plus sign, or selected by a subquery, is still read as one.
+        let found = self
+            .column(column)
+            .or_else(|| self.column(passed_on(column)).filter(is_date));
+        let Some((col_type, name)) = found else {
             // Other values are read when a row is compared, but no more than once.
             for constant in constants {
                 if let ExprKind::StrLit(text) = &constant.kind
@@ -340,6 +350,14 @@ fn is_nullif_value(expr: &Expr<'_>) -> bool {
         ExprKind::UnaryPos(operand) => is_nullif_value(operand),
         ExprKind::DateAddSub { base, .. } => is_nullif_value(base),
         _ => choices::is_typed_as_text(expr),
+    }
+}
+
+/// What a plus sign or a subquery without tables passes on.
+fn passed_on<'e>(expr: &'e Expr<'e>) -> &'e Expr<'e> {
+    match &expr.kind {
+        ExprKind::UnaryPos(operand) => passed_on(operand),
+        _ => selected_constant(expr).map_or(expr, passed_on),
     }
 }
 

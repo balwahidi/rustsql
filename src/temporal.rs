@@ -327,6 +327,11 @@ pub fn time_from_number(n: i128, micro: u32) -> Option<ParsedTime> {
     // A whole date and time gives its time of day.
     if abs >= 10_000_000_000 {
         let p = datetime_from_number(n)?;
+        // It must be a time of day, of a day that there is or one with a zero month or day.
+        let has_day = p.month != 0 && p.day != 0;
+        if p.hour > 23 || p.minute > 59 || p.second > 59 || has_day && p.micros().is_none() {
+            return None;
+        }
         let h = u64::from(p.hour);
         return Some(time_of(false, h, p.minute, p.second, micro, 0, false));
     }

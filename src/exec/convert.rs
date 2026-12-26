@@ -785,6 +785,14 @@ pub(super) fn is_wrong_for_column(value: &EvalValue<'_>, is_timestamp: bool) -> 
     moment_from(value, reading).is_none() || number < 101_000_000.0 && number.fract() != 0.0
 }
 
+/// The whole part of a number that is a date without a time of day and has a fraction, which is
+/// no date.
+pub(super) fn whole_of_date_with_fraction(value: &EvalValue<'_>) -> Option<EvalValue<'static>> {
+    let number = double(value).filter(|_| is_plain_number(value))?;
+    ((101.0..101_000_000.0).contains(&number) && number.fract() != 0.0)
+        .then(|| EvalValue::Int(number.trunc() as i128))
+}
+
 /// Whether a number has more digits than a date without a time of day.
 pub(super) fn has_time_of_day(value: &EvalValue<'_>) -> bool {
     is_plain_number(value) && double(value).is_some_and(|number| number >= 1e8)
@@ -1161,7 +1169,9 @@ pub(super) fn for_time_column<'a>(
             EvalValue::DateTime(now - now.rem_euclid(MICROS_PER_DAY) + time)
         }
         other => {
-            let Some(us) = stored_moment(&other) else {
+            // A date with a fraction is left for the column to refuse.
+            let whole = whole_of_date_with_fraction(&other).is_none();
+            let Some(us) = stored_moment(&other).filter(|_| whole) else {
                 return other;
             };
             if col.col_type == ColumnType::Time || has_time(us) {
