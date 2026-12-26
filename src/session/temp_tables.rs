@@ -16,6 +16,7 @@ use super::*;
 use crate::ast::TableIndexAst;
 use crate::catalog::MemoryTables;
 use crate::exec::other_tables::{OtherTables, TemporaryTables};
+use crate::memory::{Charge, SessionMemory};
 use crate::stmt_env;
 
 /// The least that `tmp_table_size` allows for the temporary tables of a session.
@@ -28,6 +29,8 @@ struct Undo {
     depth: usize,
     key: String,
     table: Table,
+    /// What the table takes.
+    bytes: usize,
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +49,12 @@ struct Inner {
     bytes: usize,
     /// How many rows the tables have when `bytes` is computed again.
     measure_at: usize,
+    /// `Table::written_bytes` of all tables when it was.
+    measured_written: usize,
+    /// What the tables count for the memory of the server, which all sessions share.
+    held: Option<Charge>,
+    /// The server had no room for all of them.
+    is_over: bool,
 }
 
 #[derive(Debug, Default)]
@@ -65,7 +74,9 @@ impl Inner {
                 depth,
                 key: key.to_owned(),
                 table: table.clone(),
+                bytes: table.estimated_memory_bytes(),
             });
+            self.count();
         }
     }
 
@@ -96,17 +107,40 @@ impl Inner {
 
     fn measure(&mut self) {
         let rows: usize = self.stored.tables.values().map(|t| t.rows.len()).sum();
-        if rows >= self.measure_at || rows < self.measure_at / 4 {
+        let written: usize = self.stored.tables.values().map(|t| t.written_bytes).sum();
+        // Large rows come in few, and a table takes several times what one row is written with.
+        let has_grown = written.saturating_sub(self.measured_written) > self.bytes / 8 + (1 << 20);
+        if rows >= self.measure_at || rows < self.measure_at / 4 || has_grown {
+            self.measured_written = written;
             let tables = self.stored.tables.values();
             self.bytes = tables.map(Table::estimated_memory_bytes).sum();
             self.measure_at = rows + (rows / 8).max(4096);
         }
+        self.count();
+    }
+
+    /// Counts the tables, and the copies kept for a rollback, for the memory of the server.
+    fn count(&mut self) {
+        let Some(held) = &mut self.held else {
+            return;
+        };
+        let bytes = self.bytes + self.undo.iter().map(|undo| undo.bytes).sum::<usize>();
+        // The estimate does not have what the allocator and the trees add.
+        let bytes = bytes + bytes / 2;
+        held.sub(held.bytes().saturating_sub(bytes));
+        self.is_over = held.add(bytes.saturating_sub(held.bytes())).is_err();
     }
 }
 
 impl TempTables {
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts what the tables take for the server that `memory` belongs to.
+    fn count_for(&self, memory: &SessionMemory) {
+        let mut inner = self.inner();
+        (inner.held).get_or_insert_with(|| memory.of_server().charge(u64::MAX));
     }
 
     fn stored(&self) -> Arc<MemoryTables> {
@@ -987,6 +1021,7 @@ impl Session {
             input.query = Some(self.derive_columns(source, table_collation, columns, rows));
         }
         let temp = Arc::clone(self.temp.get_or_insert_default());
+        temp.count_for(&self.config.memory);
         {
             let mut inner = temp.inner();
             // The first table comes before the session tells its offset.
@@ -1021,8 +1056,20 @@ impl Session {
                 && let Some(table) = inner.stored.tables.get(&key)
             {
                 let table = Table::with_id_and_auto_inc(table.table_id, table.schema.clone(), 1);
-                inner.undo.push(Undo { depth, key, table });
+                let bytes = 0;
+                inner.undo.push(Undo {
+                    depth,
+                    key,
+                    table,
+                    bytes,
+                });
             }
+        }
+        // A table that the server has no room for is not created.
+        if filled && temp.inner().is_over {
+            let name = stmt.table.table_name().to_owned();
+            self.forget_temporary_tables(std::slice::from_ref(&stmt.table));
+            return Err(temporary_error(1114, format!("The table '{name}' is full")));
         }
         Ok(output)
     }
@@ -1193,7 +1240,9 @@ impl Session {
             && let Some((_, key)) = temp.find(db, target.table_name())
         {
             let mut inner = temp.inner();
-            if inner.bytes > limit {
+            // Others may have freed what was missing.
+            inner.count();
+            if inner.bytes > limit || inner.is_over {
                 let name = target.table_name();
                 return Err(temporary_error(1114, format!("The table '{name}' is full")));
             }
@@ -1308,6 +1357,7 @@ impl Session {
             .filter(|(db, _)| !is_virtual_schema_name(db.or(session_db.as_deref())))
             .collect();
         let temp = Arc::clone(self.temp.get_or_insert_default());
+        temp.count_for(&self.config.memory);
         let mut inner = self.open_temporary(&temp);
         let result = if stored.is_empty() && !needs.info {
             let _own = other_tables::enter(None);

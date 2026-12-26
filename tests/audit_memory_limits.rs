@@ -358,3 +358,55 @@ fn large_packets_count_for_the_server() {
     }
     assert_eq!(client.cell(&length(8)), (8 * MIB).to_string());
 }
+
+/// The temporary tables of all sessions share what the server may hold.
+#[test]
+fn temporary_tables_count_for_the_server() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut setup = root(&server);
+    fill(&mut setup);
+    let create = "CREATE TEMPORARY TABLE t AS SELECT * FROM big WHERE i <= 8";
+    // 4 MB of rows, which count one and a half times, so three sessions fit into 20 MiB.
+    let mut sessions: Vec<Client> = (0..3).map(|_| root(&server)).collect();
+    for client in &mut sessions {
+        client.ok(create);
+    }
+    let mut fourth = root(&server);
+    let smaller = "CREATE TEMPORARY TABLE t AS SELECT * FROM big WHERE i <= 5";
+    fourth.denied(smaller, 1114, "The table 't' is full");
+    // The table is not there, and the session goes on.
+    let Reply::Err(err) = fourth.query("SELECT COUNT(*) FROM t") else {
+        panic!("the table is there");
+    };
+    assert_eq!(err.0, 1146);
+    // A table that grows refuses the next write. Its rows come in one at a time, and count long
+    // before 4,096 of them are there.
+    fourth.ok("CREATE TEMPORARY TABLE t (i INT AUTO_INCREMENT PRIMARY KEY, b LONGTEXT)");
+    let insert = format!("INSERT INTO t (b) VALUES ('{}')", "x".repeat(200_000));
+    let mut rows = 0;
+    let err = loop {
+        match fourth.query(&insert) {
+            Reply::Err(err) => break err,
+            _ => rows += 1,
+        }
+        assert!(rows < 100, "nothing stopped the table");
+    };
+    assert_eq!((err.0, err.2.as_str()), (1114, "The table 't' is full"));
+    assert_eq!(fourth.cell("SELECT COUNT(*) FROM t"), rows.to_string());
+    // What another session frees can be used.
+    sessions[0].ok("DROP TEMPORARY TABLE t");
+    sessions[1].ok("DROP TEMPORARY TABLE t");
+    fourth.ok(&insert);
+    drop(sessions);
+    drop(fourth);
+    // Nothing is counted any more when the sessions are gone: one session can take what three had.
+    let mut client = root(&server);
+    client.ok("CREATE TEMPORARY TABLE u LIKE big");
+    for i in 1..=18 {
+        std::thread::sleep(Duration::from_millis(if i == 1 { 500 } else { 0 }));
+        client.ok(&format!("INSERT INTO u SELECT * FROM big WHERE i = {i}"));
+    }
+    client.ok("DROP TEMPORARY TABLE u");
+    let all = "SELECT LENGTH(CONCAT(REPEAT('a', 3000000), 'b'))";
+    assert_eq!(client.cell(all), "3000001");
+}
