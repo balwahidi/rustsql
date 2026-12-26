@@ -1909,8 +1909,14 @@ pub(in crate::exec) fn cast_time<'a>(
         EvalValue::DateTime(us) => Some(us.rem_euclid(MICROS_PER_DAY)),
         EvalValue::Date(_) => Some(0),
         v => {
+            // A number above the range is no time; a string is clipped to the range.
+            let above = |n: i128, t: &temporal::ParsedTime| {
+                t.truncated && n.unsigned_abs() > (temporal::MAX_TIME_NUMBER)
+            };
             let t = match split_number(v) {
-                Some((n, micro)) => temporal::time_from_number(n, micro),
+                Some((n, micro)) => {
+                    temporal::time_from_number(n, micro).filter(|t| !above(n, t))
+                }
                 None => temporal::parse_time(&eval_value_to_string(v)),
             };
             if t.is_none_or(|t| t.truncated) {

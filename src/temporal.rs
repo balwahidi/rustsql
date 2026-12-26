@@ -318,6 +318,9 @@ pub fn parse_time(s: &str) -> Option<ParsedTime> {
     Some(time_of(neg, h, m, sec, micro, fsp, !rest.is_empty()))
 }
 
+/// The largest `TIME`, 838:59:59, written as a number.
+pub const MAX_TIME_NUMBER: u128 = 8_385_959;
+
 /// A number `[-]HHHMMSS` as a `TIME`; `None` if its minutes or seconds are no such thing.
 pub fn time_from_number(n: i128, micro: u32) -> Option<ParsedTime> {
     let abs = n.unsigned_abs();

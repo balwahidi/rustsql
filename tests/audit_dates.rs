@@ -1055,3 +1055,17 @@ fn a_date_compares_with_a_year_as_with_the_day_before_it() {
         ),
     ]);
 }
+
+#[test]
+fn a_number_above_the_range_is_no_time() {
+    check(&[
+        (
+            "SELECT CAST(8385959 AS TIME), CAST(8385960 AS TIME), CAST(10000000 AS TIME), CAST(-10000000 AS TIME), CAST(20240105 AS TIME), CAST(1e7 AS TIME)",
+            "838:59:59|NULL|NULL|NULL|NULL|NULL",
+        ),
+        (
+            "SELECT CAST('10000000' AS TIME), CAST(8385959.5 AS TIME), CAST(20240105100000 AS TIME)",
+            "838:59:59|838:59:59|10:00:00",
+        ),
+    ]);
+}
