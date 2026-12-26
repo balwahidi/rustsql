@@ -612,6 +612,31 @@ fn prepared_time_in_a_date_choice_compares_as_time() {
 }
 
 #[test]
+fn prepared_date_ranges_and_nullif_beside_year_choose_the_right_rows() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME)");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-05','2025-01-01'),(2,'2023-12-30','2025-01-02')");
+    for predicate in [
+        "NULLIF(d,0) > YEAR(dt)",
+        "YEAR(dt) < NULLIF(d,0)",
+        "NULLIF(dt,0) > YEAR(dt + INTERVAL 1 YEAR)",
+    ] {
+        client.ok("BEGIN");
+        client.ok(&format!("DELETE FROM t WHERE {predicate}"));
+        assert_eq!(client.cell("SELECT COUNT(*) FROM t"), "0", "{predicate}");
+        client.ok("ROLLBACK");
+    }
+    let (id, _) = prepare(
+        &mut client,
+        "DELETE FROM t WHERE d BETWEEN ? AND IF(id < 0,NULLIF(d,?),d)",
+    );
+    execute_params(&mut client, id, &["20231231e0", "'10:00:00'"]);
+    assert!(matches!(client.reply().0, Reply::Ok { .. }));
+    assert_eq!(client.cell("SELECT id FROM t"), "2");
+}
+
+#[test]
 fn a_time_bound_does_not_extend_a_datetime_range_to_today() {
     let server = server();
     let mut client = connect(&server);

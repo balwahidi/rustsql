@@ -15301,6 +15301,19 @@ fn is_between<'a>(
     // A literal that reads as a date makes the other bound a date parameter
     // for a stored date column. An unreadable number then gives UNKNOWN.
     if is_date(&v) && matches!(target.kind, ExprKind::Column { .. }) {
+        // A valid numeric date parameter still denotes a date beside a
+        // string-valued row expression; do not parse the row as a DOUBLE.
+        let read = |expr: &Expr<'_>, value: &mut EvalValue<'a>, other: &EvalValue<'_>| {
+            if matches!(expr.kind, ExprKind::Placeholder(_))
+                && convert::is_plain_number(value)
+                && matches!(other, EvalValue::Text(_))
+                && let Some(date) = convert::read_as_column(value, &v)
+            {
+                *value = date;
+            }
+        };
+        read(low, &mut lo, &hi);
+        read(high, &mut hi, &lo);
         let date_bound = |expr: &Expr<'_>, value: &EvalValue<'_>| {
             matches!(expr.kind, ExprKind::Placeholder(_))
                 && convert::is_plain_number(value)
@@ -15558,6 +15571,20 @@ fn conform<'a>(
     ctx: EvalCtx<'_>,
     digits: impl Fn(usize) -> u8,
 ) {
+    // NULLIF returns a date as digits beside the integer from YEAR(),
+    // unlike a bare date column which compares by calendar year.
+    if choices::is_nullif(left.0)
+        && constants::is_year_function(right.0)
+        && matches!(left.1, EvalValue::Date(_) | EvalValue::DateTime(_))
+    {
+        *left.1 = convert::temporal_number(left.1);
+    }
+    if choices::is_nullif(right.0)
+        && constants::is_year_function(left.0)
+        && matches!(right.1, EvalValue::Date(_) | EvalValue::DateTime(_))
+    {
+        *right.1 = convert::temporal_number(right.1);
+    }
     // What `YEAR()` gives compares with a date as a `YEAR` does.
     if is_year_of_function(left.0, left.1, right.1) || is_year_of_function(right.0, right.1, left.1)
     {
