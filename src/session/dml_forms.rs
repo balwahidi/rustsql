@@ -85,7 +85,25 @@ impl Session {
         let schema = self.settled_schema();
         let (num_params, columns) = self.prepare_statement(sql)?;
         let types = self.config.functions.take_param_types();
-        Ok((num_params, columns, ParamTypes { types, schema }))
+        let writes = num_params > 0
+            && matches!(
+                parse_statement_with_param_count(sql, &self.config),
+                Ok((
+                    Statement::Insert(_)
+                        | Statement::Update(_)
+                        | Statement::Delete(_)
+                        | Statement::MultiUpdate(_)
+                        | Statement::MultiDelete(_)
+                        | Statement::CreateTable(_),
+                    _,
+                ))
+            );
+        let types = ParamTypes {
+            types,
+            schema,
+            writes,
+        };
+        Ok((num_params, columns, types))
     }
 
     /// The version of the schema, if all tables that this session can see belong to it.
@@ -122,7 +140,11 @@ impl Session {
             }
             self.config.database = database;
         }
-        bind_param_types(&types.types, params);
+        bind_param_types(
+            &types.types,
+            params,
+            types.writes && self.config.strict_mode,
+        );
         found
     }
 

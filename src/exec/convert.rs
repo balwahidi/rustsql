@@ -342,6 +342,8 @@ pub(super) struct Moment {
     pub micros: i64,
     /// Whether characters were left over.
     pub truncated: bool,
+    /// Whether a time of day is written.
+    pub has_time: bool,
 }
 
 /// What a date is read for.
@@ -524,6 +526,7 @@ fn read_moment(raw: &str, reading: Reading) -> Option<Moment> {
     Some(Moment {
         micros: value,
         truncated,
+        has_time,
     })
 }
 
@@ -692,6 +695,11 @@ fn moment_at(number: &EvalValue<'_>) -> Option<i64> {
 }
 
 /// The date that a number stands for.
+/// The place among dates of a number that is a date, also with a zero month or day.
+pub(super) fn place_of_number(number: &EvalValue<'_>) -> Option<i64> {
+    moment_at(number)
+}
+
 fn exact_moment(number: &EvalValue<'_>) -> Option<i64> {
     moment_from(number, Reading::Value)
 }
@@ -1094,6 +1102,8 @@ pub(super) fn numeric_operand<'a>(
 /// `2024-01-02 03:04:05` as the number `20240102030405`, with its fraction.
 pub(super) fn temporal_number(value: &EvalValue<'_>) -> EvalValue<'static> {
     let text = match value {
+        // The zero date.
+        EvalValue::DateTime(NO_MOMENT) => return EvalValue::Int(0),
         EvalValue::Date(days) => format_date(*days),
         EvalValue::DateTime(micros) => format_datetime(*micros),
         EvalValue::Time(micros) => format_time(*micros),

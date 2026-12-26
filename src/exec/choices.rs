@@ -90,10 +90,13 @@ pub(super) fn together<'a>(
 }
 
 /// Whether the `value` of an operand is a number next to a date or time `other`. A parameter is not:
-/// it takes the type of what it is compared with, which a `NULLIF` does not have.
+/// it takes the type of what it is compared with, which a `NULLIF` and another parameter do not
+/// have.
 pub(super) fn is_number_beside(expr: &Expr<'_>, value: &EvalValue<'_>, other: &Expr<'_>) -> bool {
     convert::is_plain_number(value)
-        && (!matches!(expr.kind, ExprKind::Placeholder(_)) || is_nullif(other))
+        && (!matches!(expr.kind, ExprKind::Placeholder(_))
+            || is_nullif(other)
+            || matches!(other.kind, ExprKind::Placeholder(_)))
 }
 
 /// The operand of a comparison that `expr` stands for, behind an alias or a plus sign.
@@ -227,7 +230,7 @@ pub(super) fn nullif<'a>(
     let [first, second] = [0, 1].map(|i| named(&args[i], call.aliases));
     let (mut x, mut y) = together((first, given.clone()), (second, call.operand(1)?));
     let digits = |i: usize| call.arg_types().map_or(0, |types| types[i].fsp);
-    conform((first, &mut x), (second, &mut y), digits);
+    conform((first, &mut x), (second, &mut y), ctx, digits);
     reject_invalid_temporal((first, &x), (second, &y), ctx)?;
     let is_equal = compare_eval_values_collated(&x, &y, BinaryOp::Eq, collation, ctx, span)?;
     Ok(match is_equal.is_true() {
