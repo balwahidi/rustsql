@@ -163,9 +163,14 @@ impl<'a> Shape<'a> {
     }
 }
 
-/// The collation that `new` gives a column of `table`.
-pub(super) fn collation_of(new: &ColumnDefAst<'_>, table: &TableSchema) -> Collation {
-    Shape::new(new, table).collation
+/// Gives `column` what `new` says about how a column of `table` stores its values.
+pub(super) fn store_as(column: &mut ColumnDef, new: &ColumnDefAst<'_>, table: &TableSchema) {
+    let shape = Shape::new(new, table);
+    column.col_type = new.col_type;
+    column.temporal_fsp = new.temporal_fsp;
+    column.enum_values.clone_from(&new.enum_values);
+    column.collation = shape.collation;
+    column.set_legacy_collation(shape.legacy);
 }
 
 /// Whether `new` stores or compares the values of `column` in another way.

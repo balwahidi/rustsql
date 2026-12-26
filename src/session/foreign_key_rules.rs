@@ -78,7 +78,7 @@ pub(super) fn check_parent(
     }
     for (&own, &other) in key.columns.iter().zip(&referenced) {
         let (own, other) = (&columns[own], &parent.columns[other]);
-        if !fk_column_defs_compatible(own, other) {
+        if !fk_values::compatible(own, other) {
             return Err(SqlError::foreign_key_incompatible_types(
                 &own.name,
                 &other.name,
@@ -178,6 +178,13 @@ pub(super) fn check_waiting(
     Ok(())
 }
 
+fn is_unkeyable(column: &ColumnDef) -> bool {
+    matches!(
+        column.col_type,
+        ColumnType::Text | ColumnType::Blob | ColumnType::Json
+    )
+}
+
 /// A column that `MODIFY`, `CHANGE` or `RENAME COLUMN` changes.
 struct ChangedColumn {
     position: usize,
@@ -222,8 +229,7 @@ pub(super) fn changed_columns<'s>(
         let mut after = column.clone();
         after.name = name.name.to_string();
         if let Some(new) = new {
-            after.col_type = new.col_type;
-            after.collation = alter_copy::collation_of(new, schema);
+            alter_copy::store_as(&mut after, new, schema);
         }
         columns.push(ChangedColumn {
             position,
@@ -231,9 +237,11 @@ pub(super) fn changed_columns<'s>(
             is_renamed: !name.name.eq_ignore_ascii_case(&column.name),
             // A `TEXT` has no length for its key, which is another error.
             has_other_values: new.is_some_and(|new| {
-                !matches!(new.col_type, ColumnType::Text | ColumnType::Blob)
-                    && (alter_copy::changes_values(column, new, schema)
-                        || (new.not_null || new.primary_key) && !column.not_null)
+                !matches!(
+                    new.col_type,
+                    ColumnType::Text | ColumnType::Blob | ColumnType::Json
+                ) && (alter_copy::changes_values(column, new, schema)
+                    || (new.not_null || new.primary_key) && !column.not_null)
             }),
         });
     }
@@ -302,7 +310,7 @@ impl ChangedColumns<'_> {
                     }
                     None => None,
                 };
-                Self::check_types(own, other, key)?;
+                Self::check_types(own, other, key, config)?;
             }
         }
         // The keys of other tables, and those of this one to itself.
@@ -326,7 +334,7 @@ impl ChangedColumns<'_> {
                         true => self.after(column),
                         false => &child.columns[column],
                     };
-                    Self::check_types(own, Some(&changed.after), key)?;
+                    Self::check_types(own, Some(&changed.after), key, config)?;
                     let child_name = format!("{child_database}.{child_name}");
                     self.check_values(changed, key, Some(&child_name), config)?;
                 }
@@ -344,11 +352,16 @@ impl ChangedColumns<'_> {
         child: &ColumnDef,
         parent: Option<&ColumnDef>,
         key: &ForeignKeyDef,
+        config: &SessionConfig,
     ) -> Result<(), SqlError> {
         match parent {
-            // One that has no length for its key is refused for that.
-            Some(_) if matches!(child.col_type, ColumnType::Text | ColumnType::Blob) => Ok(()),
-            Some(parent) if !fk_column_defs_compatible(child, parent) => {
+            // One that no key holds without a length is refused for that.
+            Some(parent) if is_unkeyable(child) || is_unkeyable(parent) => Ok(()),
+            // Without the checks MySQL lets a column take another collation.
+            Some(parent) if !config.foreign_key_checks && fk_values::are_strings(child, parent) => {
+                Ok(())
+            }
+            Some(parent) if !fk_values::compatible(child, parent) => {
                 Err(SqlError::foreign_key_incompatible_types(
                     &child.name,
                     &parent.name,

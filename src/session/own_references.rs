@@ -14,7 +14,8 @@ struct OwnKey<'a> {
 
 impl OwnKey<'_> {
     fn child(&self, schema: &TableSchema, row: &[Value]) -> Option<Key> {
-        extract_fk_tuple_key(row, &self.fk.columns, &schema.columns)
+        let child = (&schema.columns[..], &self.fk.columns[..]);
+        fk_values::child_key(row, child, (&schema.columns, &self.parent_cols))
     }
 
     fn parent(&self, schema: &TableSchema, row: &[Value]) -> Option<Key> {
@@ -73,9 +74,11 @@ pub(super) fn check_new_references(
                 add_row(new_parents);
             }
             if let Some(tuple) = extract_fk_tuple(row, &fk.columns) {
-                let is_new = own_cols.is_some()
-                    && extract_fk_tuple_key(row, &fk.columns, &schema.columns)
-                        .is_some_and(|key| new_parents.contains(&key));
+                let is_new = own_cols.as_ref().is_some_and(|parents| {
+                    let child = (&schema.columns[..], &fk.columns[..]);
+                    fk_values::child_key(row, child, (&schema.columns, parents))
+                        .is_some_and(|key| new_parents.contains(&key))
+                });
                 let parent_db = fk.ref_db.as_deref().unwrap_or(db);
                 if !is_new && !has_parent(parent_db, fk, &tuple)? {
                     return Err(fk.no_parent_error(db, schema));

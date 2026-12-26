@@ -197,9 +197,10 @@ report and notes on how the code works are in `docs/audit/`.
 - Messages and warnings of DDL: 3144 for 3140 or 3156, 1264 for 1292, 1146 for 1049 or 1109 in a few places;
   warnings 124, 1356 and 1831 are missing; `COLUMN_DEFAULT` of view columns is `NULL`.
 - 18 of 743 strict conversions of `ALTER TABLE` differ, such as `DOUBLE` to `TIME` or text to `BIT`.
-- Foreign keys over columns that differ in the scale of a `DECIMAL`, the length of a `BIT`, or `DATETIME` and
-  `TIMESTAMP` are accepted (MySQL: 3780). Zero dates and `SET_VAR` hints are not supported, and the planner
-  does not use indexes over a prefix.
+- Zero dates and `SET_VAR` hints are not supported, and the planner does not use indexes over a prefix.
+- A foreign key over an `ENUM` or `SET` and a column of another kind (MySQL compares the member numbers): rows
+  that an older version let in are compared by value. `MODIFY` of a `SET` of more than 32 members that a foreign
+  key uses gives 3780 or 1170, MySQL 1553.
 - Character sets: others than `utf8mb4`, `utf8mb3`, `ascii`, `latin1` and `binary` give 1115; texts of the
   smaller ones compare with the nearest collation of `utf8mb4`, and `LENGTH` counts their bytes in UTF-8.
 

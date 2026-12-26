@@ -36,7 +36,7 @@ use crate::session::{
 };
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
-    evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
+    evaluate_column_default, fk_columns_compatible, fk_targets_table_in_schemas,
 };
 use crate::storage::decimal_codec;
 use crate::storage::format::{
@@ -1835,7 +1835,7 @@ fn verify_fk_inner(
         }
         let (child_db, _) = split_storage_table_key(child_key, &eff_default);
         let child_display = format_storage_key_for_stats(child_key);
-        let child_rows = if hot.is_none() {
+        let mut child_rows = if hot.is_none() {
             scan_catalog_table_rows(catalog, child_key)?
         } else {
             Vec::new()
@@ -1921,27 +1921,38 @@ fn verify_fk_inner(
                 report(FkFinding::Incompatible(at, error))?;
                 continue;
             }
+            // Forward references created while FK checks were off can bypass DDL validation.
+            // Index keys omit type tags (e.g. INT 0 and DATE epoch).
+            if hot.is_some()
+                && missing_col.is_none()
+                && (fk.columns.len() != pcol_indices.len()
+                    || fk.columns.iter().zip(&pcol_indices).any(|(&c, &p)| {
+                        !crate::session::fk_columns_compatible(
+                            &child_schema.columns[c],
+                            &parent_schema.columns[p],
+                        )
+                    }))
+            {
+                let error = SqlError::storage(format!(
+                    "{child_display}.{} has incompatible column types",
+                    fk.name
+                ));
+                let at = violation(parent_col_disp, "<incompatible types>".to_owned());
+                report(FkFinding::Incompatible(at, error))?;
+                continue;
+            }
+            // Columns stored in other ways, such as `YEAR` and `TINYINT UNSIGNED`, have other
+            // index keys for the same bytes, so those rows are read.
+            let same_format = fk.columns.iter().zip(&pcol_indices).all(|(&c, &p)| {
+                crate::session::fk_same_format(&child_schema.columns[c], &parent_schema.columns[p])
+            });
+            if hot.is_some() && !same_format {
+                child_rows = scan_catalog_table_rows(catalog, child_key)?;
+            }
             if let Some((dir, cancel)) = hot
+                && same_format
                 && missing_col.is_none()
             {
-                // Forward references created while FK checks were off can bypass DDL
-                // validation. Index keys omit type tags (e.g. INT 0 and DATE epoch).
-                if fk.columns.len() != pcol_indices.len()
-                    || fk.columns.iter().zip(&pcol_indices).any(|(&c, &p)| {
-                        !crate::session::fk_column_types_compatible(
-                            child_schema.columns[c].col_type,
-                            parent_schema.columns[p].col_type,
-                        )
-                    })
-                {
-                    let error = SqlError::storage(format!(
-                        "{child_display}.{} has incompatible column types",
-                        fk.name
-                    ));
-                    let at = violation(parent_col_disp, "<incompatible types>".to_owned());
-                    report(FkFinding::Incompatible(at, error))?;
-                    continue;
-                }
                 let store = catalog
                     .persistent_store_mut()
                     .ok_or_else(|| SqlError::storage("expected persistent backup"))?;
@@ -2002,7 +2013,14 @@ fn verify_fk_inner(
                 if tuple.iter().any(|v| matches!(v, Value::Null)) {
                     continue;
                 }
-                if !parent_tuples.contains(&fk_tuple_key(&tuple, &modes)) {
+                let has_parent =
+                    |tuple: &[Value]| parent_tuples.contains(&fk_tuple_key(tuple, &modes));
+                let by_bytes = || {
+                    let child = (&child_schema.columns[..], &fk.columns[..]);
+                    let parent = (&parent_schema.columns[..], &pcol_indices[..]);
+                    crate::session::fk_parent_terms(&tuple, child, parent)
+                };
+                if !has_parent(&tuple) && !by_bytes().is_some_and(|tuple| has_parent(&tuple)) {
                     let orphan_val = tuple
                         .iter()
                         .map(ToString::to_string)
@@ -3608,7 +3626,7 @@ fn preview_check_fk(
             ));
             return;
         };
-        if !fk_column_types_compatible(cc.col_type, pcol.col_type) {
+        if !fk_columns_compatible(cc, pcol) {
             precheck_errors.push(format!(
                 "Incompatible column types between '{}.{}' and '{}.{}'",
                 schema.name, c_ident.name, parent_schema.name, pcol.name

@@ -105,10 +105,12 @@ impl<'a> Cascades<'a> {
         let children: Vec<BTreeMap<Key, Vec<usize>>> = (self.keys.iter())
             .map(|key| {
                 let CascadeTable { schema, rows, .. } = &self.tables[key.child];
+                let parents = &self.tables[key.parent].schema.columns;
                 let mut children: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
                 for (at, row) in rows.iter().enumerate() {
+                    let child = (&schema.columns[..], &key.fk.columns[..]);
                     if let Some(parent) =
-                        extract_fk_tuple_key(row, &key.fk.columns, &schema.columns)
+                        fk_values::child_key(row, child, (parents, &key.parent_cols))
                     {
                         children.entry(parent).or_default().push(at);
                     }

@@ -60,7 +60,12 @@ mod constraint_names;
 mod create_like;
 mod ctas;
 mod ctas_types;
+mod fk_values;
 mod foreign_key_rules;
+pub(crate) use fk_values::{
+    compatible as fk_columns_compatible, parent_terms as fk_parent_terms,
+    same_format as fk_same_format,
+};
 mod key_lengths;
 mod key_list;
 mod maintenance;
@@ -21722,60 +21727,6 @@ pub(crate) fn validate_all_generated_columns(
     Ok(())
 }
 
-pub(crate) fn fk_column_types_compatible(child: ColumnType, parent: ColumnType) -> bool {
-    matches!(
-        (child, parent),
-        (ColumnType::TinyInt, ColumnType::TinyInt)
-            | (ColumnType::TinyIntUnsigned, ColumnType::TinyIntUnsigned)
-            | (ColumnType::SmallInt, ColumnType::SmallInt)
-            | (ColumnType::SmallIntUnsigned, ColumnType::SmallIntUnsigned)
-            | (ColumnType::MediumInt, ColumnType::MediumInt)
-            | (ColumnType::MediumIntUnsigned, ColumnType::MediumIntUnsigned)
-            | (ColumnType::Int, ColumnType::Int)
-            | (ColumnType::IntUnsigned, ColumnType::IntUnsigned)
-            | (ColumnType::BigInt, ColumnType::BigInt)
-            | (ColumnType::BigIntUnsigned, ColumnType::BigIntUnsigned)
-            | (ColumnType::Float, ColumnType::Float)
-            | (ColumnType::Double, ColumnType::Double)
-            | (ColumnType::Date, ColumnType::Date)
-            | (ColumnType::DateTime, ColumnType::DateTime)
-            | (ColumnType::Timestamp, ColumnType::Timestamp)
-            | (ColumnType::Time, ColumnType::Time)
-            | (ColumnType::Year, ColumnType::Year)
-            | (
-                ColumnType::Char(_) | ColumnType::Varchar(_),
-                ColumnType::Char(_) | ColumnType::Varchar(_)
-            )
-            | (ColumnType::Text, ColumnType::Text)
-            | (
-                ColumnType::VarBinary(_) | ColumnType::Binary(_),
-                ColumnType::VarBinary(_) | ColumnType::Binary(_)
-            )
-            // These are compared by the number of the member.
-            | (ColumnType::Enum, ColumnType::Enum)
-            | (ColumnType::Set, ColumnType::Set)
-    ) || matches!(
-        (child, parent),
-        (ColumnType::Bit(w1), ColumnType::Bit(w2)) if w1 == w2
-    ) || matches!(
-        (child, parent),
-        (
-            ColumnType::Decimal { scale: s1, .. },
-            ColumnType::Decimal { scale: s2, .. }
-        ) if s1 == s2
-    )
-}
-
-pub(crate) fn fk_column_defs_compatible(child: &ColumnDef, parent: &ColumnDef) -> bool {
-    if !fk_column_types_compatible(child.col_type, parent.col_type) {
-        return false;
-    }
-    if child.col_type.is_text_like() || parent.col_type.is_text_like() {
-        return child.collation == parent.collation;
-    }
-    true
-}
-
 pub(crate) fn evaluate_column_default(
     expr: &Expr<'_>,
     col: &ColumnDef,
@@ -22704,6 +22655,7 @@ fn parent_has_tuple_in_memory(
     parent_table: &str,
     parent_col_names: &[String],
     tuple: &[Value],
+    child: (&[ColumnDef], &[usize]),
     eff_default: &str,
 ) -> Result<bool, SqlError> {
     let Some(parent_key) =
@@ -22721,6 +22673,11 @@ fn parent_has_tuple_in_memory(
         };
         pcol_indices.push(idx);
     }
+    let parents = (&parent.schema.columns[..], pcol_indices.as_slice());
+    let Some(tuple) = fk_values::parent_terms(tuple, child, parents) else {
+        return Ok(false);
+    };
+    let tuple = tuple.as_ref();
     if pcol_indices.len() == 1
         && parent.schema.pk_index == Some(pcol_indices[0])
         && tuple_matches_column_types(&parent.schema, &pcol_indices, tuple)
@@ -22753,6 +22710,7 @@ fn parent_has_tuple_persistent(
     parent_table: &str,
     parent_col_names: &[String],
     tuple: &[Value],
+    child: (&[ColumnDef], &[usize]),
 ) -> Result<bool, SqlError> {
     let eff_default = store.effective_default_db_in_tx(overlay).to_owned();
     let parent_found: Option<(String, TableSchema)> = match overlay {
@@ -22795,6 +22753,11 @@ fn parent_has_tuple_persistent(
         };
         pcol_indices.push(idx);
     }
+    let parents = (&pschema.columns[..], pcol_indices.as_slice());
+    let Some(tuple) = fk_values::parent_terms(tuple, child, parents) else {
+        return Ok(false);
+    };
+    let tuple = tuple.as_ref();
     if pcol_indices.len() == 1
         && pschema.has_usable_pk()
         && pschema.pk_index == Some(pcol_indices[0])
@@ -23917,6 +23880,7 @@ fn exec_alter_table_action_persistent(
                             &fk.ref_table,
                             &fk.ref_columns,
                             &tuple,
+                            (&schema.columns, &fk.columns),
                         )?;
                         if !exists {
                             return Err(fk.no_parent_error(&target_db, &schema));
@@ -24850,6 +24814,7 @@ fn exec_alter_table_action_in_memory(
                             &fk.ref_table,
                             &fk.ref_columns,
                             &tuple,
+                            (&schema.columns, &fk.columns),
                             eff_default,
                         )? {
                             return Err(fk.no_parent_error(&target_db, &schema));
@@ -25196,7 +25161,7 @@ fn validate_convert_charset_fk_compat(
         if let Some((_, ps)) = parent_match {
             for (&cidx, rname) in fk.columns.iter().zip(fk.ref_columns.iter()) {
                 if let Some((_, pcol)) = ps.find_column(rname)
-                    && !fk_column_defs_compatible(&new_schema.columns[cidx], pcol)
+                    && !fk_values::compatible(&new_schema.columns[cidx], pcol)
                 {
                     return Err(SqlError::foreign_key_incompatible_types(
                         &new_schema.columns[cidx].name,
@@ -25226,7 +25191,7 @@ fn validate_convert_charset_fk_compat(
             }
             for (&cidx, rname) in fk.columns.iter().zip(fk.ref_columns.iter()) {
                 if let Some((_, pcol)) = new_schema.find_column(rname)
-                    && !fk_column_defs_compatible(&other.columns[cidx], pcol)
+                    && !fk_values::compatible(&other.columns[cidx], pcol)
                 {
                     return Err(SqlError::foreign_key_incompatible_types(
                         &other.columns[cidx].name,
@@ -25314,6 +25279,7 @@ fn check_insert_fks_in_memory(
                 &fk.ref_table,
                 &fk.ref_columns,
                 tuple,
+                (&schema.columns, &fk.columns),
                 eff_default,
             )
         },
@@ -25358,6 +25324,7 @@ fn check_insert_fks_persistent(
                 &fk.ref_table,
                 &fk.ref_columns,
                 tuple,
+                (&schema.columns, &fk.columns),
             )
         },
     )
@@ -25446,7 +25413,12 @@ fn plan_update_with_fks_in_memory(
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
                     if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -25647,6 +25619,11 @@ fn plan_update_with_fks_in_memory(
                 let Some(tuple) = extract_fk_tuple(new_row, &fk.columns) else {
                     continue;
                 };
+                let child = (&tbl.schema.columns[..], &fk.columns[..]);
+                let parents = (&ref_tbl.schema.columns[..], pcol_indices.as_slice());
+                let Some(tuple) = fk_values::parent_terms(&tuple, child, parents) else {
+                    return Err(fk.no_parent_error(tbl_db, &tbl.schema));
+                };
                 let exists = if let Some(ru) = ref_upd {
                     let in_new = ru.values().any(|(_, r)| {
                         row_matches_fk_tuple_collated(
@@ -25674,6 +25651,7 @@ fn plan_update_with_fks_in_memory(
                         &fk.ref_table,
                         &fk.ref_columns,
                         &tuple,
+                        parents,
                         eff_default,
                     )?
                 };
@@ -25777,7 +25755,12 @@ fn plan_update_with_fks_persistent(
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
                     if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -26000,6 +25983,11 @@ fn plan_update_with_fks_persistent(
                 let Some(tuple) = extract_fk_tuple(new_row, &fk.columns) else {
                     continue;
                 };
+                let child = (&tbl_schema.columns[..], &fk.columns[..]);
+                let parents = (&ref_schema.columns[..], pcol_indices.as_slice());
+                let Some(tuple) = fk_values::parent_terms(&tuple, child, parents) else {
+                    return Err(fk.no_parent_error(tbl_db, tbl_schema));
+                };
                 let exists = if let Some(ru) = ref_upd {
                     let in_new = ru.values().any(|(_, r)| {
                         row_matches_fk_tuple_collated(r, &pcol_indices, &ref_schema.columns, &tuple)
@@ -26037,6 +26025,7 @@ fn plan_update_with_fks_persistent(
                         &fk.ref_table,
                         &fk.ref_columns,
                         &tuple,
+                        parents,
                     )?
                 };
                 if !exists {
@@ -26218,7 +26207,11 @@ fn plan_multi_delete_with_fks_in_memory(
                                 )
                         });
                     if !still_in_parent {
-                        removed_tuples.push(tuple);
+                        removed_tuples.push(fk_values::child_terms(
+                            tuple,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_table.schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if removed_tuples.is_empty() {
@@ -26355,7 +26348,12 @@ fn plan_multi_delete_with_fks_in_memory(
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
                     if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&gc_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -26709,7 +26707,11 @@ fn plan_multi_delete_with_fks_persistent(
                             })
                     };
                     if !still_in_parent {
-                        removed_tuples.push(tuple);
+                        removed_tuples.push(fk_values::child_terms(
+                            tuple,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if removed_tuples.is_empty() {
@@ -26848,7 +26850,12 @@ fn plan_multi_delete_with_fks_persistent(
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
                     if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&gc_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -35630,6 +35637,7 @@ fn parent_has_tuple_concurrent(
     parent_table: &str,
     parent_col_names: &[String],
     tuple: &[Value],
+    child: (&[ColumnDef], &[usize]),
 ) -> Result<bool, SqlError> {
     let Some((pkey, ptid, pschema, playout)) = fk_parent_table(cat, parent_db, parent_table) else {
         return Ok(false);
@@ -35637,6 +35645,11 @@ fn parent_has_tuple_concurrent(
     let Some(pcol_indices) = resolve_fk_ref_indices(&pschema, parent_col_names) else {
         return Ok(false);
     };
+    let parents = (&pschema.columns[..], pcol_indices.as_slice());
+    let Some(tuple) = fk_values::parent_terms(tuple, child, parents) else {
+        return Ok(false);
+    };
+    let tuple = tuple.as_ref();
     if pcol_indices.len() == 1
         && pschema.has_usable_pk()
         && pschema.pk_index == Some(pcol_indices[0])
@@ -35689,7 +35702,16 @@ fn check_insert_fks_concurrent(
         staged,
         is_own,
         |parent_db, fk, tuple| {
-            parent_has_tuple_concurrent(cat, tx, parent_db, &fk.ref_table, &fk.ref_columns, tuple)
+            let child = (&schema.columns[..], &fk.columns[..]);
+            parent_has_tuple_concurrent(
+                cat,
+                tx,
+                parent_db,
+                &fk.ref_table,
+                &fk.ref_columns,
+                tuple,
+                child,
+            )
         },
     )
 }
@@ -35820,7 +35842,12 @@ fn plan_and_lock_update_fks_concurrent(
                             let new_vals: Vec<Value> =
                                 pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
                             if old_tuple != new_vals {
-                                transitions.push((old_tuple, new_vals));
+                                let change = (old_tuple, new_vals);
+                                transitions.push(fk_values::child_change(
+                                    change,
+                                    (&parent_schema.columns, &pcol_indices),
+                                    (&child_schema.columns, &fk.columns),
+                                ));
                             }
                         }
                         if transitions.is_empty() {
@@ -36215,6 +36242,12 @@ fn plan_and_lock_update_fks_concurrent(
                             if !fk_reference_changed(tbl_schema, fk, old_row, new_row) {
                                 continue;
                             }
+                            let child = (&tbl_schema.columns[..], &fk.columns[..]);
+                            let parents = (&ref_schema.columns[..], pcol_indices.as_slice());
+                            let Some(tuple) = fk_values::parent_terms(&tuple, child, parents)
+                            else {
+                                return Err(fk.no_parent_error(tbl_db.as_str(), tbl_schema));
+                            };
                             let exists = if let Some(ru) = ref_upd {
                                 let in_new = ru.values().any(|(_, r)| {
                                     row_matches_fk_tuple_collated(
@@ -36258,6 +36291,7 @@ fn plan_and_lock_update_fks_concurrent(
                                     &fk.ref_table,
                                     &fk.ref_columns,
                                     &tuple,
+                                    parents,
                                 )?
                             };
                             if !exists {
@@ -36444,7 +36478,11 @@ fn plan_multi_delete_with_fks_concurrent(
                             })
                     };
                     if !still_in_parent {
-                        removed_tuples.push(tuple);
+                        removed_tuples.push(fk_values::child_terms(
+                            tuple,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if removed_tuples.is_empty() {
@@ -36596,7 +36634,12 @@ fn plan_multi_delete_with_fks_concurrent(
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
                     if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&gc_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -37732,10 +37775,16 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                                 &parent_schema.name,
                                 &fk.ref_columns,
                                 &old_tuple,
+                                (&parent_schema.columns, &pcol_indices),
                                 eff_default,
                             )?)
                     {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -37879,6 +37928,7 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     &fk.ref_table,
                     &fk.ref_columns,
                     &new_tuple,
+                    (&tbl.schema.columns, &fk.columns),
                     eff_default,
                 )? {
                     return Err(fk.no_parent_error(child_db, &tbl.schema));
@@ -37932,10 +37982,15 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                             &parent_tbl.schema.name,
                             &fk.ref_columns,
                             &old_tuple,
+                            (&parent_tbl.schema.columns, &pcol_indices),
                             eff_default,
                         )?)
                 {
-                    removed_tuples.push(old_tuple);
+                    removed_tuples.push(fk_values::child_terms(
+                        old_tuple,
+                        (&parent_tbl.schema.columns, &pcol_indices),
+                        (&child_tbl.schema.columns, &fk.columns),
+                    ));
                 }
             }
             if removed_tuples.is_empty() {
@@ -38064,9 +38119,15 @@ fn verify_and_cascade_multi_update_fks_persistent(
                                 &parent_schema.name,
                                 &fk.ref_columns,
                                 &old_tuple,
+                                (&parent_schema.columns, &pcol_indices),
                             )?)
                     {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -38209,6 +38270,7 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     &fk.ref_table,
                     &fk.ref_columns,
                     &new_tuple,
+                    (&schema.columns, &fk.columns),
                 )? {
                     return Err(fk.no_parent_error(child_db, schema));
                 }
@@ -38272,9 +38334,14 @@ fn verify_and_cascade_multi_update_fks_persistent(
                             &parent_schema.name,
                             &fk.ref_columns,
                             &old_tuple,
+                            (&parent_schema.columns, &pcol_indices),
                         )?)
                 {
-                    removed_tuples.push(old_tuple);
+                    removed_tuples.push(fk_values::child_terms(
+                        old_tuple,
+                        (&parent_schema.columns, &pcol_indices),
+                        (&child_schema.columns, &fk.columns),
+                    ));
                 }
             }
             if removed_tuples.is_empty() {
@@ -38452,9 +38519,15 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                         &parent_schema.name,
                                         &fk.ref_columns,
                                         &old_tuple,
+                                        (&parent_schema.columns, &pcol_indices),
                                     )?)
                             {
-                                transitions.push((old_tuple, new_vals));
+                                let change = (old_tuple, new_vals);
+                                transitions.push(fk_values::child_change(
+                                    change,
+                                    (&parent_schema.columns, &pcol_indices),
+                                    (&child_schema.columns, &fk.columns),
+                                ));
                             }
                         }
                         if transitions.is_empty() {
@@ -38783,6 +38856,7 @@ fn verify_multi_update_fks_locked(
                     &fk.ref_table,
                     &fk.ref_columns,
                     &new_tuple,
+                    (&schema.columns, &fk.columns),
                 )? {
                     return Err(fk.no_parent_error(child_db, schema));
                 }
@@ -38831,9 +38905,14 @@ fn verify_multi_update_fks_locked(
                             &parent_schema.name,
                             &fk.ref_columns,
                             &old_tuple,
+                            (&parent_schema.columns, &pcol_indices),
                         )?)
                 {
-                    removed_tuples.push(old_tuple);
+                    removed_tuples.push(fk_values::child_terms(
+                        old_tuple,
+                        (&parent_schema.columns, &pcol_indices),
+                        (&child_schema.columns, &fk.columns),
+                    ));
                 }
             }
             if removed_tuples.is_empty() {
