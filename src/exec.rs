@@ -15298,8 +15298,8 @@ fn is_between<'a>(
             hi = convert::temporal_number(&hi);
         }
     }
-    // A literal that reads as a date makes the other bound a date parameter
-    // for a stored date column. An unreadable number then gives UNKNOWN.
+    // A date string types the opposite parameter at bind time. If a
+    // reprepare left a number there, do not turn it into SQL NULL again.
     if is_date(&v) && matches!(target.kind, ExprKind::Column { .. }) {
         // A valid numeric date parameter still denotes a date beside a
         // string-valued row expression; do not parse the row as a DOUBLE.
@@ -15323,13 +15323,17 @@ fn is_between<'a>(
             && constants::is_constant(high)
             && let Some(micros) = convert::stored_moment(&hi)
         {
-            lo = EvalValue::Null;
+            if !matches!(high.kind, ExprKind::StrLit(_)) {
+                lo = EvalValue::Null;
+            }
             hi = EvalValue::DateTime(micros);
         } else if date_bound(high, &hi)
             && constants::is_constant(low)
             && let Some(micros) = convert::stored_moment(&lo)
         {
-            hi = EvalValue::Null;
+            if !matches!(low.kind, ExprKind::StrLit(_)) {
+                hi = EvalValue::Null;
+            }
             lo = EvalValue::DateTime(micros);
         }
     }

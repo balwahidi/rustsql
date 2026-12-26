@@ -989,7 +989,17 @@ impl Context<'_, '_> {
         // A `BETWEEN` of operands of different kinds compares as numbers or strings, which read
         // the values as they are.
         let is_between = operands.iter().any(|&(_, place)| place == Place::Low);
+        // A date string beside a stored date column gives the other bound
+        // the column's type. Repreparing can still leave that bound numeric.
+        let date_string = |e: &Expr<'_>| match &e.kind {
+            ExprKind::StrLit(s) => convert::compared_moment(s).is_some_and(|m| !m.truncated),
+            _ => false,
+        };
         let is_mixed = is_between
+            && !(matches!(
+                column,
+                Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
+            ) && operands.iter().skip(1).any(|(e, _)| date_string(e)))
             && operands.iter().any(|&(e, _)| {
                 choices::is_nullif(choices::selected(e, self.aliases))
                     || !is_open(e)

@@ -794,6 +794,44 @@ fn prepared_temporal_predicates_respect_mysql_evaluation_order() {
 }
 
 #[test]
+fn date_string_bounds_survive_reprepare_in_strict_writes() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, dt DATETIME)");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-06'),(2,NULL)");
+    for (range, remaining) in [
+        ("dt BETWEEN '20240105' AND ?", "1"),
+        ("dt BETWEEN ? AND '20250101'", "0"),
+    ] {
+        let (id, _) = prepare(
+            &mut client,
+            &format!("DELETE FROM t WHERE IFNULL({range}, ?)"),
+        );
+        for fallback in ["1", "1.5", "1e0"] {
+            client.ok("BEGIN");
+            execute_params(&mut client, id, &["20249999e0", fallback]);
+            let reply = client.reply().0;
+            let count = if fallback == "1" {
+                assert!(
+                    matches!(reply, Reply::Err(ServerError(1292, ..))),
+                    "{reply:?}"
+                );
+                "2"
+            } else {
+                assert!(matches!(reply, Reply::Ok { .. }), "{reply:?}");
+                remaining
+            };
+            assert_eq!(
+                client.cell("SELECT COUNT(*) FROM t"),
+                count,
+                "{range}, {fallback}"
+            );
+            client.ok("ROLLBACK");
+        }
+    }
+}
+
+#[test]
 fn a_datetime_string_in_a_time_case_is_not_a_time_parameter() {
     let server = server();
     let mut client = connect(&server);
