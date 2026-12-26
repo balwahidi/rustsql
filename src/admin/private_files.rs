@@ -1,15 +1,17 @@
 //! Files and directories with the data of all accounts: only the owner may read them.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
+use crate::storage::disk::{self, File, OpenOptions};
+
 /// Creates `dir` and what is missing above it. A directory that exists keeps its rights.
 pub(super) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
+    let mut builder = disk::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.mode(0o700);
     builder.create(dir)
 }
 
@@ -19,7 +21,7 @@ pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.mode(0o600);
     let file = options.open(path)?;
     #[cfg(unix)]
     {

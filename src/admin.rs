@@ -5,7 +5,7 @@ mod private_files;
 mod refused_rows;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::PoisonError;
@@ -39,6 +39,7 @@ use crate::session::{
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
 };
 use crate::storage::decimal_codec;
+use crate::storage::disk::{self, File, OpenOptions};
 use crate::storage::format::{
     PAGE_SIZE, StorageError, Superblock, encode_index_prefix, encode_row,
 };
@@ -3668,21 +3669,21 @@ fn ensure_empty_or_creatable_dir(dir: &Path, label: &str) -> Result<(), SqlError
 fn create_dir_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        fs::DirBuilder::new().mode(0o700).create(path)?;
+        use std::os::unix::fs::PermissionsExt;
+        disk::DirBuilder::new().mode(0o700).create(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir(path)
+        disk::create_dir(path)
     }
 }
 
 /// Copies `src` to `dst` with restrictive owner-only permissions (`0o600` on Unix) without ever
 /// copying/widening source permissions onto `dst`. Returns `Ok(false)` if `src` does not exist.
 fn copy_and_sync_file_private_if_exists(src: &Path, dst: &Path) -> Result<bool, SqlError> {
-    let mut src_file = match File::open(src) {
+    let mut src_file = match fs::File::open(src) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => {
@@ -3695,10 +3696,7 @@ fn copy_and_sync_file_private_if_exists(src: &Path, dst: &Path) -> Result<bool, 
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
     let mut dst_file = opts.open(dst).map_err(|e| {
         SqlError::storage(format!(
             "failed to create '{}' for copy: {e}",
@@ -3724,7 +3722,7 @@ fn copy_and_sync_file_private_if_exists(src: &Path, dst: &Path) -> Result<bool, 
                 ))
             })?;
     }
-    std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
+    disk::copy_contents(&mut src_file, &mut dst_file).map_err(|e| {
         SqlError::storage(format!(
             "failed to copy '{}' to '{}': {e}",
             src.display(),
@@ -3781,10 +3779,7 @@ fn copy_sync_and_sha256_file(src: &Path, dst: &Path) -> Result<String, SqlError>
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
     let mut dst_file = opts.open(dst).map_err(|e| {
         SqlError::storage(format!(
             "failed to create '{}' for copy: {e}",
@@ -5031,10 +5026,7 @@ fn write_bytes_synced_private(path: &Path, bytes: &[u8]) -> Result<(), SqlError>
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
     let mut f = opts.open(path).map_err(|e| {
         SqlError::storage(format!(
             "failed to create '{}' for hot backup: {e}",
@@ -5218,10 +5210,7 @@ pub(crate) fn hot_backup_with_deadline(
         let mut dst_opts = OpenOptions::new();
         dst_opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            dst_opts.mode(0o600);
-        }
+        dst_opts.mode(0o600);
         let mut dst_db = dst_opts.open(&dst_db_path).map_err(|e| {
             SqlError::storage(format!(
                 "failed to create staged database '{}': {e}",
@@ -5503,7 +5492,7 @@ pub(crate) fn hot_backup_with_deadline(
         let broken = broken_foreign_keys(&mut ro_catalog, Some((&sort_dir, cancel)))?;
         check_backup_cancelled(cancel)?;
         let digests = backup_sort::digests(&mut ro_catalog, &sort_dir, cancel)?;
-        fs::remove_dir(&sort_dir).map_err(StorageError::from)?;
+        disk::remove_dir(&sort_dir).map_err(StorageError::from)?;
         let rows = digests.values().map(|d| d.row_count).sum();
         (digests, rows, broken)
     };
@@ -5794,7 +5783,7 @@ pub fn seed_replica_from_backup(
     // carrying them forward would preserve stale authorization on the replica.
     let copied_auth = work.join("rustsql.auth");
     if manifest.file_sha256.contains_key("rustsql.auth") {
-        fs::remove_file(&copied_auth).map_err(|err| SqlError::storage(err.to_string()))?;
+        disk::remove_file(&copied_auth).map_err(|err| SqlError::storage(err.to_string()))?;
     }
     if !manifest.file_sha256.contains_key(WAL_FILE_NAME) {
         write_fresh_wal_header(work, wal_gen)?;
@@ -5893,7 +5882,7 @@ pub fn verify_backup(backup_dir: impl AsRef<Path>) -> Result<RestoreReport, SqlE
     ));
 
     let res = restore_backup(backup_dir, &temp_dir);
-    let _ = fs::remove_dir_all(&temp_dir);
+    let _ = disk::remove_dir_all(&temp_dir);
     res
 }
 
@@ -6271,7 +6260,7 @@ pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
 /// Exclusively owned staging directory for `restore_backup` and `restore_backup_pitr`.
 ///
 /// - When `target_dir` does not yet exist, stages inside a private sibling directory and publishes
-///   atomically via `fs::rename(staging_dir, target_dir)` only after verification & timeline fork.
+///   atomically via `disk::rename(staging_dir, target_dir)` only after verification & timeline fork.
 /// - When `target_dir` already exists as an empty directory, acquires and holds an exclusive OS
 ///   lock on `target_dir/rustsql.lock` from before creating the private staging subdirectory until
 ///   after publishing the finished files (or rolling back only the private staging subdirectory),
@@ -6376,10 +6365,7 @@ impl RestoreStaging {
                 .create(true)
                 .truncate(false);
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                lock_opts.mode(0o600);
-            }
+            lock_opts.mode(0o600);
             let mut lock_file = lock_opts.open(&lock_path).map_err(|e| {
                 SqlError::storage(format!(
                     "failed to open restore lock '{}': {e}",
@@ -6529,7 +6515,7 @@ impl RestoreStaging {
         }
 
         let stage_lock = self.staging_dir.join(LOCK_FILE_NAME);
-        match fs::remove_file(&stage_lock) {
+        match disk::remove_file(&stage_lock) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -6541,7 +6527,7 @@ impl RestoreStaging {
         }
 
         if !self.dst_existed {
-            fs::rename(&self.staging_dir, &self.dst).map_err(|e| {
+            disk::rename(&self.staging_dir, &self.dst).map_err(|e| {
                 SqlError::storage(format!(
                     "failed to publish restored database from '{}' to '{}': {e}",
                     self.staging_dir.display(),
@@ -6592,10 +6578,7 @@ impl RestoreStaging {
         let mut marker_opts = OpenOptions::new();
         marker_opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            marker_opts.mode(0o600);
-        }
+        marker_opts.mode(0o600);
         let mut marker_file = marker_opts.open(&marker_path).map_err(|e| {
             SqlError::storage(format!(
                 "failed to create restore marker '{}': {e}",
@@ -6607,7 +6590,7 @@ impl RestoreStaging {
             .and_then(|()| marker_file.sync_all())
         {
             drop(marker_file);
-            let _ = fs::remove_file(&marker_path);
+            let _ = disk::remove_file(&marker_path);
             let _ = sync_dir_best_effort(&self.dst);
             return Err(SqlError::storage(format!(
                 "failed to sync restore marker '{}': {e}",
@@ -6616,7 +6599,7 @@ impl RestoreStaging {
         }
         if let Err(e) = sync_dir_best_effort(&self.dst) {
             drop(marker_file);
-            let _ = fs::remove_file(&marker_path);
+            let _ = disk::remove_file(&marker_path);
             let _ = sync_dir_best_effort(&self.dst);
             return Err(SqlError::from(e));
         }
@@ -6636,14 +6619,14 @@ impl RestoreStaging {
                 for (prev, _, _) in moved.iter().rev() {
                     #[cfg(not(unix))]
                     let _ = clear_readonly_non_unix(prev);
-                    if fs::remove_file(prev).is_err() {
+                    if disk::remove_file(prev).is_err() {
                         all_rolled_back = false;
                     }
                 }
                 drop(marker_file);
                 if all_rolled_back {
                     let _ = sync_dir_best_effort(dst);
-                    let _ = fs::remove_file(marker_path);
+                    let _ = disk::remove_file(marker_path);
                     let _ = sync_dir_best_effort(dst);
                 }
             };
@@ -6656,7 +6639,7 @@ impl RestoreStaging {
 
             #[cfg(unix)]
             {
-                if let Err(e) = fs::rename(&src_path, &dst_path) {
+                if let Err(e) = disk::rename(&src_path, &dst_path) {
                     rollback_published(&self.dst, &marker_path, marker_file, moved);
                     return Err(SqlError::storage(format!(
                         "failed to publish '{}' into '{}': {e}",
@@ -6711,7 +6694,7 @@ impl RestoreStaging {
                         )));
                     }
                 }
-                if let Err(e) = fs::rename(&src_path, &dst_path) {
+                if let Err(e) = disk::rename(&src_path, &dst_path) {
                     rollback_published(&self.dst, &marker_path, marker_file, moved);
                     return Err(SqlError::storage(format!(
                         "failed to publish '{}' into '{}': {e}",
@@ -6770,7 +6753,7 @@ impl RestoreStaging {
             }
             let _ = moved[idx].1.take();
         }
-        let _ = fs::remove_dir(&self.staging_dir);
+        let _ = disk::remove_dir(&self.staging_dir);
         if let Err(e) = sync_dir_best_effort(&self.dst) {
             rollback_published(&self.dst, &marker_path, marker_file, moved);
             return Err(SqlError::from(e));
@@ -6788,7 +6771,7 @@ impl RestoreStaging {
             }
             return Err(err);
         }
-        let _ = fs::remove_file(&marker_path);
+        let _ = disk::remove_file(&marker_path);
         let dir_sync_res = sync_dir_best_effort(&self.dst);
         if let Some(lock_file) = self.dst_lock.take() {
             let _ = lock_file.unlock();
@@ -6810,7 +6793,7 @@ fn remove_dir_all_clearing_readonly(dir: &Path) {
             }
         }
     }
-    let _ = fs::remove_dir_all(dir);
+    let _ = disk::remove_dir_all(dir);
 }
 
 impl Drop for RestoreStaging {
@@ -6827,7 +6810,7 @@ impl Drop for RestoreStaging {
                     it.all(|e| e.ok().is_some_and(|e| e.file_name() == LOCK_FILE_NAME))
                 });
                 if only_lock_remains {
-                    let _ = fs::remove_file(self.dst.join(LOCK_FILE_NAME));
+                    let _ = disk::remove_file(self.dst.join(LOCK_FILE_NAME));
                 }
                 let _ = lock_file.unlock();
                 drop(lock_file);
@@ -6841,7 +6824,7 @@ impl Drop for RestoreStaging {
                     it.all(|e| e.ok().is_some_and(|e| e.file_name() == LOCK_FILE_NAME))
                 });
                 if only_lock_remains {
-                    let _ = fs::remove_file(self.dst.join(LOCK_FILE_NAME));
+                    let _ = disk::remove_file(self.dst.join(LOCK_FILE_NAME));
                 }
             }
         }

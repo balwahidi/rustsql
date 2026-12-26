@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -11,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::catalog::{NamedCollation, TriggerDef, ViewDef};
 use crate::stats::TableStats;
 use crate::storage::CatalogEntry;
+use crate::storage::disk::{self, OpenOptions};
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     stamp_page_lsn_and_checksum,
@@ -1332,10 +1332,7 @@ fn spool_wal_store_to_file(store: &mut dyn WalStore, dst_path: &Path) -> Result<
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
     let mut file = opts.open(dst_path).map_err(|e| {
         SpoolError::SpoolTarget(format!(
             "failed to create spool file '{}': {e}",
@@ -1362,7 +1359,7 @@ fn spool_wal_store_to_file(store: &mut dyn WalStore, dst_path: &Path) -> Result<
     })();
     drop(file);
     if let Err(err) = res {
-        let _ = fs::remove_file(dst_path);
+        let _ = disk::remove_file(dst_path);
         return Err(err);
     }
     Ok(cur_len)
@@ -1372,10 +1369,7 @@ fn spool_bytes_to_file(wal_bytes: &[u8], dst_path: &Path) -> Result<u64, String>
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
     let mut file = opts
         .open(dst_path)
         .map_err(|e| format!("failed to create spool file '{}': {e}", dst_path.display()))?;
@@ -1388,7 +1382,7 @@ fn spool_bytes_to_file(wal_bytes: &[u8], dst_path: &Path) -> Result<u64, String>
     })();
     drop(file);
     if let Err(err) = res {
-        let _ = fs::remove_file(dst_path);
+        let _ = disk::remove_file(dst_path);
         return Err(err);
     }
     Ok(wal_bytes.len() as u64)
@@ -3399,6 +3393,7 @@ mod tests {
     use crate::storage::format::encode_u64_key;
     use crate::storage::pager::MemPageStore;
     use crate::storage::wal::MemWalStore;
+    use std::fs;
 
     struct SlowSyncWalStore {
         inner: MemWalStore,

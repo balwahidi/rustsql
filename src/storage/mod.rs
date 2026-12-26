@@ -6,6 +6,7 @@ mod column_extras;
 mod database_charsets;
 mod ddl_extras;
 pub(crate) mod decimal_codec;
+pub mod disk;
 pub mod format;
 mod index_flags;
 mod index_rebuild;

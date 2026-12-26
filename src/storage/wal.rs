@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
+use crate::storage::disk::{self, File, OpenOptions};
 use crate::storage::format::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     format_timeline_id_hex, parse_timeline_id_hex, verify_page,
@@ -706,7 +707,7 @@ impl FileWalStore {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
-            File::open(parent)?.sync_all()?;
+            disk::sync_dir(parent)?;
         }
         Ok(())
     }
@@ -726,19 +727,19 @@ impl FileWalStore {
             Ok(file)
         });
         let Ok(file) = made else {
-            let _ = fs::remove_file(&new_path);
+            let _ = disk::remove_file(&new_path);
             return Ok(false);
         };
         file.sync_all()?;
-        if fs::rename(&new_path, &path).is_err() {
-            let _ = fs::remove_file(&new_path);
+        if disk::rename(&new_path, &path).is_err() {
+            let _ = disk::remove_file(&new_path);
             return Ok(false);
         }
         self.file = file;
         self.set_only_header();
         #[cfg(unix)]
         if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
+            disk::sync_dir(parent)?;
         }
         Ok(true)
     }
@@ -2654,8 +2655,7 @@ pub fn sync_dir_best_effort(dir: &Path) -> Result<(), StorageError> {
         } else {
             dir
         };
-        let f = File::open(target)?;
-        f.sync_all()?;
+        disk::sync_dir(target)?;
     }
     #[cfg(not(unix))]
     {
@@ -2701,10 +2701,10 @@ pub fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
     }
 
     for target in missing.into_iter().rev() {
-        let mut builder = fs::DirBuilder::new();
+        let mut builder = disk::DirBuilder::new();
         // They hold what all accounts wrote.
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.mode(0o700);
         match builder.create(target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -2762,10 +2762,7 @@ pub(crate) fn replace_file_before_dir_sync(
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
 
     // Create the temp file before registering error cleanup so a failed `create_new`
     // can never delete an unrelated pre-existing file.
@@ -2780,12 +2777,12 @@ pub(crate) fn replace_file_before_dir_sync(
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp_path, &final_path)?;
+        disk::rename(&tmp_path, &final_path)?;
         Ok(())
     })();
 
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = disk::remove_file(&tmp_path);
     }
     write_res
 }
@@ -3163,7 +3160,7 @@ pub fn save_persisted_wal_archive_config(
 /// Returns `Ok(true)` if the file was removed, or `Ok(false)` if it did not exist.
 pub fn remove_persisted_wal_archive_config(data_dir: &Path) -> Result<bool, StorageError> {
     let path = data_dir.join(WAL_ARCHIVE_CONFIG_FILE);
-    match fs::remove_file(&path) {
+    match disk::remove_file(&path) {
         Ok(()) => {
             sync_dir_best_effort(data_dir)?;
             Ok(true)
@@ -3233,7 +3230,7 @@ fn finish_interrupted_prune(archive_dir: &Path) -> Result<(), StorageError> {
         if let Some(wal_gen) = seg_gen
             && wal_gen <= max_pruned_gen
         {
-            match fs::remove_file(entry.path()) {
+            match disk::remove_file(entry.path()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(StorageError::Io(e)),
@@ -3241,7 +3238,7 @@ fn finish_interrupted_prune(archive_dir: &Path) -> Result<(), StorageError> {
         }
     }
     sync_dir_best_effort(archive_dir)?;
-    match fs::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
+    match disk::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(StorageError::Io(e)),
@@ -4878,12 +4875,12 @@ pub fn prune_wal_archive(
         let meta_len = fs::metadata(&meta_path).map_or(0, |m| m.len());
         // Remove sidecar BEFORE segment (inverse of publish order); ignore NotFound for crash
         // recovery idempotency.
-        match fs::remove_file(&meta_path) {
+        match disk::remove_file(&meta_path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::Io(e)),
         }
-        match fs::remove_file(&wal_path) {
+        match disk::remove_file(&wal_path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::Io(e)),
@@ -4895,7 +4892,7 @@ pub fn prune_wal_archive(
     }
     let retained_segments = report.segments.len().saturating_sub(prune_prefix_len);
     sync_dir_best_effort(archive_dir)?;
-    match fs::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
+    match disk::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(StorageError::Io(e)),

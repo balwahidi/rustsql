@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, TryLockError};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -58,6 +58,7 @@ impl PagerStats {
     }
 }
 
+use crate::storage::disk::{self, File, OpenOptions};
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     generate_timeline_id, stamp_page_checksum, verify_page,
@@ -142,7 +143,7 @@ fn check_restore_marker_with_sync(
         // cannot revert the marker back to `in-progress`.
         sync_marker(&marker_file)?;
         drop(marker_file);
-        match fs::remove_file(&marker_path) {
+        match disk::remove_file(&marker_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::Io(e)),
@@ -480,13 +481,10 @@ pub trait PageAccess {
 
 /// Creates `dir` and what is missing above it, for the server's own account only.
 fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
+    let mut builder = disk::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    builder.mode(0o700);
     builder.create(dir)
 }
 
@@ -497,7 +495,7 @@ pub(super) fn open_private_file(path: &Path) -> io::Result<File> {
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let file = options.mode(0o600).open(path)?;
         let mode = file.metadata()?.permissions().mode();
         if mode & 0o007 != 0 {
@@ -563,7 +561,7 @@ impl FilePageStore {
         let db_file = open_private_file(&db_path)?;
         #[cfg(unix)]
         if !db_existed {
-            File::open(&dir)?.sync_all()?;
+            disk::sync_dir(&dir)?;
         }
         #[cfg(not(unix))]
         let _ = db_existed;
@@ -591,7 +589,7 @@ impl Drop for FilePageStore {
 /// Fills `buf` from the bytes at `offset`, with one system call where the system has it.
 fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     #[cfg(unix)]
-    return std::os::unix::fs::FileExt::read_exact_at(file, buf, offset);
+    return file.read_exact_at(buf, offset);
     #[cfg(not(unix))]
     {
         file.seek(SeekFrom::Start(offset))?;
