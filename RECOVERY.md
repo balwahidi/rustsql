@@ -4,6 +4,38 @@ This guide documents how RustSQL persists data on disk, how automatic WAL crash 
 
 ---
 
+## Before upgrading: unique keys that depend on the current day
+
+A virtual column or functional key that converts a TIME to a calendar value
+can make two distinct keys equal on another day. For example, with a fixed
+2023 date, `LEAST(CAST(tm AS DATETIME), d)` may return that same date for
+both 10:00 and 11:00. The previous build can report `CHECK TABLE ... OK`
+because it checks stored keys, not whether today's projected values are unique.
+
+RustSQL now refuses writable startup **before rebuilding indexes** if it
+detects an unsafe unique key (error 1235, naming the table and index). It
+also refuses to create one. This is deliberately more restrictive than
+MySQL. A direct `CAST(tm AS DATETIME)` of a nonvirtual TIME column preserves
+equality across days and is allowed. Detection is conservative.
+
+1. Stop writers. Keep the previous binary and the original directory. Using
+   that binary, take and verify a physical backup and restore it to a **new**
+   directory. Do not point an older binary at an upgraded production directory.
+2. On the restored copy, use the previous binary to inspect `SHOW CREATE TABLE`
+   and record row IDs and base column values. Identify the actual business
+   rule for uniqueness. If it depends on a date, store that date explicitly
+   rather than relying on the day of the query.
+3. Replace the named index on the copy. For example, **only if the time
+   itself must be unique**, add `ALTER TABLE u ADD UNIQUE KEY stable_tm(tm)`
+   and remove `ALTER TABLE u DROP INDEX k` using the previous binary.
+   If a replacement conflicts, stop and reconcile the rows. Do not discard
+   duplicates or resume writes with the constraint missing.
+4. Open the copy with the new binary, compare base rows, test a duplicate
+   insert in a transaction, then close and run `rustsql check --data-dir <copy>`.
+   Reopen and recheck before switching over. A virtual result can change even
+   when the stored rows did not. If any step fails, keep the original offline
+   or resume on the untouched original with the previous binary.
+
 ## 1. Data Directory Layout
 
 Every persistent RustSQL instance owns one directory (`--data-dir <PATH>`) protected by an exclusive OS lock:
