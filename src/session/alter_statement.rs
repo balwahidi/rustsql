@@ -21,14 +21,17 @@ fn unknown(name: &Ident<'_>, schema: &TableSchema) -> SqlError {
 }
 
 /// A column of the table that the statement leaves.
+#[derive(Clone)]
 struct Left {
     name: String,
+    added: bool,
     auto_increment: bool,
 }
 
 /// The columns that `actions` leave of `schema`, in their order. Every `CHANGE`, `MODIFY`, `RENAME`
-/// and `ALTER COLUMN` needs a column of its own that no `DROP` takes, and `AFTER` a column that is
-/// in its place by then: an added or moved column takes its place in the order of the statement.
+/// and `ALTER COLUMN` needs a column of its own that no `DROP` takes. Added and moved columns take
+/// their places in the order of the statement, among the columns by their new names, and `AFTER`
+/// needs another column that is there by then.
 fn columns_left(
     schema: &TableSchema,
     actions: &[AlterTableAction<'_>],
@@ -40,6 +43,7 @@ fn columns_left(
         .map(|column| {
             Some(Left {
                 name: column.name.clone(),
+                added: false,
                 auto_increment: column.auto_increment,
             })
         })
@@ -71,6 +75,7 @@ fn columns_left(
             AlterTableAction::AddColumn(new) => {
                 let column = Left {
                     name: new.name.name.to_string(),
+                    added: true,
                     auto_increment: new.auto_increment,
                 };
                 placed.push((column, place));
@@ -87,13 +92,20 @@ fn columns_left(
             column.auto_increment = auto.unwrap_or(column.auto_increment);
         }
         if place.is_some()
-            && let Some(column) = left[index].take()
+            && let Some(column) = &left[index]
         {
-            placed.push((column, place));
+            placed.push((column.clone(), place));
         }
     }
     let mut left: Vec<Left> = left.into_iter().flatten().collect();
     for (column, place) in placed {
+        // A column that moves leaves its old place first.
+        if place.is_some()
+            && let Some(at) = left.iter().position(|c| same(&c.name, &column.name))
+            && !column.added
+        {
+            left.remove(at);
+        }
         let at = match place {
             None => left.len(),
             Some(None) => 0,
@@ -273,11 +285,14 @@ pub(super) fn check_statement(
             return Err(SqlError::duplicate_column(&column.name, None));
         }
     }
-    check_new_keys(schema, actions, &left)?;
     let mut auto = left.iter().filter(|column| column.auto_increment);
-    if let Some(column) = auto.next()
-        && (auto.next().is_some() || !some_key_starts_with(schema, actions, &column.name))
-    {
+    let (first, second) = (auto.next(), auto.next());
+    // Two of them are found before the keys are looked at, one without a key after.
+    if second.is_some() {
+        return Err(wrong_auto_key(Span::new(0, 0, 1, 1)));
+    }
+    check_new_keys(schema, actions, &left)?;
+    if first.is_some_and(|column| !some_key_starts_with(schema, actions, &column.name)) {
         return Err(wrong_auto_key(Span::new(0, 0, 1, 1)));
     }
     Ok(names(left))

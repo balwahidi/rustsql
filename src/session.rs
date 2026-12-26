@@ -23139,6 +23139,7 @@ pub(crate) fn plan_modify_or_change_column(
                     &new_col_def,
                     row_num,
                     ctx.config.strict_mode,
+                    copies,
                 )?;
             }
             if new_schema.has_generated_column() {
@@ -23525,7 +23526,7 @@ fn exec_alter_table_action_persistent(
                         .collect())
                 };
                 // MySQL reports no affected rows for these.
-                match reshape(&schema, action, rows, ctx)? {
+                match reshape(&schema, action, copies, rows, ctx)? {
                     Reshape::Nothing => {}
                     Reshape::Schema(new_schema) => store
                         .alter_table_replace_schema_in_tx(overlay, &storage_key, new_schema)
@@ -24444,7 +24445,7 @@ fn exec_alter_table_action_in_memory(
             | AlterTableAction::RenameIndex { .. } => {
                 let table = tables.get_mut(&storage_key).expect("table exists");
                 let rows = || Ok(table.rows.values().cloned().collect());
-                let (new_schema, new_rows) = match reshape(&schema, action, rows, ctx)? {
+                let (new_schema, new_rows) = match reshape(&schema, action, copies, rows, ctx)? {
                     Reshape::Nothing => (None, None),
                     Reshape::Schema(new_schema) => (
                         Some(new_schema),

@@ -250,7 +250,15 @@ impl Work {
                 AlterTableAction::MoveColumn { name, after } => {
                     work.move_column(schema, name, after)
                 }
-                AlterTableAction::AddPrimaryKey { .. } => work.in_place(),
+                AlterTableAction::AddPrimaryKey { columns, .. } => {
+                    work.in_place();
+                    // Without strict mode, MySQL copies the rows to fill in for `NULL`.
+                    work.null_values |= !config.strict_mode
+                        && columns.iter().any(|part| {
+                            let column = schema.find_column(&part.name.name);
+                            column.is_some_and(|(_, c)| !c.not_null)
+                        });
+                }
                 AlterTableAction::DropPrimaryKey(_) => work.beyond_definition = true,
                 AlterTableAction::AddIndex {
                     key_parts, kind, ..

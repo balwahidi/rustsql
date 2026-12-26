@@ -2155,7 +2155,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 };
                 let mut requires_table_rewrite = false;
                 if precheck_errors.is_empty() {
-                    match reshape(&sim_schema, action, || Ok(sim_rows.clone()), eval_ctx) {
+                    let rows = || Ok(sim_rows.clone());
+                    match reshape(&sim_schema, action, false, rows, eval_ctx) {
                         Ok(Reshape::Nothing) => {}
                         Ok(Reshape::Schema(schema)) => sim_schema = schema,
                         Ok(Reshape::Rows(schema, rows)) => {

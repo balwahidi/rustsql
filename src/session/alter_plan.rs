@@ -30,7 +30,8 @@ fn renaming<'s, 'a>(action: &'s AlterTableAction<'a>) -> Option<(&'s Ident<'a>, 
 
 /// Where in the statement's effect an action belongs.
 fn phase(schema: &TableSchema, action: &AlterTableAction<'_>) -> u8 {
-    // Giving up `AUTO_INCREMENT` has to happen before the column loses its key.
+    // Giving up `AUTO_INCREMENT` comes right after the keys go: a column that leaves the primary
+    // key can then hold `NULL` again.
     let drops_auto = |old: &str, new: &ColumnDefAst<'_>| {
         !new.auto_increment
             && schema
@@ -39,14 +40,14 @@ fn phase(schema: &TableSchema, action: &AlterTableAction<'_>) -> u8 {
     };
     match action {
         AlterTableAction::DropForeignKey(_) | AlterTableAction::DropCheck { .. } => 0,
-        AlterTableAction::ModifyColumn(c) if drops_auto(c.name.name.as_ref(), c) => 1,
+        AlterTableAction::DropIndex(_) => 1,
+        AlterTableAction::DropPrimaryKey(_) => 2,
+        AlterTableAction::ModifyColumn(c) if drops_auto(c.name.name.as_ref(), c) => 3,
         AlterTableAction::ChangeColumn { old_name, new_col }
             if drops_auto(old_name.name.as_ref(), new_col) =>
         {
-            1
+            3
         }
-        AlterTableAction::DropIndex(_) => 2,
-        AlterTableAction::DropPrimaryKey(_) => 3,
         AlterTableAction::DropColumn(_) => 4,
         AlterTableAction::ChangeColumn { .. } | AlterTableAction::RenameColumn { .. } => 5,
         AlterTableAction::ModifyColumn(_) => 6,
@@ -179,21 +180,35 @@ fn split_columns<'a>(
 ) -> Vec<AlterTableAction<'a>> {
     let mut split = Vec::with_capacity(actions.len());
     let mut last = Vec::new();
+    // The keys of a changed column, which follow the clause that moves it.
+    let mut keys = Vec::new();
     let number = |column: &ColumnDefAst<'a>, keeps_values| AlterTableAction::NumberRows {
         column: column.name.clone(),
         start,
         keeps_values,
     };
+    let unique_key = |column: &mut ColumnDefAst<'a>| {
+        let written = ColumnDefAst {
+            primary_key: false,
+            ..column.clone()
+        };
+        column.unique = false;
+        column_keys(&written, true)
+    };
     // Until the rows are numbered, the column takes the values that it has.
     let mut uncounted = |column: &mut ColumnDefAst<'a>| {
         last.push(number(column, true));
-        last.extend(column_keys(column, column.unique));
+        let written = column_keys(column, column.unique);
         column.auto_increment = false;
         column.not_null = false;
         column.unique = false;
         column.primary_key = false;
+        written
     };
     for action in actions {
+        if !matches!(action, AlterTableAction::MoveColumn { .. }) {
+            split.append(&mut keys);
+        }
         match action {
             AlterTableAction::AddColumn(column) => {
                 let mut plain = column.clone();
@@ -212,14 +227,27 @@ fn split_columns<'a>(
                 if starts_counting(schema, &column.name, column) =>
             {
                 let mut plain = column.clone();
-                uncounted(&mut plain);
+                keys = uncounted(&mut plain);
                 split.push(AlterTableAction::ModifyColumn(plain));
             }
             AlterTableAction::ChangeColumn { old_name, new_col }
                 if starts_counting(schema, old_name, new_col) =>
             {
                 let mut new_col = new_col.clone();
-                uncounted(&mut new_col);
+                keys = uncounted(&mut new_col);
+                split.push(AlterTableAction::ChangeColumn {
+                    old_name: old_name.clone(),
+                    new_col,
+                });
+            }
+            AlterTableAction::ModifyColumn(column) if column.unique => {
+                let mut plain = column.clone();
+                keys = unique_key(&mut plain);
+                split.push(AlterTableAction::ModifyColumn(plain));
+            }
+            AlterTableAction::ChangeColumn { old_name, new_col } if new_col.unique => {
+                let mut new_col = new_col.clone();
+                keys = unique_key(&mut new_col);
                 split.push(AlterTableAction::ChangeColumn {
                     old_name: old_name.clone(),
                     new_col,
@@ -230,6 +258,7 @@ fn split_columns<'a>(
     }
     // The option has had its say once the rows are numbered.
     let numbered = |a: &AlterTableAction<'_>| matches!(a, AlterTableAction::NumberRows { .. });
+    split.append(&mut keys);
     split.append(&mut last);
     if split.iter().any(numbered) {
         split.retain(|a| !matches!(a, AlterTableAction::Option(AlterOption::AutoIncrement(_))));
@@ -549,16 +578,16 @@ fn order_added_columns<'a>(
     moves
 }
 
-/// Whether a changed column moves behind a name that no column of the table has yet. The column of
-/// that name may only be there after the change has run.
-fn moves_behind_new_name(schema: &TableSchema, actions: &[AlterTableAction<'_>]) -> bool {
+/// Whether a column that was there before moves. It takes its place among the added ones in the
+/// order of the statement, so all of them are placed once they are there.
+fn moves_changed_column(actions: &[AlterTableAction<'_>]) -> bool {
     actions.windows(2).any(|pair| {
         matches!(
             pair,
             [
                 AlterTableAction::ModifyColumn(_) | AlterTableAction::ChangeColumn { .. },
-                AlterTableAction::MoveColumn { after: Some(after), .. },
-            ] if schema.find_column(&after.name).is_none()
+                AlterTableAction::MoveColumn { .. },
+            ]
         )
     })
 }
@@ -623,7 +652,7 @@ pub(crate) fn plan_alter<'a>(
     plan_constraints(schema, &mut actions);
     drop_readers_first(schema, &mut actions);
     let mut moves = order_added_columns(schema, &mut actions);
-    if moves_behind_new_name(schema, &actions) {
+    if moves_changed_column(&actions) {
         actions.retain(|action| !matches!(action, AlterTableAction::MoveColumn { .. }));
         moves = moves_into(&order);
     }
