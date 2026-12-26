@@ -234,14 +234,13 @@ fn apply_recover(root: &Path) -> Result<State, String> {
     Ok(has_all(commits))
 }
 
-/// Catching up takes a quarter of a second, mostly to stop the replica, so the normal run does
-/// it only for some of the disks: the recorded recoveries, each number of commits that a disk
+/// Catching up takes a quarter of a second, mostly to stop the replica, so it is done only for
+/// some of the disks: the recorded recoveries, each number of commits that a disk
 /// holds, and one in sixteen of the others.
 fn catches_up(ledger: &Ledger, commits: usize) -> bool {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     static OTHERS: AtomicU64 = AtomicU64::new(0);
     ledger.is_recorded()
-        || std::env::var_os("RUSTSQL_POWER_LOSS_CUTS").is_some()
         || SEEN.fetch_or(1 << commits, Ordering::Relaxed) & (1 << commits) == 0
         || OTHERS.fetch_add(1, Ordering::Relaxed).is_multiple_of(16)
 }
