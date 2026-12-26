@@ -59,6 +59,37 @@ fn check(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn row_order_and_membership_keep_the_date_beside_time() {
+    for key in ["", ", KEY(tm)"] {
+        check(&[
+            ("SET timestamp = 1709294400", "OK 0"),
+            (
+                &format!("CREATE TABLE t(id INT PRIMARY KEY, tm TIME{key})"),
+                "OK 0",
+            ),
+            (
+                "INSERT INTO t VALUES (1,'00:00:00'),(2,'-01:00:00'),(3,NULL)",
+                "OK 3",
+            ),
+            ("SELECT id FROM t WHERE (tm,1) = (DATE '2023-12-31',1)", "1"),
+            (
+                "SELECT id FROM t WHERE (tm,1) IN ((TIMESTAMP '2024-01-05 00:00:00',1))",
+                "",
+            ),
+            (
+                "SELECT id FROM t WHERE (DATE '2023-12-31',2) < (tm,1) ORDER BY id",
+                "1;2",
+            ),
+            ("DELETE FROM t WHERE (tm,1) < (DATE '2023-12-31',2)", "OK 0"),
+            (
+                "SELECT id FROM t WHERE (tm,1) > (DATE '2023-12-31',2) ORDER BY id",
+                "1;2",
+            ),
+        ]);
+    }
+}
+
+#[test]
 fn nullif_compares_a_time_branch_as_the_date_of_a_datetime_choice() {
     check(&[
         ("SET timestamp = 1709294400", "OK 0"),

@@ -33,7 +33,7 @@ pub(super) enum Operator {
 }
 
 impl Operator {
-    const ALL: [(&'static str, Self); 15] = [
+    const ALL: [(&'static str, Self); 17] = [
         ("&", Self::BitAnd),
         ("|", Self::BitOr),
         ("^", Self::BitXor),
@@ -49,6 +49,8 @@ impl Operator {
         ("DATE LITERAL", Self::DateLiteral),
         ("TIME LITERAL", Self::TimeLiteral),
         ("TIMESTAMP LITERAL", Self::TimestampLiteral),
+        ("ROW DATE LITERAL", Self::DateLiteral),
+        ("ROW TIMESTAMP LITERAL", Self::TimestampLiteral),
     ];
 
     pub(super) fn from_name(name: &str) -> Option<Self> {

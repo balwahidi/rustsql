@@ -133,6 +133,22 @@ fn pair_columns<'a>(
     Ok(pairs)
 }
 
+/// Row ordering and membership keep calendar dates beside TIME columns.
+/// Only scalar comparisons (including expanded row equality) drop the date.
+fn keep_row_dates<'a>(pairs: &mut [(Expr<'a>, Expr<'a>)]) {
+    for (left, right) in pairs {
+        for operand in [left, right] {
+            if let ExprKind::FuncCall { name, .. } = &mut operand.kind {
+                *name = match name.as_ref() {
+                    "DATE LITERAL" => "ROW DATE LITERAL".into(),
+                    "TIMESTAMP LITERAL" => "ROW TIMESTAMP LITERAL".into(),
+                    _ => continue,
+                };
+            }
+        }
+    }
+}
+
 /// How many levels [`compare_rows`] adds above the columns.
 fn comparison_height(op: BinaryOp, columns: usize) -> usize {
     match op {
@@ -387,7 +403,10 @@ impl<'a> Parser<'a> {
         height: usize,
     ) -> Result<Expr<'a>, SqlError> {
         let span = cover(lhs.span, rhs.span);
-        let pairs = pair_columns(lhs, rhs)?;
+        let mut pairs = pair_columns(lhs, rhs)?;
+        if pairs.len() > 1 && !matches!(op, BinaryOp::Eq | BinaryOp::Neq | BinaryOp::NullSafeEq) {
+            keep_row_dates(&mut pairs);
+        }
         self.grow(height + comparison_height(op, pairs.len()))?;
         Ok(compare_rows(op, pairs, span))
     }
@@ -408,7 +427,16 @@ impl<'a> Parser<'a> {
             .and_then(|first| {
                 let firsts = list
                     .iter()
-                    .map(|item| row_items(item).and_then(|items| items.first()).cloned())
+                    .map(|item| {
+                        let value = row_items(item)?.first()?;
+                        // Scalar IN can discard the date before the row test.
+                        if let ExprKind::FuncCall { name, .. } = &value.kind
+                            && matches!(name.as_ref(), "DATE LITERAL" | "TIMESTAMP LITERAL")
+                        {
+                            return None;
+                        }
+                        Some(value.clone())
+                    })
                     .collect::<Option<Vec<_>>>()?;
                 Some(Expr {
                     kind: ExprKind::InList {
@@ -424,7 +452,8 @@ impl<'a> Parser<'a> {
         let terms = list
             .into_iter()
             .map(|item| {
-                let pairs = pair_columns(lhs.clone(), item)?;
+                let mut pairs = pair_columns(lhs.clone(), item)?;
+                keep_row_dates(&mut pairs);
                 columns = pairs.len();
                 Ok(compare_rows(BinaryOp::Eq, pairs, span))
             })

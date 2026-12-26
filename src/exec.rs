@@ -12794,11 +12794,13 @@ fn infer_expr_temporal_fsp(
         ExprKind::FuncCall { name, args } => {
             let upper = name.to_ascii_uppercase();
             match upper.as_str() {
-                "TIME LITERAL" | "TIMESTAMP LITERAL" | "VALUES" => args.first().map_or(0, |a| {
-                    infer_expr_temporal_fsp(
-                        a, scope, aliases, store, outer, ctes, ctx, params, depth,
-                    )
-                }),
+                "TIME LITERAL" | "TIMESTAMP LITERAL" | "ROW TIMESTAMP LITERAL" | "VALUES" => {
+                    args.first().map_or(0, |a| {
+                        infer_expr_temporal_fsp(
+                            a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                        )
+                    })
+                }
                 "NULLIF" => args.first().map_or(0, |a| {
                     infer_expr_temporal_fsp(
                         a, scope, aliases, store, outer, ctes, ctx, params, depth,

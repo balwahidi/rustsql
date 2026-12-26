@@ -618,7 +618,10 @@ pub(super) fn rounded(
     constant: &Expr<'_>,
     value: &EvalValue<'_>,
 ) -> Option<EvalValue<'static>> {
-    if !convert::has_digits_to_round(column, value) || !is_constant(constant) {
+    if !convert::has_digits_to_round(column, value)
+        || !is_constant(constant)
+        || matches!(&constant.kind, ExprKind::FuncCall { name,.. } if matches!(name.as_ref(), "ROW DATE LITERAL" | "ROW TIMESTAMP LITERAL"))
+    {
         return None;
     }
     convert::rounded(column, fsp(), value)
