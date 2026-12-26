@@ -7385,6 +7385,8 @@ fn export_with_warnings(catalog: &mut Catalog) -> Result<(String, Vec<String>), 
     );
     // Rows that point at later rows or at tables not loaded yet are restored as they are.
     out.push_str("SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS;\nSET FOREIGN_KEY_CHECKS=0;\n");
+    // The values and defaults of TIMESTAMP columns are written in UTC.
+    out.push_str("SET @OLD_TIME_ZONE=@@TIME_ZONE;\nSET TIME_ZONE='+00:00';\n");
 
     if is_multi_db {
         for db in &databases {
@@ -7554,7 +7556,8 @@ fn export_with_warnings(catalog: &mut Catalog) -> Result<(String, Vec<String>), 
             out.push_str(";\n");
         }
     }
-    out.push_str("\nSET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;\n");
+    out.push_str("\nSET TIME_ZONE=@OLD_TIME_ZONE;\n");
+    out.push_str("SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;\n");
 
     // Export triggers AFTER tables, rows, deferred FKs, and views, grouped by DB and ordered by
     // (table_name, timing, event, action_order) so FOLLOWS/PRECEDES order is preserved identically.

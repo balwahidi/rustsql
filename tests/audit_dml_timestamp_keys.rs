@@ -4,6 +4,7 @@
 mod dml_support;
 
 use dml_support::{TempDir, check, run_script, session};
+use rustsql::admin::{export_logical_sql_from_dir, import_logical_sql};
 use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog};
 
 /// Sessions with a time zone need a data directory.
@@ -223,4 +224,47 @@ fn commits_applied_by_another_thread_keep_their_time_zone() {
     let mut s = session(&sc);
     let wrong = "SELECT COUNT(*) FROM w WHERE UNIX_TIMESTAMP(ts) <> 1700000000 + id";
     assert_eq!(column(&mut s, wrong), ["0"]);
+}
+
+/// A dump has the values in UTC, and says so to the session that reads it.
+#[test]
+fn a_dump_keeps_its_times_in_a_session_of_another_zone() {
+    let source = TempDir::new("ts_dump");
+    let sc = SharedCatalog::open(&source.0).unwrap();
+    run_script(
+        &sc,
+        "
+        A: SET time_zone = '+05:30'
+        A: CREATE TABLE t (id TIMESTAMP PRIMARY KEY, a INT, b TIMESTAMP DEFAULT '2024-02-02 00:00:00', KEY (b))
+        A: INSERT INTO t (id, a) VALUES ('2024-01-01 05:30:00', 1), ('2024-01-02 05:30:00', 2) -> 2
+        ",
+    );
+    drop(sc);
+    let dump = export_logical_sql_from_dir(&source.0).unwrap();
+
+    let target = TempDir::new("ts_import");
+    let mut s = Session::open(&target.0).unwrap();
+    s.execute_one("SET time_zone = '-07:00'").unwrap();
+    import_logical_sql(&mut s, &dump).unwrap();
+    s.execute_one("USE app").unwrap();
+    assert_eq!(column(&mut s, "SELECT @@time_zone"), ["-07:00"]);
+    s.execute_one("SET time_zone = '+00:00'").unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT id FROM t",
+            ["2024-01-01 00:00:00", "2024-01-02 00:00:00"],
+        ),
+        (
+            "SELECT b FROM t",
+            ["2024-02-01 18:30:00", "2024-02-01 18:30:00"],
+        ),
+    ] {
+        assert_eq!(column(&mut s, sql), expected, "{sql}\n{dump}");
+    }
+    s.execute_one("INSERT INTO t (id, a) VALUES ('2024-01-03 00:00:00', 3)")
+        .unwrap();
+    assert_eq!(
+        column(&mut s, "SELECT b FROM t WHERE a = 3"),
+        ["2024-02-01 18:30:00"]
+    );
 }
