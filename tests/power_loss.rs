@@ -111,3 +111,8 @@ fn promote_online() {
 fn accounts() {
     assert_no_loss(&accounts::ACCOUNTS);
 }
+
+#[test]
+fn full_disk_log() {
+    assert_no_loss(&workloads::FULL_DISK_LOG);
+}

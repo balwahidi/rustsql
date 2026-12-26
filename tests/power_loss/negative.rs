@@ -109,3 +109,9 @@ fn without_the_sync_of_an_archived_log_before_the_log_is_recycled() {
     });
     assert!(message.contains("archived WAL generation"), "{message}");
 }
+
+/// The cut of the log in place has nothing to fall back on but Page 0.
+#[test]
+fn without_the_sync_of_the_database_before_the_log_is_cut_in_place() {
+    loss_without(&workloads::FULL_DISK_LOG, |sync| file(sync, "rustsql.db"));
+}

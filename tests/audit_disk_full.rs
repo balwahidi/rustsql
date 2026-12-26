@@ -3,15 +3,19 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rustsql::catalog::SharedCatalog;
 
+use rustsql::storage::disk::{self, DiskObserver, Go, Op};
 use rustsql::storage::format::{PAGE_SIZE, StorageError};
 use rustsql::storage::pager::{PageStore, PageWriter};
 use rustsql::storage::wal::{FaultDiskBackend, WAL_HEADER_SIZE, WalStore, inspect_wal_bytes};
 use rustsql::storage::{PersistentStore, PersistentStoreConfig};
 use rustsql::{Catalog, QueryOutput, Session, SessionConfig};
+
+mod dml_support;
+use dml_support::TempDir;
 
 /// The pages of `disk`, on which only a few more fit while `full` is set.
 struct SmallDisk<P> {
@@ -301,4 +305,156 @@ fn a_sync_that_fails_in_an_append_halts_the_log() {
         assert!(catalog.is_halted() || wal.is_halted());
         assert_eq!(after.load(Ordering::SeqCst), 0, "replicated: {replicated}");
     }
+}
+
+/// A disk on which the log can have only `log_room` bytes, and no second log can be made.
+struct TightDisk {
+    log_room: AtomicU64,
+    /// Refuse the next header that is written into a log, once it was cut to nothing.
+    no_room_for_the_header: AtomicBool,
+}
+
+impl DiskObserver for TightDisk {
+    fn before(&self, _: u64, op: &Op<'_>) -> io::Result<Go> {
+        let full = || Err(io::Error::from(io::ErrorKind::StorageFull));
+        match *op {
+            Op::Create { path, .. } if path.ends_with("rustsql.wal.new") => full(),
+            Op::Write {
+                path, offset, data, ..
+            } if path.to_string_lossy().contains("rustsql.wal") => {
+                let header = offset == 0 && data.len() == WAL_HEADER_SIZE;
+                if header && self.no_room_for_the_header.swap(false, Ordering::SeqCst)
+                    || offset + data.len() as u64 > self.log_room.load(Ordering::SeqCst)
+                {
+                    return full();
+                }
+                Ok(Go::All)
+            }
+            _ => Ok(Go::All),
+        }
+    }
+
+    fn after(&self, _: u64, _: &Op<'_>, _: bool) {}
+}
+
+fn tight_disk(dir: &std::path::Path) -> (Arc<TightDisk>, disk::Observing) {
+    let tight = Arc::new(TightDisk {
+        log_room: AtomicU64::new(u64::MAX),
+        no_room_for_the_header: AtomicBool::new(false),
+    });
+    let observing = disk::observe(dir, Arc::<TightDisk>::clone(&tight)).unwrap();
+    (tight, observing)
+}
+
+fn open_dir(dir: &std::path::Path) -> (SharedCatalog, Session) {
+    let catalog = SharedCatalog::open(dir).expect("open the database");
+    let session = Session::with_shared_catalog(SessionConfig::default(), catalog.clone());
+    (catalog, session)
+}
+
+fn insert_one(session: &mut Session, id: usize) -> Result<(), String> {
+    let sql = format!("INSERT INTO t VALUES ({id}, {id}, '{}')", "x".repeat(300));
+    match session.execute_one(&sql) {
+        Ok(_) => Ok(()),
+        Err(err) => Err(err.message),
+    }
+}
+
+fn ids(dir: &std::path::Path) -> Vec<usize> {
+    let (_catalog, mut session) = open_dir(dir);
+    match session.execute_one("SELECT id FROM t ORDER BY id") {
+        Ok(QueryOutput::Rows { rows, .. }) => rows
+            .iter()
+            .map(|row| row[0].to_string().parse().unwrap())
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A log that alone fills the disk can only be cut where it is: that must not wait for room.
+#[test]
+fn a_checkpoint_ends_without_room_for_a_second_log() {
+    for header_fits in [true, false] {
+        println!("header fits: {header_fits}");
+        let tmp = TempDir::new("cut_in_place");
+        let dir = std::fs::canonicalize(&tmp.0).unwrap();
+        let (catalog, mut session) = open_dir(&dir);
+        session.execute_one(TABLE).unwrap();
+        (0..20).for_each(|id| insert_one(&mut session, id).unwrap());
+
+        let (tight, _observing) = tight_disk(&dir);
+        tight
+            .no_room_for_the_header
+            .store(!header_fits, Ordering::SeqCst);
+        catalog.checkpoint().expect("the log is cut in place");
+        let log = dir.join("rustsql.wal");
+        let len = std::fs::metadata(&log).unwrap().len();
+        assert_eq!(len, if header_fits { 32 } else { 0 });
+        // As after a crash here.
+        let copy = TempDir::new("cut_in_place_copy");
+        for name in ["rustsql.db", "rustsql.wal"] {
+            std::fs::copy(dir.join(name), copy.0.join(name)).unwrap();
+        }
+        assert_eq!(ids(&copy.0), (0..20).collect::<Vec<_>>());
+
+        (20..25).for_each(|id| insert_one(&mut session, id).unwrap());
+        catalog.checkpoint().expect("and again");
+        insert_one(&mut session, 25).unwrap();
+        drop((session, catalog));
+        assert_eq!(ids(&dir), (0..26).collect::<Vec<_>>());
+    }
+}
+
+/// What a power cut can leave of a log that is cut in place and gets its new header.
+#[test]
+fn a_log_with_a_part_of_its_header_opens_as_an_empty_one() {
+    let tmp = TempDir::new("part_of_a_header");
+    let dir = tmp.0.as_path();
+    let (catalog, mut session) = open_dir(dir);
+    session.execute_one(TABLE).unwrap();
+    insert_one(&mut session, 0).unwrap();
+    catalog.checkpoint().unwrap();
+    drop((session, catalog));
+    let header = std::fs::read(dir.join("rustsql.wal")).unwrap();
+    assert_eq!(header.len(), WAL_HEADER_SIZE);
+    for log in [&[][..], &[0; 10], &header[..16], &header[..31], &[0; 32]] {
+        std::fs::write(dir.join("rustsql.wal"), log).unwrap();
+        assert_eq!(ids(dir), [0], "{log:?}");
+        let (catalog, _session) = open_dir(dir);
+        catalog.checkpoint().unwrap();
+    }
+}
+
+/// The log fills the disk before there is enough of it for a checkpoint of its own. A commit that
+/// finds no room starts one, and there is always room for its record.
+#[test]
+fn a_log_that_fills_the_disk_is_recycled_without_help() {
+    let tmp = TempDir::new("log_fills_the_disk");
+    let dir = std::fs::canonicalize(&tmp.0).unwrap();
+    let (catalog, mut session) = open_dir(&dir);
+    session.execute_one(TABLE).unwrap();
+    catalog.checkpoint().unwrap();
+    let (tight, _observing) = tight_disk(&dir);
+    let mut next = 0;
+    let mut acknowledged = Vec::new();
+    // Rooms that end at all places within a commit, also just after one.
+    for room in (100_000..104_000).step_by(97) {
+        tight.log_room.store(room, Ordering::SeqCst);
+        let mut tried = 0;
+        let message = loop {
+            next += 1;
+            tried += 1;
+            assert!(tried < 2000, "the disk never gets full");
+            match insert_one(&mut session, next) {
+                Ok(()) => acknowledged.push(next),
+                Err(message) => break message,
+            }
+        };
+        assert!(message.contains("disk full"), "{message}");
+        next += 1;
+        insert_one(&mut session, next).unwrap_or_else(|err| panic!("room {room}: {err}"));
+        acknowledged.push(next);
+    }
+    drop((session, catalog));
+    assert_eq!(ids(&dir), acknowledged);
 }

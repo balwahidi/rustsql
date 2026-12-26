@@ -5120,8 +5120,13 @@ impl SharedCatalog {
         ticket: StagedCommitTicket,
     ) -> Result<bool, StorageError> {
         let wal = Arc::clone(&ticket.wal);
-        let res = wal.wait_or_lead(ticket, |action| self.apply_wal_action(action))?;
-        Ok(res.needs_checkpoint)
+        let res = wal.wait_or_lead(ticket, |action| self.apply_wal_action(action));
+        if matches!(res, Err(StorageError::DiskFull(_))) {
+            // The log may be what fills the disk, and only a checkpoint gives its space back. No
+            // commit would ask for one while all of them fail.
+            let _ = self.try_checkpoint();
+        }
+        Ok(res?.needs_checkpoint)
     }
 
     /// Commits a change of a definition, if there is a log to write it to, and raises the schema

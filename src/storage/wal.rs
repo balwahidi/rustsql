@@ -632,8 +632,9 @@ pub trait WalStore: Send {
     /// Truncates the WAL to exactly `new_len` bytes.
     fn truncate(&mut self, new_len: u64) -> Result<(), StorageError>;
 
-    /// Takes the room that [`Self::reset`] to `header` needs, so that a full disk is found before
-    /// anything depends on it. After [`StorageError::DiskFull`] the log is as it was.
+    /// Takes the room that [`Self::reset`] to `header` needs, so that a store which cannot do
+    /// without it says so before anything depends on it. After [`StorageError::DiskFull`] the log
+    /// is as it was.
     fn prepare_reset(&mut self, _header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
         Ok(())
     }
@@ -666,6 +667,13 @@ const WAL_PREALLOC_INITIAL_BYTES: u64 = 64 * 1024;
 const WAL_PREALLOC_MAX_STEP: u64 = 4 * 1024 * 1024;
 #[cfg(not(target_os = "macos"))]
 const WAL_ZERO_BUF_LEN: usize = 64 * 1024;
+/// Room that a full disk leaves behind the last commit in the log, for the record of a checkpoint:
+/// only a checkpoint gets the space of the log back.
+#[cfg(not(target_os = "macos"))]
+const CHECKPOINT_ROOM: usize = 64;
+/// Nothing is preallocated on APFS, and writing needs new blocks anyway.
+#[cfg(target_os = "macos")]
+const CHECKPOINT_ROOM: usize = 0;
 
 /// OS file-backed `WalStore` managing `<data_dir>/rustsql.wal`.
 ///
@@ -682,6 +690,10 @@ pub struct FileWalStore {
     cursor_at_write_pos: bool,
     /// The next log, made and synced but not yet under the log's name.
     next: Option<NextLog>,
+    /// The header of a log that was cut in place, where the disk had no room to write it. It is
+    /// written before the next append; until then the file holds no complete header, and opens
+    /// as an empty log does.
+    unwritten_header: Option<[u8; WAL_HEADER_SIZE]>,
 }
 
 /// `rustsql.wal.new` with `header`, and the name it is to take.
@@ -714,6 +726,7 @@ impl FileWalStore {
             allocated_len: file_len,
             cursor_at_write_pos: false,
             next: None,
+            unwritten_header: None,
         })
     }
 
@@ -773,13 +786,10 @@ impl FileWalStore {
     }
 
     /// Puts a new file holding only `header` in place of the log, so that a crash leaves either the
-    /// completed log or the new one. Cutting the log in place can leave an empty file, and that has
-    /// lost its generation number. `false`: no second file could be made, and the log is as it was.
-    /// With a file from [`WalStore::prepare_reset`], a full disk is an error instead.
+    /// completed log or the new one. `false`: no second file could be made, for lack of room or
+    /// because the directory takes none, and the log is as it was.
     fn replace_file(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<bool, StorageError> {
-        let prepared = self.next.take().filter(|next| next.header == *header);
-        let was_prepared = prepared.is_some();
-        let next = match prepared {
+        let next = match self.next.take().filter(|next| next.header == *header) {
             Some(next) => next,
             None => match self.make_next_log(header) {
                 Ok(Some(next)) => next,
@@ -787,12 +797,9 @@ impl FileWalStore {
                 Err(err) => return Err(err),
             },
         };
-        if let Err(err) = disk::rename(&next.new_path, &next.path) {
+        if disk::rename(&next.new_path, &next.path).is_err() {
             let _ = disk::remove_file(&next.new_path);
-            return match was_prepared && is_disk_full(&err) {
-                true => Err(StorageError::DiskFull(err.to_string())),
-                false => Ok(false),
-            };
+            return Ok(false);
         }
         self.file = next.file;
         self.set_only_header();
@@ -801,6 +808,35 @@ impl FileWalStore {
             disk::sync_dir(parent)?;
         }
         Ok(true)
+    }
+
+    /// Cuts the log to nothing and writes `header` into it, for a disk that has no room for a
+    /// second file: the log may be all that fills it. A crash in between can leave the log empty
+    /// or with a part of the header. That opens as the database of Page 0 does, so the caller
+    /// must have all of the log in the database file, and the new generation in its Page 0.
+    fn cut_in_place(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.file.set_len(0)?;
+        // Or the header could be on disk and the cut not: a new header before old frames.
+        self.file.sync_all()?;
+        self.unwritten_header = Some(*header);
+        self.set_only_header();
+        self.cursor_at_write_pos = false;
+        match self.write_header() {
+            // The blocks that the cut gave back were taken at once.
+            Err(err) if is_disk_full(&err) => {}
+            written => written?,
+        }
+        self.sync_all()
+    }
+
+    fn write_header(&mut self) -> io::Result<()> {
+        if let Some(header) = self.unwritten_header {
+            self.cursor_at_write_pos = false;
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.write_all(&header)?;
+            self.unwritten_header = None;
+        }
+        Ok(())
     }
 
     fn set_only_header(&mut self) {
@@ -862,6 +898,14 @@ impl WalStore for FileWalStore {
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        if let Some(header) = &self.unwritten_header
+            && let Some(part) = header
+                .get(offset as usize..)
+                .and_then(|rest| rest.get(..buf.len()))
+        {
+            buf.copy_from_slice(part);
+            return Ok(());
+        }
         self.cursor_at_write_pos = false;
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.read_exact(buf)?;
@@ -869,28 +913,46 @@ impl WalStore for FileWalStore {
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+        if self.unwritten_header.is_some() {
+            self.write_header()?;
+            // Before anything goes behind it, or a crash could leave zeros in front of that.
+            self.file.sync_data().map_err(|err| {
+                StorageError::WalHalted(format!("{WAL_FILE_NAME} could not be synced: {err}"))
+            })?;
+        }
         let needed_end = self
             .write_pos
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| StorageError::Io(io::Error::other("WAL append offset overflow")))?;
+        // A record that fits in the room may take it: that is the checkpoint's.
+        let kept_end = match bytes.len() > CHECKPOINT_ROOM {
+            true => needed_end.saturating_add(CHECKPOINT_ROOM as u64),
+            false => needed_end,
+        };
         // Pre-allocate zeroed extents once per geometric chunk after the 32-byte header exists
         // on Linux ext4 and Windows NTFS. Skip on macOS APFS (Copy-on-Write), where zero-filling
         // extents adds extra `F_FULLFSYNC`s and zero-writes without avoiding block allocation.
         // If speculative preallocation hits ENOSPC, fall back cleanly to writing just `bytes`.
         #[cfg(not(target_os = "macos"))]
-        if self.write_pos >= WAL_HEADER_SIZE as u64 && needed_end > self.allocated_len {
-            self.preallocate_for(needed_end)?;
+        if self.write_pos >= WAL_HEADER_SIZE as u64 && kept_end > self.allocated_len {
+            self.preallocate_for(kept_end)?;
         }
         if !self.cursor_at_write_pos {
             self.file.seek(SeekFrom::Start(self.write_pos))?;
         }
-        if let Err(err) = self.file.write_all(bytes) {
+        let mut written = self.file.write_all(bytes);
+        self.cursor_at_write_pos = written.is_ok();
+        // Where the disk had no room to preallocate, the commit takes the room with it.
+        if written.is_ok() && kept_end > needed_end && kept_end > self.allocated_len {
+            written = self.file.write_all(&[0; CHECKPOINT_ROOM]);
+            self.cursor_at_write_pos = false;
+        }
+        if let Err(err) = written {
             self.cursor_at_write_pos = false;
             return Err(StorageError::Io(err));
         }
         self.write_pos = needed_end;
-        self.allocated_len = self.allocated_len.max(needed_end);
-        self.cursor_at_write_pos = true;
+        self.allocated_len = self.allocated_len.max(kept_end);
         Ok(self.write_pos)
     }
 
@@ -914,24 +976,24 @@ impl WalStore for FileWalStore {
         Ok(())
     }
 
+    /// Makes the next log while the disk has room for it. Without, the log is cut in place.
     fn prepare_reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
         if self.next.as_ref().is_none_or(|next| next.header != *header) {
             self.next = None;
-            self.next = self.make_next_log(header)?;
+            self.next = match self.make_next_log(header) {
+                Err(StorageError::DiskFull(_)) => None,
+                made => made?,
+            };
         }
         Ok(())
     }
 
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.unwritten_header = None;
         if self.replace_file(header)? {
             return Ok(());
         }
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(header)?;
-        self.set_only_header();
-        self.sync_all()?;
-        Ok(())
+        self.cut_in_place(header)
     }
 }
 
@@ -1113,6 +1175,12 @@ pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
         "{WAL_FILE_NAME} is missing in '{}': it held the commits since the last checkpoint. Put it back, or {remedy}. To give those commits up and open the database as of its last checkpoint, create an empty {WAL_FILE_NAME}",
         dir.display()
     )))
+}
+
+/// `true` for a log that holds nothing: none of a header, a part of one, or zeros in its place.
+/// A crash while the log is cut in place or its header is first written can leave any of these.
+pub(crate) fn is_empty_log(wal: &[u8]) -> bool {
+    wal.len() < WAL_HEADER_SIZE || wal.len() == WAL_HEADER_SIZE && wal.iter().all(|&b| b == 0)
 }
 
 /// `true` if `wal` is a never-recycled first generation starting at LSN 1, so replaying it onto an
@@ -1539,7 +1607,7 @@ pub fn recover_with_expected_timeline(
     }
 
     let wal_len = wal_store.len()?;
-    if wal_len == 0 {
+    if wal_len <= WAL_HEADER_SIZE as u64 && is_empty_log(&wal_store.read_all()?) {
         return Ok(RecoveryReport {
             wal_generation: read_superblock(page_store)?
                 .map_or(1, |(sb, _)| sb.log_generation.max(1)),

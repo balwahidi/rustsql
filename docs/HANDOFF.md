@@ -171,8 +171,8 @@ report and notes on how the code works are in `docs/audit/`.
   for Page 0, the next log or the archived segment, commits are refused; the next one, at most once a
   second, or a checkpoint tries again. Left as they were: a restart fails while recovery needs new pages in
   `rustsql.db`; a standby's checkpoint and a promotion halt writes; a failed sync halts, with `ENOSPC` too.
-  A disk that only the log fills no longer frees itself at a checkpoint: a few KiB must be free for the next
-  log.
+  If only the log fills the disk, it is cut in place (`cut_in_place` in `src/storage/wal.rs`); that part is
+  not reviewed yet.
 - `ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id), MODIFY id INT AUTO_INCREMENT` gives 1075; MySQL accepts it.
 
 - Locks: no gap locks for ranges. Full scans, tables without a primary key and more than 10,000 rows lock the
@@ -368,7 +368,31 @@ whole catalog only if the root of an index moved or the stored bytes are not the
 ## Not done
 
 - Limits on page memory, and the remaining places that hold the catalog lock for long.
-- Runs on macOS and Windows, and power-loss evidence.
+- Runs on macOS and Windows.
+
+### Durability: stopped on 2026-12-26, unfinished
+
+The simulated disk is `tests/power_loss` (its `harness.rs` says how to run it longer), the layer that it watches
+`src/storage/disk.rs`. A first review covered the full disk and the lost files (up to `07d0c51`); nothing after it was
+reviewed. Open, most important first:
+
+- **The server refuses to start after some power cuts during a group commit** (`is_torn_last_transaction` in
+  `src/storage/wal.rs`): an earlier commit of the last batch is damaged and a later one is whole, which looks like
+  damage to a durable commit. Nothing confirmed is lost, but the server stays down: 1-2% of the simulated disks of the
+  workload `group_commit`, which counts them instead of failing. A half-done fix without a format change is
+  commit `351aae3`: its parent chain is in this branch, its content is not. It marks the commits of a batch with
+  `PageDelta` frames that change nothing. It holds debugging switches (`DBG_*`) and was not tested to the end.
+- **A replica whose promotion was cut by a crash is refused for good** if its log had been lost and replaced by an
+  empty one before (`check_not_behind` in `src/storage/mod.rs`, called from `promote_replica_offline`).
+- `check`, `doctor` and `dump` accept an older `rustsql.db` beside a newer archive, which `serve` refuses.
+- A primary with `--replication-port` does not start on a full disk: `replwal::enable` rewrites its `limit` file.
+- `RECOVERY.md` section 3, step 4: a replica with an empty log that had a checkpoint of its own reports
+  `HistoryDiverged` instead of getting the commits again.
+- The comment of `check_database_file_present` sits on `check_not_behind`.
+- Suspected only: a hot backup whose end falls into a deferred checkpoint fails (`src/admin.rs`, "incomplete WAL
+  generation coverage"); a segment is given to the backup taps twice if only the last rename finds no room
+  (`finish_checkpoint_recycle` in `src/storage/tx.rs`).
+- `RECOVERY.md` does not have the evidence of the simulation yet.
 
 ## Needs the owner's decision
 
