@@ -451,3 +451,19 @@ fn assign(
     stamp_on_update(schema, old, &mut row, |column| upsert.sets(column), ctx);
     Ok(row)
 }
+
+/// What a duplicate that an upsert has left as it was adds to the affected rows: one for a client
+/// that counts found rows, and one more if MySQL counts the row as written all the same. Then the
+/// OK packet may also name its id.
+///
+/// MySQL does that if the assignments changed the record before a trigger restored it, or if it
+/// hands the row to the engine because of the bytes under a `NULL` (see [`rewrites_null`]).
+pub(super) fn unchanged_upsert(ctx: EvalCtx<'_>, is_written: bool) -> u64 {
+    if is_written {
+        ctx.config.functions.auto_values(|auto| {
+            auto.has_changed = true;
+            auto.rewritten += 1;
+        });
+    }
+    u64::from(ctx.config.found_rows) + u64::from(is_written)
+}

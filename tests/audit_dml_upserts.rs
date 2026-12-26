@@ -3,6 +3,8 @@
 
 mod dml_support;
 
+use rustsql::{QueryOutput, Session, SessionConfig};
+
 /// Runs a script in which `<values>` and `<values of another table>` stand for the warnings about
 /// the deprecated `VALUES()`.
 fn check(tag: &str, script: &str) {
@@ -486,4 +488,75 @@ fn a_row_without_a_value_yet_beside_a_foreign_key() {
         A: SELECT id, s, n FROM c -> 1,a,3
         "#,
     );
+}
+
+/// What MySQL counts as a change although the row stays as it is.
+#[test]
+fn what_counts_as_a_change() {
+    dml_support::check_everywhere(
+        "what_counts_as_a_change",
+        r#"
+        -- A NULL set to NULL over a default that is neither zero nor empty: the record changes, the row
+        -- does not. An upsert counts such a row once more and names its id.
+        0: CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, c INT DEFAULT 5, z INT DEFAULT 0, e VARCHAR(4) DEFAULT '', w INT) -> 0
+        0: INSERT INTO t (id, c, z, e) VALUES (7, NULL, NULL, NULL), (8, NULL, NULL, NULL), (9, 1, 1, 'a') -> 3
+        A: UPDATE t SET c = NULL WHERE id = 7 -> 1 # Rows matched: 1  Changed: 0  Warnings: 0
+        A: INSERT INTO t (id) VALUES (7) ON DUPLICATE KEY UPDATE z = NULL, e = e -> 1 id=0
+        A: INSERT INTO t (id) VALUES (7) ON DUPLICATE KEY UPDATE w = NULL -> 1 id=0
+        A: INSERT INTO t (id) VALUES (7) ON DUPLICATE KEY UPDATE c = c -> 2 id=7
+        A: INSERT INTO t (id) VALUES (7), (8), (9) ON DUPLICATE KEY UPDATE c = NULL -> 6 # Records: 3  Duplicates: 3  Warnings: 0 id=9
+        A: INSERT INTO t (id) SELECT 7 UNION ALL SELECT 8 ON DUPLICATE KEY UPDATE c = NULL, w = w -> 4 # Records: 2  Duplicates: 0  Warnings: 0 id=0
+        A: INSERT IGNORE INTO t (id) VALUES (7), (9) ON DUPLICATE KEY UPDATE c = NULL -> 4 # Records: 2  Duplicates: 0  Warnings: 0 id=9
+        A: SELECT id, c, z, e, w FROM t -> 7,NULL,NULL,NULL,NULL; 8,NULL,NULL,NULL,NULL; 9,NULL,1,a,NULL
+        -- A trigger that takes a change back: the row was still written once for an upsert, not for an update.
+        0: CREATE TABLE r (id INT PRIMARY KEY, c INT, d INT DEFAULT 5) -> 0
+        0: INSERT INTO r VALUES (1, 1, NULL), (2, 2, NULL) -> 2
+        0: CREATE TRIGGER r_bu BEFORE UPDATE ON r FOR EACH ROW BEGIN SET NEW.c = OLD.c; IF OLD.id = 2 THEN SET NEW.d = OLD.d; END IF; END -> 0
+        A: INSERT INTO r (id) VALUES (1) ON DUPLICATE KEY UPDATE c = 7 -> 2
+        A: INSERT INTO r (id) VALUES (1) ON DUPLICATE KEY UPDATE c = c -> 1
+        A: INSERT INTO r (id) VALUES (1) ON DUPLICATE KEY UPDATE c = 1 -> 1
+        A: INSERT INTO r (id) VALUES (1), (2) ON DUPLICATE KEY UPDATE id = id -> 3 # Records: 2  Duplicates: 2  Warnings: 0
+        A: INSERT INTO r (id) SELECT id FROM r ON DUPLICATE KEY UPDATE r.c = 7 -> 4 # Records: 2  Duplicates: 0  Warnings: 0
+        A: UPDATE r SET c = 7 -> 2 # Rows matched: 2  Changed: 0  Warnings: 0
+        A: SELECT * FROM r -> 1,1,NULL; 2,2,NULL
+        -- ON UPDATE CURRENT_TIMESTAMP follows what the assignments change, before any trigger.
+        0: CREATE TABLE s (id INT PRIMARY KEY, c INT DEFAULT 5, d INT, u TIMESTAMP NOT NULL DEFAULT '2000-01-01' ON UPDATE CURRENT_TIMESTAMP) -> 0
+        0: INSERT INTO s (id, c) VALUES (1, NULL), (2, NULL), (3, NULL) -> 3
+        A: UPDATE s SET d = d -> 3 # Rows matched: 3  Changed: 0  Warnings: 0
+        A: SELECT id, u > '2001-01-01' FROM s -> 1,0; 2,0; 3,0
+        A: UPDATE s SET c = c WHERE id = 1 -> 1 # Rows matched: 1  Changed: 1  Warnings: 0
+        A: INSERT INTO s (id) VALUES (2) ON DUPLICATE KEY UPDATE c = NULL -> 2
+        A: INSERT INTO s (id) VALUES (3) ON DUPLICATE KEY UPDATE c = NULL, u = u -> 2
+        A: SELECT id, u > '2001-01-01' FROM s -> 1,1; 2,1; 3,0
+        "#,
+    );
+}
+
+/// A client without `CLIENT_FOUND_ROWS` sees such a row of an upsert as one, not as none.
+#[test]
+fn what_counts_as_a_change_without_found_rows() {
+    let config = SessionConfig {
+        database: Some("app".to_owned()),
+        ..SessionConfig::default()
+    };
+    let mut session = Session::with_config(config);
+    let mut affected = |sql: &str| match session.execute_one(sql).unwrap() {
+        QueryOutput::Exec { affected_rows, .. } => affected_rows,
+        QueryOutput::Rows { .. } => panic!("{sql}"),
+    };
+    affected("CREATE TABLE t (id INT PRIMARY KEY, c INT DEFAULT 5, z INT)");
+    affected("INSERT INTO t (id, c) VALUES (1, NULL), (2, NULL)");
+    assert_eq!(affected("UPDATE t SET c = NULL"), 0);
+    let upsert = "INSERT INTO t (id) VALUES (1), (2) ON DUPLICATE KEY UPDATE";
+    assert_eq!(affected(&format!("{upsert} c = NULL")), 2);
+    assert_eq!(
+        session.last_info(),
+        Some("Records: 2  Duplicates: 0  Warnings: 0")
+    );
+    let QueryOutput::Exec { affected_rows, .. } =
+        session.execute_one(&format!("{upsert} z = NULL")).unwrap()
+    else {
+        panic!("an upsert");
+    };
+    assert_eq!(affected_rows, 0);
 }

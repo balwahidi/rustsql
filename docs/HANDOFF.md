@@ -134,6 +134,9 @@ report and notes on how the code works are in `docs/audit/`.
 - Triggers: not supported in a body are labels, loops, the `CASE` statement, `DECLARE`, `CALL` and `SELECT ... INTO`.
   User variables inside a derived table are read before the first trigger runs.
 - The warning 1287 for `@a := ...` in a `SELECT` is missing.
+- MySQL may move `AUTO_INCREMENT` one past an id that a refused row had given itself, when it opens
+  the table once more (a self-join, `INSERT ... SELECT` from the same table, `FLUSH TABLES`). It
+  depends on what is in MySQL's table cache; RustSQL does not.
 - `AUTO_INCREMENT`: with `auto_increment_offset` above `auto_increment_increment` the values differ. A session with a
   catalog of its own (not a server) forgets the counter of a statement that fails or is rolled back. An `UPDATE` whose
   `WHERE` calls `LAST_INSERT_ID(n)` and can match no row reports `n` as the insert id (MySQL: 0).
@@ -209,8 +212,10 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 
 - Writes: a string that is no number, compared with a number in a correlated subquery or a join, is error
   1292 for every row that is read. MySQL raises it depending on its plan and on the order of the rows.
-- `REPLACE` counts 3 rows instead of 2 if a cascade removed the second conflicting row. An upsert that
-  assigns `NULL` to a `NULL`, or whose trigger restores the old value, may count as no change.
+- `REPLACE` counts 3 rows instead of 2 if a cascade removed the second conflicting row.
+- A `BEFORE UPDATE` trigger that restores what a multi-table `UPDATE` changes: MySQL sets
+  `ON UPDATE CURRENT_TIMESTAMP` before the trigger if it updates the table as it reads the join, and
+  after it if not (a later table of the plan, a self-join). RustSQL always sets it before.
 - Deleting several parents: 1451 also if a later cascade of the same statement would remove the child.
 - A few refusals are missing: 3823, 1215 for some generated columns, 1235 for `LIMIT` in an `IN` subquery,
   and 1690 where a branch of `IF` or `CASE` with a huge `DOUBLE` is cast to an integer (it saturates).

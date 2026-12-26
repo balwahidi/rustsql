@@ -135,6 +135,8 @@ pub(crate) struct Statement {
     pub(crate) last_value: u64,
     /// Whether a row was inserted or changed.
     pub(crate) has_changed: bool,
+    /// Rows that an upsert has handed to the engine and that stayed as they were.
+    pub(crate) rewritten: u64,
     /// Whether the statement is one of a trigger that uses a table, or has run one.
     has_used_table: bool,
 }

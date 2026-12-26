@@ -66,7 +66,7 @@ mod key_list;
 mod maintenance;
 mod metadata_access;
 pub(crate) use column_extra::{column_extra, stored_default};
-use column_extra::{stamp_on_update, without_default};
+use column_extra::{rewrites_null, stamp_on_update, without_default};
 mod auto_ids;
 mod buffered_rows;
 mod cascades;
@@ -28755,9 +28755,11 @@ fn exec_insert_upsert_in_memory(
                 if updated_row == existing_row {
                     auto_ids::row_updated(ctx, schema, &existing_row, false)?;
                     matched += 1;
-                    if ctx.config.found_rows {
-                        affected_rows += 1;
-                    }
+                    let is_written =
+                        rewrites_null(schema, &existing_row, &existing_row, |column| {
+                            target_cols.contains(&column)
+                        });
+                    affected_rows += upsert_rows::unchanged_upsert(ctx, is_written);
                     continue;
                 }
                 if let Some(vc) = vc_env
@@ -29577,9 +29579,11 @@ fn exec_insert_upsert_persistent(
                 if updated_row == existing_row {
                     auto_ids::row_updated(ctx, schema, &existing_row, false)?;
                     matched += 1;
-                    if ctx.config.found_rows {
-                        affected_rows += 1;
-                    }
+                    let is_written =
+                        rewrites_null(schema, &existing_row, &existing_row, |column| {
+                            target_cols.contains(&column)
+                        });
+                    affected_rows += upsert_rows::unchanged_upsert(ctx, is_written);
                     continue;
                 }
                 if let Some(vc) = vc_env
@@ -33207,9 +33211,11 @@ fn exec_insert_concurrent(
                     if updated_row == existing_row {
                         auto_ids::row_updated(ctx, &schema, &existing_row, false)?;
                         matched += 1;
-                        if ctx.config.found_rows {
-                            affected_rows += 1;
-                        }
+                        let is_written =
+                            rewrites_null(&schema, &existing_row, &existing_row, |column| {
+                                target_cols.contains(&column)
+                            });
+                        affected_rows += upsert_rows::unchanged_upsert(ctx, is_written);
                         break;
                     }
                     if let Some(ref vc) = vc_env
@@ -43628,6 +43634,15 @@ impl Session {
                                 params,
                                 !trigs.before_update.is_empty(),
                             )?;
+                            // What the assignments change counts, even if a trigger undoes it.
+                            let is_changed_before_triggers = {
+                                let upsert = upsert.as_ref().expect("an upsert has assignments");
+                                upd_row != old_row
+                                    || rewrites_null(&schema, &old_row, &upd_row, |column| {
+                                        upsert.sets(column)
+                                    })
+                            };
+                            let mut untouched_by_trigger = Vec::new();
                             if !trigs.before_update.is_empty() {
                                 let (changed, untouched) = sess.fire_row_update(
                                     &target_db,
@@ -43652,7 +43667,10 @@ impl Session {
                                 let ctx = sess.make_eval_ctx();
                                 let _rule = ctx.config.functions.assign_nulls();
                                 dml_syntax::settle_nulls(&schema, &mut upd_row, ctx, |_| false)?;
+                                untouched_by_trigger = untouched;
                             }
+                            let is_set_by_trigger =
+                                |column| untouched_by_trigger.get(column) == Some(&false);
                             let ctx = sess.make_eval_ctx();
                             let on_duplicate = &eff_stmt.on_duplicate;
                             auto_ids::check_update(ctx, &schema, on_duplicate, &upd_row, made)?;
@@ -43676,8 +43694,20 @@ impl Session {
                                         if chg {
                                             changed_rows = changed_rows.saturating_add(1);
                                             affected_rows = affected_rows.saturating_add(2);
-                                        } else if sess.config.found_rows {
-                                            affected_rows = affected_rows.saturating_add(1);
+                                        } else {
+                                            let upsert =
+                                                upsert.as_ref().expect("an upsert has assignments");
+                                            let assigned = |column| {
+                                                upsert.sets(column) || is_set_by_trigger(column)
+                                            };
+                                            let is_written = is_changed_before_triggers
+                                                || rewrites_null(
+                                                    &schema, &old_row, &final_upd, assigned,
+                                                );
+                                            let ctx = sess.make_eval_ctx();
+                                            let left =
+                                                upsert_rows::unchanged_upsert(ctx, is_written);
+                                            affected_rows = affected_rows.saturating_add(left);
                                         }
                                         sess.upserted(
                                             &schema,
@@ -43720,8 +43750,16 @@ impl Session {
                                 if chg {
                                     changed_rows = changed_rows.saturating_add(1);
                                     affected_rows = affected_rows.saturating_add(2);
-                                } else if sess.config.found_rows {
-                                    affected_rows = affected_rows.saturating_add(1);
+                                } else {
+                                    let upsert =
+                                        upsert.as_ref().expect("an upsert has assignments");
+                                    let assigned =
+                                        |column| upsert.sets(column) || is_set_by_trigger(column);
+                                    let is_written = is_changed_before_triggers
+                                        || rewrites_null(&schema, &old_row, &final_upd, assigned);
+                                    let ctx = sess.make_eval_ctx();
+                                    let left = upsert_rows::unchanged_upsert(ctx, is_written);
+                                    affected_rows = affected_rows.saturating_add(left);
                                 }
                                 sess.upserted(&schema, table_id, &storage_key, &final_upd, chg)?;
                                 if !trigs.after_update.is_empty() {
