@@ -8,6 +8,8 @@ use crate::error::{ErrorCategory, SqlError};
 use crate::fast_hash::FastState;
 
 mod intervals;
+#[cfg(test)]
+mod model_tests;
 mod request;
 #[cfg(test)]
 mod rules_tests;
@@ -15,6 +17,8 @@ mod runs;
 mod scan;
 mod snapshot;
 mod state;
+#[cfg(test)]
+mod stress_tests;
 #[cfg(test)]
 mod testing;
 mod undo;
