@@ -612,6 +612,52 @@ fn prepared_time_in_a_date_choice_compares_as_time() {
 }
 
 #[test]
+fn a_time_bound_does_not_extend_a_datetime_range_to_today() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, dt DATETIME, dt3 DATETIME(3))");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-05',NULL),(2,'2024-01-06','2024-01-05')");
+    for target in [
+        "IFNULL(dt,NULLIF(dt,dt3))",
+        "COALESCE(dt,NULLIF(dt,dt3))",
+        "NULLIF(dt,dt3)",
+    ] {
+        let (id, _) = prepare(
+            &mut client,
+            &format!("DELETE FROM t WHERE {target} BETWEEN ? AND ?"),
+        );
+        execute_params(
+            &mut client,
+            id,
+            &["DATETIME'2023-12-31 23:59:59'", "TIME'12:30:00'"],
+        );
+        assert!(matches!(client.reply().0, Reply::Ok { .. }));
+        assert_eq!(client.cell("SELECT COUNT(*) FROM t"), "2", "{target}");
+    }
+}
+
+#[test]
+fn a_fractional_type_beside_year_retypes_a_datetime_in_the_same_tuple() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, tm TIME, y YEAR)");
+    client.ok("INSERT INTO t VALUES (1,'-01:00:00',2024),(2,'00:00:00',2023),(3,'01:00:00',2023)");
+    for (year, left) in [
+        ("2024e0", "3"),
+        ("2024.0", "3"),
+        ("2024", "1"),
+        ("'2024'", "1"),
+    ] {
+        client.ok("BEGIN");
+        let (id, _) = prepare(&mut client, "DELETE FROM t WHERE (tm,y) < (?,?)");
+        execute_params(&mut client, id, &["DATETIME'2024-01-06 00:00:00'", year]);
+        assert!(matches!(client.reply().0, Reply::Ok { .. }));
+        assert_eq!(client.cell("SELECT COUNT(*) FROM t"), left, "{year}");
+        client.ok("ROLLBACK");
+    }
+}
+
+#[test]
 fn year_filter_in_a_prepared_delete_with_and_without_an_index() {
     let server = server();
     let mut client = connect(&server);

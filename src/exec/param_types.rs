@@ -662,9 +662,22 @@ pub(crate) fn bind_param_types(types: &[Option<ParamType>], params: &mut [Value]
     let again = types.iter().zip(params.iter()).any(|(param_type, value)| {
         param_type.is_some_and(|t| !t.is_count() && t.kind.refuses(value))
     });
+    // A decimal or double beside YEAR also retypes the other parameters,
+    // but the YEAR comparison itself still packs the number as a year.
+    let year_number = types.iter().zip(params.iter()).any(|(ty, value)| {
+        ty.is_some_and(|t| t.kind == ParamKind::Year)
+            && matches!(
+                value,
+                Value::Decimal(_) | Value::Float(_) | Value::Float32(_)
+            )
+    });
     for (param_type, value) in types.iter().zip(params) {
         if let Some(param_type) = param_type {
-            param_type.bind(value, again, strict);
+            param_type.bind(
+                value,
+                again || year_number && param_type.kind != ParamKind::Year,
+                strict,
+            );
         }
     }
 }

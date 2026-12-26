@@ -15703,6 +15703,21 @@ fn compares_each_bound(
     if count == 0 || count == operands.len() {
         return false;
     }
+    // A NULLIF branch can make a datetime choice text. Mixed temporal
+    // parameters still compare with the result separately: promoting
+    // the TIME to today's date would widen the range.
+    if is_bound(&operands[1])
+        && is_bound(&operands[2])
+        && choices::passes_a_date_on(operands[0].0)
+        && matches!(
+            operands[0].1,
+            EvalValue::Text(_) | EvalValue::Date(_) | EvalValue::DateTime(_)
+        )
+        && ((is_date(operands[1].1) && matches!(operands[2].1, EvalValue::Time(_)))
+            || (is_date(operands[2].1) && matches!(operands[1].1, EvalValue::Time(_))))
+    {
+        return true;
+    }
     // Do not reinterpret a string result (e.g. IF(..., dt, '2024'))
     // just because this row happens to look like a date.
     let [(target, value), ..] = &mut operands;
