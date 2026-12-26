@@ -64,16 +64,16 @@ use crate::collation::Collation;
 use crate::stats::{TableStats, decode_table_stats_section, encode_table_stats_section};
 use crate::storage::btree::{BTree, BTreeStats, ScanBounds, ScanStep};
 use crate::storage::format::{
-    DecodedLocator, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader,
-    PageType, RawColSpan, RowColFilter, StorageError, Superblock,
-    compare_raw_encoded_col_with_collation, decode_f32_key, decode_f64_key, decode_i8_key,
-    decode_i16_key, decode_i32_key, decode_i64_key, decode_i128_key, decode_index_row, decode_row,
-    decode_row_projected, decode_secondary_index_key_for_def, decode_u16_key, decode_u64_key,
-    encode_f32_key, encode_f64_key, encode_i8_key, encode_i16_key, encode_i32_key, encode_i64_key,
-    encode_i128_key, encode_index_col_with_prefix, encode_index_prefix, encode_pk_locator,
-    encode_raw_row_text_cells, encode_row, encode_u16_key, encode_u64_key, leading_index_col_slice,
-    next_prefix_key, pack_row_id, reconstruct_enum_label, reconstruct_set_label,
-    scan_raw_row_spans,
+    DecodedLocator, FILE_MAGIC, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE,
+    PageHeader, PageType, RawColSpan, RowColFilter, SUPERBLOCK_MAGIC_OFFSET, StorageError,
+    Superblock, compare_raw_encoded_col_with_collation, decode_f32_key, decode_f64_key,
+    decode_i8_key, decode_i16_key, decode_i32_key, decode_i64_key, decode_i128_key,
+    decode_index_row, decode_row, decode_row_projected, decode_secondary_index_key_for_def,
+    decode_u16_key, decode_u64_key, encode_f32_key, encode_f64_key, encode_i8_key, encode_i16_key,
+    encode_i32_key, encode_i64_key, encode_i128_key, encode_index_col_with_prefix,
+    encode_index_prefix, encode_pk_locator, encode_raw_row_text_cells, encode_row, encode_u16_key,
+    encode_u64_key, leading_index_col_slice, next_prefix_key, pack_row_id, reconstruct_enum_label,
+    reconstruct_set_label, scan_raw_row_spans,
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
@@ -871,6 +871,45 @@ fn check_database_file_present(dir: &Path) -> Result<(), StorageError> {
     )))
 }
 
+/// A power failure during the first start can leave Page 0 in part, or as zeros of its length, and
+/// no later start would get past it. Nothing was committed to such a database: the log is written
+/// only after that page is synced, and nothing else is beside it yet. It is emptied, to be made
+/// again. Anything else is left for the checks to report.
+fn discard_half_made_database(
+    dir: &Path,
+    pages: &mut FilePageStore,
+    log: &FileWalStore,
+) -> Result<(), StorageError> {
+    let len = pages.raw_len()?;
+    let beside = [
+        "rustsql.auth",
+        crate::runtime_config::AUTO_CNF_FILE,
+        crate::storage::wal::WAL_ARCHIVE_CONFIG_FILE,
+        replwal::REPLICATION_WAL_DIR,
+        standby::STANDBY_MARKER_FILE,
+    ];
+    if len == 0
+        || len > PAGE_SIZE as u64
+        || !log.is_empty()?
+        || beside.iter().any(|name| dir.join(name).exists())
+    {
+        return Ok(());
+    }
+    let mut page = std::fs::read(dir.join(crate::storage::pager::DB_FILE_NAME))?;
+    let whole = page.len() == PAGE_SIZE;
+    page.resize(PAGE_SIZE, 0);
+    // What is there is of a new database, or was never written: the magic, and no second page.
+    let magic = &page[SUPERBLOCK_MAGIC_OFFSET..SUPERBLOCK_MAGIC_OFFSET + 8];
+    let ours = magic.iter().zip(FILE_MAGIC).all(|(&b, m)| b == 0 || b == m);
+    let alone = u32::from_le_bytes(page[48..52].try_into().expect("four bytes")) <= 1;
+    let zeros = page.iter().all(|&b| b == 0);
+    if zeros || (!whole && ours && alone) {
+        pages.truncate_pages(0)?;
+        pages.sync_all()?;
+    }
+    Ok(())
+}
+
 /// What is left to do to flush the pages of a checkpoint.
 pub(crate) enum CheckpointFlush {
     /// There was nothing to write.
@@ -1117,6 +1156,7 @@ impl PersistentStore {
         let effective_archive_dir = config.wal_archive_dir.clone();
         wal::check_log_present(dir)?;
         let wal_store = FileWalStore::open(dir)?;
+        discard_half_made_database(dir, &mut page_store, &wal_store)?;
         let (mut store, _report) = Self::open_with_stores_inner(
             Box::new(page_store),
             Box::new(wal_store),
