@@ -175,6 +175,13 @@ const CASES = {
     const all = await many(s, 32);
     return tally(await Promise.all(all.map((c, i) => run(c, `INSERT INTO t2 SELECT id + ${i * N}, k, g, s FROM t WHERE id <= 30000`))));
   },
+  // Each transaction changes few rows, all over the table, so that its pages are all of them.
+  tx32pages: async (s) => {
+    const all = await many(s, 32);
+    await Promise.all(all.map((c) => run(c, 'BEGIN')));
+    const changed = await Promise.all(all.map((c, i) => run(c, `UPDATE t SET k = k + 1 WHERE id IN (${Array.from({ length: 2000 }, (_, j) => j * 100 + i + 1).join(',')})`)));
+    return `${tally(changed)}; commit ${tally(await Promise.all(all.map((c) => run(c, 'COMMIT'))))}`;
+  },
   temp16: async (s) => {
     const all = await many(s, 16);
     const out = [];

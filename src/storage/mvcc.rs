@@ -353,6 +353,12 @@ impl MvccVersionStore {
         st.next_commit_seq - 1
     }
 
+    /// Whether a commit is staged that new snapshots do not contain yet.
+    pub(crate) fn has_unpublished(&self) -> bool {
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        st.visible_seq < st.next_commit_seq - 1 && !st.staged_undo_queue.is_empty()
+    }
+
     /// Waits until new snapshots contain every commit up to `seq`, or none is staged any more
     /// because they were given up. The thread that publishes needs `L2`, so never call this with
     /// `L2` held.
@@ -1498,7 +1504,10 @@ impl TxWriteBuffer {
         } else {
             0
         };
-        self.memory.grow_to(projected.saturating_add(kept))?;
+        // For the server, with what the maps and the allocator add, and the replaced rows.
+        let held = projected.saturating_add(kept);
+        self.memory
+            .grow_to(held.saturating_add(held / 4 + self.replaced_bytes))?;
         if projected.saturating_add(kept) > self.max_bytes {
             return Err(SqlError::from(StorageError::TransactionTooLarge {
                 dirty_pages: projected.div_ceil(8192),

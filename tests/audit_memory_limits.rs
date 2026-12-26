@@ -2,11 +2,20 @@
 //! wait on disk.
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use rustsql::memory::MemoryLimits;
 use rustsql::protocol::{CLIENT_DEPRECATE_EOF, COM_QUERY};
-use rustsql::{LoopbackServer, ServerConfig};
+use rustsql::storage::format::StorageError;
+use rustsql::storage::pager::FilePageStore;
+use rustsql::storage::wal::{FileWalStore, WAL_HEADER_SIZE, WalStore};
+use rustsql::{
+    Catalog, LoopbackServer, PersistentStore, PersistentStoreConfig, ServerConfig, Session,
+    SessionConfig, SharedCatalog,
+};
 
 #[path = "support/wire.rs"]
 mod wire;
@@ -409,4 +418,119 @@ fn temporary_tables_count_for_the_server() {
     client.ok("DROP TEMPORARY TABLE u");
     let all = "SELECT LENGTH(CONCAT(REPEAT('a', 3000000), 'b'))";
     assert_eq!(client.cell(all), "3000001");
+}
+
+/// A log whose syncs wait for as long as the test holds them.
+struct HeldWal(FileWalStore, Arc<AtomicBool>);
+
+impl HeldWal {
+    fn wait(&self) {
+        while self.1.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl WalStore for HeldWal {
+    fn len(&self) -> Result<u64, StorageError> {
+        self.0.len()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.0.read_at(offset, buf)
+    }
+    fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+        self.0.append(bytes)
+    }
+    fn sync_data(&mut self) -> Result<(), StorageError> {
+        self.wait();
+        self.0.sync_data()
+    }
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        self.wait();
+        self.0.sync_all()
+    }
+    fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+        self.0.truncate(new_len)
+    }
+    fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.0.reset(header)
+    }
+}
+
+/// Commits that wait for their log keep their pages, so that only so many of them wait there.
+#[test]
+fn commits_wait_when_the_unpublished_ones_hold_too_much() {
+    const WRITERS: usize = 12;
+    let dir = TempDir::new("unpublished_pages");
+    let held = Arc::new(AtomicBool::new(false));
+    let pages = FilePageStore::open(&dir.0).unwrap();
+    let log = HeldWal(FileWalStore::open(&dir.0).unwrap(), Arc::clone(&held));
+    let (store, _) = PersistentStore::open_with_stores(
+        Box::new(pages),
+        Box::new(log),
+        PersistentStoreConfig::default(),
+    )
+    .unwrap();
+    let shared = SharedCatalog::from_catalog(Catalog::from_persistent_store(store));
+    shared.set_max_transaction_bytes(1 << 20);
+    let session = |shared: &SharedCatalog| {
+        Session::with_shared_catalog(SessionConfig::default(), shared.clone())
+    };
+    let mut setup = session(&shared);
+    setup
+        .execute_one("CREATE TABLE t (i INT PRIMARY KEY, b TEXT)")
+        .unwrap();
+    for i in 0..WRITERS * 100 {
+        let row = format!("INSERT INTO t VALUES ({i}, REPEAT('a', 3000))");
+        setup.execute_one(&row).unwrap();
+    }
+    held.store(true, Ordering::Release);
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| {
+            let mut writer = session(&shared);
+            thread::spawn(move || {
+                let (from, to) = (w * 100, w * 100 + 99);
+                let update =
+                    format!("UPDATE t SET b = REPEAT('b', 3000) WHERE i BETWEEN {from} AND {to}");
+                writer.execute_one(&update).unwrap();
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(1000));
+    // Each writes 400 KB of pages, and 1 MiB may wait.
+    let staged = shared.mvcc_metrics().staged_commits;
+    assert!((1..=4).contains(&staged), "{staged} commits are staged");
+    held.store(false, Ordering::Release);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    assert_eq!(shared.mvcc_metrics().staged_commits, 0);
+    let count = setup
+        .execute_one("SELECT COUNT(*) FROM t WHERE b LIKE 'b%'")
+        .unwrap();
+    assert!(format!("{count:?}").contains("1200"), "{count:?}");
+}
+
+/// The rows that a transaction keeps to know what its updates replaced count for the server.
+#[test]
+fn replaced_rows_count_for_the_server() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut setup = root(&server);
+    fill(&mut setup);
+    let (mut first, mut second) = (root(&server), root(&server));
+    for (client, rows) in [(&mut first, "i <= 10"), (&mut second, "i > 10")] {
+        client.ok("BEGIN");
+        client.ok(&format!("UPDATE big SET b = 'y' WHERE {rows}"));
+    }
+    // 10 MB of old rows are kept, so that 6 MB of temporary table leave less than a query takes.
+    let mut other = root(&server);
+    other.ok("CREATE TEMPORARY TABLE t AS SELECT i, REPEAT('t', 500000) b FROM n WHERE i <= 8");
+    let large = "SELECT LENGTH(CONCAT(REPEAT('a', 7000000), 'b'))";
+    let Reply::Err(err) = other.query(large) else {
+        panic!("the query is within the limit of the server");
+    };
+    assert_eq!(err.0, 1038, "{}", err.2);
+    first.ok("ROLLBACK");
+    second.ok("COMMIT");
+    assert_eq!(other.cell(large), "7000001");
 }

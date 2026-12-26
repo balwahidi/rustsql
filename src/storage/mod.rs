@@ -6000,6 +6000,7 @@ impl PersistentStore {
             self.staged_pages.insert(*pid, Arc::clone(img));
         }
         self.staged_commits += 1;
+        self.wal.add_unpublished_pages(enq.stamped_pages.len());
         self.staged.push_back(StagedTx {
             commit_lsn: enq.commit_lsn,
             dirty_pages: enq.stamped_pages,
@@ -6043,6 +6044,7 @@ impl PersistentStore {
                             tx.commit_lsn
                         )));
                     }
+                    self.wal.drop_unpublished_pages(tx.dirty_pages.len());
                     self.pager
                         .apply_committed_batch(tx.dirty_pages, tx.superblock)?;
                     // Reclaim batches change `pending_drop_roots` but no table.
@@ -6094,6 +6096,7 @@ impl PersistentStore {
                 Ok(self.pager.dirty_page_count() * 4 >= self.pager.max_cached_pages() * 3)
             }
             WalPublishAction::AbortDiskFull { ticket_ids, reason } => {
+                self.wal.forget_unpublished_pages();
                 self.staged.clear();
                 self.staged_pages.clear();
                 // Conservatively clear first-touch FPI tracking so any page whose FPI was in an
@@ -6110,6 +6113,7 @@ impl PersistentStore {
             }
             WalPublishAction::Halt { ticket_ids, reason } => {
                 self.mark_halted(reason.clone());
+                self.wal.forget_unpublished_pages();
                 self.staged.clear();
                 self.staged_pages.clear();
                 self.fpi_logged_pages.clear();
