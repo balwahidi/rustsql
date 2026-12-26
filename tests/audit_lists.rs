@@ -90,6 +90,38 @@ fn nullif_compares_a_time_branch_as_the_date_of_a_datetime_choice() {
 }
 
 #[test]
+fn strict_writes_check_nullif_date_constants_before_reading_rows() {
+    check(&[
+        (
+            "CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,NULL,NULL),(2,'2024-01-05','2024-01-06')",
+            "OK 2",
+        ),
+        (
+            "DELETE FROM t WHERE NULLIF(dt,20249999) IS NOT NULL",
+            "E1292",
+        ),
+        (
+            "DELETE FROM t WHERE NULLIF(20240105.5,dt) IS NOT NULL",
+            "E1292",
+        ),
+        ("UPDATE t SET d=IF(id<0,NULLIF(d,'x'),NULL)", "E1292"),
+        (
+            "UPDATE t SET dt=CASE WHEN id<0 THEN NULLIF(dt,20240105.5) ELSE NULL END",
+            "E1292",
+        ),
+        ("DELETE FROM t WHERE NULLIF(dt,0) IS NULL AND id=2", "OK 0"),
+        (
+            "SELECT id,d,dt FROM t ORDER BY id",
+            "1|NULL|NULL;2|2024-01-05|2024-01-06 00:00:00",
+        ),
+    ]);
+}
+
+#[test]
 fn a_string_choice_must_be_a_valid_date_before_a_strict_write() {
     check(&[
         (

@@ -41,6 +41,25 @@ impl Constants<'_> {
                 self.beside(left, &[right], expr.span, true)?;
                 self.beside(right, &[left], expr.span, true)
             }
+            // NULLIF converts a constant beside a date column before a strict
+            // write reads rows, even in a branch that is never chosen.
+            ExprKind::FuncCall { args, .. }
+                if self.ctx.config.functions.strict_writes()
+                    && choices::is_nullif(expr)
+                    && args.len() == 2 =>
+            {
+                for (column, constant) in [(&args[0], &args[1]), (&args[1], &args[0])] {
+                    if self.column(column).is_some_and(|(ty, _)| {
+                        matches!(
+                            ty,
+                            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                        )
+                    }) {
+                        self.beside(column, &[constant], expr.span, true)?;
+                    }
+                }
+                Ok(())
+            }
             ExprKind::InSubquery { expr: x, query, .. }
             | ExprKind::QuantifiedSubquery { expr: x, query, .. } => match selected(query) {
                 Some(constant) => self.beside(x, &[constant], expr.span, true),
