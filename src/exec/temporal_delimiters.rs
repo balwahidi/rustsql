@@ -76,9 +76,7 @@ fn in_moment(text: &[u8]) -> Option<Flaw> {
             .iter()
             .take_while(|b| b.is_ascii_punctuation() || b.is_ascii_whitespace() || **b == b'T')
             .count();
-        let Some(&first) = text.get(at) else {
-            return None;
-        };
+        let &first = text.get(at)?;
         // Spaces that end the text.
         if text[at..].iter().all(u8::is_ascii_whitespace) {
             return Some(Flaw::Superfluous(at));

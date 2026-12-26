@@ -243,11 +243,9 @@ fn check_new_keys(
             AlterTableAction::AddColumn(new)
             | AlterTableAction::ModifyColumn(new)
             | AlterTableAction::ChangeColumn { new_col: new, .. }
-                if new.primary_key =>
+                if new.primary_key && std::mem::replace(&mut primary, true) =>
             {
-                if std::mem::replace(&mut primary, true) {
-                    return Err(SqlError::multiple_primary_keys(Some(new.name.span)));
-                }
+                return Err(SqlError::multiple_primary_keys(Some(new.name.span)));
             }
             _ => {}
         }
