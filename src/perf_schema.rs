@@ -13,7 +13,7 @@ use crate::catalog::{
 };
 use crate::observability::{MAX_PS_LOCK_ROWS, ObservabilityRegistry, SimpleCommand, StatementKind};
 use crate::storage::RecoveryMetrics;
-use crate::storage::lock_mgr::{LockManagerMetrics, LockMode};
+use crate::storage::lock_mgr::{LockIndex, LockManagerMetrics, LockMode, LockShape};
 use crate::storage::mvcc::MvccMetrics;
 use crate::storage::pager::PagerMetrics;
 use crate::storage::tx::WalMetrics;
@@ -442,6 +442,7 @@ pub fn performance_schema_table_schema(table_name: &str) -> Option<TableSchema> 
                 ("ENGINE_TRANSACTION_ID", ColumnType::BigInt, 0, true),
                 ("OBJECT_SCHEMA", ColumnType::Varchar(64), 0, false),
                 ("OBJECT_NAME", ColumnType::Varchar(64), 0, false),
+                ("INDEX_NAME", ColumnType::Varchar(64), 0, false),
                 ("LOCK_TYPE", ColumnType::Varchar(32), 0, true),
                 ("LOCK_MODE", ColumnType::Varchar(32), 0, true),
                 ("LOCK_STATUS", ColumnType::Varchar(32), 0, true),
@@ -562,23 +563,54 @@ fn build_virtual_table(name: &str, rows: Vec<Vec<Value>>) -> Table {
     tbl
 }
 
-fn collect_table_id_names(cat: &Catalog) -> HashMap<u32, (String, String)> {
+/// The names of a table with locks.
+struct LockedTable {
+    db: String,
+    name: String,
+    /// The names of its secondary indexes, by position.
+    indexes: Vec<String>,
+}
+
+fn collect_table_id_names(cat: &Catalog) -> HashMap<u32, LockedTable> {
     let eff_default = cat.effective_default_db();
     let mut map = HashMap::new();
+    let mut add = |key: &str, table_id: u32, schema: &TableSchema| {
+        let (db, _) = split_storage_table_key(key, eff_default);
+        let table = LockedTable {
+            db: db.to_owned(),
+            name: schema.name.clone(),
+            indexes: schema.indexes.iter().map(|i| i.name.clone()).collect(),
+        };
+        map.insert(table_id, table);
+    };
     if let Some(tables) = cat.in_memory_tables() {
         for (k, t) in tables {
-            let (db, _) = split_storage_table_key(k, eff_default);
-            map.insert(t.table_id, (db.to_owned(), t.schema.name.clone()));
+            add(k, t.table_id, &t.schema);
         }
     } else if let Some(store) = cat.persistent_store() {
         for k in store.table_names() {
             if let Some(e) = store.get_entry(k) {
-                let (db, _) = split_storage_table_key(k, eff_default);
-                map.insert(e.table_id, (db.to_owned(), e.schema.name.clone()));
+                add(k, e.table_id, &e.schema);
             }
         }
     }
     map
+}
+
+/// `LOCK_MODE` as InnoDB writes it.
+fn lock_mode_name(shape: LockShape, mode: LockMode) -> &'static str {
+    use LockShape::{Gap, InsertAtEnd, InsertIntention, NextKey, Record, Table};
+    match (shape, mode) {
+        (_, LockMode::IntentExclusive) => "IX",
+        (Table | NextKey, LockMode::Shared) => "S",
+        (Table | NextKey, LockMode::Exclusive) => "X",
+        (Record, LockMode::Shared) => "S,REC_NOT_GAP",
+        (Record, LockMode::Exclusive) => "X,REC_NOT_GAP",
+        (Gap, LockMode::Shared) => "S,GAP",
+        (Gap, LockMode::Exclusive) => "X,GAP",
+        (InsertIntention, _) => "X,GAP,INSERT_INTENTION",
+        (InsertAtEnd, _) => "X,INSERT_INTENTION",
+    }
 }
 
 fn push_u64_metrics(out: &mut Vec<Vec<Value>>, subsystem: &str, items: &[(&str, u64, &str)]) {
@@ -861,21 +893,24 @@ pub fn build_performance_schema_tables(
         ),
         None => (Vec::new(), Vec::new()),
     };
-    let id_names: HashMap<u32, (String, String)> =
-        if !active_locks.is_empty() || !lock_waits.is_empty() {
-            match shared_cat {
-                Some(sc) => {
-                    let cat = sc.lock();
-                    collect_table_id_names(&cat)
-                }
-                None => HashMap::new(),
+    let id_names: HashMap<u32, LockedTable> = if !active_locks.is_empty() || !lock_waits.is_empty()
+    {
+        match shared_cat {
+            Some(sc) => {
+                let cat = sc.lock();
+                collect_table_id_names(&cat)
             }
-        } else {
-            HashMap::new()
-        };
+            None => HashMap::new(),
+        }
+    } else {
+        HashMap::new()
+    };
     let resolve_obj = |table_id: u32| -> (Value, Value) {
         match id_names.get(&table_id) {
-            Some((db, name)) => (Value::Text(db.clone()), Value::Text(name.clone())),
+            Some(table) => (
+                Value::Text(table.db.clone()),
+                Value::Text(table.name.clone()),
+            ),
             None => (Value::Null, Value::Null),
         }
     };
@@ -883,21 +918,26 @@ pub fn build_performance_schema_tables(
     let mut lock_rows = Vec::with_capacity(active_locks.len());
     for l in &active_locks {
         let (schema_v, name_v) = resolve_obj(l.table_id);
-        let mode = match l.mode {
-            LockMode::Shared => "S",
-            LockMode::Exclusive => "X",
-            LockMode::IntentExclusive => "IX",
-        };
-        let (lock_type, lock_data) = if l.of_table {
+        let mode = lock_mode_name(l.shape, l.mode);
+        let (lock_type, lock_data) = if l.shape == LockShape::Table {
             ("TABLE", Value::Null)
         } else {
             ("RECORD", Value::Text(l.pk_display.clone()))
+        };
+        let index_v = match l.index {
+            None => Value::Null,
+            Some(LockIndex::Clustered) => Value::Text("PRIMARY".to_owned()),
+            Some(LockIndex::Secondary(at)) => id_names
+                .get(&l.table_id)
+                .and_then(|table| table.indexes.get(at as usize))
+                .map_or(Value::Null, |name| Value::Text(name.clone())),
         };
         lock_rows.push(vec![
             Value::Text("RustSQL".to_owned()),
             Value::BigInt(u64_to_i64_clamped(l.tx_id)),
             schema_v,
             name_v,
+            index_v,
             Value::Text(lock_type.to_owned()),
             Value::Text(mode.to_owned()),
             Value::Text(l.status.to_owned()),

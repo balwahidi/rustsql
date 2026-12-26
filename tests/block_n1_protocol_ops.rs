@@ -39,6 +39,10 @@ use rustsql::protocol::{
 use rustsql::runtime_config::AUTO_CNF_FILE;
 use rustsql::{LoopbackServer, ServerConfig, Session, verify_backup};
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::HANG;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDirGuard {
@@ -559,7 +563,7 @@ fn multi_statements_mid_batch_mode_wrapping_seq_errors_limits_and_observability(
     });
 
     // Wait deterministically until victim is actively waiting on the row lock.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG;
     loop {
         let waits: u64 = multi
             .query_rows("SELECT COUNT(*) FROM performance_schema.data_lock_waits")[0][0]

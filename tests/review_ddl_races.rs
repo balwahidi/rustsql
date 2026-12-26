@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog, SqlError, Value};
 
+#[path = "support/waits.rs"]
+mod waits;
+use waits::HANG;
+
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDir(PathBuf);
@@ -253,7 +257,7 @@ fn ddl_gets_its_turn_while_transactions_fire_triggers() {
             for sql in ddl {
                 let started = Instant::now();
                 run(&mut main, sql);
-                assert!(started.elapsed() < Duration::from_secs(10), "{sql}");
+                assert!(started.elapsed() < HANG, "{sql}");
                 thread::sleep(Duration::from_millis(5));
             }
         },
@@ -301,8 +305,8 @@ fn statements_finish_however_much_other_ddl_runs() {
         "SELECT COUNT(*) FROM v",
     ];
     // The other sessions stop by themselves, so that a statement that waits for them fails here.
-    let end = Instant::now() + Duration::from_secs(60);
-    let limit = Duration::from_secs(5);
+    let end = Instant::now() + 2 * HANG;
+    let limit = HANG / 2;
     let slow = with_writers(
         &sc,
         4,

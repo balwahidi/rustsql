@@ -210,7 +210,8 @@ impl Session {
             mgr: Some(Arc::clone(mgr)),
             owner_id: self.table_lock_owner_id,
             held_keys,
-            write_keys: Vec::new(),
+            lease_keys: Vec::new(),
+            upgraded: Vec::new(),
         })
     }
 

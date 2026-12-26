@@ -47,6 +47,8 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - A login over TLS no longer shows which accounts exist, and connections that never log in no longer keep replicas out.
 
 ### Fixed
+- **Deadlocks** end the transaction that MySQL would end: the one with the fewest rows changed and kinds of locks held, on a tie the one that closed the circle. It used to be the newest one.
+- `performance_schema.data_locks` has `INDEX_NAME`, and `LOCK_MODE` reads as in MySQL (`X,REC_NOT_GAP` for a locked row).
 Durability:
 - A database of an older version starts although a primary key of a `TEXT` or of several long columns gets longer than a page allows. Before, the first start failed, and every one after it.
 - The server starts after a power failure that left the last commit half written in the log. That commit was never confirmed; it is dropped with a warning. Before, the server refused to start. Damage followed by a later commit is still refused.

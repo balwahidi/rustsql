@@ -82,6 +82,7 @@ impl Session {
         run: impl FnOnce(&mut Self) -> Result<T, SqlError>,
     ) -> Result<T, SqlError> {
         let mut env = self.config.stmt_env(stmt.writes);
+        let outer_limit = self.begin_statement_limit(stmt);
         // Statements that rewrite a table keep stored values as they are.
         if stmt.rewrites_table {
             env.tz_offset_us = 0;
@@ -91,13 +92,19 @@ impl Session {
         let _memory = crate::memory::enter(&memory, self.config.max_spill_bytes);
         // The client has the last one, or does not want it any more.
         memory.result_is_gone();
-        let _temporary = self.enter_temporary()?;
-        stmt_env::take_warnings();
-        let result = if stmt.rewrites_table {
-            run(self)
-        } else {
-            self.convert_buffered_rows().and_then(|()| run(self))
-        };
+        let result = self.enter_temporary().and_then(|_temporary| {
+            stmt_env::take_warnings();
+            if stmt.rewrites_table {
+                run(self)
+            } else {
+                self.convert_buffered_rows().and_then(|()| run(self))
+            }
+        });
+        self.config.statement = outer_limit;
+        // A deadlock ends the whole transaction, wherever it was found.
+        if result.as_ref().is_err_and(|err| err.errno == 1213) && self.trigger_stack.depth == 0 {
+            self.active_tx = None;
+        }
         drop(guard);
         let variables = self.user_vars.borrow().memory_bytes();
         if variables != memory.variable_bytes() {
@@ -354,6 +361,11 @@ fn is_temporary_ddl(stmt: &Statement<'_>) -> bool {
 /// What [`Session::with_stmt_env`] needs to know about a statement.
 pub(super) fn flags(stmt: &Statement<'_>) -> StatementKindFlags {
     StatementKindFlags {
+        query: matches!(
+            stmt,
+            Statement::Select(_) | Statement::Union(_) | Statement::Explain { .. }
+        ),
+        changes_rows: writes_rows(stmt) && !matches!(stmt, Statement::LoadData(_)),
         writes: match stmt {
             Statement::Insert(i) => i.mode != InsertMode::Ignore,
             _ => writes_rows(stmt),
@@ -372,6 +384,8 @@ pub(super) fn flags(stmt: &Statement<'_>) -> StatementKindFlags {
 /// [`flags`] of `LOAD DATA LOCAL`.
 pub(super) fn load_flags() -> StatementKindFlags {
     StatementKindFlags {
+        query: false,
+        changes_rows: false,
         writes: true,
         rewrites_table: false,
     }

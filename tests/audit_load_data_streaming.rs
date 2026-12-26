@@ -416,6 +416,34 @@ fn a_load_waits_for_the_locks_on_its_keys_only() {
     }
 }
 
+/// `KILL QUERY` ends the wait of a load for a key, as that of every other statement.
+#[test]
+fn a_load_that_waits_for_a_key_can_be_killed() {
+    let setup = Setup::new();
+    let (mut client, mut other) = (setup.connect(), setup.connect());
+    let mut killer = setup.connect();
+    client.ok(TABLES[0]);
+    client.ok("SET SESSION innodb_lock_wait_timeout = 20");
+    let id = client.cell("SELECT CONNECTION_ID()");
+    other.ok("BEGIN");
+    other.ok(&format!("INSERT INTO t VALUES ({}, -5, 'other')", mixed(9)));
+    thread::scope(|scope| {
+        let load = scope.spawn(|| setup.load(&mut client, "LOAD DATA $ INTO TABLE t", &plain()));
+        while setup.server.catalog().mvcc_metrics().active_waiters == 0 {
+            assert!(!load.is_finished());
+            thread::sleep(Duration::from_millis(5));
+        }
+        killer.ok(&format!("KILL QUERY {id}"));
+        match load.join().unwrap() {
+            Reply::Err(ServerError(1317, ..)) => {}
+            reply => panic!("{reply:?}"),
+        }
+    });
+    other.ok("COMMIT");
+    assert_eq!(count(&mut client, "t"), 1);
+    check(&mut client, "t");
+}
+
 /// A snapshot from before the load shows none of its rows, and one from after it all.
 #[test]
 fn older_snapshots_do_not_show_the_rows() {

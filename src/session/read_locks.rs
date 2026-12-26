@@ -30,6 +30,13 @@ pub(super) struct ReadLocks {
     locked: Vec<LockKey>,
 }
 
+/// How long a statement may wait for one row lock that it is about to ask for:
+/// `innodb_lock_wait_timeout`, and no longer than until `max_execution_time` ends a `SELECT`.
+pub(super) fn wait_limit(config: &SessionConfig) -> Duration {
+    let limit = Duration::from_millis(config.lock_wait_timeout_ms);
+    waits::within_deadline(config, limit)
+}
+
 impl ReadLocks {
     /// Starts an attempt to read. `L2` must not be held.
     pub(super) fn begin_attempt(&mut self, tx: &ConcurrentTx, sc: &SharedCatalog) {
@@ -78,9 +85,9 @@ impl ReadLocks {
         if !self.held.is_empty() {
             keys.retain(|key| !self.held.contains(key));
         }
-        let timeout = Duration::from_millis(config.lock_wait_timeout_ms);
         let mut unchanged = true;
         for key in &keys {
+            let timeout = wait_limit(config);
             acquire_tx_lock_mode(tx, sc, key.clone(), LockMode::Shared, timeout, cancel_flag)?;
             unchanged &= sc.lock_mgr().released_by_commit(key) <= self.seen;
         }
@@ -97,11 +104,11 @@ pub(super) fn read_and_lock<R>(
     ctx: EvalCtx<'_>,
     mut read: impl FnMut(&mut ConcurrentTx) -> Result<R, SqlError>,
 ) -> Result<R, SqlError> {
+    let mut locks = ReadLocks::default();
     if !locks_reads(ctx.config.isolation_level) {
         return read(tx);
     }
     let before = StateBefore::of(ctx.config, ctx.user_vars);
-    let mut locks = ReadLocks::default();
     loop {
         locks.begin_attempt(tx, sc);
         let (result, log) = record(|| read(tx));
@@ -180,8 +187,6 @@ pub(super) fn try_lock_table_for_write(
 
 fn note_written(tx: &mut ConcurrentTx, table_id: u32) {
     tx.written_tables.push(table_id);
-    // It stays when the statement fails: a later one would not ask for it again.
-    (tx.write_buf).unrecord_stmt_lock(&LockKey::Table { table_id });
 }
 
 impl Session {

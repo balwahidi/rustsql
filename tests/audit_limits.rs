@@ -967,7 +967,8 @@ fn large_results_arrive_whole_and_a_slow_client_holds_up_nobody() {
     // About 60 MB, which no socket buffer holds. The client does not read them for now.
     let sql = "SELECT id, REPEAT(pad, 50) FROM big";
     c.command(COM_QUERY, sql.as_bytes());
-    std::thread::sleep(Duration::from_millis(50));
+    // The statement runs and sends: the first bytes of its answer are there.
+    c.0.peek(&mut [0]).unwrap();
     assert_eq!(other.query("UPDATE big SET n = 100 WHERE id = 5999"), OK);
     assert_eq!(other.query("DROP TABLE IF EXISTS nothing"), OK);
     let all = c.reply(false).unwrap();

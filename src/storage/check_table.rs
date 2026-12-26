@@ -307,6 +307,13 @@ mod tests {
             let problem = format!("{what} does not match the rows");
             assert_eq!(store.check_table(table).unwrap(), Some(problem.clone()));
             drop(store);
+            // The server reads the pages of one moment.
+            let sc = crate::catalog::SharedCatalog::open(&dir).unwrap();
+            let mut session = Session::with_shared_catalog(Default::default(), sc);
+            let checked = session.execute_one(&format!("CHECK TABLE `default`.{table}"));
+            let text = format!("{:?}", checked.unwrap());
+            assert!(text.contains(&format!("{what} does not match")), "{text}");
+            drop(session);
             let err = crate::admin::integrity_check(&dir).unwrap_err().to_string();
             assert!(err.contains(&problem), "{err}");
             std::fs::remove_dir_all(&dir).unwrap();

@@ -35,7 +35,7 @@ Every major storage, durability, and concurrency choice was selected through iso
   - First-touch Full-Page Image (FPI) + compact byte-run `PageDelta` redo frames (`WAL_KIND_PAGE_DELTA = 5`, Stage 9) cut steady-state update WAL bytes by **`59.7x`** (`137.2 B/tx` average, `~88 B/tx` steady state) while preserving torn-page recovery guarantees.
   - Double-crash-safe idempotent replay distinguishes incomplete tail writes from interior corruption and fails closed on ambiguous damage.
 - **Pessimistic Per-Row Locking + In-Memory Undo MVCC + Early Lock Release (ELR):**
-  - Per-row write locks `(table_id, key)` and unique-key locks use dedicated per-waiter `Condvar`s (eliminating thundering-herd wakeups) and immediate Wait-For Graph deadlock detection (aborting the youngest transaction with MySQL `1213 / 40001`).
+  - Per-row write locks `(table_id, key)` and unique-key locks use dedicated per-waiter `Condvar`s (eliminating thundering-herd wakeups) and immediate Wait-For Graph deadlock detection (aborting the transaction of the cycle that has changed the fewest rows and holds the fewest kinds of locks, as MySQL does, with `1213 / 40001`).
   - Lock-free `REPEATABLE READ` and `READ COMMITTED` snapshot reads traverse a bounded in-memory undo store (`512 MiB` by default, `--max-undo-bytes`) without bloating on-disk B+ tree pages.
   - Early Lock Release hands off row locks right after FIFO WAL enqueue while keeping `visible_seq` strictly behind `synced_lsn`.
 - **Small Footprint & Fast Recovery:**

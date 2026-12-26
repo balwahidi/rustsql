@@ -96,6 +96,7 @@ mod own_references;
 mod primary_key;
 mod removed_keys;
 mod row_faults;
+mod row_writes;
 mod scan_order;
 use read_locks::{ReadLocks, StateBefore};
 mod semijoins;
@@ -114,6 +115,7 @@ mod used_tables;
 mod view_access;
 mod view_names;
 mod view_writes;
+mod waits;
 use crate::storage::text_key::LongTexts;
 pub(crate) use alter_syntax::{Reshape, reshape};
 pub(crate) use alter_trial::try_alter;
@@ -183,9 +185,9 @@ use crate::spill::{
 use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
 use crate::storage::format::{StorageError, decode_u64_key, next_prefix_key};
 use crate::storage::lock_mgr::{
-    AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, MetadataWriteGuard,
-    SchemaReadGuard, SchemaWriteGuard, TableLockKey, TableLockManager, TableLockMode,
-    TryLockResult, TxLockToken, TxMetadataLocks,
+    AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, LockWait, MetadataWriteGuard,
+    Owner as LockOwner, SchemaReadGuard, SchemaWriteGuard, TableLockKey, TableLockManager,
+    TableLockMode, Taken, TryLockResult, TxLockToken, TxMetadataLocks, WriteStage,
 };
 use crate::storage::mvcc::{
     BeforeImage, IsolationLevel, KeyBounds, ReadViewGuard, RowMutation, TxWriteBuffer,
@@ -208,8 +210,8 @@ use ignored_rows::{
     zero_from_trigger,
 };
 use key_text::{index_key_text, primary_key_text};
-use new_rows::{NewRow, NewRowChecks, Probe};
 use row_faults::KeyFault;
+use row_writes::{InsertTarget, Met, NewRowIds, Placed, RowLocks, WriteTable, record_new_row};
 
 /// Server version string advertised in `HandshakeV10` and `SELECT @@version`.
 pub const SERVER_VERSION: &str = "8.4.9-rustsql";
@@ -878,8 +880,13 @@ pub struct SessionConfig {
     pub force_full_scan: bool,
     /// Bounded row-lock wait timeout in milliseconds (default: `5000` ms -> `1205 / HY000`).
     pub lock_wait_timeout_ms: u64,
-    /// `@@lock_wait_timeout`: seconds DDL waits for transactions that use its tables.
+    /// `@@lock_wait_timeout`: seconds a statement waits for a table lock or a metadata lock.
     pub metadata_lock_wait_timeout_secs: u64,
+    /// The session, to the managers of table locks and metadata locks.
+    #[doc(hidden)]
+    pub lock_owner: u64,
+    #[doc(hidden)]
+    pub statement: waits::StatementLimit,
     /// Session transaction isolation level (default: `IsolationLevel::RepeatableRead`).
     pub isolation_level: IsolationLevel,
     // Stage 7 + Block N2: authenticated account identity, peer/TLS metadata, and query budget.
@@ -977,6 +984,8 @@ impl Default for SessionConfig {
             force_full_scan: false,
             lock_wait_timeout_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
             metadata_lock_wait_timeout_secs: DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
+            lock_owner: 0,
+            statement: Default::default(),
             isolation_level: IsolationLevel::RepeatableRead,
             // Stage 7 + Block N2:
             current_user: None,
@@ -1515,10 +1524,12 @@ fn lock_for_ddl(
             (names, sc.schema_version())
         };
         let left = limit.saturating_sub(started.elapsed());
-        if let Some(metadata_locks) =
-            sc.metadata_locks()
-                .try_exclusive(names, window.min(left), &interrupted)?
-            && let Some(schema_lock) = sc.schema_lock().write_within(DDL_SCHEMA_LOCK_WINDOW)
+        if let Some(metadata_locks) = sc.metadata_locks().try_exclusive(
+            config.lock_owner,
+            names,
+            window.min(left),
+            &interrupted,
+        )? && let Some(schema_lock) = sc.schema_lock().write_within(DDL_SCHEMA_LOCK_WINDOW)
         {
             if sc.schema_version() == schema_version {
                 return Ok(DdlLocks {
@@ -1734,6 +1745,10 @@ struct ConcurrentTx {
     statement_pins: u32,
     read_view: Option<ReadViewGuard>,
     write_buf: TxWriteBuffer,
+    /// The number of the running statement. It only grows.
+    stmt: u32,
+    /// The keys added by the statements that may still be undone, in order.
+    added: Vec<row_writes::AddedKey>,
     base_staged_epoch: Option<u64>,
     /// Newest commit whose effects this transaction may have met, through a lock given up early or
     /// in a locking read. Snapshots do not contain it before it is published.
@@ -1747,8 +1762,10 @@ struct ConcurrentTx {
     /// Per-statement accumulated row-lock wait time in microseconds, drained into
     /// `Session::session_counters` at the end of each concurrent statement.
     lock_wait_us: u64,
+    /// A locking read ran, which locks tables in the storage engine even where it finds no row.
+    locked_rows: bool,
     // Declared after the schema guard so L0 drops before these leases.
-    table_write_leases: Option<TxTableWriteLeases>,
+    table_leases: Option<TxTableLeases>,
 }
 
 impl ConcurrentTx {
@@ -1770,6 +1787,8 @@ impl ConcurrentTx {
             statement_pins: 0,
             read_view: None,
             write_buf: TxWriteBuffer::new(sc.max_transaction_bytes() / 2),
+            stmt: 0,
+            added: Vec::new(),
             base_staged_epoch: None,
             seen_commit: 0,
             written_tables: Vec::new(),
@@ -1778,7 +1797,8 @@ impl ConcurrentTx {
             is_autocommit,
             wal: sc.wal_coordinator().cloned(),
             lock_wait_us: 0,
-            table_write_leases: None,
+            locked_rows: false,
+            table_leases: None,
         }
     }
 
@@ -1833,7 +1853,7 @@ impl ConcurrentTx {
         let find = |cache: &mut SessionSchemaCache, holds_l0| {
             cache.metadata_lock_names(sc, tables, session_db, access, ctx.config, holds_l0)
         };
-        self.lock_definitions(sc, cache, find, &|| ctx.check_cancelled())
+        self.lock_definitions(sc, cache, find, ctx.config, ctx.cancel_flag)
     }
 
     /// Takes the metadata locks with the names that `find` gives, and then `L0`.
@@ -1845,13 +1865,16 @@ impl ConcurrentTx {
         sc: &SharedCatalog,
         cache: &mut SessionSchemaCache,
         find: impl Fn(&mut SessionSchemaCache, bool) -> Arc<Vec<String>>,
-        check_cancelled: &dyn Fn() -> Result<(), SqlError>,
+        config: &SessionConfig,
+        cancel_flag: Option<&AtomicBool>,
     ) -> Result<Arc<Vec<String>>, SqlError> {
         self.end_table_access();
+        let interrupted = waits::definition_wait(sc, config, cancel_flag);
         loop {
             let version = sc.schema_version();
             let names = find(cache, self.schema_read_guard.is_some());
-            self.metadata_locks.lock(&names, check_cancelled)?;
+            self.metadata_locks
+                .lock(config.lock_owner, &names, &interrupted)?;
             self.ensure_schema_read(sc);
             if version == sc.schema_version() {
                 return Ok(names);
@@ -1958,11 +1981,17 @@ enum SavepointSnapshot {
         has_writes: bool,
     },
     Persistent(OverlaySavepoint),
-    /// The buffered writes, and whether the transaction had not used any table yet.
-    Concurrent(WriteBufferSavepoint, bool),
+    /// The buffered writes, whether the transaction had not used any table yet, its locks on tables,
+    /// and where the writes after it begin.
+    Concurrent(
+        WriteBufferSavepoint,
+        bool,
+        waits::Definitions,
+        row_writes::StmtMark,
+    ),
 }
 
-fn capture_savepoint_snapshot(state: &ActiveTxState) -> SavepointSnapshot {
+fn capture_savepoint_snapshot(state: &mut ActiveTxState) -> SavepointSnapshot {
     match state {
         ActiveTxState::ReadOnly => SavepointSnapshot::ReadOnly,
         ActiveTxState::InMemory { tables, has_writes } => SavepointSnapshot::InMemory {
@@ -1973,7 +2002,9 @@ fn capture_savepoint_snapshot(state: &ActiveTxState) -> SavepointSnapshot {
             SavepointSnapshot::Persistent(overlay.capture_savepoint())
         }
         ActiveTxState::Concurrent(ctx) => {
-            SavepointSnapshot::Concurrent(ctx.write_buf.capture_savepoint(), ctx.is_unused())
+            let mark = ctx.mark();
+            let written = ctx.write_buf.capture_savepoint();
+            SavepointSnapshot::Concurrent(written, ctx.is_unused(), ctx.definitions(), mark)
         }
     }
 }
@@ -2034,14 +2065,17 @@ impl Drop for ExplicitTableLockGuard {
     }
 }
 
+/// The table locks of the statements of a transaction. It holds them until it ends, so that
+/// `LOCK TABLES` of another session waits for it, as for the metadata locks of MySQL: `READ` for
+/// what it changed, `WRITE` also for what it read.
 #[derive(Debug)]
-struct TxTableWriteLeases {
+struct TxTableLeases {
     mgr: Arc<TableLockManager>,
     owner_id: u64,
     keys: Vec<TableLockKey>,
 }
 
-impl Drop for TxTableWriteLeases {
+impl Drop for TxTableLeases {
     fn drop(&mut self) {
         self.mgr.release_keys(self.owner_id, &self.keys);
     }
@@ -2053,7 +2087,11 @@ struct StmtTableLockGuard {
     mgr: Option<Arc<TableLockManager>>,
     owner_id: u64,
     held_keys: Vec<TableLockKey>,
-    write_keys: Vec<TableLockKey>,
+    /// Those of `held_keys` that the transaction keeps.
+    lease_keys: Vec<TableLockKey>,
+    /// Those that the transaction had and the statement needed in a stronger mode, with what it
+    /// had.
+    upgraded: Vec<(TableLockKey, TableLockMode)>,
 }
 
 impl Drop for StmtTableLockGuard {
@@ -2070,11 +2108,23 @@ impl StmtTableLockGuard {
             mgr: None,
             owner_id,
             held_keys: Vec::new(),
-            write_keys: Vec::new(),
+            lease_keys: Vec::new(),
+            upgraded: Vec::new(),
         }
     }
 
-    fn retain_writes(&mut self, active: Option<&mut ActiveTx>) {
+    /// Leaves the locks to the open transaction after a statement that ended with `result`. A
+    /// statement that failed keeps them too, unless it could not open its tables, as in MySQL.
+    fn retain<T>(&mut self, active: Option<&mut ActiveTx>, result: &Result<T, SqlError>) {
+        let not_opened = |err: &SqlError| matches!(err.errno, 1049 | 1146 | 1356);
+        if result.as_ref().is_err_and(not_opened) {
+            if let Some(mgr) = &self.mgr {
+                for (key, mode) in &self.upgraded {
+                    mgr.downgrade(self.owner_id, key, *mode);
+                }
+            }
+            return;
+        }
         let Some(ActiveTx {
             state: ActiveTxState::Concurrent(tx),
             ..
@@ -2083,19 +2133,17 @@ impl StmtTableLockGuard {
             return;
         };
         let Some(mgr) = &self.mgr else { return };
-        if self.write_keys.is_empty() {
+        if self.lease_keys.is_empty() {
             return;
         }
         self.held_keys
-            .retain(|key| self.write_keys.binary_search(key).is_err());
-        let leases = tx
-            .table_write_leases
-            .get_or_insert_with(|| TxTableWriteLeases {
-                mgr: Arc::clone(mgr),
-                owner_id: self.owner_id,
-                keys: Vec::new(),
-            });
-        leases.keys.append(&mut self.write_keys);
+            .retain(|key| self.lease_keys.binary_search(key).is_err());
+        let leases = tx.table_leases.get_or_insert_with(|| TxTableLeases {
+            mgr: Arc::clone(mgr),
+            owner_id: self.owner_id,
+            keys: Vec::new(),
+        });
+        leases.keys.append(&mut self.lease_keys);
     }
 }
 
@@ -2420,6 +2468,7 @@ impl Session {
         config.functions = Default::default();
         config.memory = config.memory.for_new_session();
         let table_lock_owner_id = catalog.table_lock_mgr().alloc_owner_id();
+        config.lock_owner = table_lock_owner_id;
         if let Some(ref db) = config.database {
             let _ = catalog.ensure_startup_database(db, false);
             if db.eq_ignore_ascii_case(DEFAULT_DATABASE) {
@@ -2685,6 +2734,12 @@ impl Session {
     pub(crate) fn compute_deadline(&self) -> Option<Instant> {
         if self.load_deadline.is_some() {
             return self.load_deadline;
+        }
+        if self.config.statement.changes_rows {
+            return None;
+        }
+        if self.config.statement.select_deadline.is_some() {
+            return self.config.statement.select_deadline;
         }
         self.config
             .max_execution_time_ms
@@ -3245,6 +3300,7 @@ impl Session {
                 return (Err(err), None);
             }
         };
+        self.note_optimizer_hints(sql);
         // Text for a client with another character set has to be converted, which needs the values.
         self.text_rows = matches!(
             &stmt,
@@ -3526,6 +3582,7 @@ impl Session {
         prepare_db: Option<&str>,
         string_wire_params: &[bool],
     ) -> Result<QueryOutput, SqlError> {
+        self.note_optimizer_hints(sql);
         let cache_key = (sql.len() <= MAX_CACHED_PLAN_SQL_BYTES).then(|| PlanCacheKey {
             sql: sql.to_owned(),
             prepare_db: prepare_db.map(str::to_owned),
@@ -3555,15 +3612,18 @@ impl Session {
                 this.check_cancelled_no_lock()?;
                 reject_unsupported_nested_locks(&cached.stmt)?;
                 this.check_stmt_privileges(&cached.stmt)?;
-                let _stmt_table_locks = (this.acquire_stmt_table_locks(&cached.stmt))
-                    .inspect_err(|err| this.table_locks_failed(err))?;
                 let Statement::Select(ref s) = *cached.stmt else {
                     return Err(SqlError::unsupported("unexpected cached statement", None));
                 };
                 this.with_stmt_env(client_rules::flags(&cached.stmt), |this| {
+                    let mut table_locks = (this.acquire_stmt_table_locks(&cached.stmt))
+                        .inspect_err(|err| this.table_locks_failed(err))?;
                     this.apply_tx_rules(&cached.stmt)?;
-                    this.exec_query_stmt_inner(QueryRef::Select(s), params, false)
-                        .map(|(out, _)| out)
+                    let result = this
+                        .exec_query_stmt_inner(QueryRef::Select(s), params, false)
+                        .map(|(out, _)| out);
+                    table_locks.retain(this.active_tx.as_mut(), &result);
+                    result
                 })
             };
             let res = if self.config.database.as_deref() == prepare_db {
@@ -3639,9 +3699,11 @@ impl Session {
                         .and_then(|()| this.check_stmt_privileges(&stmt))?;
                     this.with_stmt_env(client_rules::flags(&stmt), |this| {
                         this.apply_tx_rules(&stmt)?;
-                        let _stmt_table_locks = (this.acquire_stmt_table_locks(&stmt))
+                        let mut table_locks = (this.acquire_stmt_table_locks(&stmt))
                             .inspect_err(|err| this.table_locks_failed(err))?;
-                        this.exec_query_stmt_inner(QueryRef::Select(s), params, true)
+                        let result = this.exec_query_stmt_inner(QueryRef::Select(s), params, true);
+                        table_locks.retain(this.active_tx.as_mut(), &result);
+                        result
                     })
                 } else {
                     this.execute_statement(&stmt, params).map(|o| (o, None))
@@ -6332,7 +6394,6 @@ impl Session {
             .and_then(|()| reject_unsupported_nested_locks(stmt))
             .and_then(|()| self.check_stmt_privileges(stmt))
             .and_then(|()| self.check_temporary_reads(stmt))
-            .and_then(|()| dml_forms::check_target_not_read(stmt, self.config.database.as_deref()))
             .and_then(|()| {
                 // Standby account metadata is local and never touches replicated pages.
                 let local_account_change = self.standby_locked()
@@ -6409,6 +6470,16 @@ impl Session {
                 return Err(err);
             }
         };
+
+        // With the locks on the tables taken, which the transaction keeps.
+        if let Err(err) = dml_forms::check_target_not_read(stmt, self.config.database.as_deref()) {
+            let err = match self.keep_definitions(&mut _stmt_table_locks) {
+                Ok(()) => err,
+                Err(wait) => wait,
+            };
+            self.record_error_warning(&err);
+            return Err(err);
+        }
 
         let found_rows = self.config.functions.found_rows();
         if crate::exec::found_rows::is_used(stmt) {
@@ -6644,8 +6715,12 @@ impl Session {
             crate::exec::found_rows::note_written(stmt, output, functions, found_rows);
         }
 
+        // What `EXPLAIN` of a write has locked is kept like what the write would lock.
+        if matches!(stmt, Statement::Explain { options, .. } if options.dml.is_some()) {
+            self.begin_if_autocommit_is_off();
+        }
+        _stmt_table_locks.retain(self.active_tx.as_mut(), &result);
         if result.is_ok() {
-            _stmt_table_locks.retain_writes(self.active_tx.as_mut());
             self.follow_renames(stmt, &mut _stmt_table_locks);
         }
         drop(_stmt_table_locks);
@@ -6715,7 +6790,7 @@ impl Session {
             });
         }
         let tx = self.active_tx.as_mut().expect("active tx initialized");
-        let snap = capture_savepoint_snapshot(&tx.state);
+        let snap = capture_savepoint_snapshot(&mut tx.state);
         let sp_name = name.name.as_ref();
         let replaced =
             (tx.savepoints.iter()).position(|(existing, _)| existing.eq_ignore_ascii_case(sp_name));
@@ -6772,18 +6847,27 @@ impl Session {
                 };
                 overlay.restore_savepoint(ov_sp);
             }
-            SavepointSnapshot::Concurrent(wb_sp, was_unused) => {
+            SavepointSnapshot::Concurrent(wb_sp, was_unused, definitions, mark) => {
                 let ActiveTxState::Concurrent(ctx) = &mut tx.state else {
                     unreachable!("Concurrent savepoint implies Concurrent tx state");
                 };
+                if let CatalogBackend::Shared(sc) = &self.catalog {
+                    ctx.release_definitions_since(definitions, sc);
+                }
                 ctx.write_buf.restore_savepoint(wb_sp);
-                // As in MySQL, it gives its locks back only if it had none at the savepoint.
-                if *was_unused && let CatalogBackend::Shared(sc) = &self.catalog {
+                let CatalogBackend::Shared(sc) = &self.catalog else {
+                    unreachable!("Concurrent tx implies SharedCatalog");
+                };
+                // As in MySQL, it gives all its locks back if it had none at the savepoint.
+                if *was_unused {
                     let mut unused = ConcurrentTx::new(sc);
                     unused.seen_commit = ctx.seen_commit;
+                    unused.stmt = ctx.stmt;
                     // The savepoints belong to this buffer.
                     std::mem::swap(&mut unused.write_buf, &mut ctx.write_buf);
                     **ctx = unused;
+                } else {
+                    ctx.undo_locks(sc, *mark);
                 }
             }
         }
@@ -9105,7 +9189,7 @@ impl Session {
     }
 
     fn table_lock_timeout(&self) -> Duration {
-        Duration::from_millis(self.config.lock_wait_timeout_ms)
+        Duration::from_secs(self.config.metadata_lock_wait_timeout_secs)
     }
 
     fn lookup_table_or_view_meta_for_lock(
@@ -9693,7 +9777,7 @@ impl Session {
                     )?;
                 }
             }
-            Statement::Explain { body, .. } => {
+            Statement::Explain { options, body } => {
                 let mut refs = Vec::new();
                 collect_query_table_refs(body, &mut refs);
                 for (sc, tbl) in refs {
@@ -9702,6 +9786,28 @@ impl Session {
                         sc,
                         tbl,
                         TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+                // As in MySQL, `EXPLAIN` of a change locks its target as the change would.
+                let target = match body.as_ref() {
+                    QueryBody::Select(select) => select.from.as_ref(),
+                    QueryBody::Union(union) => match union.first.as_ref() {
+                        QueryBody::Select(select) => select.from.as_ref(),
+                        QueryBody::Union(_) => None,
+                    },
+                };
+                if options.dml.is_some()
+                    && let Some(target) = target
+                    && let TableSource::Named { name, .. } = &target.source
+                {
+                    add_ref(
+                        self,
+                        target.schema_name(),
+                        name.name.as_ref(),
+                        TableLockMode::StmtWrite,
                         &mut tables,
                         &mut views,
                         &mut visited_views,
@@ -10395,29 +10501,45 @@ impl Session {
         let timeout = if already_schema_pinned {
             Duration::ZERO
         } else {
-            self.table_lock_timeout()
+            waits::within_deadline(&self.config, self.table_lock_timeout())
         };
         let mgr = Arc::clone(sc.table_lock_mgr());
-        let held_keys = mgr.acquire_sorted(
-            self.table_lock_owner_id,
-            &reqs,
-            timeout,
-            self.cancel_flag.as_deref(),
-        )?;
-        let mut write_keys: Vec<_> = held_keys
+        let owner = self.table_lock_owner_id;
+        let leases = match self.active_tx.as_ref().map(|tx| &tx.state) {
+            Some(ActiveTxState::Concurrent(tx)) => tx.table_leases.as_ref(),
+            _ => None,
+        };
+        let upgraded = leases.map_or_else(Vec::new, |leases| {
+            (reqs.iter().filter(|(key, _)| leases.keys.contains(key)))
+                .filter_map(|(key, mode)| {
+                    let held = mgr.held_mode(owner, key)?;
+                    (held.strength() < mode.strength()).then(|| (key.clone(), held))
+                })
+                .collect()
+        });
+        let cancel_flag = self.cancel_flag.as_deref();
+        let held_keys = mgr
+            .acquire_sorted(owner, &reqs, timeout, cancel_flag)
+            .map_err(|err| waits::past_deadline(err, &self.config, cancel_flag))?;
+        let mut lease_keys: Vec<_> = held_keys
             .iter()
             .filter(|key| {
-                reqs.binary_search_by(|(k, _)| k.cmp(key))
-                    .is_ok_and(|i| reqs[i].1.is_write())
+                reqs.binary_search_by(|(k, _)| k.cmp(key)).is_ok_and(|i| {
+                    matches!(
+                        reqs[i].1,
+                        TableLockMode::StmtRead | TableLockMode::StmtWrite
+                    )
+                })
             })
             .cloned()
             .collect();
-        write_keys.sort_unstable();
+        lease_keys.sort_unstable();
         Ok(StmtTableLockGuard {
             mgr: Some(mgr),
             owner_id: self.table_lock_owner_id,
             held_keys,
-            write_keys,
+            lease_keys,
+            upgraded,
         })
     }
 
@@ -10475,7 +10597,8 @@ impl Session {
                 mgr: Some(mgr),
                 owner_id: self.table_lock_owner_id,
                 held_keys,
-                write_keys: Vec::new(),
+                lease_keys: Vec::new(),
+                upgraded: Vec::new(),
             });
         }
     }
@@ -10926,7 +11049,8 @@ impl Session {
                     mgr: Some(Arc::clone(&mgr)),
                     owner_id: owner,
                     held_keys: Vec::new(),
-                    write_keys: Vec::new(),
+                    lease_keys: Vec::new(),
+                    upgraded: Vec::new(),
                 };
                 let schema_write = loop {
                     let locks = lock_for_ddl(
@@ -13855,9 +13979,7 @@ impl Session {
                 .inspect_err(|err| this.table_locks_failed(err))?;
             let plan = this.validate_load_data_plan(stmt)?;
             let result = this.with_load_deadline(deadline, |s| s.execute_load(stmt, file, &plan));
-            if result.is_ok() {
-                table_lock.retain_writes(this.active_tx.as_mut());
-            }
+            table_lock.retain(this.active_tx.as_mut(), &result);
             result
         });
         self.end_function_statement(Self::outcome_of(res.as_ref()));
@@ -14869,16 +14991,24 @@ impl Session {
         let writer_guard = WriterSlotGuard(wal);
 
         let mut commit_seq = 0;
-        let (output, maybe_ticket) = {
+        // The row and its new version, when entries of it had to be locked without the catalog.
+        let mut prepared = None;
+        let (output, maybe_ticket) = loop {
             let _cp_read = sc.checkpoint_gate().read();
             let mut cat = sc.lock();
             let store = cat
                 .persistent_store_mut()
                 .expect("wal implies persistent catalog");
-            match store
-                .get_latest_keyed_row_by_pk(&meta.storage_key, &raw_pk)
-                .map_err(SqlError::from)?
-            {
+            let found = match prepared.take() {
+                Some((primary_key, old_row, new_row)) => {
+                    Some((primary_key, old_row, Some(new_row)))
+                }
+                None => store
+                    .get_latest_keyed_row_by_pk(&meta.storage_key, &raw_pk)
+                    .map_err(SqlError::from)?
+                    .map(|(primary_key, old_row)| (primary_key, old_row, None)),
+            };
+            break match found {
                 None => (
                     QueryOutput::Exec {
                         matched_rows: 0,
@@ -14887,20 +15017,27 @@ impl Session {
                     },
                     None,
                 ),
-                Some((primary_key, old_row)) => {
-                    let mut new_row = old_row.clone();
-                    apply_set_assignments(
-                        &meta.schema,
-                        &single_table_scope(&meta.schema, None, ctx),
-                        &target_cols,
-                        &stmt.assignments,
-                        &old_row,
-                        &mut new_row,
-                        1,
-                        ctx,
-                        params,
-                        None,
-                    )?;
+                Some((primary_key, old_row, locked)) => {
+                    let is_locked = locked.is_some();
+                    let new_row = match locked {
+                        Some(new_row) => new_row,
+                        None => {
+                            let mut new_row = old_row.clone();
+                            apply_set_assignments(
+                                &meta.schema,
+                                &single_table_scope(&meta.schema, None, ctx),
+                                &target_cols,
+                                &stmt.assignments,
+                                &old_row,
+                                &mut new_row,
+                                1,
+                                ctx,
+                                params,
+                                None,
+                            )?;
+                            new_row
+                        }
+                    };
                     let changed = new_row != old_row;
                     let affected_rows = if ctx.config.found_rows {
                         1
@@ -14938,6 +15075,38 @@ impl Session {
                             )
                             .map_err(SqlError::from)?;
                         }
+                        if !is_locked {
+                            let table = row_writes::WriteTable {
+                                table_id,
+                                storage_key: &meta.storage_key,
+                                schema: &meta.schema,
+                                layout_mode: meta.layout_mode,
+                            };
+                            let write = row_writes::row_write(
+                                &table,
+                                tx_id,
+                                Some((&raw_pk, &old_row)),
+                                Some((&raw_pk, &new_row)),
+                            )?;
+                            if !write.removed.is_empty() {
+                                drop(cat);
+                                drop(_cp_read);
+                                let mut wait = LockWait::new(lock_timeout, ctx.cancel_flag);
+                                let locked = sc.lock_mgr().write_row(
+                                    LockOwner::from(tx_id),
+                                    &write,
+                                    WriteStage::All,
+                                    &mut Taken::default(),
+                                    &mut wait,
+                                );
+                                if wait.waited_us > 0 {
+                                    self.session_counters.record_lock_wait_us(wait.waited_us);
+                                }
+                                locked?;
+                                prepared = Some((primary_key, old_row, new_row));
+                                continue;
+                            }
+                        }
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
                         let mut stored_old = old_row.clone();
                         crate::exec::row_to_storage(&meta.schema, &mut stored_old)
@@ -14968,7 +15137,7 @@ impl Session {
                         (out, ticket)
                     }
                 }
-            }
+            };
         }; // L2 and L1.5 released!
 
         // Early Lock Release (ELR): release row lock & writer slot BEFORE WAL `sync_data()`.
@@ -15055,6 +15224,7 @@ impl Session {
                     return result;
                 }
                 tx.write_buf.restart_statement();
+                sc.lock_mgr().undo_statement(tx.tx_id, tx.stmt, &[]);
                 before.restore(ctx.config, Some(user_vars));
             }
         };
@@ -15065,7 +15235,7 @@ impl Session {
             tx.ensure_schema_read(&sc);
             check_plan(&sc)?;
             tx.mark_writer();
-            tx.write_buf.begin_statement();
+            tx.begin_statement();
             let res = run(&mut tx, &mut self.schema_cache);
             let waited_us = tx.take_lock_wait_us();
             if waited_us > 0 {
@@ -15121,7 +15291,7 @@ impl Session {
                 tx.check_snapshot_covers(&names)?;
             }
             tx.mark_writer();
-            tx.write_buf.begin_statement();
+            let started = tx.begin_statement();
             let result = run(tx, &mut self.schema_cache).and_then(|out| {
                 if access == TableAccess::Cascading {
                     let mark = tx.write_buf.statement_mark();
@@ -15131,12 +15301,12 @@ impl Session {
             });
             let out = match result {
                 Ok(out) => {
-                    tx.write_buf.commit_statement();
+                    tx.commit_statement(started);
                     Ok(out)
                 }
                 Err(err) => {
                     if err.category != ErrorCategory::Deadlock {
-                        tx.write_buf.rollback_statement(tx.tx_id, sc.lock_mgr());
+                        tx.rollback_statement(&sc, started);
                     }
                     Err(err)
                 }
@@ -16605,6 +16775,10 @@ impl SessionConfig {
 /// What the statement environment needs to know about a statement.
 #[derive(Debug, Clone, Copy)]
 struct StatementKindFlags {
+    /// A `SELECT`, which `max_execution_time` limits.
+    query: bool,
+    /// `INSERT`, `REPLACE`, `UPDATE` or `DELETE`.
+    changes_rows: bool,
     writes: bool,
     rewrites_table: bool,
 }
@@ -31847,13 +32021,23 @@ fn finish_concurrent_commit(
     Ok(())
 }
 
+/// What the lock manager has to know about a transaction that asks for a lock.
+fn lock_owner(tx: &ConcurrentTx) -> LockOwner {
+    LockOwner {
+        tx_id: tx.tx_id,
+        stmt: tx.stmt,
+        rows_changed: tx.write_buf.rows_changed(),
+    }
+}
+
 fn acquire_tx_lock(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
     key: LockKey,
     timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<(), SqlError> {
-    acquire_tx_lock_mode(tx, sc, key, LockMode::Exclusive, timeout, None).map(|_| ())
+    acquire_tx_lock_mode(tx, sc, key, LockMode::Exclusive, timeout, cancel_flag).map(|_| ())
 }
 
 fn acquire_tx_lock_mode(
@@ -31870,7 +32054,7 @@ fn acquire_tx_lock_mode(
         read_locks::lock_table_for_write(tx, sc, table_id, timeout, cancel_flag)?;
     }
     let (res, waited_us) = sc.lock_mgr().acquire_mode_cancellable_timed(
-        tx.tx_id,
+        lock_owner(tx),
         key.clone(),
         mode,
         timeout,
@@ -31881,9 +32065,6 @@ fn acquire_tx_lock_mode(
     }
     let res = res?;
     tx.seen_commit = tx.seen_commit.max(sc.lock_mgr().released_by_commit(&key));
-    if res == AcquireResult::NewlyAcquired {
-        tx.write_buf.record_stmt_lock(key);
-    }
     Ok(res)
 }
 
@@ -31904,9 +32085,6 @@ fn try_acquire_tx_lock_mode(
         .try_acquire_lock(tx.tx_id, key.clone(), mode)?;
     if res != TryLockResult::Contended {
         tx.seen_commit = tx.seen_commit.max(sc.lock_mgr().released_by_commit(&key));
-    }
-    if res == TryLockResult::NewlyAcquired {
-        tx.write_buf.record_stmt_lock(key);
     }
     Ok(res)
 }
@@ -32155,8 +32333,8 @@ fn unique_key_exists_in_concurrent_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn allocate_and_lock_auto_inc_concurrent_row(
-    tx: &mut ConcurrentTx,
+fn allocate_auto_inc_row(
+    tx: &ConcurrentTx,
     sc: &SharedCatalog,
     table_id: u32,
     schema: &TableSchema,
@@ -32169,7 +32347,6 @@ fn allocate_and_lock_auto_inc_concurrent_row(
     auto_generated_id: &mut Option<u64>,
     maybe_pk: &mut Option<Vec<u8>>,
     remaining: &[StagedInsertEntry],
-    lock_timeout: Duration,
 ) -> Result<(), SqlError> {
     let col = &schema.columns[ai_idx];
     let max_ai = max_auto_inc_for_col(col);
@@ -32215,35 +32392,6 @@ fn allocate_and_lock_auto_inc_concurrent_row(
             .map_err(SqlError::from)?;
         }
     }
-    if let Some(ref pk) = *maybe_pk {
-        acquire_tx_lock(
-            tx,
-            sc,
-            LockKey::PrimaryRow {
-                table_id,
-                key: pk.as_slice().into(),
-            },
-            lock_timeout,
-        )?;
-    }
-    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-        if idx.unique && idx.columns.contains(&ai_idx) {
-            let (prefix, has_null) =
-                encode_index_prefix_for_def(schema, idx, proposed_row).map_err(SqlError::from)?;
-            if !has_null {
-                acquire_tx_lock(
-                    tx,
-                    sc,
-                    LockKey::UniqueKey {
-                        table_id,
-                        index_id: idx_pos as u32,
-                        key: prefix.into(),
-                    },
-                    lock_timeout,
-                )?;
-            }
-        }
-    }
     Ok(())
 }
 
@@ -32258,8 +32406,7 @@ fn exec_insert_ignore_concurrent(
     layout_mode: TableLayoutMode,
     mut local_ai_floor: u64,
     ctx: EvalCtx<'_>,
-    staged: Vec<StagedInsertEntry>,
-    lock_timeout: Duration,
+    mut staged: Vec<StagedInsertEntry>,
     vc_env: Option<&ConcurrentViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let mut inserted = 0u64;
@@ -32270,134 +32417,64 @@ fn exec_insert_ignore_concurrent(
     let mut warnings: Vec<WarningEntry> = Vec::new();
     let ai_col = schema.auto_increment_index();
 
-    let mut staged_iter = staged.into_iter();
-    let mut row_offset = 0usize;
+    let into = InsertTarget {
+        table: WriteTable {
+            table_id,
+            storage_key,
+            schema,
+            layout_mode,
+        },
+        db: target_db,
+        ctx,
+        view: vc_env,
+    };
     let mut unused_auto_ids = 0u64;
-    while let Some(entry) = staged_iter.next() {
-        let row_num = row_offset + 1;
-        row_offset += 1;
-        let StagedInsertEntry {
-            raw_pk: mut maybe_pk,
-            row: mut proposed_row,
-            mut auto_generated_id,
-            mut pending_auto_inc,
-        } = entry;
-
-        loop {
-            await_for_view_checks(tx, sc, vc_env);
-            let probe = {
-                let mut cat = sc.lock();
-                tx.observe_staged_epoch(&cat);
-                let new = NewRow {
-                    raw_pk: maybe_pk.as_deref(),
-                    row: &proposed_row,
-                    auto_generated_id,
-                    pending_auto_inc,
-                };
-                let mut rows = new_rows::ConcurrentNewRows {
-                    cat: &mut cat,
-                    sc,
-                    tx,
-                    table_id,
-                    storage_key,
-                    db: target_db,
-                    schema,
-                    ctx,
-                    view: vc_env,
-                    pk_exists: Vec::new(),
-                };
-                rows.probe(row_num, &new)?
-            }; // Release L2!
-
-            match probe {
-                Probe::LockParents(keys) => {
-                    lock_fk_references(tx, sc, keys, lock_timeout, ctx.cancel_flag)?;
-                }
-                Probe::MakeId => {
-                    let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
-                    if u64_max_seen && schema.columns[ai_idx].col_type == ColumnType::BigIntUnsigned
-                    {
-                        return Err(SqlError::auto_inc_read_failed(None));
+    for at in 0..staged.len() {
+        let (first, remaining) = staged.split_at_mut(at + 1);
+        let entry = &mut first[at];
+        let ids = NewRowIds {
+            row_num: at + 1,
+            floor: local_ai_floor,
+            repeats_last: true,
+            used_up: u64_max_seen,
+            remaining,
+        };
+        let mut locks = RowLocks::new(&ctx);
+        match row_writes::place_new_row(
+            tx,
+            sc,
+            &into,
+            &mut locks,
+            entry,
+            &ids,
+            LockMode::Shared,
+            false,
+            None,
+        )? {
+            Placed::Duplicate { error: err, .. } | Placed::Refused(err) => {
+                skip_new_row(true, ctx.config, err, &mut warnings)?;
+                unused_auto_ids += u64::from(entry.pending_auto_inc);
+            }
+            Placed::Insert => {
+                let explicit_ai = ai_col
+                    .and_then(|c| entry.row.get(c).and_then(Value::as_u64).filter(|&v| v > 0));
+                let row = std::mem::take(&mut entry.row);
+                record_new_row(tx, table_id, entry.raw_pk.take(), row)?;
+                if let Some(id) = entry.auto_generated_id {
+                    first_auto_id.get_or_insert(id);
+                    if id == u64::MAX {
+                        u64_max_seen = true;
                     }
-                    allocate_and_lock_auto_inc_concurrent_row(
-                        tx,
-                        sc,
-                        table_id,
-                        schema,
-                        layout_mode,
-                        ai_idx,
-                        local_ai_floor,
-                        true,
-                        row_num,
-                        &mut proposed_row,
-                        &mut auto_generated_id,
-                        &mut maybe_pk,
-                        &[],
-                        lock_timeout,
-                    )?;
-                    pending_auto_inc = false;
-                }
-                Probe::ReplaceId(old_id) => {
-                    if old_id == u64::MAX {
-                        return Err(SqlError::auto_inc_read_failed(None));
+                    local_ai_floor = local_ai_floor.max(id.saturating_add(1));
+                } else if let Some(v) = explicit_ai {
+                    last_explicit_ai = v;
+                    max_explicit_ai = max_explicit_ai.max(v);
+                    if v == u64::MAX {
+                        u64_max_seen = true;
                     }
-                    let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
-                    allocate_and_lock_auto_inc_concurrent_row(
-                        tx,
-                        sc,
-                        table_id,
-                        schema,
-                        layout_mode,
-                        ai_idx,
-                        old_id + 1,
-                        true,
-                        row_num,
-                        &mut proposed_row,
-                        &mut auto_generated_id,
-                        &mut maybe_pk,
-                        staged_iter.as_slice(),
-                        lock_timeout,
-                    )?;
+                    local_ai_floor = local_ai_floor.max(v.saturating_add(1));
                 }
-                Probe::Duplicate { error: err, .. } | Probe::Refused(err) => {
-                    skip_new_row(true, ctx.config, err, &mut warnings)?;
-                    unused_auto_ids += u64::from(pending_auto_inc);
-                    break;
-                }
-                Probe::Insert => {
-                    let explicit_ai = ai_col.and_then(|c| {
-                        proposed_row
-                            .get(c)
-                            .and_then(Value::as_u64)
-                            .filter(|&v| v > 0)
-                    });
-                    match maybe_pk {
-                        Some(raw_pk) => {
-                            tx.write_buf
-                                .record_upsert(table_id, raw_pk, proposed_row, false)?;
-                        }
-                        None => {
-                            tx.write_buf
-                                .record_synthetic_heap_insert(table_id, proposed_row)?;
-                        }
-                    }
-                    if let Some(id) = auto_generated_id {
-                        first_auto_id.get_or_insert(id);
-                        if id == u64::MAX {
-                            u64_max_seen = true;
-                        }
-                        local_ai_floor = local_ai_floor.max(id.saturating_add(1));
-                    } else if let Some(v) = explicit_ai {
-                        last_explicit_ai = v;
-                        max_explicit_ai = max_explicit_ai.max(v);
-                        if v == u64::MAX {
-                            u64_max_seen = true;
-                        }
-                        local_ai_floor = local_ai_floor.max(v.saturating_add(1));
-                    }
-                    inserted += 1;
-                    break;
-                }
+                inserted += 1;
             }
         }
     }
@@ -32438,8 +32515,7 @@ fn exec_insert_replace_concurrent(
     layout_mode: TableLayoutMode,
     has_referencing_fks: bool,
     ctx: EvalCtx<'_>,
-    staged: Vec<StagedInsertEntry>,
-    lock_timeout: Duration,
+    mut staged: Vec<StagedInsertEntry>,
     vc_env: Option<&ConcurrentViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let mut affected_rows = 0u64;
@@ -32449,51 +32525,61 @@ fn exec_insert_replace_concurrent(
     let ai_col = schema.auto_increment_index();
     let ai_in_pk = ai_col.is_some_and(|c| schema.pk_cols().contains(&c));
     let last_id = ai_col.map(|c| max_auto_inc_for_col(&schema.columns[c]));
+    let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
+    let table = WriteTable {
+        table_id,
+        storage_key,
+        schema,
+        layout_mode,
+    };
 
-    let mut staged_iter = staged.into_iter();
-    let mut row_offset = 0usize;
-    while let Some(entry) = staged_iter.next() {
-        let row_num = row_offset + 1;
-        row_offset += 1;
-        let StagedInsertEntry {
-            raw_pk: mut maybe_pk,
-            row: mut proposed_row,
-            mut auto_generated_id,
-            pending_auto_inc: _,
-        } = entry;
+    for at in 0..staged.len() {
+        let row_num = at + 1;
+        let (first, remaining) = staged.split_at_mut(row_num);
+        let entry = &mut first[at];
 
         if let Some(vc) = vc_env {
-            vc.eval(sc, tx, schema, &proposed_row, ctx)?;
+            vc.eval(sc, tx, schema, &entry.row, ctx)?;
         }
         if !schema.check_constraints.is_empty() {
-            eval_check_constraints(schema, &proposed_row, ctx, None)?;
+            eval_check_constraints(schema, &entry.row, ctx, None)?;
         }
 
         let mut locked_extra: HashSet<(u32, Vec<u8>)> = HashSet::new();
+        // The rows that have been met through a unique key and are locked.
+        let mut locked_met: HashSet<Vec<u8>> = HashSet::new();
+        let mut deleted_count = 0u64;
+        let mut locks = RowLocks::new(&ctx);
         loop {
             enum ReplaceProbe {
                 RetryAutoInc(u64),
                 FkLocks(Vec<(LockKey, LockMode)>),
+                NeedLockMet(Vec<(Option<usize>, Vec<u8>)>),
                 NeedLockExtra(Vec<(u32, Vec<u8>)>),
-                Ready { deleted_count: u64 },
+                Ready {
+                    conflicts: Vec<(Vec<u8>, Vec<Value>)>,
+                    plan: Option<ConcurrentDeleteFkPlan>,
+                    met_key: Option<usize>,
+                },
             }
             if !schema.foreign_keys.is_empty() {
-                let row: &[Value] = &proposed_row;
+                let row: &[Value] = &entry.row;
                 lock_fk_parents(tx, sc, target_db, schema, &[row], ctx, lock_timeout)?;
             }
+            let new_write = row_writes::new_row_write(&table, tx, entry)?;
+            locks.write(tx, sc, &new_write, WriteStage::NewKeys)?;
 
             await_for_view_checks(tx, sc, vc_env);
-            let probe = {
+            let probe = 'probe: {
                 let mut cat = sc.lock();
                 tx.observe_staged_epoch(&cat);
                 let empty_excl: HashSet<&[u8]> = HashSet::new();
 
-                let mut conflict_cks: Vec<Vec<u8>> = Vec::new();
+                let mut conflict_cks: Vec<(Option<usize>, Vec<u8>)> = Vec::new();
                 let mut seen_cks: HashSet<Vec<u8>> = HashSet::new();
-                let mut retry_ai: Option<u64> = None;
 
                 if schema.has_pk()
-                    && let Some(ref pk_bytes) = maybe_pk
+                    && let Some(ref pk_bytes) = entry.raw_pk
                     && pk_exists_in_concurrent_tx(
                         &mut cat,
                         tx,
@@ -32509,181 +32595,117 @@ fn exec_insert_replace_concurrent(
                     );
                     if !pk_written_by_self
                         && ai_in_pk
-                        && let Some(old_id) = auto_generated_id.filter(|id| Some(*id) != last_id)
+                        && let Some(old_id) =
+                            (entry.auto_generated_id).filter(|id| Some(*id) != last_id)
                     {
-                        retry_ai = Some(old_id);
+                        break 'probe ReplaceProbe::RetryAutoInc(old_id);
                     } else if seen_cks.insert(pk_bytes.clone()) {
-                        if auto_generated_id.is_some() && ai_in_pk {
-                            return Err(auto_ids::made_id_exists(schema, None, &proposed_row));
+                        if entry.auto_generated_id.is_some() && ai_in_pk {
+                            return Err(auto_ids::made_id_exists(schema, None, &entry.row));
                         }
-                        conflict_cks.push(pk_bytes.clone());
+                        conflict_cks.push((None, pk_bytes.clone()));
                     }
                 }
 
-                if let Some(old_id) = retry_ai {
-                    ReplaceProbe::RetryAutoInc(old_id)
-                } else {
-                    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                        if !idx.unique {
-                            continue;
-                        }
-                        let (prefix, has_null) =
-                            encode_index_prefix_for_def(schema, idx, &proposed_row)
-                                .map_err(SqlError::from)?;
-                        if !has_null
-                            && let Some(owner_ck) = find_unique_owner_in_concurrent_tx(
-                                &mut cat,
-                                tx,
-                                table_id,
-                                storage_key,
-                                schema,
-                                idx_pos,
-                                &prefix,
-                                &empty_excl,
-                            )?
-                            && seen_cks.insert(owner_ck.clone())
+                for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                    if !idx.unique {
+                        continue;
+                    }
+                    let (prefix, has_null) = encode_index_prefix_for_def(schema, idx, &entry.row)
+                        .map_err(SqlError::from)?;
+                    if !has_null
+                        && let Some(owner_ck) = find_unique_owner_in_concurrent_tx(
+                            &mut cat,
+                            tx,
+                            table_id,
+                            storage_key,
+                            schema,
+                            idx_pos,
+                            &prefix,
+                            &empty_excl,
+                        )?
+                        && seen_cks.insert(owner_ck.clone())
+                    {
+                        if entry.auto_generated_id.is_some()
+                            && ai_col.is_some_and(|c| idx.columns.contains(&c))
                         {
-                            if auto_generated_id.is_some()
-                                && ai_col.is_some_and(|c| idx.columns.contains(&c))
-                            {
-                                return Err(auto_ids::made_id_exists(
-                                    schema,
-                                    Some(idx),
-                                    &proposed_row,
-                                ));
-                            }
-                            conflict_cks.push(owner_ck);
+                            return Err(auto_ids::made_id_exists(schema, Some(idx), &entry.row));
                         }
+                        conflict_cks.push((Some(idx_pos), owner_ck));
                     }
+                }
 
+                // The row with the new primary key is locked with that key.
+                let unmet: Vec<(Option<usize>, Vec<u8>)> = (conflict_cks.iter())
+                    .filter(|(key, ck)| key.is_some() && !locked_met.contains(ck))
+                    .cloned()
+                    .collect();
+                if !unmet.is_empty() {
+                    break 'probe ReplaceProbe::NeedLockMet(unmet);
+                }
+
+                let met_key = conflict_cks.iter().find_map(|(key, _)| *key);
+                let mut conflicts: Vec<(Vec<u8>, Vec<Value>)> =
+                    Vec::with_capacity(conflict_cks.len());
+                for (_, ck) in conflict_cks {
+                    let Some(existing_row) =
+                        get_latest_row_overlaid(&mut cat, tx, table_id, storage_key, schema, &ck)?
+                    else {
+                        return Err(SqlError::storage(
+                            "conflicting row disappeared while holding lock",
+                        ));
+                    };
+                    conflicts.push((ck, existing_row));
+                }
+
+                let mut plan = None;
+                if !conflicts.is_empty() && has_referencing_fks {
+                    let mut fk_plan = plan_delete_with_fks_concurrent(
+                        &mut cat,
+                        sc,
+                        tx,
+                        table_id,
+                        storage_key,
+                        conflicts.clone(),
+                        ctx,
+                    )?;
                     let mut need_locks: Vec<(u32, Vec<u8>)> = Vec::new();
-                    for ck in &conflict_cks {
-                        let already_locked = maybe_pk.as_deref() == Some(ck.as_slice())
-                            || is_synthetic_heap_key(ck)
-                            || tx.write_buf.get_mutation(table_id, ck).is_some()
-                            || locked_extra.contains(&(table_id, ck.clone()));
+                    let cascaded = (fk_plan.deletes.iter().map(|(tid, ck)| (*tid, ck))).chain(
+                        fk_plan
+                            .set_null_updates
+                            .iter()
+                            .map(|(tid, ck, _)| (*tid, ck)),
+                    );
+                    for (tid, ck) in cascaded {
+                        let already_locked = is_synthetic_heap_key(ck)
+                            || (tid == table_id
+                                && (entry.raw_pk.as_deref() == Some(ck.as_slice())
+                                    || seen_cks.contains(ck)))
+                            || tx.write_buf.get_mutation(tid, ck).is_some()
+                            || locked_extra.contains(&(tid, ck.clone()));
                         if !already_locked {
-                            need_locks.push((table_id, ck.clone()));
+                            need_locks.push((tid, ck.clone()));
                         }
                     }
-
-                    if !need_locks.is_empty() {
+                    if !fk_plan.locks.is_empty() {
+                        break 'probe ReplaceProbe::FkLocks(std::mem::take(&mut fk_plan.locks));
+                    } else if !need_locks.is_empty() {
                         need_locks.sort();
                         need_locks.dedup();
-                        ReplaceProbe::NeedLockExtra(need_locks)
-                    } else {
-                        let mut conflicts: Vec<(Vec<u8>, Vec<Value>)> =
-                            Vec::with_capacity(conflict_cks.len());
-                        for ck in conflict_cks {
-                            let Some(existing_row) = get_latest_row_overlaid(
-                                &mut cat,
-                                tx,
-                                table_id,
-                                storage_key,
-                                schema,
-                                &ck,
-                            )?
-                            else {
-                                return Err(SqlError::storage(
-                                    "conflicting row disappeared while holding lock",
-                                ));
-                            };
-                            conflicts.push((ck, existing_row));
-                        }
-                        let is_same = !has_referencing_fks
-                            && replaces_with_itself(schema, &conflicts, &proposed_row);
-                        let deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
-
-                        if !conflicts.is_empty() && has_referencing_fks {
-                            let mut fk_plan = plan_delete_with_fks_concurrent(
-                                &mut cat,
-                                sc,
-                                tx,
-                                table_id,
-                                storage_key,
-                                conflicts,
-                                ctx,
-                            )?;
-                            for &(del_tid, ref del_ck) in &fk_plan.deletes {
-                                let already_locked = is_synthetic_heap_key(del_ck)
-                                    || (del_tid == table_id
-                                        && (maybe_pk.as_deref() == Some(del_ck.as_slice())
-                                            || seen_cks.contains(del_ck)))
-                                    || tx.write_buf.get_mutation(del_tid, del_ck).is_some()
-                                    || locked_extra.contains(&(del_tid, del_ck.clone()));
-                                if !already_locked {
-                                    need_locks.push((del_tid, del_ck.clone()));
-                                }
-                            }
-                            for &(upd_tid, ref upd_ck, _) in &fk_plan.set_null_updates {
-                                let already_locked = is_synthetic_heap_key(upd_ck)
-                                    || (upd_tid == table_id
-                                        && (maybe_pk.as_deref() == Some(upd_ck.as_slice())
-                                            || seen_cks.contains(upd_ck)))
-                                    || tx.write_buf.get_mutation(upd_tid, upd_ck).is_some()
-                                    || locked_extra.contains(&(upd_tid, upd_ck.clone()));
-                                if !already_locked {
-                                    need_locks.push((upd_tid, upd_ck.clone()));
-                                }
-                            }
-                            if !fk_plan.locks.is_empty() {
-                                ReplaceProbe::FkLocks(std::mem::take(&mut fk_plan.locks))
-                            } else if !need_locks.is_empty() {
-                                need_locks.sort();
-                                need_locks.dedup();
-                                ReplaceProbe::NeedLockExtra(need_locks)
-                            } else {
-                                if let Some(vc) = vc_env {
-                                    vc.eval_locked(&mut cat, sc, tx, schema, &proposed_row, ctx)?;
-                                }
-                                if !schema.check_constraints.is_empty() {
-                                    eval_check_constraints(schema, &proposed_row, ctx, None)?;
-                                }
-                                for (upd_tid, upd_ck, new_row) in fk_plan.set_null_updates {
-                                    let is_synth = is_synthetic_heap_key(&upd_ck);
-                                    tx.write_buf
-                                        .record_upsert(upd_tid, upd_ck, new_row, is_synth)?;
-                                }
-                                for (del_tid, del_ck) in fk_plan.deletes {
-                                    tx.write_buf.record_delete(del_tid, del_ck)?;
-                                }
-                                if !schema.foreign_keys.is_empty() {
-                                    let single = [(maybe_pk.clone(), proposed_row.clone())];
-                                    check_insert_fks_concurrent(
-                                        &mut cat,
-                                        tx,
-                                        target_db,
-                                        schema,
-                                        &single,
-                                        ctx.config.foreign_key_checks,
-                                    )?;
-                                }
-                                ReplaceProbe::Ready { deleted_count }
-                            }
-                        } else {
-                            if !schema.check_constraints.is_empty() {
-                                eval_check_constraints(schema, &proposed_row, ctx, None)?;
-                            }
-                            if let Some(vc) = vc_env {
-                                vc.eval_locked(&mut cat, sc, tx, schema, &proposed_row, ctx)?;
-                            }
-                            for (ck, _) in conflicts {
-                                tx.write_buf.record_delete(table_id, ck)?;
-                            }
-                            if !schema.foreign_keys.is_empty() {
-                                let single = [(maybe_pk.clone(), proposed_row.clone())];
-                                check_insert_fks_concurrent(
-                                    &mut cat,
-                                    tx,
-                                    target_db,
-                                    schema,
-                                    &single,
-                                    ctx.config.foreign_key_checks,
-                                )?;
-                            }
-                            ReplaceProbe::Ready { deleted_count }
-                        }
+                        break 'probe ReplaceProbe::NeedLockExtra(need_locks);
                     }
+                    plan = Some(fk_plan);
+                }
+                if let Some(vc) = vc_env {
+                    vc.eval_locked(&mut cat, sc, tx, schema, &entry.row, ctx)?;
+                }
+                if !schema.check_constraints.is_empty() {
+                    eval_check_constraints(schema, &entry.row, ctx, None)?;
+                }
+                ReplaceProbe::Ready {
+                    conflicts,
+                    plan,
+                    met_key,
                 }
             }; // Release L2!
 
@@ -32692,8 +32714,9 @@ fn exec_insert_replace_concurrent(
                     if old_id == u64::MAX {
                         return Err(SqlError::auto_inc_read_failed(None));
                     }
+                    locks.give_back(tx, sc);
                     let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
-                    allocate_and_lock_auto_inc_concurrent_row(
+                    allocate_auto_inc_row(
                         tx,
                         sc,
                         table_id,
@@ -32703,15 +32726,23 @@ fn exec_insert_replace_concurrent(
                         old_id + 1,
                         true,
                         row_num,
-                        &mut proposed_row,
-                        &mut auto_generated_id,
-                        &mut maybe_pk,
-                        staged_iter.as_slice(),
-                        lock_timeout,
+                        &mut entry.row,
+                        &mut entry.auto_generated_id,
+                        &mut entry.raw_pk,
+                        remaining,
                     )?;
                 }
-                ReplaceProbe::FkLocks(locks) => {
-                    acquire_tx_locks(tx, sc, locks, lock_timeout, ctx.cancel_flag)?;
+                ReplaceProbe::FkLocks(wanted) => {
+                    locks.give_back(tx, sc);
+                    acquire_tx_locks(tx, sc, wanted, lock_timeout, ctx.cancel_flag)?;
+                }
+                ReplaceProbe::NeedLockMet(unmet) => {
+                    locks.give_back(tx, sc);
+                    for (key, ck) in unmet {
+                        let met = Met { key, row: &ck };
+                        locks.met(tx, sc, &table, &met, LockMode::Exclusive)?;
+                        locked_met.insert(ck);
+                    }
                 }
                 ReplaceProbe::NeedLockExtra(keys) => {
                     for (lk_tid, lk_ck) in keys {
@@ -32724,29 +32755,53 @@ fn exec_insert_replace_concurrent(
                                     key: lk_ck.as_slice().into(),
                                 },
                                 lock_timeout,
+                                ctx.cancel_flag,
                             )?;
                         }
                         locked_extra.insert((lk_tid, lk_ck));
                     }
                 }
-                ReplaceProbe::Ready { deleted_count } => {
-                    let explicit_ai = ai_col.and_then(|c| {
-                        proposed_row
-                            .get(c)
-                            .and_then(Value::as_u64)
-                            .filter(|&v| v > 0)
-                    });
-                    match maybe_pk {
-                        Some(raw_pk) => {
-                            tx.write_buf
-                                .record_upsert(table_id, raw_pk, proposed_row, false)?;
-                        }
-                        None => {
-                            tx.write_buf
-                                .record_synthetic_heap_insert(table_id, proposed_row)?;
+                ReplaceProbe::Ready {
+                    conflicts,
+                    plan,
+                    met_key,
+                } => {
+                    let is_same = !has_referencing_fks
+                        && replaces_with_itself(schema, &conflicts, &entry.row);
+                    if !is_same {
+                        deleted_count += conflicts.len() as u64;
+                    }
+                    row_writes::keep_gaps_before(tx, sc, schema, &new_write, met_key, &ctx)?;
+                    if let Some(plan) = plan {
+                        record_delete_plan(tx, sc, plan, &ctx)?;
+                    } else {
+                        for (ck, row) in conflicts {
+                            if !is_same {
+                                let old = Some((ck.as_slice(), row.as_slice()));
+                                row_writes::lock_change(tx, sc, &table, old, None, &ctx)?;
+                            }
+                            tx.write_buf.record_delete(table_id, ck)?;
                         }
                     }
-                    if let Some(id) = auto_generated_id {
+                    if !schema.foreign_keys.is_empty() {
+                        let single = [(entry.raw_pk.clone(), entry.row.clone())];
+                        check_insert_fks_concurrent(
+                            &mut sc.lock(),
+                            tx,
+                            target_db,
+                            schema,
+                            &single,
+                            ctx.config.foreign_key_checks,
+                        )?;
+                    }
+                    if !is_same && locks.write(tx, sc, &new_write, WriteStage::All)? {
+                        continue;
+                    }
+                    let explicit_ai = ai_col
+                        .and_then(|c| entry.row.get(c).and_then(Value::as_u64).filter(|&v| v > 0));
+                    let row = std::mem::take(&mut entry.row);
+                    record_new_row(tx, table_id, entry.raw_pk.take(), row)?;
+                    if let Some(id) = entry.auto_generated_id {
                         first_auto_id.get_or_insert(id);
                     } else if let Some(v) = explicit_ai {
                         last_explicit_ai = v;
@@ -32775,6 +32830,29 @@ fn exec_insert_replace_concurrent(
         },
         warnings: Vec::new(),
     })
+}
+
+/// Locks and buffers what a delete does to other rows through foreign keys, and to the rows
+/// themselves.
+fn record_delete_plan(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    plan: ConcurrentDeleteFkPlan,
+    ctx: &EvalCtx<'_>,
+) -> Result<(), SqlError> {
+    let changes: Vec<row_writes::ChangeByKey<'_>> = (plan.set_null_updates.iter())
+        .map(|(tid, ck, row)| (*tid, ck.as_slice(), Some(row.as_slice())))
+        .chain((plan.deletes.iter()).map(|(tid, ck)| (*tid, ck.as_slice(), None)))
+        .collect();
+    row_writes::lock_changes_by_key(tx, sc, &changes, ctx)?;
+    for (tid, ck, new_row) in plan.set_null_updates {
+        let is_synth = is_synthetic_heap_key(&ck);
+        tx.write_buf.record_upsert(tid, ck, new_row, is_synth)?;
+    }
+    for (tid, ck) in plan.deletes {
+        tx.write_buf.record_delete(tid, ck)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -32907,7 +32985,7 @@ fn exec_insert_concurrent(
     let u64_max_used = std::cell::Cell::new(false);
     let has_made_id = std::cell::Cell::new(false);
     let StagedInsert {
-        rows: mut staged,
+        rows: staged,
         failed,
     } = stage_and_validate_insert_rows(
         &schema,
@@ -32957,39 +33035,8 @@ fn exec_insert_concurrent(
         });
     }
 
-    // Collect all primary-row & unique-key locks required by this INSERT batch (with L2 NOT held!).
     let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
-    let mut lock_keys: Vec<LockKey> = Vec::with_capacity(staged.len());
-    for entry in &staged {
-        if let Some(ref raw_pk) = entry.raw_pk {
-            lock_keys.push(LockKey::PrimaryRow {
-                table_id,
-                key: raw_pk.as_slice().into(),
-            });
-        }
-        for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-            if !idx.unique {
-                continue;
-            }
-            if entry.pending_auto_inc && ai_col.is_some_and(|c| idx.columns.contains(&c)) {
-                continue;
-            }
-            let (prefix, has_null) =
-                encode_index_prefix_for_def(&schema, idx, &entry.row).map_err(SqlError::from)?;
-            if !has_null {
-                lock_keys.push(LockKey::UniqueKey {
-                    table_id,
-                    index_id: idx_pos as u32,
-                    key: prefix.into(),
-                });
-            }
-        }
-    }
-
-    read_locks::lock_table_for_write(tx, sc, table_id, lock_timeout, None)?;
-    for lk in lock_keys {
-        acquire_tx_lock(tx, sc, lk, lock_timeout)?;
-    }
+    read_locks::lock_table_for_write(tx, sc, table_id, lock_timeout, ctx.cancel_flag)?;
 
     if stmt.mode == InsertMode::Replace {
         let res = exec_insert_replace_concurrent(
@@ -33003,7 +33050,6 @@ fn exec_insert_concurrent(
             has_referencing_fks,
             ctx,
             staged,
-            lock_timeout,
             vc_env.as_ref(),
         );
         return after_rows(res, failed);
@@ -33021,154 +33067,31 @@ fn exec_insert_concurrent(
             auto_inc_floor,
             ctx,
             staged,
-            lock_timeout,
             vc_env.as_ref(),
         );
         return after_rows(res, failed);
     }
 
+    let into = InsertTarget {
+        table: WriteTable {
+            table_id,
+            storage_key: &storage_key,
+            schema: &schema,
+            layout_mode,
+        },
+        db: &target_db,
+        ctx,
+        view: vc_env.as_ref(),
+    };
     if stmt.on_duplicate.is_empty() {
-        // Brief L2 locking check for PK & UNIQUE conflicts against latest committed/staged + write_buf.
-        // If a freshly auto-generated PK collides with a concurrent explicit insert that committed
-        // while we waited on locks, advance past the colliding ID and re-lock without failing 1062.
-        loop {
-            if !schema.foreign_keys.is_empty() {
-                let rows: Vec<&[Value]> = staged.iter().map(|s| s.row.as_slice()).collect();
-                lock_fk_parents(tx, sc, &target_db, &schema, &rows, ctx, lock_timeout)?;
-            }
-            let mut retry_row_idx: Option<(usize, u64)> = None;
-            await_for_view_checks(tx, sc, vc_env.as_ref());
-            {
-                let mut cat = sc.lock();
-                tx.observe_staged_epoch(&cat);
-                let raw_pks: Vec<Option<&[u8]>> = staged
-                    .iter()
-                    .map(|entry| entry.raw_pk.as_deref().filter(|_| schema.has_pk()))
-                    .collect();
-                let pk_exists =
-                    pks_exist_in_concurrent_tx(&mut cat, tx, table_id, &storage_key, &raw_pks)?;
-                let mut rows = new_rows::ConcurrentNewRows {
-                    cat: &mut cat,
-                    sc,
-                    tx,
-                    table_id,
-                    storage_key: &storage_key,
-                    db: &target_db,
-                    schema: &schema,
-                    ctx,
-                    view: vc_env.as_ref(),
-                    pk_exists,
-                };
-                let mut checks = NewRowChecks::new(&schema, &target_db, ctx, &mut rows);
-                for (row_idx, entry) in staged.iter().enumerate() {
-                    let new = entry.new_row();
-                    if let Err(fault) = checks.check(row_idx, &new, &mut rows) {
-                        let taken_id = match fault {
-                            KeyFault::Duplicate { key, .. } => rows
-                                .id_of_others(key, &new)
-                                .filter(|_| !checks.has_primary_key_of(&new)),
-                            KeyFault::Other(_) => None,
-                        };
-                        let Some(id) = taken_id else {
-                            return Err(fault.into());
-                        };
-                        retry_row_idx = Some((row_idx, id));
-                        break;
-                    }
-                    if row_idx + 1 < staged.len() {
-                        checks.add(&new);
-                    }
-                }
-                if retry_row_idx.is_none() {
-                    let max_explicit = max_explicit_auto_inc.get();
-                    if max_explicit > 0 {
-                        sc.observe_auto_inc(table_id, max_explicit);
-                    }
-                }
-            } // Release L2!
-
-            let Some((row_idx, old_id)) = retry_row_idx else {
-                break;
-            };
-            if old_id == u64::MAX {
-                return Err(SqlError::auto_inc_read_failed(None));
-            }
-            let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
-            let col = &schema.columns[ai_idx];
-            let max_ai = max_auto_inc_for_col(col);
-            let mut floor = old_id + 1;
-            let new_pk_bytes = loop {
-                let new_id = sc.try_reserve_auto_inc(table_id, floor, 1, max_ai);
-                let new_id = auto_ids::usable_id(col, new_id, true)?;
-                let new_val = auto_inc_id_to_value(new_id, col, row_idx + 1)?;
-                staged[row_idx].row[ai_idx] = new_val;
-                staged[row_idx].auto_generated_id = Some(new_id);
-                let new_pk =
-                    encode_raw_pk(&schema, &staged[row_idx].row).map_err(SqlError::from)?;
-                let intra_dup = new_pk.as_ref().is_some_and(|pk| {
-                    matches!(
-                        tx.write_buf.get_mutation(table_id, pk),
-                        Some(RowMutation::Upsert { .. })
-                    ) || staged
-                        .iter()
-                        .enumerate()
-                        .any(|(j, other)| j != row_idx && other.raw_pk.as_ref() == Some(pk))
-                });
-                if !intra_dup || new_id == max_ai {
-                    staged[row_idx].raw_pk = new_pk.clone();
-                    break new_pk;
-                }
-                floor = new_id + 1;
-            };
-            if let Some(pk) = new_pk_bytes {
-                acquire_tx_lock(
-                    tx,
-                    sc,
-                    LockKey::PrimaryRow {
-                        table_id,
-                        key: pk.into(),
-                    },
-                    lock_timeout,
-                )?;
-            }
-            for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                if idx.unique && idx.columns.contains(&ai_idx) {
-                    let (prefix, has_null) =
-                        encode_index_prefix_for_def(&schema, idx, &staged[row_idx].row)
-                            .map_err(SqlError::from)?;
-                    if !has_null {
-                        acquire_tx_lock(
-                            tx,
-                            sc,
-                            LockKey::UniqueKey {
-                                table_id,
-                                index_id: idx_pos as u32,
-                                key: prefix.into(),
-                            },
-                            lock_timeout,
-                        )?;
-                    }
-                }
-            }
+        let inserted = staged.len() as u64;
+        let insert_ids = row_writes::insert_all(tx, sc, &into, staged)?;
+        let max_explicit = max_explicit_auto_inc.get();
+        if max_explicit > 0 {
+            sc.observe_auto_inc(table_id, max_explicit);
         }
-
         if let Some(err) = failed {
             return Err(err);
-        }
-
-        let insert_ids = compute_insert_ids(&schema, &staged);
-        let inserted = staged.len() as u64;
-        for entry in staged {
-            match entry.raw_pk {
-                Some(raw_pk) => {
-                    tx.write_buf
-                        .record_upsert(table_id, raw_pk, entry.row, false)?;
-                }
-                None => {
-                    tx.write_buf
-                        .record_synthetic_heap_insert(table_id, entry.row)?;
-                }
-            }
         }
 
         return Ok(InsertOutcome {
@@ -33197,177 +33120,42 @@ fn exec_insert_concurrent(
     let mut u64_max_seen = false;
     let mut warnings: Vec<WarningEntry> = Vec::new();
 
-    let mut staged_iter = staged.into_iter();
-    let mut row_offset = 0usize;
-    while let Some(entry) = staged_iter.next() {
-        let row_num = row_offset + 1;
-        row_offset += 1;
-        let StagedInsertEntry {
-            raw_pk: mut maybe_pk,
-            row: mut proposed_row,
-            mut auto_generated_id,
-            mut pending_auto_inc,
-        } = entry;
-
-        let mut locked_conflict_ck: Option<Vec<u8>> = None;
-        loop {
-            enum Found {
-                Probe(Probe),
-                NeedLockPrimary(Vec<u8>),
-                Conflict {
-                    existing_ck: Vec<u8>,
-                    existing_row: Vec<Value>,
-                },
-            }
-
-            await_for_view_checks(tx, sc, vc_env.as_ref());
-            let probe = {
-                let mut cat = sc.lock();
-                tx.observe_staged_epoch(&cat);
-                let new = NewRow {
-                    raw_pk: maybe_pk.as_deref(),
-                    row: &proposed_row,
-                    auto_generated_id,
-                    pending_auto_inc,
-                };
-                let mut rows = new_rows::ConcurrentNewRows {
-                    cat: &mut cat,
-                    sc,
-                    tx,
-                    table_id,
-                    storage_key: &storage_key,
-                    db: &target_db,
-                    schema: &schema,
-                    ctx,
-                    view: vc_env.as_ref(),
-                    pk_exists: Vec::new(),
-                };
-                match rows.probe(row_num, &new)? {
-                    Probe::Duplicate { key, .. } => {
-                        let existing_ck = match key {
-                            None => maybe_pk.clone(),
-                            Some(position) => {
-                                let index = &schema.indexes[position];
-                                let (prefix, _) =
-                                    encode_index_prefix_for_def(&schema, index, &proposed_row)
-                                        .map_err(SqlError::from)?;
-                                find_unique_owner_in_concurrent_tx(
-                                    &mut cat,
-                                    tx,
-                                    table_id,
-                                    &storage_key,
-                                    &schema,
-                                    position,
-                                    &prefix,
-                                    &HashSet::new(),
-                                )?
-                            }
-                        };
-                        let gone =
-                            || SqlError::storage("conflicting row disappeared while holding lock");
-                        let existing_ck = existing_ck.ok_or_else(gone)?;
-                        let already_locked = key.is_none()
-                            || is_synthetic_heap_key(&existing_ck)
-                            || tx.write_buf.get_mutation(table_id, &existing_ck).is_some()
-                            || locked_conflict_ck.as_deref() == Some(existing_ck.as_slice());
-                        if !already_locked {
-                            Found::NeedLockPrimary(existing_ck)
-                        } else if pending_auto_inc && needs_proposed_ai {
-                            Found::Probe(Probe::MakeId)
-                        } else {
-                            let existing_row = get_latest_row_overlaid(
-                                &mut cat,
-                                tx,
-                                table_id,
-                                &storage_key,
-                                &schema,
-                                &existing_ck,
-                            )?
-                            .ok_or_else(gone)?;
-                            Found::Conflict {
-                                existing_ck,
-                                existing_row,
-                            }
-                        }
-                    }
-                    probe => Found::Probe(probe),
-                }
-            }; // Release L2!
-
-            match probe {
-                Found::Probe(Probe::LockParents(keys)) => {
-                    lock_fk_references(tx, sc, keys, lock_timeout, ctx.cancel_flag)?;
-                }
-                Found::Probe(Probe::MakeId) => {
-                    let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
-                    if u64_max_seen && schema.columns[ai_idx].col_type == ColumnType::BigIntUnsigned
-                    {
-                        return Err(SqlError::auto_inc_read_failed(None));
-                    }
-                    allocate_and_lock_auto_inc_concurrent_row(
-                        tx,
-                        sc,
-                        table_id,
-                        &schema,
-                        layout_mode,
-                        ai_idx,
-                        local_ai_floor,
-                        is_ignore || first_auto_id.is_none(),
-                        row_num,
-                        &mut proposed_row,
-                        &mut auto_generated_id,
-                        &mut maybe_pk,
-                        &[],
-                        lock_timeout,
-                    )?;
-                    pending_auto_inc = false;
-                    continue;
-                }
-                Found::Probe(Probe::ReplaceId(old_id)) => {
-                    if old_id == u64::MAX {
-                        return Err(SqlError::auto_inc_read_failed(None));
-                    }
-                    let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
-                    allocate_and_lock_auto_inc_concurrent_row(
-                        tx,
-                        sc,
-                        table_id,
-                        &schema,
-                        layout_mode,
-                        ai_idx,
-                        old_id + 1,
-                        is_ignore || first_auto_id.is_none(),
-                        row_num,
-                        &mut proposed_row,
-                        &mut auto_generated_id,
-                        &mut maybe_pk,
-                        staged_iter.as_slice(),
-                        lock_timeout,
-                    )?;
-                    continue;
-                }
-                Found::Probe(Probe::Duplicate { error: err, .. } | Probe::Refused(err)) => {
+    let mut staged = staged;
+    for at in 0..staged.len() {
+        let row_num = at + 1;
+        let (first, remaining) = staged.split_at_mut(row_num);
+        let entry = &mut first[at];
+        let mut locks = RowLocks::new(&ctx);
+        'row: {
+            let ids = NewRowIds {
+                row_num,
+                floor: local_ai_floor,
+                repeats_last: is_ignore || first_auto_id.is_none(),
+                used_up: u64_max_seen,
+                remaining,
+            };
+            let placed = row_writes::place_new_row(
+                tx,
+                sc,
+                &into,
+                &mut locks,
+                entry,
+                &ids,
+                LockMode::Exclusive,
+                false,
+                None,
+            )?;
+            match placed {
+                Placed::Refused(err) => {
                     skip_new_row(is_ignore, ctx.config, err, &mut warnings)?;
-                    break;
+                    break 'row;
                 }
-                Found::Probe(Probe::Insert) => {
-                    let explicit_ai = ai_col.and_then(|c| {
-                        proposed_row
-                            .get(c)
-                            .and_then(Value::as_u64)
-                            .filter(|&v| v > 0)
-                    });
-                    match maybe_pk {
-                        Some(raw_pk) => {
-                            tx.write_buf
-                                .record_upsert(table_id, raw_pk, proposed_row, false)?;
-                        }
-                        None => {
-                            tx.write_buf
-                                .record_synthetic_heap_insert(table_id, proposed_row)?;
-                        }
-                    }
-                    if let Some(id) = auto_generated_id {
+                Placed::Insert => {
+                    let explicit_ai = ai_col
+                        .and_then(|c| entry.row.get(c).and_then(Value::as_u64).filter(|&v| v > 0));
+                    let row = std::mem::take(&mut entry.row);
+                    record_new_row(tx, table_id, entry.raw_pk.take(), row)?;
+                    if let Some(id) = entry.auto_generated_id {
                         first_auto_id.get_or_insert(id);
                         if id == u64::MAX {
                             u64_max_seen = true;
@@ -33383,33 +33171,50 @@ fn exec_insert_concurrent(
                     }
                     inserted += 1;
                     affected_rows += 1;
-                    break;
+                    break 'row;
                 }
-                Found::NeedLockPrimary(ck) => {
-                    if !is_synthetic_heap_key(&ck) {
-                        acquire_tx_lock(
+                Placed::Duplicate {
+                    row: existing_ck, ..
+                } => {
+                    // The assignments may use the value that the new row would have got.
+                    if entry.pending_auto_inc && needs_proposed_ai {
+                        let column = ai_col.expect("pending_auto_inc implies ai_col");
+                        allocate_auto_inc_row(
                             tx,
                             sc,
-                            LockKey::PrimaryRow {
-                                table_id,
-                                key: ck.as_slice().into(),
-                            },
-                            lock_timeout,
+                            table_id,
+                            &schema,
+                            layout_mode,
+                            column,
+                            local_ai_floor,
+                            ids.repeats_last,
+                            row_num,
+                            &mut entry.row,
+                            &mut entry.auto_generated_id,
+                            &mut entry.raw_pk,
+                            &[],
                         )?;
+                        entry.pending_auto_inc = false;
                     }
-                    locked_conflict_ck = Some(ck);
-                }
-                Found::Conflict {
-                    existing_ck,
-                    existing_row,
-                } => {
+                    let existing_row = get_latest_row_overlaid(
+                        &mut sc.lock(),
+                        tx,
+                        table_id,
+                        &storage_key,
+                        &schema,
+                        &existing_ck,
+                    )?
+                    .ok_or_else(|| {
+                        SqlError::storage("conflicting row disappeared while holding lock")
+                    })?;
+                    let proposed_row = &entry.row;
                     let updated_row = compute_upsert_updated_row(
                         &schema,
                         layout_mode,
                         stmt,
                         &target_cols,
                         &existing_row,
-                        &proposed_row,
+                        proposed_row,
                         row_num,
                         strict_mode,
                         ctx,
@@ -33420,19 +33225,19 @@ fn exec_insert_concurrent(
                         if ctx.config.found_rows {
                             affected_rows += 1;
                         }
-                        break;
+                        break 'row;
                     }
                     if let Some(ref vc) = vc_env
                         && let Err(err) = vc.eval(sc, tx, &schema, &updated_row, ctx)
                     {
                         affected_rows += skip_update(is_ignore, ctx.config, err, &mut warnings)?;
-                        break;
+                        break 'row;
                     }
                     if !schema.check_constraints.is_empty()
                         && let Err(err) = eval_check_constraints(&schema, &updated_row, ctx, None)
                     {
                         affected_rows += skip_update(is_ignore, ctx.config, err, &mut warnings)?;
-                        break;
+                        break 'row;
                     }
 
                     let new_ck = if schema.has_pk() {
@@ -33444,40 +33249,6 @@ fn exec_insert_concurrent(
                     };
                     let pk_changed = new_ck != existing_ck;
 
-                    let mut extra_locks: Vec<LockKey> = Vec::new();
-                    let mut unique_changed = false;
-                    if pk_changed {
-                        extra_locks.push(LockKey::PrimaryRow {
-                            table_id,
-                            key: new_ck.as_slice().into(),
-                        });
-                    }
-                    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                        if !idx.unique {
-                            continue;
-                        }
-                        let (old_prefix, old_null) =
-                            encode_index_prefix_for_def(&schema, idx, &existing_row)
-                                .map_err(SqlError::from)?;
-                        let (new_prefix, new_null) =
-                            encode_index_prefix_for_def(&schema, idx, &updated_row)
-                                .map_err(SqlError::from)?;
-                        if new_null != old_null || new_prefix != old_prefix {
-                            unique_changed = true;
-                            if !new_null {
-                                extra_locks.push(LockKey::UniqueKey {
-                                    table_id,
-                                    index_id: idx_pos as u32,
-                                    key: new_prefix.into(),
-                                });
-                            }
-                        }
-                    }
-
-                    for lk in extra_locks {
-                        acquire_tx_lock(tx, sc, lk, lock_timeout)?;
-                    }
-
                     let single_prep = || {
                         [PreparedConcurrentUpdate {
                             old_ck: existing_ck.clone(),
@@ -33488,82 +33259,32 @@ fn exec_insert_concurrent(
                             pk_changed,
                         }]
                     };
-                    if pk_changed || unique_changed {
-                        let check_res: Result<(), KeyFault> = (|| {
-                            let mut cat = sc.lock();
-                            tx.observe_staged_epoch(&cat);
-                            let mut excluded: HashSet<&[u8]> = HashSet::with_capacity(1);
-                            excluded.insert(existing_ck.as_slice());
-
-                            if pk_changed
-                                && pk_exists_in_concurrent_tx(
-                                    &mut cat,
-                                    tx,
-                                    table_id,
-                                    &storage_key,
-                                    &new_ck,
-                                    &excluded,
-                                )?
-                            {
-                                let text = primary_key_text(&schema, &updated_row);
-                                return Err(KeyFault::Duplicate {
-                                    row: 0,
-                                    key: None,
-                                    error: SqlError::duplicate_primary_key(&schema.name, &text),
-                                });
-                            }
-                            if unique_changed {
-                                for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                                    if !idx.unique {
-                                        continue;
-                                    }
-                                    let (new_prefix, has_null) =
-                                        encode_index_prefix_for_def(&schema, idx, &updated_row)
-                                            .map_err(SqlError::from)?;
-                                    if !has_null
-                                        && unique_key_exists_in_concurrent_tx(
-                                            &mut cat,
-                                            tx,
-                                            table_id,
-                                            &storage_key,
-                                            &schema,
-                                            idx_pos,
-                                            &new_prefix,
-                                            &excluded,
-                                        )?
-                                    {
-                                        let text = index_key_text(&schema, idx, &updated_row);
-                                        let error =
-                                            SqlError::duplicate_key(&schema.name, &idx.name, &text);
-                                        return Err(KeyFault::Duplicate {
-                                            row: 0,
-                                            key: Some(idx_pos),
-                                            error,
-                                        });
-                                    }
-                                }
-                            }
-                            Ok(())
-                        })(); // Release L2!
-                        if let Err(fault) = check_res {
-                            let err = fault.or_earlier(&schema, |schema, rows| {
-                                plan_and_lock_update_fks_concurrent(
-                                    tx,
-                                    sc,
-                                    &storage_key,
-                                    table_id,
-                                    schema,
-                                    layout_mode,
-                                    &single_prep()[rows],
-                                    ctx,
-                                    lock_timeout,
-                                )
-                                .map(|_| ())
-                            });
-                            affected_rows +=
-                                skip_update(is_ignore, ctx.config, err, &mut warnings)?;
-                            break;
-                        }
+                    let mut update_locks = RowLocks::new(&ctx);
+                    if let Err(fault) = row_writes::lock_update_row(
+                        tx,
+                        sc,
+                        &into.table,
+                        &mut update_locks,
+                        (&existing_ck, &existing_row),
+                        (&new_ck, &updated_row),
+                        &ctx,
+                    ) {
+                        let err = fault.or_earlier(&schema, |schema, rows| {
+                            plan_and_lock_update_fks_concurrent(
+                                tx,
+                                sc,
+                                &storage_key,
+                                table_id,
+                                schema,
+                                layout_mode,
+                                &single_prep()[rows],
+                                ctx,
+                                lock_timeout,
+                            )
+                            .map(|_| ())
+                        });
+                        affected_rows += skip_update(is_ignore, ctx.config, err, &mut warnings)?;
+                        break 'row;
                     }
 
                     let mut fk_plan = ConcurrentUpdateFkPlan::default();
@@ -33581,9 +33302,10 @@ fn exec_insert_concurrent(
                         ) {
                             Ok(plan) => fk_plan = plan,
                             Err(err) => {
+                                update_locks.give_back(tx, sc);
                                 affected_rows +=
                                     skip_update(is_ignore, ctx.config, err, &mut warnings)?;
-                                break;
+                                break 'row;
                             }
                         }
                     }
@@ -33605,6 +33327,7 @@ fn exec_insert_concurrent(
                         last_explicit_ai = val;
                     }
 
+                    row_writes::lock_cascaded(tx, sc, &fk_plan.cascaded_tables, &ctx)?;
                     if let Some(self_casc) = fk_plan.cascaded_tables.remove(&table_id) {
                         record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
                     } else if pk_changed {
@@ -33623,7 +33346,7 @@ fn exec_insert_concurrent(
                     matched += 1;
                     changed += 1;
                     affected_rows += 2;
-                    break;
+                    break 'row;
                 }
             }
         }
@@ -34269,7 +33992,8 @@ impl DmlRowSource<'_> {
             };
         }
         let cancel_flag = self.ctx.cancel_flag;
-        acquire_tx_lock_mode(tx, sc, key, lock_mode, lock_timeout, cancel_flag).map(|_| ())
+        let timeout = waits::within_deadline(self.ctx.config, lock_timeout);
+        acquire_tx_lock_mode(tx, sc, key, lock_mode, timeout, cancel_flag).map(|_| ())
     }
 
     /// Selects and locks the first `limit` rows in `ORDER BY` order. Locks only those rows.
@@ -34496,6 +34220,7 @@ fn delete_with_cascades_concurrent(
                                 key: ck.as_slice().into(),
                             },
                             lock_timeout,
+                            ctx.cancel_flag,
                         )?;
                     }
                     locked_extra.insert((child_tid, ck));
@@ -34503,14 +34228,9 @@ fn delete_with_cascades_concurrent(
             }
         }
     };
-    for (tid, ck, new_row) in final_plan.set_null_updates {
-        let is_synth = is_synthetic_heap_key(&ck);
-        tx.write_buf.record_upsert(tid, ck, new_row, is_synth)?;
-    }
-    for (tid, ck) in final_plan.deletes {
-        tx.write_buf.record_delete(tid, ck)?;
-    }
-    Ok(matched - final_plan.cascaded_matches)
+    let cascaded_matches = final_plan.cascaded_matches;
+    record_delete_plan(tx, sc, final_plan, &ctx)?;
+    Ok(matched - cascaded_matches)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -34860,117 +34580,98 @@ fn exec_update_concurrent(
         let matched_rows = prepared.len() as u64;
         let changed_rows = prepared.iter().filter(|u| u.changed).count() as u64;
 
-        // 5. If PK or any UNIQUE column changed, lock new keys in L1 and validate under brief L2!
-        let mut keys_fault = None;
-        if changed_rows > 0 && (pk_changed_any || unique_changed_any) {
-            let mut extra_locks: Vec<LockKey> = Vec::new();
-            for u in &prepared {
-                if !u.changed {
-                    continue;
+        // 5. Lock the changes, row by row, and check the new keys. Foreign key enforcement
+        // (including ON UPDATE CASCADE / SET NULL) uses a lock-then-revalidate loop so that no
+        // lock is waited for while the catalog is locked.
+        let table = WriteTable {
+            table_id,
+            storage_key: &storage_key,
+            schema: &schema,
+            layout_mode,
+        };
+        let mut writes = row_writes::UpdateLocks::new(tx, &table, &prepared, &ctx)?;
+        let has_foreign_keys = !schema.foreign_keys.is_empty() || has_referencing_fks;
+        let plan_fks =
+            |tx: &mut ConcurrentTx, schema: &TableSchema, prepared: &[PreparedConcurrentUpdate]| {
+                if !has_foreign_keys || prepared.iter().all(|u| !u.changed) {
+                    return Ok(ConcurrentUpdateFkPlan::default());
                 }
-                if u.pk_changed {
-                    extra_locks.push(LockKey::PrimaryRow {
-                        table_id,
-                        key: u.new_ck.as_slice().into(),
-                    });
-                }
-                if unique_changed_any {
-                    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                        if !idx.unique {
-                            continue;
-                        }
-                        let (new_prefix, new_null) =
-                            encode_index_prefix_for_def(&schema, idx, &u.new_row)
-                                .map_err(SqlError::from)?;
-                        let (old_prefix, _) = encode_index_prefix_for_def(&schema, idx, &u.old_row)
-                            .map_err(SqlError::from)?;
-                        // An entry the row keeps stays unlocked: child rows may hold it shared.
-                        if !new_null && (u.pk_changed || new_prefix != old_prefix) {
-                            extra_locks.push(LockKey::UniqueKey {
-                                table_id,
-                                index_id: idx_pos as u32,
-                                key: new_prefix.into(),
-                            });
-                        }
-                    }
-                }
-            }
-            for lk in extra_locks {
-                acquire_tx_lock(tx, sc, lk, lock_timeout)?;
-            }
-
-            let mut cat = sc.lock();
-            tx.observe_staged_epoch(&cat);
-            let empty_excl: HashSet<&[u8]> = HashSet::new();
-            let items: Vec<SeqUpdateCheckItem<'_>> = prepared
-                .iter()
-                .map(|u| SeqUpdateCheckItem {
-                    old_pk: schema.has_pk().then_some(u.old_ck.as_slice()),
-                    new_pk: schema.has_pk().then_some(u.new_ck.as_slice()),
-                    old_row: u.old_row.as_slice(),
-                    new_row: u.new_row.as_slice(),
-                    changed: u.changed,
-                })
-                .collect();
-            let valid = validate_update_constraints(
-                &schema,
-                &items,
-                pk_changed_any,
-                unique_changed_any,
-                true,
-                |probe| match probe {
-                    UpdateKeyProbe::Pk(pk) => pk_exists_in_concurrent_tx(
-                        &mut cat,
-                        tx,
-                        table_id,
-                        &storage_key,
-                        pk,
-                        &empty_excl,
-                    ),
-                    UpdateKeyProbe::Unique { idx_pos, prefix } => {
-                        unique_key_exists_in_concurrent_tx(
+                plan_and_lock_update_fks_concurrent(
+                    tx,
+                    sc,
+                    &storage_key,
+                    table_id,
+                    schema,
+                    layout_mode,
+                    prepared,
+                    ctx,
+                    lock_timeout,
+                )
+            };
+        let fk_plan = loop {
+            if changed_rows > 0 && (pk_changed_any || unique_changed_any) {
+                writes.lock_new_keys(tx, sc)?;
+                let mut cat = sc.lock();
+                tx.observe_staged_epoch(&cat);
+                let empty_excl: HashSet<&[u8]> = HashSet::new();
+                let items: Vec<SeqUpdateCheckItem<'_>> = prepared
+                    .iter()
+                    .map(|u| SeqUpdateCheckItem {
+                        old_pk: schema.has_pk().then_some(u.old_ck.as_slice()),
+                        new_pk: schema.has_pk().then_some(u.new_ck.as_slice()),
+                        old_row: u.old_row.as_slice(),
+                        new_row: u.new_row.as_slice(),
+                        changed: u.changed,
+                    })
+                    .collect();
+                let valid = validate_update_constraints(
+                    &schema,
+                    &items,
+                    pk_changed_any,
+                    unique_changed_any,
+                    true,
+                    |probe| match probe {
+                        UpdateKeyProbe::Pk(pk) => pk_exists_in_concurrent_tx(
                             &mut cat,
                             tx,
                             table_id,
                             &storage_key,
-                            &schema,
-                            idx_pos,
-                            prefix,
+                            pk,
                             &empty_excl,
-                        )
+                        ),
+                        UpdateKeyProbe::Unique { idx_pos, prefix } => {
+                            unique_key_exists_in_concurrent_tx(
+                                &mut cat,
+                                tx,
+                                table_id,
+                                &storage_key,
+                                &schema,
+                                idx_pos,
+                                prefix,
+                                &empty_excl,
+                            )
+                        }
+                    },
+                );
+                drop(cat);
+                if let Err(fault) = valid {
+                    if writes.refused(tx, sc, &table, &prepared, &fault, &ctx)? {
+                        continue;
                     }
-                },
-            );
-            drop(cat);
-            keys_fault = valid.err();
-        }
-
-        // 5b. Foreign key enforcement (including ON UPDATE CASCADE / SET NULL) on concurrent UPDATE,
-        // using a strict lock-then-revalidate loop so L1 is NEVER acquired while holding L2.
-        let has_foreign_keys = !schema.foreign_keys.is_empty() || has_referencing_fks;
-        let mut plan_fks = |schema: &TableSchema, prepared: &[PreparedConcurrentUpdate]| {
-            if !has_foreign_keys || prepared.iter().all(|u| !u.changed) {
-                return Ok(ConcurrentUpdateFkPlan::default());
+                    return Err(fault.or_earlier(&schema, |schema, rows| {
+                        plan_fks(tx, schema, &prepared[rows]).map(|_| ())
+                    }));
+                }
             }
-            plan_and_lock_update_fks_concurrent(
-                tx,
-                sc,
-                &storage_key,
-                table_id,
-                schema,
-                layout_mode,
-                prepared,
-                ctx,
-                lock_timeout,
-            )
+            let plan =
+                plan_fks(tx, &schema, &prepared).inspect_err(|_| writes.give_back(tx, sc, 0))?;
+            if !writes.lock_all(tx, sc)? {
+                break plan;
+            }
         };
-        if let Some(fault) = keys_fault {
-            return Err(fault.or_earlier(&schema, |schema, rows| {
-                plan_fks(schema, &prepared[rows]).map(|_| ())
-            }));
-        }
-        let mut fk_plan = plan_fks(&schema, &prepared)?;
+        let mut fk_plan = fk_plan;
         failed?;
+        row_writes::lock_cascaded(tx, sc, &fk_plan.cascaded_tables, &ctx)?;
 
         // 6. Buffer validated row changes into private `TxWriteBuffer`!
         if changed_rows > 0 {
@@ -35141,7 +34842,15 @@ fn exec_delete_concurrent(
         let mut count = to_delete.len() as u64;
         if count > 0 {
             if !has_referencing_fks {
-                for (ck, _) in to_delete {
+                let table = WriteTable {
+                    table_id,
+                    storage_key: &storage_key,
+                    schema: &schema,
+                    layout_mode,
+                };
+                for (ck, row) in to_delete {
+                    let old = Some((ck.as_slice(), row.as_slice()));
+                    row_writes::lock_change(tx, sc, &table, old, None, &ctx)?;
                     tx.write_buf.record_delete(table_id, ck)?;
                 }
             } else {
@@ -35190,6 +34899,11 @@ fn lock_key_rank(k: &LockKey) -> (u8, u32, u32, &[u8]) {
     match k {
         LockKey::PrimaryRow { table_id, key } => (0, *table_id, 0, &key[..]),
         LockKey::UniqueKey {
+            table_id,
+            index_id,
+            key,
+        }
+        | LockKey::Entry {
             table_id,
             index_id,
             key,
@@ -35589,11 +35303,9 @@ fn lock_fk_references(
     for key in keys {
         let (res, waited_us) =
             sc.lock_mgr()
-                .acquire_reference(tx.tx_id, key.clone(), timeout, cancel_flag);
+                .acquire_reference(lock_owner(tx), key.clone(), timeout, cancel_flag);
         tx.lock_wait_us = tx.lock_wait_us.saturating_add(waited_us);
-        if res? == AcquireResult::NewlyAcquired {
-            tx.write_buf.record_stmt_lock(key);
-        }
+        res?;
     }
     Ok(())
 }
@@ -38683,6 +38395,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
                 };
 
                 if !applied.is_empty() {
+                    row_writes::lock_cascaded(tx, sc, [(child_tid, &applied)], &ctx)?;
                     let pk_changed_any = applied.iter().any(|u| u.pk_changed);
                     if pk_changed_any {
                         let new_ck_set: HashSet<&[u8]> =
@@ -39449,7 +39162,6 @@ fn exec_multi_update_concurrent(
     }
 
     let mut prepared_by_table: ConcurrentMultiUpdateMap = BTreeMap::new();
-    let mut extra_locks: Vec<LockKey> = Vec::new();
     let mut any_physical_change = false;
     let mut any_pk_or_unique_changed = false;
     let mut any_fks_involved = false;
@@ -39483,12 +39195,8 @@ fn exec_multi_update_concurrent(
             let pk_changed = new_ck != old_ck;
             if changed && pk_changed {
                 pk_changed_any = true;
-                extra_locks.push(LockKey::PrimaryRow {
-                    table_id,
-                    key: new_ck.as_slice().into(),
-                });
             }
-            for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+            for idx in &schema.indexes {
                 if idx.is_fulltext() {
                     continue;
                 }
@@ -39511,13 +39219,6 @@ fn exec_multi_update_concurrent(
                     .map_err(SqlError::from)?;
                     if new_null != old_null || new_prefix != old_prefix {
                         unique_changed_any = true;
-                        if !new_null {
-                            extra_locks.push(LockKey::UniqueKey {
-                                table_id,
-                                index_id: idx_pos as u32,
-                                key: new_prefix.into(),
-                            });
-                        }
                     }
                 }
             }
@@ -39549,69 +39250,94 @@ fn exec_multi_update_concurrent(
         changed_rows
     };
 
-    if any_physical_change && any_pk_or_unique_changed {
-        extra_locks.sort();
-        extra_locks.dedup();
-        for lk in extra_locks {
-            acquire_tx_lock_mode(
-                tx,
-                sc,
-                lk,
-                LockMode::Exclusive,
-                lock_timeout,
-                ctx.cancel_flag,
-            )?;
-        }
-
-        let mut cat = sc.lock();
-        tx.observe_staged_epoch(&cat);
-        let empty_excl: HashSet<&[u8]> = HashSet::new();
-        for (tbl_key, (_, table_id, schema, preps)) in &prepared_by_table {
-            let (pk_changed_any, unique_changed_any) = table_flags[tbl_key];
-            if !pk_changed_any && !unique_changed_any {
-                continue;
+    // Lock the changes and check the new keys, until no row has had to wait.
+    let mut writes = Vec::with_capacity(prepared_by_table.len());
+    for (tbl_key, (_, table_id, schema, preps)) in &prepared_by_table {
+        let table = WriteTable {
+            table_id: *table_id,
+            storage_key: tbl_key,
+            schema,
+            layout_mode: meta_by_key[tbl_key].layout_mode,
+        };
+        let locks = row_writes::UpdateLocks::new(tx, &table, preps, &ctx)?;
+        writes.push((table, locks, preps, table_flags[tbl_key]));
+    }
+    'locked: loop {
+        if any_physical_change && any_pk_or_unique_changed {
+            for (_, locks, ..) in &mut writes {
+                locks.lock_new_keys(tx, sc)?;
             }
-            let items: Vec<SeqUpdateCheckItem<'_>> = preps
-                .iter()
-                .map(|u| SeqUpdateCheckItem {
-                    old_pk: schema.has_pk().then_some(u.old_ck.as_slice()),
-                    new_pk: schema.has_pk().then_some(u.new_ck.as_slice()),
-                    old_row: u.old_row.as_slice(),
-                    new_row: u.new_row.as_slice(),
-                    changed: u.changed,
-                })
-                .collect();
-            validate_update_constraints(
-                schema,
-                &items,
-                pk_changed_any,
-                unique_changed_any,
-                true,
-                |probe| match probe {
-                    UpdateKeyProbe::Pk(pk) => pk_exists_in_concurrent_tx(
-                        &mut cat,
-                        tx,
-                        *table_id,
-                        tbl_key,
-                        pk,
-                        &empty_excl,
-                    ),
-                    UpdateKeyProbe::Unique { idx_pos, prefix } => {
-                        unique_key_exists_in_concurrent_tx(
-                            &mut cat,
-                            tx,
-                            *table_id,
-                            tbl_key,
-                            schema,
-                            idx_pos,
-                            prefix,
-                            &empty_excl,
-                        )
+            for at in 0..writes.len() {
+                let (table, _, preps, (pk_changed_any, unique_changed_any)) = &writes[at];
+                if !pk_changed_any && !unique_changed_any {
+                    continue;
+                }
+                let (table, preps) = (*table, *preps);
+                let valid = {
+                    let mut cat = sc.lock();
+                    tx.observe_staged_epoch(&cat);
+                    let empty_excl: HashSet<&[u8]> = HashSet::new();
+                    let items: Vec<SeqUpdateCheckItem<'_>> = preps
+                        .iter()
+                        .map(|u| SeqUpdateCheckItem {
+                            old_pk: table.schema.has_pk().then_some(u.old_ck.as_slice()),
+                            new_pk: table.schema.has_pk().then_some(u.new_ck.as_slice()),
+                            old_row: u.old_row.as_slice(),
+                            new_row: u.new_row.as_slice(),
+                            changed: u.changed,
+                        })
+                        .collect();
+                    validate_update_constraints(
+                        table.schema,
+                        &items,
+                        *pk_changed_any,
+                        *unique_changed_any,
+                        true,
+                        |probe| match probe {
+                            UpdateKeyProbe::Pk(pk) => pk_exists_in_concurrent_tx(
+                                &mut cat,
+                                tx,
+                                table.table_id,
+                                table.storage_key,
+                                pk,
+                                &empty_excl,
+                            ),
+                            UpdateKeyProbe::Unique { idx_pos, prefix } => {
+                                unique_key_exists_in_concurrent_tx(
+                                    &mut cat,
+                                    tx,
+                                    table.table_id,
+                                    table.storage_key,
+                                    table.schema,
+                                    idx_pos,
+                                    prefix,
+                                    &empty_excl,
+                                )
+                            }
+                        },
+                    )
+                };
+                if let Err(fault) = valid {
+                    if writes[at].1.refused(tx, sc, &table, preps, &fault, &ctx)? {
+                        continue 'locked;
                     }
-                },
-            )?;
+                    // The tables before have been changed, as far as locks go.
+                    for (_, locks, ..) in &mut writes[..at] {
+                        locks.lock_all(tx, sc)?;
+                    }
+                    return Err(fault.into());
+                }
+            }
+        }
+        let mut waited = false;
+        for (_, locks, ..) in &mut writes {
+            waited |= locks.lock_all(tx, sc)?;
+        }
+        if !waited {
+            break;
         }
     }
+    drop(writes);
 
     // Buffer all modified tables into TxWriteBuffer first (statement savepoint guarantees full
     // rollback on any FK violation!), then cascade/validate cross-table FKs against post-update state.
@@ -40113,9 +39839,17 @@ fn exec_multi_delete_concurrent(
             .any(|(key, _)| meta_by_key.get(key).is_some_and(|m| m.has_referencing_fks));
         if !any_referencing_fks {
             for (tbl_key, rows) in seeds {
-                let tid = meta_by_key[&tbl_key].table_id;
-                for (ck, _) in rows {
-                    tx.write_buf.record_delete(tid, ck)?;
+                let meta = &meta_by_key[&tbl_key];
+                let table = WriteTable {
+                    table_id: meta.table_id,
+                    storage_key: &tbl_key,
+                    schema: &meta.schema,
+                    layout_mode: meta.layout_mode,
+                };
+                for (ck, row) in rows {
+                    let old = Some((ck.as_slice(), row.as_slice()));
+                    row_writes::lock_change(tx, sc, &table, old, None, &ctx)?;
+                    tx.write_buf.record_delete(meta.table_id, ck)?;
                 }
             }
         } else {
@@ -40196,13 +39930,7 @@ fn exec_multi_delete_concurrent(
                 }
             };
             count -= final_plan.cascaded_matches;
-            for (tid, ck, new_row) in final_plan.set_null_updates {
-                let is_synth = is_synthetic_heap_key(&ck);
-                tx.write_buf.record_upsert(tid, ck, new_row, is_synth)?;
-            }
-            for (tid, ck) in final_plan.deletes {
-                tx.write_buf.record_delete(tid, ck)?;
-            }
+            record_delete_plan(tx, sc, final_plan, &ctx)?;
         }
     }
 
@@ -41672,13 +41400,7 @@ impl Session {
             names
         };
         let cancel = self.cancel_flag.as_deref();
-        let check_cancelled = || match cancel {
-            Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
-                Err(SqlError::query_interrupted())
-            }
-            _ => Ok(()),
-        };
-        tx.lock_definitions(&sc, &mut self.schema_cache, find, &check_cancelled)?;
+        tx.lock_definitions(&sc, &mut self.schema_cache, find, config, cancel)?;
         if let Some(version) = self.planned_with.take()
             && version != sc.schema_version()
         {
@@ -41757,7 +41479,8 @@ impl Session {
             self.active_tx = Some(tx);
             None
         } else {
-            let sp = capture_savepoint_snapshot(&self.active_tx.as_ref().expect("active tx").state);
+            let state = &mut self.active_tx.as_mut().expect("active tx").state;
+            let sp = capture_savepoint_snapshot(state);
             match &self.catalog {
                 CatalogBackend::Owned(_) => {
                     self.ensure_tx_overlay()?;
@@ -41784,7 +41507,7 @@ impl Session {
                 && let CatalogBackend::Shared(sc) = &self.catalog
             {
                 let mark = match &saved_sp {
-                    Some(SavepointSnapshot::Concurrent(sp, _)) => Some(sp.mark()),
+                    Some(SavepointSnapshot::Concurrent(sp, ..)) => Some(sp.mark()),
                     _ => None,
                 };
                 if let Err(err) = removed_keys::lock_removed_entries(tx, sc, mark) {
@@ -42196,8 +41919,8 @@ impl Session {
                         _ => Err(SqlError::commit_not_allowed_in_trigger(None)),
                     };
                     self.config.functions.set_null_rule(outer_rule);
+                    table_locks.retain(self.active_tx.as_mut(), &done);
                     done?;
-                    table_locks.retain_writes(self.active_tx.as_mut());
                 }
             }
         }
@@ -42309,91 +42032,8 @@ impl Session {
         Ok((row, omitted_no_default))
     }
 
-    fn lock_trigger_insert_candidate(
-        &mut self,
-        table_id: u32,
-        schema: &TableSchema,
-        candidate: &[Value],
-        pk: Option<&[u8]>,
-    ) -> Result<(), SqlError> {
-        let CatalogBackend::Shared(sc) = &self.catalog else {
-            return Ok(());
-        };
-        let ActiveTxState::Concurrent(tx) =
-            &mut self.active_tx.as_mut().expect("trigger transaction").state
-        else {
-            unreachable!("shared trigger transaction");
-        };
-        let timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
-        let mut keys = Vec::new();
-        if let Some(pk) = pk {
-            keys.push(LockKey::PrimaryRow {
-                table_id,
-                key: pk.into(),
-            });
-        }
-        for (pos, idx) in schema
-            .indexes
-            .iter()
-            .enumerate()
-            .filter(|(_, idx)| idx.unique)
-        {
-            let (key, is_null) =
-                encode_index_prefix_for_def(schema, idx, candidate).map_err(SqlError::from)?;
-            if !is_null {
-                keys.push(LockKey::UniqueKey {
-                    table_id,
-                    index_id: pos as u32,
-                    key: key.into(),
-                });
-            }
-        }
-        keys.sort_unstable_by(lock_key_cmp);
-        for key in keys {
-            acquire_tx_lock_mode(
-                tx,
-                sc,
-                key,
-                LockMode::Exclusive,
-                timeout,
-                self.cancel_flag.as_deref(),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn lock_trigger_conflicting_rows(
-        &mut self,
-        table_id: u32,
-        rows: &[KeyedRow],
-    ) -> Result<(), SqlError> {
-        let CatalogBackend::Shared(sc) = &self.catalog else {
-            return Ok(());
-        };
-        let ActiveTxState::Concurrent(tx) =
-            &mut self.active_tx.as_mut().expect("trigger transaction").state
-        else {
-            unreachable!("shared trigger transaction");
-        };
-        let timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
-        let mut keys: Vec<_> = rows.iter().map(|(key, _)| key).collect();
-        keys.sort_unstable();
-        for key in keys {
-            acquire_tx_lock_mode(
-                tx,
-                sc,
-                LockKey::PrimaryRow {
-                    table_id,
-                    key: key.as_slice().into(),
-                },
-                LockMode::Exclusive,
-                timeout,
-                self.cancel_flag.as_deref(),
-            )?;
-        }
-        Ok(())
-    }
-
+    /// Locks the keys of a new row before `REPLACE` or `ON DUPLICATE KEY UPDATE` looks for the
+    /// rows in its way, and those rows. The keys are given up while it may wait for one of them.
     fn probe_insert_conflicts_in_active_tx(
         &mut self,
         storage_key: &str,
@@ -42411,7 +42051,36 @@ impl Session {
         } else {
             encode_raw_pk(schema, candidate_row).map_err(SqlError::from)?
         };
-        self.lock_trigger_insert_candidate(table_id, schema, candidate_row, maybe_pk.as_deref())?;
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return self.read_trigger_insert_conflicts(
+                storage_key,
+                table_id,
+                schema,
+                candidate_row,
+                &maybe_pk,
+            );
+        };
+        let sc = sc.clone();
+        let table = WriteTable {
+            table_id,
+            storage_key,
+            schema,
+            layout_mode: row_writes::layout_of(&sc, storage_key, schema),
+        };
+        let tx = self.trigger_tx();
+        let own_key = tx.write_buf.next_synthetic_key();
+        let key = maybe_pk.as_deref().unwrap_or(&own_key);
+        let new = Some((key, candidate_row));
+        let mut candidate = row_writes::row_write(&table, tx.tx_id, None, new)?;
+        candidate.added.clear();
+        if maybe_pk.is_none() {
+            candidate.new_row = None;
+        }
+        let cancel = self.cancel_flag.clone();
+        let timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
+        let level = self.config.isolation_level;
+        let mut locks = RowLocks::with(timeout, cancel.as_deref(), level);
+        locks.write(self.trigger_tx(), &sc, &candidate, WriteStage::NewKeys)?;
         let conflicts = self.read_trigger_insert_conflicts(
             storage_key,
             table_id,
@@ -42419,13 +42088,33 @@ impl Session {
             candidate_row,
             &maybe_pk,
         )?;
-        if conflicts.is_empty() || !matches!(self.catalog, CatalogBackend::Shared(_)) {
+        if conflicts.is_empty() {
             return Ok(conflicts);
         }
-        self.lock_trigger_conflicting_rows(table_id, &conflicts)?;
+        let tx = self.trigger_tx();
+        locks.give_back(tx, &sc);
+        let mut rows: Vec<&KeyedRow> = conflicts.iter().collect();
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (ck, row) in rows {
+            let key = if maybe_pk.as_deref() == Some(ck.as_slice()) {
+                None
+            } else {
+                row_writes::shared_unique_key(schema, candidate_row, row)?
+            };
+            let met = Met { key, row: ck };
+            locks.met(tx, &sc, &table, &met, LockMode::Exclusive)?;
+        }
+        locks.write(tx, &sc, &candidate, WriteStage::NewKeys)?;
         // Resolve again after any row-lock wait so UPDATE expressions and
         // trigger OLD values observe the latest version.
         self.read_trigger_insert_conflicts(storage_key, table_id, schema, candidate_row, &maybe_pk)
+    }
+
+    fn trigger_tx(&mut self) -> &mut ConcurrentTx {
+        match &mut self.active_tx.as_mut().expect("trigger transaction").state {
+            ActiveTxState::Concurrent(tx) => tx,
+            _ => unreachable!("shared trigger transaction"),
+        }
     }
 
     /// Checks the foreign keys of `row` that InnoDB checks before it finds `in_the_way`: those of
@@ -42799,6 +42488,7 @@ impl Session {
                             key: old_ck.as_slice().into(),
                         },
                         lock_timeout,
+                        ctx.cancel_flag,
                     )?;
                 }
                 let has_ref_fks = {
@@ -42820,6 +42510,16 @@ impl Session {
                         lock_timeout,
                     )?;
                 } else {
+                    let table = WriteTable {
+                        table_id,
+                        storage_key,
+                        schema,
+                        layout_mode: row_writes::layout_of(&sc, storage_key, schema),
+                    };
+                    for (ck, row) in &matched {
+                        let old = Some((ck.as_slice(), row.as_slice()));
+                        row_writes::lock_change(tx, &sc, &table, old, None, &ctx)?;
+                    }
                     tx.write_buf.record_delete(table_id, old_ck)?;
                 }
             }
@@ -43076,12 +42776,11 @@ impl Session {
                 let new_ck = new_raw_pk.unwrap_or_else(|| old_ck.clone());
                 let pk_chg = new_ck != old_ck;
                 let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(0u64);
-                let mut unique_changed = false;
                 for idx in &schema.indexes {
                     if idx.is_fulltext() {
                         continue;
                     }
-                    let (_, new_prefix, new_null) = build_secondary_index_key_for_def(
+                    build_secondary_index_key_for_def(
                         layout_mode,
                         schema,
                         idx,
@@ -43089,19 +42788,6 @@ impl Session {
                         dummy_rid,
                     )
                     .map_err(SqlError::from)?;
-                    if idx.unique {
-                        let (_, old_prefix, old_null) = build_secondary_index_key_for_def(
-                            layout_mode,
-                            schema,
-                            idx,
-                            &old_row,
-                            dummy_rid,
-                        )
-                        .map_err(SqlError::from)?;
-                        if new_null != old_null || new_prefix != old_prefix {
-                            unique_changed = true;
-                        }
-                    }
                 }
                 let conc_prep = vec![PreparedConcurrentUpdate {
                     old_ck: old_ck.clone(),
@@ -43125,100 +42811,38 @@ impl Session {
                             key: old_ck.as_slice().into(),
                         },
                         lock_timeout,
+                        ctx.cancel_flag,
                     )?;
                 }
-                if pk_chg || unique_changed {
-                    if pk_chg {
-                        acquire_tx_lock(
+                let table = WriteTable {
+                    table_id,
+                    storage_key,
+                    schema,
+                    layout_mode,
+                };
+                if let Err(fault) = row_writes::lock_update_row(
+                    tx,
+                    &sc,
+                    &table,
+                    &mut RowLocks::new(&ctx),
+                    (&old_ck, &old_row),
+                    (&new_ck, &new_row),
+                    &ctx,
+                ) {
+                    return Err(fault.or_earlier(schema, |schema, rows| {
+                        plan_and_lock_update_fks_concurrent(
                             tx,
                             &sc,
-                            LockKey::PrimaryRow {
-                                table_id,
-                                key: new_ck.as_slice().into(),
-                            },
+                            storage_key,
+                            table_id,
+                            schema,
+                            layout_mode,
+                            &conc_prep[rows],
+                            ctx,
                             lock_timeout,
-                        )?;
-                    }
-                    if unique_changed {
-                        for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                            if !idx.unique {
-                                continue;
-                            }
-                            let (np, nn) = encode_index_prefix_for_def(schema, idx, &new_row)
-                                .map_err(SqlError::from)?;
-                            if !nn {
-                                acquire_tx_lock(
-                                    tx,
-                                    &sc,
-                                    LockKey::UniqueKey {
-                                        table_id,
-                                        index_id: idx_pos as u32,
-                                        key: np.into(),
-                                    },
-                                    lock_timeout,
-                                )?;
-                            }
-                        }
-                    }
-                    let mut cat = sc.lock();
-                    tx.observe_staged_epoch(&cat);
-                    let empty_excl: HashSet<&[u8]> = HashSet::new();
-                    let items: Vec<SeqUpdateCheckItem<'_>> = conc_prep
-                        .iter()
-                        .map(|u| SeqUpdateCheckItem {
-                            old_pk: schema.has_pk().then_some(u.old_ck.as_slice()),
-                            new_pk: schema.has_pk().then_some(u.new_ck.as_slice()),
-                            old_row: u.old_row.as_slice(),
-                            new_row: u.new_row.as_slice(),
-                            changed: u.changed,
-                        })
-                        .collect();
-                    let valid = validate_update_constraints(
-                        schema,
-                        &items,
-                        pk_chg,
-                        unique_changed,
-                        true,
-                        |probe| match probe {
-                            UpdateKeyProbe::Pk(pk) => pk_exists_in_concurrent_tx(
-                                &mut cat,
-                                tx,
-                                table_id,
-                                storage_key,
-                                pk,
-                                &empty_excl,
-                            ),
-                            UpdateKeyProbe::Unique { idx_pos, prefix } => {
-                                unique_key_exists_in_concurrent_tx(
-                                    &mut cat,
-                                    tx,
-                                    table_id,
-                                    storage_key,
-                                    schema,
-                                    idx_pos,
-                                    prefix,
-                                    &empty_excl,
-                                )
-                            }
-                        },
-                    );
-                    drop(cat);
-                    if let Err(fault) = valid {
-                        return Err(fault.or_earlier(schema, |schema, rows| {
-                            plan_and_lock_update_fks_concurrent(
-                                tx,
-                                &sc,
-                                storage_key,
-                                table_id,
-                                schema,
-                                layout_mode,
-                                &conc_prep[rows],
-                                ctx,
-                                lock_timeout,
-                            )
-                            .map(|_| ())
-                        }));
-                    }
+                        )
+                        .map(|_| ())
+                    }));
                 }
                 let has_ref_fks = {
                     let cat = sc.lock();
@@ -43244,6 +42868,7 @@ impl Session {
                 {
                     sc.observe_auto_inc(table_id, val);
                 }
+                row_writes::lock_cascaded(tx, &sc, &fk_plan.cascaded_tables, &ctx)?;
                 if let Some(self_casc) = fk_plan.cascaded_tables.remove(&table_id) {
                     record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
                 } else {
@@ -43853,7 +43478,7 @@ impl Session {
                             }
                             if eff_stmt.mode == InsertMode::Ignore {
                                 let row_sp = capture_savepoint_snapshot(
-                                    &sess.active_tx.as_ref().expect("active tx").state,
+                                    &mut sess.active_tx.as_mut().expect("active tx").state,
                                 );
                                 match sess.update_single_row_in_active_tx(
                                     &target_db,
@@ -43931,7 +43556,7 @@ impl Session {
                             }
                         } else if eff_stmt.mode == InsertMode::Ignore {
                             let row_sp = capture_savepoint_snapshot(
-                                &sess.active_tx.as_ref().expect("active tx").state,
+                                &mut sess.active_tx.as_mut().expect("active tx").state,
                             );
                             match sess.insert_single_post_before_row(
                                 &target_db,
@@ -44006,7 +43631,7 @@ impl Session {
                         }
                     } else if eff_stmt.mode == InsertMode::Ignore {
                         let row_sp = capture_savepoint_snapshot(
-                            &sess.active_tx.as_ref().expect("active tx").state,
+                            &mut sess.active_tx.as_mut().expect("active tx").state,
                         );
                         match sess.insert_single_post_before_row(
                             &target_db,
@@ -44123,9 +43748,12 @@ impl Session {
                         overlay.restore_savepoint(&ov_sp);
                     }
                 }
-                SavepointSnapshot::Concurrent(wb_sp, _) => {
+                SavepointSnapshot::Concurrent(wb_sp, _, _, mark) => {
                     if let ActiveTxState::Concurrent(ref mut ctx) = tx.state {
                         ctx.write_buf.restore_savepoint(&wb_sp);
+                        if let CatalogBackend::Shared(sc) = &self.catalog {
+                            ctx.undo_locks(sc, mark);
+                        }
                     }
                 }
             }
@@ -47143,7 +46771,7 @@ mod tests {
             let mut d = Session::with_shared_catalog(
                 SessionConfig {
                     database: Some("appdb".to_owned()),
-                    lock_wait_timeout_ms: 400,
+                    metadata_lock_wait_timeout_secs: 1,
                     ..SessionConfig::default()
                 },
                 sc_drop,
