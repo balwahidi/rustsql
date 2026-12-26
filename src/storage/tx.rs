@@ -1544,6 +1544,8 @@ pub struct WalCoordinator {
     synced_committers: AtomicUsize,
     pending_len: AtomicUsize,
     pending_bytes_atomic: AtomicUsize,
+    /// Pages of the commits that are staged and not published, which the store keeps until then.
+    unpublished_pages: AtomicUsize,
     checkpoint_wal_bytes: AtomicU64,
     checkpoint_in_progress: AtomicBool,
     /// Block O: lock-free mirror of `state.halted_error.is_some()` so `is_halted()` never takes L3.
@@ -1642,6 +1644,7 @@ impl WalCoordinator {
             synced_committers: AtomicUsize::new(0),
             pending_len: AtomicUsize::new(0),
             pending_bytes_atomic: AtomicUsize::new(0),
+            unpublished_pages: AtomicUsize::new(0),
             checkpoint_wal_bytes: AtomicU64::new(checkpoint_wal_bytes.max(1)),
             checkpoint_in_progress: AtomicBool::new(false),
             halted: AtomicBool::new(false),
@@ -2347,6 +2350,24 @@ impl WalCoordinator {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .synced_lsn
+    }
+
+    /// How many pages the commits hold that are not published yet.
+    pub(crate) fn unpublished_pages(&self) -> usize {
+        self.unpublished_pages.load(Ordering::Relaxed)
+    }
+
+    /// For the store, which alone knows what it has staged.
+    pub(crate) fn add_unpublished_pages(&self, pages: usize) {
+        self.unpublished_pages.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    pub(crate) fn drop_unpublished_pages(&self, pages: usize) {
+        self.unpublished_pages.fetch_sub(pages, Ordering::Relaxed);
+    }
+
+    pub(crate) fn forget_unpublished_pages(&self) {
+        self.unpublished_pages.store(0, Ordering::Relaxed);
     }
 
     pub fn wal_len(&self) -> u64 {

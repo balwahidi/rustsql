@@ -470,6 +470,26 @@ fn fast_map<K>(capacity: usize) -> FastMap<K, RowIndexBucket> {
 }
 
 impl HashJoinTable {
+    /// About what a table for `rows` rows takes beside them: its slots, which are made for that
+    /// many keys, the lists of rows and the keys on the heap.
+    pub(crate) fn estimated_bytes(domains: &[HashJoinDomain], rows: usize) -> usize {
+        let bucket = size_of::<RowIndexBucket>();
+        let (key, heap) = match domains {
+            [HashJoinDomain::Int] => (size_of::<i128>(), 0),
+            [HashJoinDomain::Int, HashJoinDomain::Int] => (size_of::<(i128, i128)>(), 0),
+            [HashJoinDomain::Float | HashJoinDomain::Temporal | HashJoinDomain::Time] => {
+                (size_of::<u64>(), 0)
+            }
+            [HashJoinDomain::Decimal] => (size_of::<DecimalVal>(), 0),
+            _ => (size_of::<Vec<u8>>(), 32),
+        };
+        let slots = (rows.saturating_mul(8) / 7).next_power_of_two();
+        let slot = (key + bucket).next_multiple_of(16) + 1;
+        slots
+            .saturating_mul(slot)
+            .saturating_add(rows.saturating_mul(heap + 8))
+    }
+
     /// Creates an empty [`HashJoinTable`] pre-sized for `capacity` distinct keys
     /// and specialized for `domains`.
     pub fn with_domains(domains: &[HashJoinDomain], capacity: usize) -> Self {

@@ -372,6 +372,13 @@ impl<'p> Switch<'p> {
         };
         build.charge.add(rows.bytes())?;
         let hash = HashSide::new(self.bt, self.keys);
+        // Without room for a table, the lookups go on.
+        let domains: Vec<HashJoinDomain> = self.keys.iter().map(|k| k.domain).collect();
+        let table_bytes = HashJoinTable::estimated_bytes(&domains, rows.len());
+        if build.charge.add(table_bytes).is_err() {
+            return Ok(None);
+        }
+        build.charge.sub(table_bytes);
         let scan = OpTiming::from_elapsed(start.elapsed(), read, 1);
         let op = build.hash_op(env, rows, self.keys, hash, self.exact, None, stats)?;
         Ok(op.ok().map(|mut op| {

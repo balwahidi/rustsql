@@ -5,7 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use crate::catalog::ColumnDef;
+use crate::catalog::{ColumnDef, TableSchema};
 use crate::error::SqlError;
 use crate::types::ColumnType;
 use crate::types::Value;
@@ -177,6 +177,13 @@ fn shifted(v: &Value, by_us: i64) -> Option<Value> {
 
 pub(crate) fn has_timestamp(columns: &[ColumnDef]) -> bool {
     columns.iter().any(|c| c.col_type == ColumnType::Timestamp)
+}
+
+/// Whether the primary key has a `TIMESTAMP`. Its value in the key is the one that the session which
+/// wrote the row saw, not the one that is stored.
+pub(crate) fn timestamp_in_primary_key(schema: &TableSchema) -> bool {
+    let mut columns = schema.pk_cols().iter().map(|&col| &schema.columns[col]);
+    columns.any(|c| c.col_type == ColumnType::Timestamp)
 }
 
 /// Moves the `TIMESTAMP` values of a row by `by_us` microseconds.

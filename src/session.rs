@@ -1926,7 +1926,9 @@ impl ConcurrentTx {
     /// Waits until the next snapshot or read view contains every commit this transaction has met,
     /// so that it cannot see one half of a commit and miss the other. `L2` must not be held.
     fn await_seen_commits(&self, sc: &SharedCatalog) {
-        sc.mvcc().wait_published(self.seen_commit);
+        sc.mvcc().wait_published_unless(self.seen_commit, || {
+            sc.wal_coordinator().is_some_and(|wal| wal.is_halted())
+        });
     }
 }
 
@@ -3237,7 +3239,10 @@ impl Session {
         sql: &str,
         stream: Option<RowStream>,
     ) -> (Result<WireQueryOutput, SqlError>, Option<RowStream>) {
-        let stmt = match parse_statement(sql, &self.config) {
+        let (parsed, _parsed_bytes) = crate::memory::count_parsing(&self.config.memory, || {
+            parse_statement(sql, &self.config)
+        });
+        let stmt = match parsed {
             Ok(s) => s,
             Err(err) => {
                 self.last_info = None;
@@ -3601,7 +3606,10 @@ impl Session {
             }
         }
 
-        let stmt = match parse_statement(sql, &self.config) {
+        let (parsed, _parsed_bytes) = crate::memory::count_parsing(&self.config.memory, || {
+            parse_statement(sql, &self.config)
+        });
+        let stmt = match parsed {
             Ok(s) => s,
             Err(err) => {
                 self.last_info = None;
@@ -3704,7 +3712,10 @@ impl Session {
     // unknown columns), and returning `(num_params, result_columns)`.
     pub fn prepare_statement(&mut self, sql: &str) -> Result<(usize, Vec<ColumnMeta>), SqlError> {
         self.sync_live_observability_config();
-        let (stmt, num_params) = match parse_statement_with_param_count(sql, &self.config) {
+        let (parsed, _parsed_bytes) = crate::memory::count_parsing(&self.config.memory, || {
+            parse_statement_with_param_count(sql, &self.config)
+        });
+        let (stmt, num_params) = match parsed {
             Ok(pair) => pair,
             Err(err) => {
                 self.last_info = None;
@@ -14870,8 +14881,7 @@ impl Session {
 
         let mut commit_seq = 0;
         let (output, maybe_ticket) = {
-            let _cp_read = sc.checkpoint_gate().read();
-            let mut cat = sc.lock();
+            let (_cp_read, mut cat) = sc.lock_to_commit().map_err(SqlError::from)?;
             let store = cat
                 .persistent_store_mut()
                 .expect("wal implies persistent catalog");
@@ -14888,7 +14898,7 @@ impl Session {
                     None,
                 ),
                 Some((primary_key, old_row)) => {
-                    let mut new_row = old_row.clone();
+                    let mut new_row = Cow::Borrowed(old_row.as_slice());
                     apply_set_assignments(
                         &meta.schema,
                         &single_table_scope(&meta.schema, None, ctx),
@@ -14901,6 +14911,7 @@ impl Session {
                         params,
                         None,
                     )?;
+                    let new_row = new_row.into_owned();
                     let changed = new_row != old_row;
                     let affected_rows = if ctx.config.found_rows {
                         1
@@ -21268,8 +21279,7 @@ fn build_information_schema_tables(
 fn drain_shared_pending_drops(sc: &SharedCatalog) -> Result<(), SqlError> {
     loop {
         let maybe_ticket = {
-            let _cp_read = sc.checkpoint_gate().read();
-            let mut cat = sc.lock();
+            let (_cp_read, mut cat) = sc.lock_to_commit().map_err(SqlError::from)?;
             if let Some(store) = cat.persistent_store_mut() {
                 if !store.can_reclaim_pending_drops() {
                     None
@@ -27568,10 +27578,8 @@ fn stage_one_insert_row<'a>(
     alloc_auto_inc: &mut impl FnMut(usize) -> Result<u64, SqlError>,
     observe_explicit: &mut impl FnMut(u64),
 ) -> Result<StagedInsertEntry, SqlError> {
-    let mut col_present = vec![false; schema.columns.len()];
-    for &idx in target_indices {
-        col_present[idx] = true;
-    }
+    // Asked last where it is asked: a vector of flags for every row costs more.
+    let is_named = |idx: usize| target_indices.contains(&idx);
     let mut row: Vec<Value> = (0..schema.columns.len())
         .map(|idx| {
             let col = &schema.columns[idx];
@@ -27582,7 +27590,7 @@ fn stage_one_insert_row<'a>(
                 ))
             } else if let Some(def) = schema.column_default(idx) {
                 def.into_owned()
-            } else if !col_present[idx] && has_implicit_default(col) {
+            } else if has_implicit_default(col) && !is_named(idx) {
                 omitted_default(col).unwrap_or(Value::Null)
             } else {
                 Value::Null
@@ -27684,7 +27692,7 @@ fn stage_one_insert_row<'a>(
         }
     }
 
-    fill_default_exprs(schema, &mut row, |idx| col_present[idx], row_num, ctx)?;
+    fill_default_exprs(schema, &mut row, is_named, row_num, ctx)?;
     if schema.has_generated_column() {
         compute_inserted_columns(schema, &mut row, ctx.config)?;
     }
@@ -30700,7 +30708,8 @@ fn apply_set_assignments(
     target_cols: &[usize],
     assignments: &[crate::ast::Assignment<'_>],
     old: &[Value],
-    row: &mut [Value],
+    // The row as it becomes, which starts as `old` and is only copied if a value is another one.
+    row: &mut Cow<'_, [Value]>,
     row_num: usize,
     ctx: EvalCtx<'_>,
     params: &[Value],
@@ -30712,7 +30721,7 @@ fn apply_set_assignments(
         if schema.columns[col_idx].is_generated() {
             continue;
         }
-        row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+        let new = if matches!(assign.value.kind, ExprKind::DefaultVal) {
             resolve_update_default_value(schema, col_idx, row, row_num, ctx)?
         } else {
             let value = match subquery.as_mut() {
@@ -30736,11 +30745,17 @@ fn apply_set_assignments(
                 ctx,
             )?
         };
+        if !row[col_idx].is_identical(&new) {
+            row.to_mut()[col_idx] = new;
+        }
     }
-    stamp_on_update(schema, old, row, |c| target_cols.contains(&c), ctx);
+    // A row that is still borrowed is as it was, and stays so.
+    if let Cow::Owned(row) = row {
+        stamp_on_update(schema, old, row, |c| target_cols.contains(&c), ctx);
+    }
     if schema.has_generated_column() {
         let is_set = |c| target_cols.contains(&c);
-        compute_updated_columns(schema, old, row, &is_set, ctx.config)?;
+        compute_updated_columns(schema, old, row.to_mut(), &is_set, ctx.config)?;
     }
     check_index_parts(schema, row, ctx.config)?;
     Ok(())
@@ -30785,7 +30800,7 @@ fn prepare_updates(
     let scope = single_table_scope(schema, alias, ctx);
 
     for (i, (old_primary_key, old_row)) in matched.into_iter().enumerate() {
-        let mut new_row = old_row.clone();
+        let mut new_row = Cow::Borrowed(old_row.as_slice());
         apply_set_assignments(
             schema,
             &scope,
@@ -30801,6 +30816,7 @@ fn prepare_updates(
                 None => None,
             },
         )?;
+        let new_row = new_row.into_owned();
 
         let old_raw_pk = encode_raw_pk(schema, &old_row).map_err(SqlError::from)?;
         let new_raw_pk = encode_raw_pk(schema, &new_row).map_err(SqlError::from)?;
@@ -31784,37 +31800,72 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
     let write_buf = std::mem::take(&mut tx.write_buf);
     let write_bytes = write_buf.approx_bytes;
     let staged_epoch = tx.base_staged_epoch;
-    let stage = move |sc: &SharedCatalog, cat: &mut Catalog| {
-        let Some(store) = cat.persistent_store_mut() else {
-            let before_images = cat.apply_logical_write_buffer_in_memory(&write_buf)?;
-            if before_images.is_empty() {
-                return Ok((0, None));
+    let mut write_buf = write_buf;
+    // Commits that wait for their log keep their pages, so that only so many may wait at once.
+    let (commit_seq, maybe_ticket) = loop {
+        sc.wait_for_commit_room().map_err(SqlError::from)?;
+        let staged = match write_bytes > MAX_SHARED_COMMIT_BYTES {
+            true => {
+                let _cp_read = sc.checkpoint_gate().read();
+                stage_write_buffer(sc, &mut sc.lock(), write_buf, staged_epoch)?
             }
-            sc.mvcc().make_undo_room(&before_images);
-            return Ok((sc.mvcc().commit_immediate(before_images), None));
+            false => {
+                let _cp_read = sc.checkpoint_gate().read();
+                // The thread that runs this may have the work of others to do: it never waits.
+                sc.run_locked(false, move |sc, cat| {
+                    stage_write_buffer(sc, cat, write_buf, staged_epoch)
+                })?
+            }
         };
-        if let Some(expected_epoch) = staged_epoch {
-            check_staged_epoch(store, expected_epoch)?;
-        }
-        let mut overlay = store.begin_overlay()?;
-        let before_images = store.apply_logical_write_buffer_in_tx(&mut overlay, write_buf)?;
-        sc.mvcc().make_undo_room(&before_images);
-        let ticket = store.stage_commit(overlay)?;
-        let commit_seq = match &ticket {
-            Some(ticket) => sc.mvcc().stage_commit(ticket.commit_lsn, before_images),
-            None => 0,
-        };
-        Ok::<_, SqlError>((commit_seq, ticket))
-    };
-    let (commit_seq, maybe_ticket) = {
-        let _cp_read = sc.checkpoint_gate().read();
-        match write_bytes > MAX_SHARED_COMMIT_BYTES {
-            true => stage(sc, &mut sc.lock())?,
-            false => sc.run_locked(false, stage)?,
+        match staged {
+            Staged::Commit(commit_seq, ticket) => break (commit_seq, ticket),
+            // Others came first.
+            Staged::NoRoom(back) => write_buf = *back,
         }
     }; // L2 and L1.5 released!
 
     finish_concurrent_commit(tx, sc, commit_seq, maybe_ticket)
+}
+
+/// What [`stage_write_buffer`] did.
+enum Staged {
+    /// Handed to the log, or nothing to hand over: the number of the commit and what to wait with.
+    Commit(u64, Option<StagedCommitTicket>),
+    /// The commits that wait for their log hold too much: nothing was done.
+    NoRoom(Box<TxWriteBuffer>),
+}
+
+/// Stores what a transaction wrote and hands it to the log, with the catalog locked.
+fn stage_write_buffer(
+    sc: &SharedCatalog,
+    cat: &mut Catalog,
+    write_buf: TxWriteBuffer,
+    staged_epoch: Option<u64>,
+) -> Result<Staged, SqlError> {
+    if sc.commit_room_is_full() {
+        return Ok(Staged::NoRoom(Box::new(write_buf)));
+    }
+    let Some(store) = cat.persistent_store_mut() else {
+        let before_images = cat.apply_logical_write_buffer_in_memory(&write_buf)?;
+        if before_images.is_empty() {
+            return Ok(Staged::Commit(0, None));
+        }
+        sc.mvcc().make_undo_room(&before_images);
+        let commit_seq = sc.mvcc().commit_immediate(before_images);
+        return Ok(Staged::Commit(commit_seq, None));
+    };
+    if let Some(expected_epoch) = staged_epoch {
+        check_staged_epoch(store, expected_epoch)?;
+    }
+    let mut overlay = store.begin_overlay()?;
+    let before_images = store.apply_logical_write_buffer_in_tx(&mut overlay, write_buf)?;
+    sc.mvcc().make_undo_room(&before_images);
+    let ticket = store.stage_commit(overlay)?;
+    let commit_seq = match &ticket {
+        Some(ticket) => sc.mvcc().stage_commit(ticket.commit_lsn, before_images),
+        None => 0,
+    };
+    Ok(Staged::Commit(commit_seq, ticket))
 }
 
 /// Ends a transaction whose commit was handed to the log, unless it had no effect.
@@ -33158,15 +33209,23 @@ fn exec_insert_concurrent(
 
         let insert_ids = compute_insert_ids(&schema, &staged);
         let inserted = staged.len() as u64;
-        for entry in staged {
-            match entry.raw_pk {
-                Some(raw_pk) => {
-                    tx.write_buf
-                        .record_upsert(table_id, raw_pk, entry.row, false)?;
-                }
-                None => {
-                    tx.write_buf
-                        .record_synthetic_heap_insert(table_id, entry.row)?;
+        if staged.iter().all(|entry| entry.raw_pk.is_some()) {
+            let rows = staged.into_iter();
+            tx.write_buf.record_rows(
+                table_id,
+                rows.filter_map(|entry| Some((entry.raw_pk?, entry.row, None))),
+            )?;
+        } else {
+            for entry in staged {
+                match entry.raw_pk {
+                    Some(raw_pk) => {
+                        tx.write_buf
+                            .record_upsert(table_id, raw_pk, entry.row, false)?;
+                    }
+                    None => {
+                        tx.write_buf
+                            .record_synthetic_heap_insert(table_id, entry.row)?;
+                    }
                 }
             }
         }
@@ -34739,7 +34798,7 @@ fn exec_update_concurrent(
                 dml_syntax::with_set_subqueries(qs, &schema, alias, ctx, params, |sub| {
                     let mut rows = Vec::with_capacity(matched.len());
                     for (i, (_, old_row)) in matched.iter().enumerate() {
-                        let mut new_row = old_row.clone();
+                        let mut new_row = Cow::Borrowed(old_row.as_slice());
                         apply_set_assignments(
                             &schema,
                             &scope,
@@ -34752,7 +34811,7 @@ fn exec_update_concurrent(
                             params,
                             Some(&mut *sub),
                         )?;
-                        rows.push(new_row);
+                        rows.push(new_row.into_owned());
                     }
                     Ok(rows)
                 })
@@ -34763,18 +34822,47 @@ fn exec_update_concurrent(
         None
     };
 
+    // The only columns that a row can get another value in. A key without one of them stays.
+    let may_change = |col: usize| {
+        let column = &schema.columns[col];
+        target_cols.contains(&col) || column.on_update_now() || column.is_generated()
+    };
+    // A `TIMESTAMP` is in the key as the session that wrote the row saw it, so a row need not have
+    // the key that it has for this session, although no column of the key is assigned.
+    let key_of_zone = crate::stmt_env::timestamp_in_primary_key(&schema);
+    let pk_may_change = key_of_zone || schema.pk_cols().iter().any(|&col| may_change(col));
+    // The indexes whose key has to be built for a row, to check it or to see whether it is another
+    // one: for a row that changes, and for one that stays as it is.
+    let indexes_to_look_at = |may_change: &dyn Fn(usize) -> bool| -> Vec<&IndexDef> {
+        let kept = |col: usize| !schema.columns[col].is_virtual() && !may_change(col);
+        let is_kept = |idx: &IndexDef| {
+            idx.kind == IndexKind::BTree
+                && idx.key_parts.iter().all(|part| match part {
+                    IndexKeyPart::Column { col_idx, .. } => kept(*col_idx),
+                    IndexKeyPart::Expr { .. } => false,
+                })
+                && (layout_mode == TableLayoutMode::RowId
+                    || schema.pk_cols().iter().all(|&col| kept(col)))
+        };
+        let of_keys = schema.indexes.iter().filter(|idx| !idx.is_fulltext());
+        of_keys.filter(|idx| !is_kept(idx)).collect()
+    };
+    let indexes_of_changed = indexes_to_look_at(&may_change);
+    let indexes_of_unchanged = indexes_to_look_at(&|_| false);
+
     // Checks and buffers the changes to `rows`, of which the first is matched row `first`.
     let mut apply = |tx: &mut ConcurrentTx, rows: Vec<(Vec<u8>, Vec<Value>)>, first: usize| {
-        let mut prepared: Vec<PreparedConcurrentUpdate> = Vec::with_capacity(rows.len());
+        // The rows that change.
+        let mut prepared: Vec<PreparedConcurrentUpdate> = Vec::new();
         let mut pk_changed_any = false;
         let mut unique_changed_any = false;
 
         let mut prepare =
             |i: usize, old_ck: Vec<u8>, old_row: Vec<Value>, tx: &mut ConcurrentTx| {
                 let new_row = match computed.as_mut().and_then(Iterator::next) {
-                    Some(row) => row,
+                    Some(row) => Cow::Owned(row),
                     None => {
-                        let mut new_row = old_row.clone();
+                        let mut new_row = Cow::Borrowed(old_row.as_slice());
                         apply_set_assignments(
                             &schema,
                             &scope,
@@ -34798,24 +34886,24 @@ fn exec_update_concurrent(
                     eval_check_constraints(&schema, &new_row, ctx, None)?;
                 }
 
-                let new_ck = if schema.has_pk() {
+                let changed = matches!(new_row, Cow::Owned(_)) && *new_row != *old_row;
+                // Validate secondary key sizes up front and detect UNIQUE column changes.
+                let indexes = if changed {
+                    &indexes_of_changed
+                } else {
+                    &indexes_of_unchanged
+                };
+                let new_ck = if !changed && !key_of_zone {
+                    Vec::new()
+                } else if schema.has_pk() && pk_may_change {
                     encode_raw_pk(&schema, &new_row)
                         .map_err(SqlError::from)?
                         .expect("table with PK encodes PK")
                 } else {
                     old_ck.clone()
                 };
-                let pk_changed = new_ck != old_ck;
-                if pk_changed {
-                    pk_changed_any = true;
-                }
-
-                // Validate secondary key sizes up front and detect UNIQUE column changes.
-                let changed = new_row != old_row;
-                for idx in &schema.indexes {
-                    if idx.is_fulltext()
-                        || update_keeps_index_entry(layout_mode, &schema, idx, &old_row, &new_row)
-                    {
+                for &idx in indexes {
+                    if update_keeps_index_entry(layout_mode, &schema, idx, &old_row, &new_row) {
                         continue;
                     }
                     let (_, new_prefix, new_null) = build_secondary_index_key_for_def(
@@ -34835,30 +34923,49 @@ fn exec_update_concurrent(
                         }
                     }
                 }
+                if !changed {
+                    // Another key of a row that stays counts too, for how the others are buffered.
+                    pk_changed_any |= key_of_zone && new_ck != old_ck;
+                    return Ok::<_, SqlError>(None);
+                }
 
-                Ok::<_, SqlError>(PreparedConcurrentUpdate {
+                let pk_changed = new_ck != old_ck;
+                if pk_changed {
+                    pk_changed_any = true;
+                }
+                let new_row = new_row.into_owned();
+                Ok(Some(PreparedConcurrentUpdate {
                     old_ck,
                     new_ck,
                     old_row,
                     new_row,
                     changed,
                     pk_changed,
-                })
+                }))
             };
         // An error of a row counts only if the rows before it can be changed.
         let mut failed = Ok(());
+        let mut matched_rows = 0u64;
+        let mut left = rows.len();
         for (i, (old_ck, old_row)) in rows.into_iter().enumerate() {
             match prepare(i, old_ck, old_row, tx) {
-                Ok(update) => prepared.push(update),
+                Ok(Some(update)) => {
+                    if prepared.is_empty() {
+                        prepared.reserve_exact(left);
+                    }
+                    prepared.push(update);
+                }
+                Ok(None) => {}
                 Err(err) => {
                     failed = Err(err);
                     break;
                 }
             }
+            matched_rows += 1;
+            left -= 1;
         }
 
-        let matched_rows = prepared.len() as u64;
-        let changed_rows = prepared.iter().filter(|u| u.changed).count() as u64;
+        let changed_rows = prepared.len() as u64;
 
         // 5. If PK or any UNIQUE column changed, lock new keys in L1 and validate under brief L2!
         let mut keys_fault = None;
@@ -34988,10 +35095,11 @@ fn exec_update_concurrent(
                 record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
             } else if !pk_changed_any && rows_are_in_stored_form(&schema) {
                 // The rows are as they were when they got locked.
-                for u in prepared.into_iter().filter(|u| u.changed) {
-                    tx.write_buf
-                        .record_update(table_id, u.new_ck, u.old_row, u.new_row)?;
-                }
+                let rows = prepared.into_iter().filter(|u| u.changed);
+                tx.write_buf.record_rows(
+                    table_id,
+                    rows.map(|u| (u.new_ck, u.new_row, Some(u.old_row))),
+                )?;
             } else {
                 record_concurrent_updates_to_write_buf(tx, table_id, prepared)?;
             }
@@ -35221,14 +35329,9 @@ fn record_concurrent_updates_to_write_buf(
             }
         }
     }
-    for u in prepared {
-        if u.changed {
-            let is_synth = is_synthetic_heap_key(&u.new_ck);
-            tx.write_buf
-                .record_upsert(table_id, u.new_ck, u.new_row, is_synth)?;
-        }
-    }
-    Ok(())
+    let rows = prepared.into_iter().filter(|u| u.changed);
+    tx.write_buf
+        .record_rows(table_id, rows.map(|u| (u.new_ck, u.new_row, None)))
 }
 
 /// Whether a referencing or referenced key made of `key_cols` is the index on `index_cols`.

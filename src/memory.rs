@@ -329,6 +329,17 @@ impl Charge {
         self.bytes as usize
     }
 
+    /// Hands `bytes` of this charge to one of their own, which gives them back when it is dropped.
+    pub(crate) fn split_off(&mut self, bytes: usize) -> Charge {
+        let bytes = (bytes as u64).min(self.bytes);
+        self.bytes -= bytes;
+        Charge {
+            memory: self.memory.clone(),
+            limit: self.limit,
+            bytes,
+        }
+    }
+
     pub(crate) fn sub(&mut self, bytes: usize) {
         let bytes = (bytes as u64).min(self.bytes);
         self.memory.give_back(bytes);
@@ -364,6 +375,33 @@ thread_local! {
     /// The rows of [`count_rows_read`].
     static ROWS_READ: RefCell<Option<Charge>> = const { RefCell::new(None) };
     static COUNTS_ROWS: Cell<bool> = const { Cell::new(false) };
+    /// The charge of [`count_parsing`].
+    static PARSED: RefCell<Option<Charge>> = const { RefCell::new(None) };
+}
+
+/// The parser counts its statement every so many tokens, so that a small one costs nothing.
+pub(crate) const PARSE_STEP_TOKENS: usize = 4096;
+
+/// What a token of a large statement is taken to need while the statement runs: a node of its tree
+/// and the first copy of a value.
+const PARSED_TOKEN_BYTES: usize = 128;
+
+/// Runs `parse`, which reads the statement of a client. What the tree of a large one holds counts
+/// for the query until the charge is dropped.
+pub(crate) fn count_parsing<T>(memory: &SessionMemory, parse: impl FnOnce() -> T) -> (T, Charge) {
+    let before = PARSED.replace(Some(memory.charge(u64::MAX)));
+    let parsed = parse();
+    let charge = PARSED.replace(before).expect("put there above");
+    (parsed, charge)
+}
+
+/// The parser has taken another [`PARSE_STEP_TOKENS`].
+#[cold]
+pub(crate) fn tokens_were_parsed() -> Result<(), SqlError> {
+    PARSED.with_borrow_mut(|charge| match charge {
+        Some(charge) => charge.add(PARSE_STEP_TOKENS * PARSED_TOKEN_BYTES),
+        None => Ok(()),
+    })
 }
 
 /// Restores what the thread had before.

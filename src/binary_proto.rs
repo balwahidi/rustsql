@@ -20,6 +20,7 @@ use crate::auth::{ClientCertInfo, parse_x509_cert_dn_info};
 
 use crate::error::{ErrorCategory, SqlError};
 use crate::exec::{ParamKind, ParamType, ParamTypes};
+use crate::memory::{Charge, SessionMemory};
 use crate::protocol::{
     CHARSET_BINARY, FIELD_FLAG_BINARY, FIELD_FLAG_UNSIGNED, encode_column_definition_with_charset,
     encode_eof_packet, encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int,
@@ -96,7 +97,7 @@ impl PreparedStmtGauge {
             move |used: usize| used.checked_add(more).filter(|&total| total <= limit)
         };
         self.count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, below(max_count, 1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, below(max_count, 1))
             .map_err(|_| SqlError::max_prepared_stmts_exceeded(max_count))?;
         // Dropping the slot gives both back, so it is made before the second reservation.
         let mut slot = PreparedStmtSlot {
@@ -104,7 +105,7 @@ impl PreparedStmtGauge {
             sql_bytes: 0,
         };
         self.sql_bytes
-            .fetch_update(
+            .try_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
                 below(MAX_PREPARED_SQL_BYTES, sql_bytes),
@@ -173,6 +174,8 @@ pub struct PreparedStmtStore {
     next_id: u32,
     stmts: HashMap<u32, PreparedStatement>,
     pending_long_data: usize,
+    /// Counts twice `pending_long_data` for the server, which holds it until it is executed.
+    long_data_memory: Option<Charge>,
     /// The server's count of statements and where its limit is set.
     server: Option<(Arc<PreparedStmtGauge>, RuntimeConfig)>,
 }
@@ -190,8 +193,41 @@ impl PreparedStmtStore {
             next_id: 1,
             stmts: HashMap::new(),
             pending_long_data: 0,
+            long_data_memory: None,
             server: None,
         }
+    }
+
+    /// Counts long data that waits for its execution for the server of `memory`.
+    pub(crate) fn with_long_data_memory(mut self, memory: &SessionMemory) -> Self {
+        self.long_data_memory = Some(memory.of_server().charge(u64::MAX));
+        self
+    }
+
+    /// Long data of `bytes` does not wait any more.
+    fn release_long_data(&mut self, bytes: usize) {
+        self.take_long_data(bytes);
+    }
+
+    /// Long data of `bytes` does not wait any more, but whoever takes it may still hold it: it
+    /// counts until the charge that comes back is dropped.
+    fn take_long_data(&mut self, bytes: usize) -> Option<Charge> {
+        self.pending_long_data -= bytes;
+        let memory = self.long_data_memory.as_mut()?;
+        Some(memory.split_off(2 * bytes))
+    }
+
+    /// The server had no memory for a part of a long value, so the execution fails.
+    pub(crate) fn refuse_long_data(&mut self, body: &[u8], error: SqlError) {
+        let Some((id, _)) = body.split_first_chunk::<4>() else {
+            return;
+        };
+        let Some(stmt) = self.stmts.get_mut(&u32::from_le_bytes(*id)) else {
+            return;
+        };
+        let held = std::mem::take(&mut stmt.long_data).len();
+        stmt.long_data.error = Some(error);
+        self.release_long_data(held);
     }
 
     /// Counts the statements against the `max_prepared_stmt_count` of `config` as well.
@@ -274,7 +310,7 @@ impl PreparedStmtStore {
         let Some(stmt) = self.stmts.remove(&stmt_id) else {
             return false;
         };
-        self.pending_long_data -= stmt.long_data.len();
+        self.release_long_data(stmt.long_data.len());
         true
     }
 
@@ -284,13 +320,14 @@ impl PreparedStmtStore {
             .get_mut(&stmt_id)
             .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
         stmt.cached_param_types = None;
-        self.pending_long_data -= std::mem::take(&mut stmt.long_data).len();
+        let held = std::mem::take(&mut stmt.long_data).len();
+        self.release_long_data(held);
         Ok(())
     }
 
     pub fn clear(&mut self) {
         self.stmts.clear();
-        self.pending_long_data = 0;
+        self.release_long_data(self.pending_long_data);
     }
 
     /// Handles a `COM_STMT_SEND_LONG_DATA` body. There is no reply: an unknown statement is
@@ -322,21 +359,29 @@ impl PreparedStmtStore {
             if buffer.len() + data.len() <= max_allowed_packet
                 && self.pending_long_data + data.len() <= MAX_PENDING_LONG_DATA_BYTES
             {
-                buffer.extend_from_slice(data);
-                self.pending_long_data += data.len();
-                return;
-            }
-            SqlError::new(
-                ErrorCategory::LimitExceeded,
-                1105,
-                "HY000",
-                "Parameter of prepared statement which is set through mysql_send_long_data() is \
+                let memory = self.long_data_memory.as_mut();
+                match memory.map_or(Ok(()), |memory| memory.add(2 * data.len())) {
+                    Ok(()) => {
+                        buffer.extend_from_slice(data);
+                        self.pending_long_data += data.len();
+                        return;
+                    }
+                    Err(error) => error,
+                }
+            } else {
+                SqlError::new(
+                    ErrorCategory::LimitExceeded,
+                    1105,
+                    "HY000",
+                    "Parameter of prepared statement which is set through mysql_send_long_data() is \
                  longer than 'max_allowed_packet' bytes",
-                None,
-            )
+                    None,
+                )
+            }
         };
-        self.pending_long_data -= std::mem::take(&mut stmt.long_data).len();
+        let held = std::mem::take(&mut stmt.long_data).len();
         stmt.long_data.error = Some(error);
+        self.release_long_data(held);
     }
 }
 
@@ -463,6 +508,8 @@ pub struct DecodedStmtExecute {
     pub params: Vec<Value>,
     pub string_wire_raw: Vec<bool>,
     pub param_types: ParamTypes,
+    /// Never read: it counts the long data among the parameters for as long as they are held.
+    pub(crate) _long_data_charge: Option<Arc<Charge>>,
 }
 
 /// Parses a `COM_STMT_EXECUTE` payload, updates cached parameter types when
@@ -520,7 +567,10 @@ pub fn decode_stmt_execute_full(
         return Err(err.clone());
     }
     let mut long_data = std::mem::take(&mut stmt.long_data.params);
-    store.pending_long_data -= long_data.values().map(Vec::len).sum::<usize>();
+    let long_data_charge = store
+        .take_long_data(long_data.values().map(Vec::len).sum())
+        .filter(|charge| charge.bytes() > 0)
+        .map(Arc::new);
     let stmt = store
         .get_mut(stmt_id)
         .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
@@ -537,6 +587,7 @@ pub fn decode_stmt_execute_full(
             params: Vec::new(),
             string_wire_raw: Vec::new(),
             param_types: types_of_places,
+            _long_data_charge: long_data_charge,
         });
     }
 
@@ -632,6 +683,7 @@ pub fn decode_stmt_execute_full(
         params,
         string_wire_raw,
         param_types: types_of_places,
+        _long_data_charge: long_data_charge,
     })
 }
 
@@ -1484,6 +1536,26 @@ impl TlsServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parameters are held while the statement runs.
+    #[test]
+    fn long_data_counts_until_the_parameters_are_dropped() {
+        let pool = Arc::new(crate::memory::MemoryPool::new(1 << 20));
+        let memory = SessionMemory::new(u64::MAX, Some(Arc::clone(&pool)));
+        let mut store = PreparedStmtStore::new(8).with_long_data_memory(&memory);
+        let id = store.insert("SELECT LENGTH(?)".to_owned(), 1, 1).unwrap();
+        let mut body = [id.to_le_bytes().as_slice(), &0u16.to_le_bytes()].concat();
+        body.resize(body.len() + 1000, b'a');
+        store.send_long_data(&body, 1 << 20);
+        assert_eq!(pool.used(), 2000);
+        let mut execute = [id.to_le_bytes().as_slice(), &[0, 1, 0, 0, 0, 0, 1]].concat();
+        execute.extend([MYSQL_TYPE_BLOB, 0]);
+        let decoded = decode_stmt_execute_full(&execute, &mut store).unwrap();
+        assert!(matches!(&decoded.params[..], [Value::Bytes(b)] if b.len() == 1000));
+        assert_eq!(pool.used(), 2000);
+        drop(decoded);
+        assert_eq!(pool.used(), 0);
+    }
 
     #[test]
     fn binary_row_null_bitmap_uses_offset_plus_two() {

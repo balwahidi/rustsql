@@ -1280,6 +1280,18 @@ impl TriBool {
 }
 
 impl Value {
+    /// Whether `other` is this value in every respect, not only one that compares equal to it.
+    pub(crate) fn is_identical(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Float32(a), Self::Float32(b)) => a.to_bits() == b.to_bits(),
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Decimal(a), Self::Decimal(b)) => a.is_identical(b),
+            (Self::Enum { idx: a, label: x }, Self::Enum { idx: b, label: y }) => a == b && x == y,
+            (Self::Set { bits: a, label: x }, Self::Set { bits: b, label: y }) => a == b && x == y,
+            _ => self == other,
+        }
+    }
+
     pub fn float(v: f64) -> Self {
         Self::Float(normalize_f64(v))
     }

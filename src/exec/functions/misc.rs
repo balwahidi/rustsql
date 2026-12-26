@@ -37,7 +37,7 @@ fn uuid() -> String {
         + UUID_EPOCH;
     // Each call takes a later time than the one before it.
     let last = LAST
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
             Some(now.max(last + 1))
         })
         .unwrap_or_default();

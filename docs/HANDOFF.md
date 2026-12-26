@@ -120,6 +120,89 @@ report and notes on how the code works are in `docs/audit/`.
 - **`KILL QUERY`.** It does nothing between `CancelGuard::end_command` and `begin_command`, and the
   statements in `ignores_kill_query` always run.
 
+### Memory
+
+Measured 2026-12-26. Under small limits the server answers with an error or uses temporary files.
+What the process may need at most:
+
+| Part | Limit |
+|---|---|
+| Program, catalog, buffers of the log | about 40 MiB |
+| Page cache | 32 MiB |
+| Row history of open snapshots | `--max-undo-bytes` |
+| Page images of running reads | larger of `--max-undo-bytes` and a quarter of `--max-total-query-memory-bytes` |
+| Queries, temporary tables, write buffers, large packets, long data | `--max-total-query-memory-bytes` |
+| Commits: pages and log of those that wait, pages of the one being made | 4 x `--max-transaction-bytes` |
+| Connections | about 1 MiB each |
+| SQL text of prepared statements | up to 1 GiB |
+
+- With the defaults on a 16 GB machine these add up to about the whole machine. On a smaller budget set
+  the four flags.
+- A limit of the server as a whole comes from these settings, so there are no new flags.
+- Not strictly limited: pages that commit during the early rounds of a checkpoint stay in the cache
+  until it has written them; making them wait there could deadlock with the writer gate. `ALTER TABLE`,
+  backups and replication were not looked at.
+- glibc keeps what an arena held once, and there is no `malloc_trim` without `unsafe`. With many
+  connections the process can be two to three times as large as what it uses: set `MALLOC_ARENA_MAX=2`
+  where memory is short. What that costs in speed was not measured. `tests/audit_memory_process.rs`
+  sets it, so that it does not depend on the number of cores.
+- Estimates against the growth of the process: rows of sorts, windows and derived tables 0.7 to 1.1,
+  long statements 0.8 to 1.3, hash joins 2.3 before and 1.1 now.
+
+`tools/compare/memory.cjs` with query 32 MB, all queries 64 MB, undo 32 MB, transaction 64 MB and
+200,000 rows of 200 bytes; most memory of the process in MB (4 cores):
+
+| Case | Before | After | After, 2 arenas |
+|---|---|---|---|
+| Large sort | 77 | 80 | 80 |
+| Hash join without index | 70 | 73 | 73 |
+| `GROUP BY` with many groups | 51 | 54 | 55 |
+| Window function | 61 | 64 | 65 |
+| Large derived table | 70 | 75 | 75 |
+| Large result to a slow client | 47 | 50 | 50 |
+| `UPDATE` of 50,000 rows in a transaction | 106 | 109 | 109 |
+| `INSERT ... SELECT` of 50,000 rows | 73 | 75 | 76 |
+| Autocommit insert over the limit | 73 | 75 | 75 |
+| Transaction over the limit | 79 | 81 | 81 |
+| Open snapshot while all rows change 40 times | 133 | 135 | 135 |
+| 8 long reads while rows change | 494 | 125, reads get 1412 | 125 |
+| `INSERT` of 2 million short literals | 2086 | 34, 1038 | 33 |
+| `IN` list of 4 million literals | 852 | 42, 1038 | 43 |
+| 32 packets of 24 MB | 2897 | 112 | 111 |
+| 8 x 56 MB of long data | 521 | 99 | 50 |
+| 200 prepared statements of 20,000 literals | 25 | 27 | 27 |
+| 200 connections that sort | 433 | 523 | 209 |
+| 32 transactions of `UPDATE` | 382 | 282 | 219 |
+| 32 transactions of inserts | 275 | 286 | 102 |
+| 32 transactions with rows all over the table | 599 | 592 | 201 |
+| Temporary tables in 16 sessions | 447 | 209 | 95 |
+| 32 connections that sort one after the other | 396 | 399 | 68 |
+
+### Memory: found by the review and still open
+
+The work on the limits stopped on 2026-12-26 before these were fixed. Until then the table of limits above
+is what is meant to hold, not what does. The first three were seen in a running server.
+
+- A multi-table `UPDATE` of a temporary table never looks at the limit: `multi_table_change` and `change` in
+  `src/session/temp_tables.rs` (789 MB with a limit of 32 MB). `DELETE` from a full table is refused with
+  1114 instead, although it needs no more room.
+- One idle session can take the whole limit of the server, with long data that it never executes; then even
+  `SELECT` by key of the others fails with 1038. Planned: what sessions hold between statements gets at most
+  half of the limit, and the first 256 KB of each statement are free.
+- After a refused packet the connection is closed after `net_read_timeout`, not `wait_timeout`: the arm for
+  `OutOfMemory` in `src/protocol.rs` does not reset `received` and `at_start`.
+- `COMMIT` and `ROLLBACK` drop the undo copy of a temporary table without counting again (`end_temporary`).
+- A refused packet of several parts keeps the charge of the first ones until the rest has arrived, and
+  the charge is taken from the length in the header before the bytes are there (`held` in `src/protocol.rs`).
+- `replaced_bytes` in `src/storage/mvcc.rs` does not shrink when a statement or savepoint is rolled back: up to
+  8 MiB too much for a transaction.
+- No test fails without the bytes of undo copies (`Undo.bytes`), the condition `has_grown` in `measure`, or the
+  error in `refuse_long_data`. `tests/audit_memory_process.rs` only notices the count of the parser.
+- Not tested: backups, replicas and a shutdown while commits wait for room.
+
+Fixed after the review, but not reviewed again: small commits, updates of one row and bulk loads wait for
+room too, the wait ends when the log halts, and long data counts until its statement has ended.
+
 ## Known problems
 
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
@@ -328,6 +411,34 @@ has 32 MB. With 3.9 million rows a cache of 64 MB alone gained nothing, but with
 256 MB of log instead of 64 MB inserts at 32 connections were 10-16% faster (measured on an earlier build). It costs the memory, a
 log of up to four times the size, and a recovery that has as much more to replay. The defaults stay.
 
+### After the work on bulk writes (branch `work/b1-speed`, 2026-12-26)
+
+One run of `perf2.cjs` with `REPS=50 OLD=<port>`: build `f6776ad`, build `01d8988` before it and MySQL 8.4.10 took
+turns, 100,000 rows, same settings and kind of machine as above (2.3 GHz). Medians relative to MySQL:
+
+| Query | Before | After | After, minima |
+|---|---|---|---|
+| `b update no index` | 1.27x | 1.03x | 1.08x |
+| `b update index` | 1.18x | 1.03x | 0.92x |
+| `b insert select` | 1.19x | 1.06x | 1.12x |
+| `b insert unique` | 1.12x | 0.96x | 1.00x |
+| `b insert` | 1.07x | 0.85x | 0.86x |
+| `b insert fk` | 1.04x | 0.92x | 0.94x |
+| `z update 1000` | 1.13x | 0.96x | 1.02x |
+| `b update same` (`SET a=a`) | 1.99x | 1.57x | 1.69x |
+| `z upsert` | 0.74x | 0.99x | 1.08x |
+| `r filter idx order` | 0.99x | 1.10x | 1.05x |
+
+- `z upsert` (one row) took 0.33 ms after 0.25 ms, its minimum 0.18 ms after 0.13 ms: perhaps a regression, not
+  looked into. Repeat it first, then count its instructions.
+- `SET a=a` still decodes every row, takes its lock and evaluates `SET`. Less than that needs rows that are decoded
+  only where they are read.
+- Rates (`rates.cjs`, seven rounds of 0.7 s) did not change: reads by key 0.85 of MySQL's with 8 connections and
+  0.84 with 32, inserts of one row 0.76 and 0.57, updates of one row 1.12 with 8. MySQL's own rates jump: in the run
+  before, inserts were at 0.95 and 1.18. Statements of trivial cost, the inserts with many connections, the
+  catalog lock and the load of 3.9 million rows were not worked on.
+- All queries of `perf2.cjs` were not run again, only the writes and a few reads.
+
 To find what became slower, count instructions with callgrind: wall times of two builds differ by up to
 20% for no reason, counts by about 1% if the pages
 are in the cache. But compare the time as well. A value that is written in
@@ -349,7 +460,8 @@ whole catalog only if the root of an index moved or the stored bytes are not the
 
 ## Not done
 
-- Limits on page memory, and the remaining places that hold the catalog lock for long.
+- A limit on the page cache during a checkpoint ("Memory" above), and the remaining places that hold the
+  catalog lock for long.
 - Runs on macOS and Windows, and power-loss evidence.
 
 ## Needs the owner's decision

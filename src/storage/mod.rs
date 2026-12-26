@@ -24,6 +24,7 @@ pub mod wal;
 pub(crate) use build_format::BuildFormat;
 use catalog_patch::EncodedCatalog;
 use index_rebuild::{KeyRevisions, SavedRevisions};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -70,9 +71,9 @@ use crate::storage::format::{
     decode_row_projected, decode_secondary_index_key_for_def, decode_u16_key, decode_u64_key,
     encode_f32_key, encode_f64_key, encode_i8_key, encode_i16_key, encode_i32_key, encode_i64_key,
     encode_i128_key, encode_index_col_with_prefix, encode_index_prefix, encode_pk_locator,
-    encode_raw_row_text_cells, encode_row, encode_u16_key, encode_u64_key, leading_index_col_slice,
-    next_prefix_key, pack_row_id, reconstruct_enum_label, reconstruct_set_label,
-    scan_raw_row_spans,
+    encode_raw_row_text_cells, encode_row_into, encode_u16_key, encode_u64_key,
+    leading_index_col_slice, next_prefix_key, pack_row_id, reconstruct_enum_label,
+    reconstruct_set_label, scan_raw_row_spans,
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
@@ -617,8 +618,14 @@ fn leading_index_part_type(idx: &IndexDef, columns: &[ColumnDef]) -> ColumnType 
 }
 
 fn encode_row_bytes_for_schema(schema: &TableSchema, row: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_row_bytes_into(&mut out, schema, row);
+    out
+}
+
+fn encode_row_bytes_into(out: &mut Vec<u8>, schema: &TableSchema, row: &[Value]) {
     if !schema.has_virtual_column() {
-        return encode_row(row);
+        return encode_row_into(out, row);
     }
     let mut stripped = row.to_vec();
     for (col, slot) in schema.columns.iter().zip(stripped.iter_mut()) {
@@ -626,17 +633,23 @@ fn encode_row_bytes_for_schema(schema: &TableSchema, row: &[Value]) -> Vec<u8> {
             *slot = Value::Null;
         }
     }
-    encode_row(&stripped)
+    encode_row_into(out, &stripped);
 }
 
-/// The bytes that `row`, as the session sees it, is stored as.
-fn encode_session_row(schema: &TableSchema, row: &[Value]) -> Result<Vec<u8>, StorageError> {
+/// Puts the bytes that `row`, as the session sees it, is stored as behind what `out` holds.
+fn encode_session_row(
+    out: &mut Vec<u8>,
+    schema: &TableSchema,
+    row: &[Value],
+) -> Result<(), StorageError> {
     if crate::exec::rows_are_in_stored_form(schema) {
-        return Ok(encode_row_bytes_for_schema(schema, row));
+        encode_row_bytes_into(out, schema, row);
+        return Ok(());
     }
     let mut stored = row.to_vec();
     crate::exec::row_to_storage(schema, &mut stored)?;
-    Ok(encode_row_bytes_for_schema(schema, &stored))
+    encode_row_bytes_into(out, schema, &stored);
+    Ok(())
 }
 
 /// Whether an update certainly leaves the entry of the row in `idx` as it is. That is only said of
@@ -5417,6 +5430,7 @@ impl PersistentStore {
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             let (mut leaf_hint, mut pk_map_hint) = (None, None);
+            let mut encoded = Vec::new();
             for (maybe_pk, row) in rows {
                 if let Some(ai_idx) = ai_col
                     && let Some(v) = row[ai_idx].as_u64()
@@ -5468,7 +5482,8 @@ impl PersistentStore {
                     }
                 };
 
-                let encoded = encode_session_row(&entry.schema, &row)?;
+                encoded.clear();
+                encode_session_row(&mut encoded, &entry.schema, &row)?;
                 let (new_root, existed) = BTree::insert_with_leaf_hint(
                     &mut op,
                     root,
@@ -5579,7 +5594,9 @@ impl PersistentStore {
         let mut ft_changes: Vec<Vec<(&RowUpdateOp, Vec<u8>)>> =
             vec![Vec::new(); schema.indexes.len()];
         let mut primary_deletes: Vec<&[u8]> = Vec::new();
-        let mut primary_upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(updates.len());
+        // The new rows, one after the other, and where each of them ends.
+        let mut encoded = Vec::new();
+        let mut primary_upserts: Vec<(Cow<'_, [u8]>, usize)> = Vec::with_capacity(updates.len());
         let mut pk_map_deletes: Vec<Vec<u8>> = Vec::new();
         let mut pk_map_inserts: Vec<(Vec<u8>, &[u8])> = Vec::new();
 
@@ -5595,21 +5612,32 @@ impl PersistentStore {
             } else {
                 None
             };
-            let new_primary_key = match entry.layout_mode {
-                TableLayoutMode::Clustered => {
-                    encode_raw_pk(schema, &u.new_row)?.ok_or_else(|| StorageError::CorruptPage {
-                        page_id: 0,
-                        reason: "clustered table missing PK during update".to_owned(),
-                    })?
+            // A primary key of the same values is the same key, unless one of them is a `TIMESTAMP`.
+            let keeps_key = || {
+                let pk_cols = schema.pk_cols();
+                !pk_cols.is_empty()
+                    && !crate::stmt_env::timestamp_in_primary_key(schema)
+                    && pk_cols.iter().all(|&c| u.old_row[c] == u.new_row[c])
+            };
+            let new_primary_key: Cow<'_, [u8]> = match entry.layout_mode {
+                TableLayoutMode::Clustered if !keeps_key() => {
+                    Cow::Owned(encode_raw_pk(schema, &u.new_row)?.ok_or_else(|| {
+                        StorageError::CorruptPage {
+                            page_id: 0,
+                            reason: "clustered table missing PK during update".to_owned(),
+                        }
+                    })?)
                 }
-                TableLayoutMode::RowId => u.old_primary_key.clone(),
+                TableLayoutMode::Clustered | TableLayoutMode::RowId => {
+                    Cow::Borrowed(&u.old_primary_key)
+                }
             };
             for (i, idx_def) in schema.indexes.iter().enumerate() {
                 if idx_def.is_fulltext() {
-                    if u.old_primary_key != new_primary_key
+                    if u.old_primary_key[..] != new_primary_key[..]
                         || !fulltext::fulltext_cols_equal(idx_def, &u.old_row, &u.new_row)
                     {
-                        ft_changes[i].push((u, new_primary_key.clone()));
+                        ft_changes[i].push((u, new_primary_key.to_vec()));
                     }
                     continue;
                 }
@@ -5639,7 +5667,7 @@ impl PersistentStore {
                 }
             }
             if entry.layout_mode == TableLayoutMode::Clustered {
-                if new_primary_key != u.old_primary_key {
+                if new_primary_key[..] != u.old_primary_key[..] {
                     primary_deletes.push(&u.old_primary_key);
                 }
             } else if pk_map_root != INVALID_PAGE_ID {
@@ -5652,7 +5680,12 @@ impl PersistentStore {
                     pk_map_inserts.push((new_pk, &u.old_primary_key));
                 }
             }
-            primary_upserts.push((new_primary_key, encode_session_row(schema, &u.new_row)?));
+            encode_session_row(&mut encoded, schema, &u.new_row)?;
+            primary_upserts.push((new_primary_key, encoded.len()));
+            if primary_upserts.len() == 1 {
+                let others = encoded.len().saturating_mul(updates.len() - 1);
+                encoded.reserve(others.min(1 << 20));
+            }
         }
 
         {
@@ -5661,9 +5694,11 @@ impl PersistentStore {
             for old_k in primary_deletes {
                 (root, _) = BTree::delete_with_leaf_hint(&mut op, root, old_k, &mut leaf_hint)?;
             }
-            for (k, encoded) in &primary_upserts {
-                (root, _) =
-                    BTree::insert_with_leaf_hint(&mut op, root, k, encoded, true, &mut leaf_hint)?;
+            let (mut start, mut next_slot) = (0, 0);
+            for (k, end) in &primary_upserts {
+                let row = &encoded[start..*end];
+                root = BTree::upsert_in_run(&mut op, root, k, row, &mut leaf_hint, &mut next_slot)?;
+                start = *end;
             }
             for old_pk in &pk_map_deletes {
                 (pk_map_root, _) = BTree::delete(&mut op, pk_map_root, old_pk)?;
@@ -6000,6 +6035,7 @@ impl PersistentStore {
             self.staged_pages.insert(*pid, Arc::clone(img));
         }
         self.staged_commits += 1;
+        self.wal.add_unpublished_pages(enq.stamped_pages.len());
         self.staged.push_back(StagedTx {
             commit_lsn: enq.commit_lsn,
             dirty_pages: enq.stamped_pages,
@@ -6043,6 +6079,7 @@ impl PersistentStore {
                             tx.commit_lsn
                         )));
                     }
+                    self.wal.drop_unpublished_pages(tx.dirty_pages.len());
                     self.pager
                         .apply_committed_batch(tx.dirty_pages, tx.superblock)?;
                     // Reclaim batches change `pending_drop_roots` but no table.
@@ -6094,6 +6131,7 @@ impl PersistentStore {
                 Ok(self.pager.dirty_page_count() * 4 >= self.pager.max_cached_pages() * 3)
             }
             WalPublishAction::AbortDiskFull { ticket_ids, reason } => {
+                self.wal.forget_unpublished_pages();
                 self.staged.clear();
                 self.staged_pages.clear();
                 // Conservatively clear first-touch FPI tracking so any page whose FPI was in an
@@ -6110,6 +6148,7 @@ impl PersistentStore {
             }
             WalPublishAction::Halt { ticket_ids, reason } => {
                 self.mark_halted(reason.clone());
+                self.wal.forget_unpublished_pages();
                 self.staged.clear();
                 self.staged_pages.clear();
                 self.fpi_logged_pages.clear();

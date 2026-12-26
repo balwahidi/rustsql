@@ -3,6 +3,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::Duration;
 
 use crate::catalog::TableSchema;
 use crate::error::SqlError;
@@ -15,6 +16,9 @@ use crate::storage::{
     TableLayoutMode, build_secondary_index_key_for_def, encode_index_prefix_for_def,
 };
 use crate::types::Value;
+
+/// How often a waiter for a publication looks whether the log is halted.
+const LOOK_FOR_HALT: Duration = Duration::from_millis(20);
 
 /// Default upper bound on retained in-memory MVCC undo history (`512 MiB`, `--max-undo-bytes`).
 pub const DEFAULT_MAX_UNDO_BYTES: usize = 512 * 1024 * 1024;
@@ -120,9 +124,21 @@ struct RowVersionChain {
 struct StagedCommitRecord {
     wal_commit_lsn: u64,
     commit_seq: u64,
-    /// The changed rows: table and canonical key.
-    keys: Vec<(u32, Arc<[u8]>)>,
+    rows: StagedRows,
     touched_tables: Vec<u32>,
+}
+
+/// The rows that a staged commit has changed or deleted.
+#[derive(Debug)]
+enum StagedRows {
+    /// The versions that it replaces, as one block. This is only while no snapshot is open: if
+    /// none is opened either until the commit is published, the block is dropped as a whole.
+    Unindexed {
+        before_images: Vec<BeforeImage>,
+        bytes: usize,
+    },
+    /// Table and canonical key of each row. The versions are in [`MvccState::chains`].
+    Indexed(Vec<(u32, Arc<[u8]>)>),
 }
 
 /// Result of resolving a row at `snap_seq` inside `MvccVersionStore`.
@@ -162,7 +178,9 @@ struct MvccState {
     /// Next commit sequence assigned during staging/commit (may lead `visible_seq` while WAL sync is in flight).
     next_commit_seq: u64,
     /// Sparse map of rows with retained historical undo entries or in-flight staged versions, by
-    /// table and canonical key. No table is kept without rows.
+    /// table and canonical key. No table is kept without rows. Versions of the newest staged
+    /// commits can still be missing, see [`StagedRows::Unindexed`]: [`Self::index_staged`] adds
+    /// them before anybody reads here.
     /// Empties completely back to 0 entries & 0 bytes once all old snapshots close and WAL syncs!
     chains: HashMap<u32, HashMap<Arc<[u8]>, RowVersionChain>>,
     /// Rows that commits of many rows added, with the sequence of the commit. No row was there
@@ -175,6 +193,9 @@ struct MvccState {
     active_snapshots: BTreeMap<u64, OpenSnapshot>,
     /// FIFO queue of staged-but-not-yet-WAL-synced commits for atomic `Publish` / `AbortDiskFull` transitions.
     staged_undo_queue: VecDeque<StagedCommitRecord>,
+    /// How many of the staged commits are [`StagedRows::Unindexed`]. None is while a snapshot is
+    /// open.
+    unindexed: usize,
     retained_undo_entries: usize,
     retained_undo_bytes: usize,
     max_undo_bytes: usize,
@@ -192,6 +213,7 @@ impl MvccState {
             table_published_seq: HashMap::new(),
             active_snapshots: BTreeMap::new(),
             staged_undo_queue: VecDeque::new(),
+            unindexed: 0,
             retained_undo_entries: 0,
             retained_undo_bytes: 0,
             max_undo_bytes: max_undo_bytes.max(1024),
@@ -248,6 +270,30 @@ impl MvccState {
             Some(chain) => resolve_chain_at(chain, snap_seq),
             None => VersionLookup::UseCurrent,
         }
+    }
+
+    /// Puts the versions of all staged commits into [`Self::chains`], oldest first.
+    fn index_staged(&mut self) {
+        if self.unindexed == 0 {
+            return;
+        }
+        let mut queue = std::mem::take(&mut self.staged_undo_queue);
+        for record in &mut queue {
+            if let StagedRows::Unindexed {
+                before_images,
+                bytes,
+            } = &mut record.rows
+            {
+                // The block was counted when it was staged, each version is counted again.
+                self.retained_undo_entries -= before_images.len();
+                self.retained_undo_bytes -= *bytes;
+                let images = std::mem::take(before_images);
+                let keys = self.retain_versions(images, record.commit_seq, record.wal_commit_lsn);
+                record.rows = StagedRows::Indexed(keys);
+            }
+        }
+        self.staged_undo_queue = queue;
+        self.unindexed = 0;
     }
 
     /// Keeps the versions that commit `commit_seq` replaces. Returns the keys of its rows.
@@ -357,23 +403,39 @@ impl MvccVersionStore {
     /// because they were given up. The thread that publishes needs `L2`, so never call this with
     /// `L2` held.
     pub fn wait_published(&self, seq: u64) {
+        self.wait_published_unless(seq, || false);
+    }
+
+    /// [`Self::wait_published`], which also ends when `halted` says that the log is halted: nothing
+    /// is published any more then, and nobody may wake the waiters.
+    pub(crate) fn wait_published_unless(&self, seq: u64, halted: impl Fn() -> bool) {
         let settled = || {
             let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
             st.visible_seq >= seq || st.staged_undo_queue.is_empty()
         };
-        if settled() {
-            return;
+        if !settled() {
+            while !self.await_publication(LOOK_FOR_HALT, || settled() || halted()) {}
         }
+    }
+
+    /// Waits until `done`, which is looked at again after every publication. Returns `false` if
+    /// `limit` passed without one and `done` is still not.
+    pub(crate) fn await_publication(&self, limit: Duration, done: impl Fn() -> bool) -> bool {
         let mut guard = self
             .publish_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while !settled() {
-            guard = self
+        while !done() {
+            let (next, waited) = self
                 .published
-                .wait(guard)
+                .wait_timeout(guard, limit)
                 .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+            if waited.timed_out() {
+                return done();
+            }
         }
+        true
     }
 
     fn wake_publish_waiters(&self) {
@@ -395,18 +457,32 @@ impl MvccVersionStore {
 
     /// Returns live MVCC snapshot and undo-reclamation metrics.
     pub fn metrics(&self) -> MvccMetrics {
-        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let active_snapshots: usize = st.active_snapshots.values().map(|s| s.readers).sum();
-        MvccMetrics {
-            visible_seq: st.visible_seq,
-            next_commit_seq: st.next_commit_seq,
-            active_snapshots,
-            retained_chains: st.chains.values().map(HashMap::len).sum(),
-            retained_undo_entries: st.retained_undo_entries,
-            retained_undo_bytes: st.retained_undo_bytes,
-            max_undo_bytes: st.max_undo_bytes,
-            staged_commits: st.staged_undo_queue.len(),
+        self.read_versions(|st| {
+            let active_snapshots: usize = st.active_snapshots.values().map(|s| s.readers).sum();
+            MvccMetrics {
+                visible_seq: st.visible_seq,
+                next_commit_seq: st.next_commit_seq,
+                active_snapshots,
+                retained_chains: st.chains.values().map(HashMap::len).sum(),
+                retained_undo_entries: st.retained_undo_entries,
+                retained_undo_bytes: st.retained_undo_bytes,
+                max_undo_bytes: st.max_undo_bytes,
+                staged_commits: st.staged_undo_queue.len(),
+            }
+        })
+    }
+
+    /// Calls `read` with all retained versions in place.
+    fn read_versions<R>(&self, read: impl FnOnce(&MvccState) -> R) -> R {
+        {
+            let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            if st.unindexed == 0 {
+                return read(&st);
+            }
         }
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        st.index_staged();
+        read(&st)
     }
 
     /// Changes the bound on retained history (`--max-undo-bytes`).
@@ -460,6 +536,8 @@ impl MvccVersionStore {
     pub fn register_snapshot(self: &Arc<Self>) -> ReadViewGuard {
         let (snap_seq, expired) = {
             let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            // A snapshot can need what staged commits replace.
+            st.index_staged();
             let seq = st.visible_seq;
             let open = st.active_snapshots.entry(seq).or_default();
             open.readers += 1;
@@ -527,11 +605,26 @@ impl MvccVersionStore {
             st.retained_undo_bytes += rows.approx_bytes();
             st.added.push((commit_seq, rows));
         }
-        let keys = st.retain_versions(before_images, commit_seq, wal_commit_lsn);
+        let rows = if st.active_snapshots.is_empty() && !before_images.is_empty() {
+            let bytes = before_images
+                .iter()
+                .map(|b| estimate_undo_entry_bytes(b.key.len(), &b.prev_row))
+                .sum();
+            st.retained_undo_entries += before_images.len();
+            st.retained_undo_bytes += bytes;
+            st.unindexed += 1;
+            StagedRows::Unindexed {
+                before_images,
+                bytes,
+            }
+        } else {
+            st.index_staged();
+            StagedRows::Indexed(st.retain_versions(before_images, commit_seq, wal_commit_lsn))
+        };
         st.staged_undo_queue.push_back(StagedCommitRecord {
             wal_commit_lsn,
             commit_seq,
-            keys,
+            rows,
             touched_tables,
         });
         commit_seq
@@ -541,6 +634,8 @@ impl MvccVersionStore {
     /// `Pager::apply_committed_batch()` and purging expired undo history.
     pub fn publish_synced_lsns(&self, commit_lsns: &[u64]) {
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        // Blocks that no snapshot will need, freed outside of this lock.
+        let mut dropped = Vec::new();
         for &lsn in commit_lsns {
             while st
                 .staged_undo_queue
@@ -553,6 +648,18 @@ impl MvccVersionStore {
                     let entry = st.table_published_seq.entry(tid).or_insert(0);
                     *entry = (*entry).max(rec.commit_seq);
                 }
+                if let StagedRows::Unindexed {
+                    before_images,
+                    bytes,
+                } = rec.rows
+                {
+                    // No snapshot is open, and those to come see the commit.
+                    debug_assert!(st.active_snapshots.is_empty());
+                    st.unindexed -= 1;
+                    st.retained_undo_entries -= before_images.len();
+                    st.retained_undo_bytes -= bytes;
+                    dropped.push(before_images);
+                }
             }
         }
         // When no active snapshots remain, reclaim all newly-published undo immediately -> 0 bytes!
@@ -563,6 +670,7 @@ impl MvccVersionStore {
         };
         purge_locked(&mut st, budget);
         drop(st);
+        drop(dropped);
         self.wake_publish_waiters();
     }
 
@@ -571,7 +679,19 @@ impl MvccVersionStore {
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let visible_seq = st.visible_seq;
         while let Some(rec) = st.staged_undo_queue.pop_back() {
-            for (table_id, key) in rec.keys {
+            let keys = match rec.rows {
+                StagedRows::Indexed(keys) => keys,
+                StagedRows::Unindexed {
+                    before_images,
+                    bytes,
+                } => {
+                    st.unindexed -= 1;
+                    st.retained_undo_entries -= before_images.len();
+                    st.retained_undo_bytes -= bytes;
+                    continue;
+                }
+            };
+            for (table_id, key) in keys {
                 let Some(rows) = st.chains.get_mut(&table_id) else {
                     continue;
                 };
@@ -609,6 +729,7 @@ impl MvccVersionStore {
     /// schema lock so long-lived servers dropping tables never accumulate stale map entries.
     pub fn remove_table_metadata(&self, table_id: u32) {
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        st.index_staged();
         st.table_published_seq.remove(&table_id);
         st.forget_added(|_, rows| rows.table_id == table_id);
         for chain in st.chains.remove(&table_id).into_iter().flatten() {
@@ -637,6 +758,7 @@ impl MvccVersionStore {
         let commit_seq = st.next_commit_seq;
         st.next_commit_seq += 1;
 
+        st.index_staged();
         let need_undo = !st.active_snapshots.is_empty();
         for bi in &before_images {
             let entry = st.table_published_seq.entry(bi.table_id).or_insert(0);
@@ -684,9 +806,10 @@ impl MvccVersionStore {
     /// Returns `VersionLookup::Historical(opt_row)` if any commit after `snap_seq` mutated this row,
     /// or `VersionLookup::UseCurrent` if the committed B+ tree row is already exact for `snap_seq`.
     pub fn resolve_version(&self, table_id: u32, key: &[u8], snap_seq: u64) -> VersionLookup {
-        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let chain = st.chains.get(&table_id).and_then(|rows| rows.get(key));
-        st.resolve_at(table_id, key, chain, snap_seq)
+        self.read_versions(|st| {
+            let chain = st.chains.get(&table_id).and_then(|rows| rows.get(key));
+            st.resolve_at(table_id, key, chain, snap_seq)
+        })
     }
 
     /// Returns the sparse set of `(canonical_key, historical_opt_row)` deltas for every row in
@@ -699,22 +822,23 @@ impl MvccVersionStore {
         table_id: u32,
         snap_seq: u64,
     ) -> Vec<(Vec<u8>, Option<Vec<Value>>)> {
-        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let chains = st.chains.get(&table_id);
-        let changed = chains.into_iter().flatten().filter_map(|(key, chain)| {
-            match st.resolve_at(table_id, key, Some(chain), snap_seq) {
-                VersionLookup::Historical(row) => Some((key.to_vec(), row)),
-                VersionLookup::UseCurrent => None,
-            }
-        });
-        let added = st
-            .added
-            .iter()
-            .filter(|(commit_seq, rows)| rows.table_id == table_id && *commit_seq > snap_seq)
-            .flat_map(|(_, rows)| (0..rows.ends.len()).map(|i| rows.get(i)))
-            .filter(|&key| chains.is_none_or(|chains| !chains.contains_key(key)))
-            .map(|key| (key.to_vec(), None));
-        changed.chain(added).collect()
+        self.read_versions(|st| {
+            let chains = st.chains.get(&table_id);
+            let changed = chains.into_iter().flatten().filter_map(|(key, chain)| {
+                match st.resolve_at(table_id, key, Some(chain), snap_seq) {
+                    VersionLookup::Historical(row) => Some((key.to_vec(), row)),
+                    VersionLookup::UseCurrent => None,
+                }
+            });
+            let added = st
+                .added
+                .iter()
+                .filter(|(commit_seq, rows)| rows.table_id == table_id && *commit_seq > snap_seq)
+                .flat_map(|(_, rows)| (0..rows.ends.len()).map(|i| rows.get(i)))
+                .filter(|&key| chains.is_none_or(|chains| !chains.contains_key(key)))
+                .map(|key| (key.to_vec(), None));
+            changed.chain(added).collect()
+        })
     }
 
     /// Runs an unbounded purge reclaiming all undo entries no longer needed by any active snapshot.
@@ -730,6 +854,7 @@ impl MvccVersionStore {
         st.added.clear();
         st.table_published_seq.clear();
         st.staged_undo_queue.clear();
+        st.unindexed = 0;
         st.retained_undo_entries = 0;
         st.retained_undo_bytes = 0;
         drop(st);
@@ -1428,20 +1553,103 @@ impl TxWriteBuffer {
         row: Vec<Value>,
     ) -> Result<(), SqlError> {
         let is_synthetic_heap = is_synthetic_heap_key(&key);
-        let mut replaces = None;
-        if self.get_mutation(table_id, &key).is_none() {
-            let bytes = self.replaced_bytes + estimate_row_bytes(&old_row);
-            if bytes <= MAX_REPLACED_ROW_BYTES {
-                self.replaced_bytes = bytes;
-                replaces = Some(old_row);
-            }
-        }
+        let replaces = match self.get_mutation(table_id, &key) {
+            Some(_) => None,
+            None => self.keep_replaced(old_row),
+        };
         let new_mut = RowMutation::Upsert {
             row,
             is_synthetic_heap,
             replaces,
         };
         self.apply_mutation(table_id, key, Some(new_mut))
+    }
+
+    /// `old_row`, to be kept for [`RowMutation::Upsert::replaces`], unless that takes too much.
+    fn keep_replaced(&mut self, old_row: Vec<Value>) -> Option<Vec<Value>> {
+        let bytes = self.replaced_bytes + estimate_row_bytes(&old_row);
+        (bytes <= MAX_REPLACED_ROW_BYTES).then(|| {
+            self.replaced_bytes = bytes;
+            old_row
+        })
+    }
+
+    /// Buffers many rows of a table, each with a key of its own: with the row that it replaces as
+    /// [`Self::record_update`] takes it, or without one as [`Self::record_upsert`] does. Where
+    /// none of the table is buffered yet and nothing has to be kept to take the rows back, their
+    /// tree is built at once, which takes much less than to put them in one by one.
+    pub fn record_rows(
+        &mut self,
+        table_id: u32,
+        rows: impl IntoIterator<Item = (Vec<u8>, Vec<Value>, Option<Vec<Value>>)>,
+    ) -> Result<(), SqlError> {
+        let indexes = self
+            .indexes
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let indexed = indexes.keys().any(|&(t, ..)| t == table_id);
+        if indexed || self.tables.contains_key(&table_id) || self.keeps_journal() {
+            for (key, row, old_row) in rows {
+                match old_row {
+                    Some(old_row) => self.record_update(table_id, key, old_row, row)?,
+                    None => {
+                        let is_synthetic_heap = is_synthetic_heap_key(&key);
+                        self.record_upsert(table_id, key, row, is_synthetic_heap)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut counted = Ok(());
+        let buffered: BTreeMap<Vec<u8>, RowMutation> = rows
+            .into_iter()
+            .map_while(|(key, row, old_row)| {
+                let mutation = RowMutation::Upsert {
+                    row,
+                    is_synthetic_heap: is_synthetic_heap_key(&key),
+                    replaces: old_row.and_then(|old| self.keep_replaced(old)),
+                };
+                let projected = self
+                    .approx_bytes
+                    .saturating_add(mutation.approx_bytes(key.len()));
+                counted = self.count_bytes(projected);
+                counted.is_ok().then(|| {
+                    self.approx_bytes = projected;
+                    (key, mutation)
+                })
+            })
+            .collect();
+        if !buffered.is_empty() {
+            self.tables.insert(table_id, buffered);
+        }
+        counted
+    }
+
+    /// Whether a change has to be noted in the journal, to be taken back.
+    fn keeps_journal(&self) -> bool {
+        let can_fail = self.savepoint.as_ref().is_some_and(|sp| !sp.was_empty);
+        can_fail || self.has_savepoints()
+    }
+
+    /// Counts the buffer as `projected` bytes of rows against the limits.
+    fn count_bytes(&mut self, projected: usize) -> Result<(), SqlError> {
+        // What SQL savepoints keep alive counts too.
+        let kept = if self.has_savepoints() {
+            self.journal_bytes
+        } else {
+            0
+        };
+        // For the server, with what the maps and the allocator add, and the replaced rows.
+        let held = projected.saturating_add(kept);
+        self.memory
+            .grow_to(held.saturating_add(held / 4 + self.replaced_bytes))?;
+        if projected.saturating_add(kept) > self.max_bytes {
+            return Err(SqlError::from(StorageError::TransactionTooLarge {
+                dirty_pages: projected.div_ceil(8192),
+                max_pages: self.max_bytes.div_ceil(8192),
+            }));
+        }
+        Ok(())
     }
 
     /// Allocates a tx-local synthetic key (see [`synthetic_heap_seq`]) for an uncommitted heap-table
@@ -1492,22 +1700,9 @@ impl TxWriteBuffer {
             .approx_bytes
             .saturating_sub(old_bytes)
             .saturating_add(new_bytes);
-        // What SQL savepoints keep alive counts too.
-        let kept = if self.has_savepoints() {
-            self.journal_bytes
-        } else {
-            0
-        };
-        self.memory.grow_to(projected.saturating_add(kept))?;
-        if projected.saturating_add(kept) > self.max_bytes {
-            return Err(SqlError::from(StorageError::TransactionTooLarge {
-                dirty_pages: projected.div_ceil(8192),
-                max_pages: self.max_bytes.div_ceil(8192),
-            }));
-        }
+        self.count_bytes(projected)?;
 
-        let can_fail = self.savepoint.as_ref().is_some_and(|sp| !sp.was_empty);
-        if can_fail || self.has_savepoints() {
+        if self.keeps_journal() {
             let prev = self.put(table_id, key.clone(), new_val);
             let entry = JournalEntry {
                 table_id,
@@ -1530,7 +1725,7 @@ fn synthetic_key_tag() -> &'static [u8; 17] {
     static TAG: OnceLock<[u8; 17]> = OnceLock::new();
     TAG.get_or_init(|| {
         let mut tag = [0xFF; 17];
-        for half in tag[1..].chunks_exact_mut(8) {
+        for half in tag[1..].as_chunks_mut::<8>().0 {
             half.copy_from_slice(&RandomState::new().hash_one(0u8).to_be_bytes());
         }
         tag
@@ -1733,6 +1928,184 @@ mod tests {
 
         let custom = MvccVersionStore::with_max_undo_bytes(16_384);
         assert_eq!(custom.metrics().max_undo_bytes, 16_384);
+    }
+
+    fn replaced(key: &[u8], qty: i32) -> BeforeImage {
+        BeforeImage {
+            table_id: 1,
+            key: key.to_vec(),
+            prev_row: Some(row(1, qty)),
+        }
+    }
+
+    /// The quantity of row `key` in `seq`, or `None` if that is the latest one.
+    fn qty_at(mvcc: &MvccVersionStore, key: &[u8], seq: u64) -> Option<i32> {
+        match mvcc.resolve_version(1, key, seq) {
+            VersionLookup::UseCurrent => None,
+            VersionLookup::Historical(Some(row)) => match row[1] {
+                Value::Int(qty) => Some(qty),
+                ref other => panic!("{other:?}"),
+            },
+            VersionLookup::Historical(None) => panic!("the row was there"),
+        }
+    }
+
+    fn assert_no_versions(mvcc: &MvccVersionStore) {
+        assert!(mvcc.has_no_retained_versions());
+        let m = mvcc.metrics();
+        assert_eq!(
+            (
+                m.retained_chains,
+                m.retained_undo_entries,
+                m.retained_undo_bytes
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    // `metrics` and every lookup index the blocks, so the tests ask for neither before the point
+    // that they are about.
+    #[test]
+    fn a_snapshot_opened_before_publishing_sees_what_unindexed_commits_replace() {
+        let mvcc = Arc::new(MvccVersionStore::new());
+        mvcc.stage_commit(10, vec![replaced(b"a", 1)]);
+        mvcc.stage_commit(20, vec![replaced(b"a", 2), replaced(b"b", 3)]);
+        mvcc.stage_commit(30, vec![replaced(b"a", 4)]);
+        mvcc.publish_synced_lsns(&[10]);
+        // Nothing is read before the next publish: a read would index the blocks by itself.
+        let first = mvcc.register_snapshot();
+        mvcc.publish_synced_lsns(&[20, 30]);
+        assert_eq!(qty_at(&mvcc, b"a", first.snap_seq()), Some(2));
+        assert_eq!(qty_at(&mvcc, b"b", first.snap_seq()), Some(3));
+        let last = mvcc.register_snapshot();
+        assert_eq!(qty_at(&mvcc, b"a", last.snap_seq()), None);
+        drop((first, last));
+        assert_no_versions(&mvcc);
+
+        // Published before anybody asked for them: nothing is left.
+        mvcc.stage_commit(40, vec![replaced(b"a", 5)]);
+        mvcc.publish_synced_lsns(&[40]);
+        assert_no_versions(&mvcc);
+    }
+
+    #[test]
+    fn a_read_without_a_snapshot_finds_what_unindexed_commits_replace() {
+        let mvcc = Arc::new(MvccVersionStore::new());
+        mvcc.stage_commit(10, vec![replaced(b"a", 1)]);
+        mvcc.stage_commit(20, vec![replaced(b"a", 2)]);
+        mvcc.publish_synced_lsns(&[10]);
+        assert_eq!(qty_at(&mvcc, b"a", mvcc.visible_seq()), Some(2));
+        mvcc.publish_synced_lsns(&[20]);
+        assert_no_versions(&mvcc);
+    }
+
+    #[test]
+    fn a_delta_counts_the_bytes_of_unindexed_commits_once() {
+        let mvcc = Arc::new(MvccVersionStore::new());
+        mvcc.stage_commit(10, vec![replaced(b"a", 1), replaced(b"b", 2)]);
+        let mut delta = mvcc.historical_table_delta(1, 0);
+        delta.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            delta,
+            [
+                (b"a".to_vec(), Some(row(1, 1))),
+                (b"b".to_vec(), Some(row(1, 2)))
+            ]
+        );
+        let m = mvcc.metrics();
+        assert_eq!((m.retained_chains, m.retained_undo_entries), (2, 2));
+        let one = estimate_undo_entry_bytes(1, &Some(row(1, 1)));
+        assert_eq!(m.retained_undo_bytes, 2 * one);
+        mvcc.publish_synced_lsns(&[10]);
+        assert_no_versions(&mvcc);
+    }
+
+    #[test]
+    fn giving_up_staged_commits_leaves_nothing_of_unindexed_ones() {
+        let mvcc = Arc::new(MvccVersionStore::new());
+        mvcc.stage_commit(10, vec![replaced(b"a", 1)]);
+        mvcc.stage_commit(20, vec![replaced(b"a", 2)]);
+        mvcc.rollback_all_staged();
+        assert_no_versions(&mvcc);
+        assert_eq!(mvcc.staged_seq(), 0);
+
+        // Indexed and unindexed commits together.
+        mvcc.stage_commit(30, vec![replaced(b"a", 1)]);
+        let snapshot = mvcc.register_snapshot();
+        mvcc.stage_commit(40, vec![replaced(b"a", 2)]);
+        drop(snapshot);
+        mvcc.stage_commit(50, vec![replaced(b"a", 3), replaced(b"b", 4)]);
+        mvcc.publish_synced_lsns(&[30]);
+        mvcc.rollback_all_staged();
+        assert_eq!(mvcc.visible_seq(), 1);
+        assert_no_versions(&mvcc);
+
+        // The next commit takes the sequence of the first one that was given up.
+        let snapshot = mvcc.register_snapshot();
+        mvcc.stage_commit(60, vec![replaced(b"a", 5)]);
+        mvcc.publish_synced_lsns(&[60]);
+        assert_eq!(qty_at(&mvcc, b"a", snapshot.snap_seq()), Some(5));
+        drop(snapshot);
+        assert_no_versions(&mvcc);
+    }
+
+    #[test]
+    fn rows_recorded_together_are_buffered_like_one_by_one() {
+        let key = |i: i32| i.to_be_bytes().to_vec();
+        let updates = || (1..=50).map(|i| (key(i), row(i, i + 1), Some(row(i, i))));
+        let inserts = || (51..=60).map(|i| (key(i), row(i, i), None));
+        let mut together = TxWriteBuffer::default();
+        let mut one_by_one = TxWriteBuffer::default();
+        for buffer in [&mut together, &mut one_by_one] {
+            buffer.begin_statement();
+        }
+        together.record_rows(1, updates()).unwrap();
+        together.record_rows(2, inserts()).unwrap();
+        for (key, new, old) in updates() {
+            one_by_one.record_update(1, key, old.unwrap(), new).unwrap();
+        }
+        for (key, new, _) in inserts() {
+            one_by_one.record_upsert(2, key, new, false).unwrap();
+        }
+        let seen =
+            |b: &TxWriteBuffer| (format!("{:?}", b.tables), b.approx_bytes, b.replaced_bytes);
+        assert_eq!(seen(&together), seen(&one_by_one));
+
+        // The next statement has to be able to take its rows back.
+        together.commit_statement();
+        together.begin_statement();
+        let before = seen(&together);
+        together
+            .record_rows(1, (1..=3).map(|i| (key(i), row(i, 0), Some(row(i, i + 1)))))
+            .unwrap();
+        together
+            .record_rows(3, (1..=3).map(|i| (key(i), row(i, 0), None)))
+            .unwrap();
+        together.restart_statement();
+        assert_eq!(seen(&together), before);
+
+        // A limit stops at the same row, and the rows before it are there.
+        let one = RowMutation::Upsert {
+            row: row(1, 1),
+            is_synthetic_heap: false,
+            replaces: None,
+        }
+        .approx_bytes(4);
+        let mut small = TxWriteBuffer::new(1024);
+        let error = small
+            .record_rows(1, inserts().cycle().take(100))
+            .unwrap_err();
+        assert_eq!(error.errno, 1197);
+        let mut same = TxWriteBuffer::new(1024);
+        let mut kept = 0;
+        for (i, (_, new, _)) in inserts().cycle().take(100).enumerate() {
+            if same.record_upsert(1, key(i as i32), new, false).is_err() {
+                break;
+            }
+            kept += 1;
+        }
+        assert_eq!(kept, 1024 / one);
+        assert_eq!(small.approx_bytes, same.approx_bytes);
     }
 
     #[test]

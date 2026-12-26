@@ -513,8 +513,37 @@ impl<'a> Row<'_, 'a, '_> {
         expr: &'a Expr<'a>,
         subq: Subqueries<'_, '_, '_>,
     ) -> Result<EvalValue<'a>, SqlError> {
+        // Only an alias, a plus sign, a `CASE` or a function can give another number than its value
+        // does. The others, mostly columns, literals and sums, are asked nothing more.
+        if !matches!(
+            expr.kind,
+            ExprKind::SelectRef(_)
+                | ExprKind::UnaryPos(_)
+                | ExprKind::Case { .. }
+                | ExprKind::FuncCall { .. }
+        ) {
+            let mut subq = subq;
+            let value = self.value(expr, subq.as_deref_mut())?;
+            return Ok(self.number_of_value(what_for, expr, value, &subq));
+        }
         let (row, expr) = self.behind(expr).unwrap_or((*self, expr));
         row.number_of(what_for, expr, subq)
+    }
+
+    /// The number that the `value` of `expr` is, if `expr` is not read by its use.
+    fn number_of_value(
+        &self,
+        what_for: Use,
+        expr: &Expr<'_>,
+        value: EvalValue<'a>,
+        subq: &Subqueries<'_, '_, '_>,
+    ) -> EvalValue<'a> {
+        let value = if what_for == Use::Compute && exact_time::is_time(&value) {
+            exact_time::number(value, self.fraction_digits(expr, subq))
+        } else {
+            value
+        };
+        convert::operand_number(expr, value)
     }
 
     fn number_of(
@@ -539,12 +568,10 @@ impl<'a> Row<'_, 'a, '_> {
             let operand = self.operand(expr, subq.as_deref_mut())?;
             let value = if what_for == Use::Read {
                 operand.beside_number()
-            } else if exact_time::is_time(&operand.value) {
-                exact_time::number(operand.value, self.fraction_digits(expr, &subq))
             } else {
                 operand.value
             };
-            return Ok(convert::operand_number(expr, value));
+            return Ok(self.number_of_value(what_for, expr, value, &subq));
         }
         let Some(chosen) = self.chosen(expr, subq.as_deref_mut())? else {
             return Ok(EvalValue::Null);

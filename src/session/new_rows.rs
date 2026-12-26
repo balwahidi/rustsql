@@ -90,18 +90,21 @@ struct NewReference<'a> {
     new_parents: BTreeSet<Key>,
 }
 
-pub(super) struct NewRowChecks<'a> {
+/// `'k` is how long the keys of the rows before live.
+pub(super) struct NewRowChecks<'a, 'k> {
     schema: &'a TableSchema,
     db: &'a str,
     ctx: EvalCtx<'a>,
     references: Vec<NewReference<'a>>,
-    /// The entries of the rows before in the primary key and then in each index.
+    /// The primary keys of the rows before.
+    new_primary_keys: FastSet<&'k [u8]>,
+    /// The entries of the rows before in each index.
     new_keys: Vec<FastSet<Vec<u8>>>,
     /// The entries of the row checked last in the unique indexes.
     checked: Vec<(usize, Vec<u8>)>,
 }
 
-impl<'a> NewRowChecks<'a> {
+impl<'a, 'k> NewRowChecks<'a, 'k> {
     pub(super) fn new(
         schema: &'a TableSchema,
         db: &'a str,
@@ -127,7 +130,8 @@ impl<'a> NewRowChecks<'a> {
             db,
             ctx,
             references,
-            new_keys: vec![FastSet::default(); schema.indexes.len() + 1],
+            new_primary_keys: FastSet::default(),
+            new_keys: vec![FastSet::default(); schema.indexes.len()],
             checked: Vec::new(),
         }
     }
@@ -180,7 +184,7 @@ impl<'a> NewRowChecks<'a> {
         if schema.has_pk()
             && is_known(schema.pk_cols())
             && let Some(raw_pk) = new.raw_pk
-            && (self.new_keys[0].contains(raw_pk) || store.has_key(at, None, raw_pk)?)
+            && (self.new_primary_keys.contains(raw_pk) || store.has_key(at, None, raw_pk)?)
         {
             let text = primary_key_text(schema, row);
             let error = SqlError::duplicate_primary_key(&schema.name, &text);
@@ -196,7 +200,7 @@ impl<'a> NewRowChecks<'a> {
             if has_null {
                 continue;
             }
-            if self.new_keys[position + 1].contains(&prefix)
+            if self.new_keys[position].contains(&prefix)
                 || store.has_key(at, Some(position), &prefix)?
             {
                 let text = index_key_text(schema, index, row);
@@ -244,13 +248,13 @@ impl<'a> NewRowChecks<'a> {
     }
 
     /// Counts the row that was just checked as one of those before the next.
-    pub(super) fn add(&mut self, new: &NewRow<'_>) {
+    pub(super) fn add(&mut self, new: &NewRow<'k>) {
         let schema = self.schema;
         if let Some(raw_pk) = new.raw_pk.filter(|_| schema.has_pk()) {
-            self.new_keys[0].insert(raw_pk.to_vec());
+            self.new_primary_keys.insert(raw_pk);
         }
         for (position, entry) in self.checked.drain(..) {
-            self.new_keys[position + 1].insert(entry);
+            self.new_keys[position].insert(entry);
         }
         for reference in &mut self.references {
             let own = reference.own_columns.as_ref();
@@ -262,7 +266,7 @@ impl<'a> NewRowChecks<'a> {
     /// Whether a row before has the primary key of `new`.
     pub(super) fn has_primary_key_of(&self, new: &NewRow<'_>) -> bool {
         new.raw_pk
-            .is_some_and(|raw_pk| self.new_keys[0].contains(raw_pk))
+            .is_some_and(|raw_pk| self.new_primary_keys.contains(raw_pk))
     }
 }
 

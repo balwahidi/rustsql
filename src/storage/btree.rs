@@ -632,16 +632,16 @@ fn init_internal_page(page_id: u32, leftmost_child: u32, height: u32) -> Box<[u8
     page
 }
 
-fn rebuild_leaf_page(
+fn rebuild_leaf_page<C: AsRef<[u8]>>(
     page_id: u32,
     prev_leaf: u32,
     next_leaf: u32,
-    cells: &[Vec<u8>],
+    cells: &[C],
 ) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
     let mut page = init_leaf_page(page_id, prev_leaf, next_leaf);
     let mut free_end = PAGE_SIZE;
     let slot_end = PAGE_HEADER_SIZE + cells.len() * SLOT_SIZE;
-    for (idx, cell) in cells.iter().enumerate() {
+    for (idx, cell) in cells.iter().map(AsRef::as_ref).enumerate() {
         if free_end < slot_end + cell.len() {
             return Err(StorageError::CorruptPage {
                 page_id,
@@ -657,16 +657,16 @@ fn rebuild_leaf_page(
     Ok(page)
 }
 
-fn rebuild_internal_page(
+fn rebuild_internal_page<C: AsRef<[u8]>>(
     page_id: u32,
     leftmost_child: u32,
     height: u32,
-    cells: &[Vec<u8>],
+    cells: &[C],
 ) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
     let mut page = init_internal_page(page_id, leftmost_child, height);
     let mut free_end = PAGE_SIZE;
     let slot_end = PAGE_HEADER_SIZE + cells.len() * SLOT_SIZE;
-    for (idx, cell) in cells.iter().enumerate() {
+    for (idx, cell) in cells.iter().map(AsRef::as_ref).enumerate() {
         if free_end < slot_end + cell.len() {
             return Err(StorageError::CorruptPage {
                 page_id,
@@ -682,21 +682,29 @@ fn rebuild_internal_page(
     Ok(page)
 }
 
-fn extract_all_cells(page: &[u8; PAGE_SIZE], page_id: u32) -> Result<Vec<Vec<u8>>, StorageError> {
+/// The cells of a page in the order of their slots, where they lie in it.
+fn cell_slices(page: &[u8; PAGE_SIZE], page_id: u32) -> Result<Vec<&[u8]>, StorageError> {
     let header = PageHeader::decode(page, page_id)?;
     let (cell_count, free_end) = unpack_aux0(header.aux0);
     let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
         let (off, len) = read_slot(page, page_id, count, fe, idx)?;
-        out.push(page[off..off + len].to_vec());
+        out.push(&page[off..off + len]);
     }
     Ok(out)
 }
 
+/// Copies of the cells of a page, see [`cell_slices`].
+fn extract_all_cells(page: &[u8; PAGE_SIZE], page_id: u32) -> Result<Vec<Vec<u8>>, StorageError> {
+    let cells = cell_slices(page, page_id)?;
+    Ok(cells.into_iter().map(<[u8]>::to_vec).collect())
+}
+
 fn compact_slotted_page(page: &mut [u8; PAGE_SIZE], page_id: u32) -> Result<(), StorageError> {
     let header = PageHeader::decode(page, page_id)?;
-    let cells = extract_all_cells(page, page_id)?;
+    let before = *page;
+    let cells = cell_slices(&before, page_id)?;
     let rebuilt = match header.page_type {
         PageType::BTreeLeaf => rebuild_leaf_page(page_id, header.aux1, header.aux2, &cells)?,
         PageType::BTreeInternal => {
@@ -865,6 +873,26 @@ fn jump_in_leaf(
         }
     }
     Ok(Some(lo))
+}
+
+/// Whether the page is a leaf and has `target_key` in `slot`.
+fn is_key_in_slot(
+    page: &[u8; PAGE_SIZE],
+    page_id: u32,
+    slot: usize,
+    target_key: ShortKey<'_>,
+) -> Result<bool, StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    if header.page_type != PageType::BTreeLeaf {
+        return Ok(false);
+    }
+    let (count, free_end) = unpack_aux0(header.aux0);
+    let (count, free_end) = validate_slotted_layout(page_id, count, free_end)?;
+    if slot >= count {
+        return Ok(false);
+    }
+    let (off, len) = read_slot(page, page_id, count, free_end, slot)?;
+    Ok(compare_leaf_cell(&page[off..off + len], page_id, target_key)?.is_eq())
 }
 
 /// [`search_leaf`] on a leaf that may not be the one `target_key` belongs to: `None` when the key can
@@ -1154,8 +1182,9 @@ fn try_replace_slot_cell(
         return Ok(false);
     }
 
-    let mut cells = extract_all_cells(page, page_id)?;
-    cells[slot_idx] = new_cell.to_vec();
+    let before = *page;
+    let mut cells = cell_slices(&before, page_id)?;
+    cells[slot_idx] = new_cell;
     let rebuilt = rebuild_leaf_page(page_id, header.aux1, header.aux2, &cells)?;
     page.copy_from_slice(rebuilt.as_ref());
     Ok(true)
@@ -1380,8 +1409,8 @@ fn build_leaf_cell<P: PageAccess + ?Sized>(
 }
 
 /// Chooses the split index `k` in `1..cells.len()` for splitting a leaf cell list.
-fn choose_leaf_split_index(
-    cells: &[Vec<u8>],
+fn choose_leaf_split_index<C: AsRef<[u8]>>(
+    cells: &[C],
     rightmost_append: bool,
     page_id: u32,
 ) -> Result<usize, StorageError> {
@@ -1395,7 +1424,7 @@ fn choose_leaf_split_index(
     let mut prefix = Vec::with_capacity(n + 1);
     prefix.push(0usize);
     for c in cells {
-        let next = prefix.last().copied().unwrap_or(0) + SLOT_SIZE + c.len();
+        let next = prefix.last().copied().unwrap_or(0) + SLOT_SIZE + c.as_ref().len();
         prefix.push(next);
     }
     let total = prefix[n];
@@ -2085,17 +2114,27 @@ impl BTree {
 
     /// Finds the leaf and slot where `key` is (`Ok`) or belongs (`Err`). `leaf_hint` is the leaf of the
     /// previous key of a run: neighbouring keys mostly share it, which saves the way from the root.
+    /// `guess` is a slot of that leaf that is looked at before the leaf is searched.
     fn find_slot<P: PageAccess + ?Sized>(
         pager: &mut P,
         root_page_id: u32,
         key: &[u8],
         leaf_hint: &mut Option<u32>,
+        guess: Option<usize>,
     ) -> Result<(u32, Result<usize, usize>), StorageError> {
         if let Some(leaf_id) = *leaf_hint
             && let Some(key) = ShortKey::new(key)
-            && let Some(slot) = search_leaf_if_owner(pager.read_page(leaf_id)?, leaf_id, key)?
         {
-            return Ok((leaf_id, slot));
+            let page = pager.read_page(leaf_id)?;
+            // Keys are not repeated, so the slot that holds this one is its own.
+            if let Some(slot) = guess
+                && is_key_in_slot(page, leaf_id, slot, key)?
+            {
+                return Ok((leaf_id, Ok(slot)));
+            }
+            if let Some(slot) = search_leaf_if_owner(page, leaf_id, key)? {
+                return Ok((leaf_id, slot));
+            }
         }
         let leaf_id = Self::find_leaf(pager, root_page_id, key)?;
         *leaf_hint = Some(leaf_id);
@@ -2127,6 +2166,41 @@ impl BTree {
         overwrite: bool,
         leaf_hint: &mut Option<u32>,
     ) -> Result<(u32, bool), StorageError> {
+        let (root, existed, _) =
+            Self::insert_at(pager, root_page_id, key, value, overwrite, leaf_hint, None)?;
+        Ok((root, existed))
+    }
+
+    /// [`Self::insert_with_leaf_hint`] with `overwrite`, for a run that mostly replaces keys next
+    /// to each other. `next_slot` starts as 0 and is where the next key is looked for first.
+    /// Returns the new root.
+    pub fn upsert_in_run<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+        key: &[u8],
+        value: &[u8],
+        leaf_hint: &mut Option<u32>,
+        next_slot: &mut usize,
+    ) -> Result<u32, StorageError> {
+        let guess = Some(*next_slot);
+        let (root, _, slot) =
+            Self::insert_at(pager, root_page_id, key, value, true, leaf_hint, guess)?;
+        *next_slot = slot + 1;
+        Ok(root)
+    }
+
+    /// [`Self::insert_with_leaf_hint`], which also returns the slot of the key in its leaf, as it
+    /// was before a split.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_at<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+        key: &[u8],
+        value: &[u8],
+        overwrite: bool,
+        leaf_hint: &mut Option<u32>,
+        guess: Option<usize>,
+    ) -> Result<(u32, bool, usize), StorageError> {
         if key.len() > MAX_KEY_BYTES {
             return Err(StorageError::KeyTooLarge {
                 len: key.len(),
@@ -2134,11 +2208,11 @@ impl BTree {
             });
         }
 
-        let (leaf_id, slot) = Self::find_slot(pager, root_page_id, key, leaf_hint)?;
+        let (leaf_id, slot) = Self::find_slot(pager, root_page_id, key, leaf_hint, guess)?;
         match slot {
             Ok(existing_idx) => {
                 if !overwrite {
-                    return Ok((root_page_id, true));
+                    return Ok((root_page_id, true, existing_idx));
                 }
                 let old_chains = {
                     let leaf = pager.read_page(leaf_id)?;
@@ -2154,10 +2228,10 @@ impl BTree {
                     root_page_id
                 } else {
                     *leaf_hint = None;
-                    let leaf = pager.read_page(leaf_id)?;
-                    let header = PageHeader::decode(leaf, leaf_id)?;
-                    let mut cells = extract_all_cells(leaf, leaf_id)?;
-                    cells[existing_idx] = new_cell;
+                    let leaf = pager.read_page_box(leaf_id)?;
+                    let header = PageHeader::decode(leaf.as_ref(), leaf_id)?;
+                    let mut cells = cell_slices(&leaf, leaf_id)?;
+                    cells[existing_idx] = &new_cell;
                     let (_, path) = Self::find_leaf_path(pager, root_page_id, key)?;
                     Self::split_leaf_and_propagate(
                         pager,
@@ -2165,7 +2239,7 @@ impl BTree {
                         leaf_id,
                         header.aux1,
                         header.aux2,
-                        cells,
+                        &cells,
                         false,
                         path,
                     )?
@@ -2174,7 +2248,7 @@ impl BTree {
                 for old_head in old_chains {
                     free_overflow_chain(pager, old_head)?;
                 }
-                Ok((new_root, true))
+                Ok((new_root, true, existing_idx))
             }
             Err(insert_idx) => {
                 let new_cell = build_leaf_cell(pager, key, value)?;
@@ -2182,16 +2256,16 @@ impl BTree {
                     try_insert_cell_at(leaf, leaf_id, insert_idx, &new_cell)
                 })?;
                 if fits {
-                    return Ok((root_page_id, false));
+                    return Ok((root_page_id, false, insert_idx));
                 }
 
                 // Leaf full -> split! Detect sequential rightmost append for 90% fill optimization.
                 *leaf_hint = None;
-                let leaf = pager.read_page(leaf_id)?;
-                let header = PageHeader::decode(leaf, leaf_id)?;
-                let mut cells = extract_all_cells(leaf, leaf_id)?;
+                let leaf = pager.read_page_box(leaf_id)?;
+                let header = PageHeader::decode(leaf.as_ref(), leaf_id)?;
+                let mut cells = cell_slices(&leaf, leaf_id)?;
                 let rightmost_append = header.aux2 == INVALID_PAGE_ID && insert_idx == cells.len();
-                cells.insert(insert_idx, new_cell);
+                cells.insert(insert_idx, &new_cell);
                 let (_, path) = Self::find_leaf_path(pager, root_page_id, key)?;
                 let new_root = Self::split_leaf_and_propagate(
                     pager,
@@ -2199,11 +2273,11 @@ impl BTree {
                     leaf_id,
                     header.aux1,
                     header.aux2,
-                    cells,
+                    &cells,
                     rightmost_append,
                     path,
                 )?;
-                Ok((new_root, false))
+                Ok((new_root, false, insert_idx))
             }
         }
     }
@@ -2215,23 +2289,22 @@ impl BTree {
         left_leaf_id: u32,
         prev_leaf: u32,
         old_next_leaf: u32,
-        mut cells: Vec<Vec<u8>>,
+        cells: &[&[u8]],
         rightmost_append: bool,
         mut path: Vec<(u32, usize)>,
     ) -> Result<u32, StorageError> {
-        let split_idx = choose_leaf_split_index(&cells, rightmost_append, left_leaf_id)?;
-        let right_cells = cells.split_off(split_idx);
-        let left_cells = cells;
+        let split_idx = choose_leaf_split_index(cells, rightmost_append, left_leaf_id)?;
+        let (left_cells, right_cells) = cells.split_at(split_idx);
 
-        let promoted_key = parse_leaf_cell(&right_cells[0], left_leaf_id)?
+        let promoted_key = parse_leaf_cell(right_cells[0], left_leaf_id)?
             .key
             .read(pager)?
             .into_owned();
 
         let right_leaf_id = pager.alloc_page()?;
-        let left_page = rebuild_leaf_page(left_leaf_id, prev_leaf, right_leaf_id, &left_cells)?;
+        let left_page = rebuild_leaf_page(left_leaf_id, prev_leaf, right_leaf_id, left_cells)?;
         let right_page =
-            rebuild_leaf_page(right_leaf_id, left_leaf_id, old_next_leaf, &right_cells)?;
+            rebuild_leaf_page(right_leaf_id, left_leaf_id, old_next_leaf, right_cells)?;
         pager.write_page(left_leaf_id, left_page)?;
         pager.write_page(right_leaf_id, right_page)?;
 
@@ -2331,7 +2404,7 @@ impl BTree {
         key: &[u8],
         leaf_hint: &mut Option<u32>,
     ) -> Result<(u32, bool), StorageError> {
-        let (leaf_id, slot) = Self::find_slot(pager, root_page_id, key, leaf_hint)?;
+        let (leaf_id, slot) = Self::find_slot(pager, root_page_id, key, leaf_hint, None)?;
         let Ok(slot_idx) = slot else {
             return Ok((root_page_id, false));
         };
@@ -3846,6 +3919,72 @@ mod tests {
             "expected SAF <= 1.35x, got {:.3}x",
             stats.space_amplification()
         );
+    }
+
+    #[test]
+    fn a_run_of_replacements_leaves_the_same_pages_as_replacing_one_by_one() {
+        let key = |i: i32| encode_i32_key(i);
+        let build = || {
+            let mut pager = Pager::open(Box::new(MemPageStore::new()), 4096).unwrap();
+            let mut root = BTree::create(&mut pager).unwrap();
+            let mut hint = None;
+            for i in 0..3000i32 {
+                let val = [i as u8; 30];
+                (root, _) =
+                    BTree::insert_with_leaf_hint(&mut pager, root, &key(i), &val, false, &mut hint)
+                        .unwrap();
+            }
+            (pager, root)
+        };
+        // Neighbours, gaps, keys that are not there, a jump back, and values that grow until
+        // leaves are compacted and split.
+        let run: Vec<(i32, usize)> = (100..900)
+            .map(|i| (i, 30))
+            .chain((900..1500).step_by(7).map(|i| (i, 10)))
+            .chain((200..400).map(|i| (i, 90)))
+            .chain((5000..5050).map(|i| (i, 30)))
+            .chain((0..3000).map(|i| (i, 60)))
+            .collect();
+        let value = |i: i32, len: usize| vec![(i * 3) as u8; len];
+        let (mut one, mut one_root) = build();
+        let (mut many, mut many_root) = build();
+        let (mut hint, mut run_hint, mut next_slot) = (None, None, 0);
+        for &(i, len) in &run {
+            (one_root, _) = BTree::insert_with_leaf_hint(
+                &mut one,
+                one_root,
+                &key(i),
+                &value(i, len),
+                true,
+                &mut hint,
+            )
+            .unwrap();
+            many_root = BTree::upsert_in_run(
+                &mut many,
+                many_root,
+                &key(i),
+                &value(i, len),
+                &mut run_hint,
+                &mut next_slot,
+            )
+            .unwrap();
+        }
+        assert_eq!(one_root, many_root);
+        assert_eq!(one.superblock().total_pages, many.superblock().total_pages);
+        for page in 1..one.superblock().total_pages {
+            let a = *one.read_page(page).unwrap();
+            assert_eq!(a, *many.read_page(page).unwrap(), "page {page}");
+        }
+        let (stats, _) = BTree::verify_integrity(&mut many, many_root).unwrap();
+        assert_eq!(stats.entry_count, 3050);
+        for i in (0..3000).chain(5000..5050) {
+            let len = if i < 3000 { 60 } else { 30 };
+            assert_eq!(
+                BTree::get(&mut many, many_root, &key(i)).unwrap(),
+                Some(value(i, len)),
+                "{i}"
+            );
+        }
     }
 
     #[test]

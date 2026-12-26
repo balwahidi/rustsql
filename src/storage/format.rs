@@ -170,6 +170,8 @@ pub enum StorageError {
     IndexExpression(Box<SqlError>),
     /// The query holds more than it may.
     OutOfMemory(String),
+    /// The pages that a read view needs were given up to make room.
+    SnapshotTooOld,
 }
 
 impl fmt::Display for StorageError {
@@ -245,6 +247,7 @@ impl fmt::Display for StorageError {
             }
             Self::DiskFull(reason) => write!(f, "storage disk full: {reason}"),
             Self::OutOfMemory(message) => f.write_str(message),
+            Self::SnapshotTooOld => write!(f, "the pages of a read view were given up"),
             Self::QueryCancelled => write!(f, "Query execution was interrupted"),
             Self::IndexExpression(error) => write!(f, "{error}"),
         }
@@ -275,6 +278,7 @@ impl From<StorageError> for SqlError {
             StorageError::QueryCancelled => SqlError::query_interrupted(),
             StorageError::IndexExpression(error) => *error,
             StorageError::OutOfMemory(message) => crate::memory::out_of_memory(message),
+            StorageError::SnapshotTooOld => SqlError::snapshot_expired(),
             other => SqlError::storage(other.to_string()),
         }
     }
@@ -1978,6 +1982,13 @@ pub fn decode_secondary_index_key_for_def(
 
 /// Encodes a typed row into an explicit little-endian self-describing byte vector.
 pub fn encode_row(values: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_row_into(&mut out, values);
+    out
+}
+
+/// [`encode_row`] behind what `out` already holds, for a buffer that takes many rows.
+pub(super) fn encode_row_into(out: &mut Vec<u8>, values: &[Value]) {
     let mut approx = 3usize;
     for v in values {
         approx += match v {
@@ -1999,7 +2010,7 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
             Value::Bytes(b) => 5 + b.len(),
         };
     }
-    let mut out = Vec::with_capacity(approx);
+    out.reserve(approx);
     out.push(ROW_FORMAT_VERSION);
     let count = u16::try_from(values.len()).expect("column count fits u16");
     out.extend_from_slice(&count.to_le_bytes());
@@ -2041,7 +2052,7 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
                 } else {
                     VALUE_TAG_DECIMAL
                 });
-                decimal_codec::append(&mut out, *d);
+                decimal_codec::append(out, *d);
             }
             Value::Date(days) => {
                 out.push(VALUE_TAG_DATE);
@@ -2092,7 +2103,6 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 /// Decodes and validates a binary row against `columns` with full bounds and UTF-8 checking.
