@@ -213,3 +213,47 @@ fn the_server_has_a_limit() {
     });
     assert!(freed, "the variables of a closed session still count");
 }
+
+/// The pages that running reads see are kept up to a limit. A read that would need more fails,
+/// writers and the connection go on, and a read within the limit sees one moment.
+#[test]
+fn the_pages_kept_for_running_reads_have_a_limit() {
+    let dir = TempDir::new("pages");
+    let server = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "root", "app")
+            .with_memory_limits(MemoryLimits {
+                query: 8 * MIB,
+                total: 8 * MIB,
+            })
+            .with_max_undo_bytes(MIB as usize)
+            .with_data_dir(&dir.0),
+    )
+    .unwrap();
+    let mut writer = root(&server);
+    writer.ok("SET cte_max_recursion_depth = 2000");
+    writer.ok("CREATE TABLE p (i INT PRIMARY KEY, v INT, pad VARCHAR(2000))");
+    writer.ok("INSERT INTO p WITH RECURSIVE r (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 2000) SELECT i, 0, REPEAT('p', 1500) FROM r");
+    // One read sleeps while the writer changes `rows` rows, then reads on.
+    let read_during = |writer: &mut Client, rows: u32| {
+        let mut reader = root(&server);
+        let sql = "SELECT COUNT(*), MIN(v), MAX(v) FROM p WHERE i <> 10 OR SLEEP(1.5) = 0";
+        reader.command(COM_QUERY, sql.as_bytes());
+        std::thread::sleep(Duration::from_millis(500));
+        writer.ok(&format!("UPDATE p SET v = v + 1 WHERE i <= {rows}"));
+        let reply = reader.reply().0;
+        assert_eq!(reader.cell("SELECT 1"), "1");
+        reply
+    };
+    // About 1.6 MiB of pages change: within the limit, a quarter of that of all queries.
+    let Reply::Rows { rows, .. } = read_during(&mut writer, 1000) else {
+        panic!("no rows");
+    };
+    let row: Vec<_> = rows[0].iter().map(|c| c.clone().unwrap()).collect();
+    assert_eq!(row, ["2000", "0", "0"]);
+    // The table takes about 3.2 MiB, and all of it changes.
+    let Reply::Err(err) = read_during(&mut writer, 2000) else {
+        panic!("no error");
+    };
+    assert_eq!(err.0, 1412, "{}", err.2);
+    assert_eq!(writer.cell("SELECT SUM(v) FROM p"), "3000");
+}

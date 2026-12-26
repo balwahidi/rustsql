@@ -4908,6 +4908,13 @@ impl SharedCatalog {
         self.max_transaction_bytes.load(Ordering::Relaxed)
     }
 
+    /// Changes how many bytes of replaced pages are kept for running statements.
+    pub(crate) fn set_max_page_history_bytes(&self, bytes: usize) {
+        if let Some(store) = self.lock().persistent_store_mut() {
+            store.pager_mut().set_max_page_history_bytes(bytes);
+        }
+    }
+
     /// Changes how much one transaction may change (`--max-transaction-bytes`).
     pub fn set_max_transaction_bytes(&self, bytes: usize) {
         let max = usize::try_from(crate::storage::tx::MAX_TRANSACTION_BYTES).unwrap_or(usize::MAX);
