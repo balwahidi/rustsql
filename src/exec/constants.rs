@@ -353,6 +353,21 @@ fn is_nullif_value(expr: &Expr<'_>) -> bool {
     }
 }
 
+/// Whether an expression gives a `YEAR` by its type: `YEAR()`, also after a plus sign, as the
+/// `MIN` or `MAX` of it or selected by a subquery.
+pub(super) fn is_year_function(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::FuncCall { name, .. } => name.eq_ignore_ascii_case("YEAR"),
+        ExprKind::UnaryPos(operand) => is_year_function(operand),
+        ExprKind::Aggregate {
+            func: AggFunc::Min | AggFunc::Max,
+            args,
+            ..
+        } => args.first().is_some_and(is_year_function),
+        _ => selected_constant(expr).is_some_and(is_year_function),
+    }
+}
+
 /// What a plus sign or a subquery without tables passes on.
 fn passed_on<'e>(expr: &'e Expr<'e>) -> &'e Expr<'e> {
     match &expr.kind {
