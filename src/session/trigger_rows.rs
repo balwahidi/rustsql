@@ -21,6 +21,8 @@ pub(super) enum NewRows<'s, 'a> {
 
 /// Values of a select list that read user variables.
 pub(super) struct LateValues {
+    /// Assignments of the conditions, which run again for each row before its values.
+    replayed: Vec<Expr<'static>>,
     /// The position of each of them in a row, and its expression. What it takes from the row of
     /// the query is a column of `given`.
     values: Vec<(usize, Expr<'static>)>,
@@ -61,11 +63,23 @@ fn ident(name: Cow<'static, str>, span: Span) -> Ident<'static> {
     }
 }
 
+/// The column of [`GIVEN`] with this number.
+fn given_column(number: usize, span: Span) -> Expr<'static> {
+    let kind = ExprKind::Column {
+        schema: None,
+        table: Some(ident(Cow::Borrowed(GIVEN), span)),
+        column: ident(Cow::Owned(number.to_string()), span),
+    };
+    Expr { kind, span }
+}
+
 /// A query without the values of its select list that read user variables.
 struct Split {
     query: QueryBody<'static>,
     /// The values. In their places are columns with the names [`late_column`] gives.
     values: Vec<Expr<'static>>,
+    /// See [`LateValues::replayed`].
+    replayed: Vec<Expr<'static>>,
     /// How many columns at the end of the select list are for these.
     extra: usize,
 }
@@ -104,18 +118,42 @@ impl Session {
         let QueryBody::Select(select) = query else {
             return None;
         };
+        let merged = var_rows::merge_derived(select);
+        let query = match &merged {
+            Some(select) => &QueryBody::Select(Box::new(select.clone())),
+            None => query,
+        };
+        let select: &SelectStmt<'_> = merged.as_ref().map_or(select, |merged| merged);
         let reads_vars = |item: &SelectProjectionItem<'_>| matches!(item, SelectProjectionItem::Expr { expr, .. } if reads_user_vars(expr));
-        if select.json_table.is_some() || !select.projection.iter().any(reads_vars) {
+        let mut replayed = var_rows::assignments_of_conditions(select);
+        if select.json_table.is_some()
+            || replayed.is_empty() && !select.projection.iter().any(reads_vars)
+        {
             return None;
         }
         let buffering = self.buffering(query, reads_target)?;
+        if !self.reads_row_by_row(select, &buffering) {
+            replayed.clear();
+        }
+        // A variable that is assigned again with the value of the temporary table.
+        let is_reassigned = |expr: &Expr<'_>| {
+            buffering.reassigns
+                && matches!(expr.kind, ExprKind::AssignUserVar { .. })
+                && !any_part(expr, &|part| {
+                    matches!(
+                        part.kind,
+                        ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. }
+                    )
+                })
+        };
         let is_late = |item: &SelectProjectionItem<'_>| {
             matches!(item, SelectProjectionItem::Expr { expr, .. }
-            if reads_user_vars(expr) && !buffering.reads_vars_once(expr) && !self.is_buffered(expr, &buffering))
+            if reads_user_vars(expr) && (is_reassigned(expr)
+                || !buffering.reads_vars_once(expr, self) && !self.is_buffered(expr, &buffering)))
         };
         let is_star =
             |item: &SelectProjectionItem<'_>| !matches!(item, SelectProjectionItem::Expr { .. });
-        let mut select = (**select).clone().into_owned();
+        let mut select = select.clone().into_owned();
         let count = select.projection.len();
         let first_star = select.projection.iter().position(is_star).unwrap_or(count);
         let last_star = select.projection.iter().rposition(is_star);
@@ -174,11 +212,25 @@ impl Session {
                 span: expr.span,
             };
             let mut value = std::mem::replace(expr, null);
-            self.take_given(&mut value, &buffering, &mut given);
+            if is_reassigned(&value) {
+                // The query assigns it, and the row assigns what that gave.
+                let whole = value.clone();
+                if let ExprKind::AssignUserVar { value, .. } = &mut value.kind {
+                    **value = given_column(given.len(), whole.span);
+                }
+                given.push(whole);
+            } else {
+                self.take_given(&mut value, &buffering, &mut given);
+            }
             *alias = Some(ident(Cow::Owned(late_column(values.len())), value.span));
             values.push(value);
         }
-        if values.is_empty() {
+        for assignment in &mut replayed {
+            if let ExprKind::AssignUserVar { value, .. } = &mut assignment.kind {
+                self.take_columns(value, &mut given);
+            }
+        }
+        if values.is_empty() && replayed.is_empty() {
             return None;
         }
         // `HAVING` finds a selected column by its table, too, so there it must not be one.
@@ -201,8 +253,22 @@ impl Session {
         Some(Split {
             query: QueryBody::Select(Box::new(select)),
             values,
+            replayed,
             extra,
         })
+    }
+
+    /// Replaces the columns that `value` names by columns of [`GIVEN`].
+    fn take_columns(&self, value: &mut Expr<'static>, given: &mut Vec<Expr<'static>>) {
+        if matches!(value.kind, ExprKind::Column { .. }) {
+            let column = given_column(given.len(), value.span);
+            given.push(std::mem::replace(value, column));
+            return;
+        }
+        let _ = value.for_each_child_mut::<()>(&mut |child| {
+            self.take_columns(child, given);
+            Ok(())
+        });
     }
 
     /// Replaces the largest parts of `value` that are computed with the rows by columns of
@@ -214,13 +280,8 @@ impl Session {
         given: &mut Vec<Expr<'static>>,
     ) {
         let mut take = |part: &mut Expr<'static>| {
-            let span = part.span;
-            let kind = ExprKind::Column {
-                schema: None,
-                table: Some(ident(Cow::Borrowed(GIVEN), span)),
-                column: ident(Cow::Owned(given.len().to_string()), span),
-            };
-            given.push(std::mem::replace(part, Expr { kind, span }));
+            let column = given_column(given.len(), part.span);
+            given.push(std::mem::replace(part, column));
         };
         match &value.kind {
             ExprKind::NullLit
@@ -239,7 +300,7 @@ impl Session {
             | ExprKind::MatchAgainst { .. } => return take(value),
             _ if !reads_user_vars(value)
                 || self.is_buffered(value, buffering)
-                || buffering.reads_vars_once(value) =>
+                || buffering.reads_vars_once(value, self) =>
             {
                 return take(value);
             }
@@ -308,11 +369,17 @@ impl Session {
             .map(|(number, value)| (place(number), value))
             .collect();
         let late = LateValues {
+            replayed: split.replayed,
             values,
             given: numbered_columns(GIVEN, &columns[width..]),
             width,
         };
-        for (_, value) in &late.values {
+        for value in late
+            .values
+            .iter()
+            .map(|(_, value)| value)
+            .chain(&late.replayed)
+        {
             let needs = self.expr_virtual_schema_needs(value);
             self.with_latest_store(needs, |store, ctx| {
                 validate_dml_set_subquery(store, value, &late.given, Some(GIVEN), ctx, params)
@@ -406,6 +473,11 @@ impl Session {
                     return Ok(None);
                 };
                 let given = row.split_off(late.width);
+                for assignment in &late.replayed {
+                    let ctx = self.make_eval_ctx();
+                    let scope = single_table_scope(&late.given, Some(GIVEN), ctx);
+                    eval_scoped_expr(assignment, &scope, &given, ctx, params, "field list")?;
+                }
                 for (index, value) in &late.values {
                     let column = &schema.columns[targets[*index]];
                     row[*index] = self.eval_late_value(value, late, &given, params, column)?;
