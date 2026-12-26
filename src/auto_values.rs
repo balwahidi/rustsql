@@ -135,6 +135,8 @@ pub(crate) struct Statement {
     pub(crate) last_value: u64,
     /// Whether a row was inserted or changed.
     pub(crate) has_changed: bool,
+    /// Whether the statement is one of a trigger that uses a table, or has run one.
+    has_used_table: bool,
 }
 
 impl Statement {
@@ -267,6 +269,20 @@ impl Statement {
         }
         self.cursor = u128::from(id) + u128::from(series().0);
         true
+    }
+
+    /// A trigger has run a statement that uses a table: InnoDB keeps the number of rows that are
+    /// left for the transaction, and the end of such a statement clears it.
+    pub(crate) fn used_a_table(&mut self) {
+        self.has_used_table = true;
+    }
+
+    /// Goes on after a trigger, which had `of_trigger` to itself.
+    pub(crate) fn after_trigger(&mut self, of_trigger: &Self) {
+        if of_trigger.has_used_table {
+            self.remaining = 0;
+            self.has_used_table = true;
+        }
     }
 
     /// The row that got `id` gets another one: rows after it, which have theirs already, have not

@@ -233,8 +233,7 @@ Found by the random comparisons (`tools/compare`) and left as they are:
   plan MySQL reads row by row, `SQL_BUFFER_RESULT` with a subquery that reads a variable the query
   assigns, and `@v` before a subquery whose derived table assigns it (first row only). Variables
   assigned in `WHERE`, `ON` or `HAVING` are not applied row by row.
-- After some `REPLACE` statements with triggers the next `AUTO_INCREMENT` value is one lower than in
-  MySQL. `LOCK TABLES ... WRITE` does not wait for a transaction whose trigger used the table, and
+- `LOCK TABLES ... WRITE` does not wait for a transaction whose trigger used the table, and
   `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` locks child tables of tables that it only reads.
 
 - `FIELD`, `GREATEST`, `LEAST` and `NULLIF` over a user variable and a column of another collation fail

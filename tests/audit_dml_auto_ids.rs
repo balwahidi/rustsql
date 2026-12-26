@@ -274,6 +274,43 @@ fn the_last_id_is_that_of_mysql() {
     );
 }
 
+/// The same values with triggers, which insert rows of their own.
+#[test]
+fn ids_beside_triggers() {
+    dml_support::check(
+        "ids_beside_triggers",
+        r#"
+        0: CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, u INT UNIQUE, v INT) -> 0
+        0: CREATE TABLE log (id INT PRIMARY KEY AUTO_INCREMENT, n INT) -> 0
+        0: CREATE TRIGGER t_ai AFTER INSERT ON t FOR EACH ROW INSERT INTO log (n) VALUES (NEW.id) -> 0
+        0: CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW SET @seen = CONCAT(@seen, ' ', NEW.id), NEW.v = IF(NEW.u = 99, 1 DIV 0, NEW.v) -> 0
+        0: SET @seen = '' -> 0
+        A: SET @seen = '' -> 0
+        A: INSERT INTO t (u) VALUES (1),(2),(3) -> 3 id=1
+        A: SELECT LAST_INSERT_ID() -> 1
+        A: INSERT INTO t (u) VALUES (4),(1) -> 1062 Duplicate entry '1' for key 't.u'
+        A: SELECT LAST_INSERT_ID() -> 4
+        A: INSERT INTO t (u) VALUES (99) -> 1 id=6
+        A: SELECT LAST_INSERT_ID() -> 6
+        A: INSERT INTO t (u) VALUES (5),(99) -> 1062 Duplicate entry '99' for key 't.u'
+        A: SELECT LAST_INSERT_ID() -> 7
+        A: INSERT INTO t (id,u) VALUES (NULL,6),(30,7),(NULL,8) -> 3 id=9
+        A: REPLACE INTO t (u) VALUES (6),(9) -> 3 id=33
+        A: INSERT INTO t (u) VALUES (10) -> 1 id=35
+        A: REPLACE INTO t (id,u) VALUES (50,10) -> 2 id=50
+        A: REPLACE INTO t (id,u) VALUES (40,10),(NULL,11) -> 3 id=51
+        A: INSERT INTO t (u) VALUES (12) -> 1 id=53
+        A: REPLACE INTO t (u) SELECT 12 UNION ALL SELECT 13 -> 3 id=54
+        A: INSERT IGNORE INTO t (u) VALUES (1),(14),(1),(15) -> 2 | 1062 Duplicate entry '1' for key 't.u' | 1062 Duplicate entry '1' for key 't.u' id=57
+        A: INSERT INTO t (u) VALUES (1),(16) ON DUPLICATE KEY UPDATE v = 5 -> 3 id=61
+        A: INSERT INTO t (u) VALUES (17) -> 1 id=63
+        A: SELECT id, u FROM t ORDER BY id -> 1,1; 2,2; 3,3; 6,99; 30,7; 31,8; 33,6; 34,9; 40,10; 51,11; 54,12; 55,13; 57,14; 58,15; 61,16; 63,17
+        A: SELECT id, n FROM log ORDER BY id -> 1,1; 2,2; 3,3; 5,6; 7,9; 8,30; 9,31; 10,33; 11,34; 12,35; 13,50; 14,40; 15,51; 16,53; 17,54; 18,55; 19,57; 20,58; 21,61; 22,63
+        A: SELECT @seen ->  0 0 0 0 0 0 0 0 0 30 0 0 0 0 50 40 0 0 0 0 0 0 0 0 0 0 0
+        "#,
+    );
+}
+
 /// The rows of one `VALUES` get consecutive values also while other sessions insert into the same
 /// table: clients count them from `LAST_INSERT_ID()`.
 #[test]

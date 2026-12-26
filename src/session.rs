@@ -41760,6 +41760,18 @@ impl Session {
         for s in stmts {
             self.forget_trigger_warnings();
             self.check_row_uses(s)?;
+            let reads_a_table = match s {
+                TriggerStmt::Dml(_) => true,
+                TriggerStmt::Set(items) => items.iter().any(|item| match item {
+                    TriggerSetTarget::UserVar { value, .. }
+                    | TriggerSetTarget::New { value, .. } => expr_has_subquery(value),
+                    TriggerSetTarget::Old { .. } => false,
+                }),
+                TriggerStmt::If { branches, .. } => {
+                    branches.iter().any(|(cond, _)| expr_has_subquery(cond))
+                }
+                TriggerStmt::Signal { .. } => false,
+            };
             match s {
                 TriggerStmt::Set(items) => {
                     for it in items {
@@ -41975,6 +41987,11 @@ impl Session {
                     done?;
                     table_locks.retain_writes(self.active_tx.as_mut());
                 }
+            }
+            if reads_a_table {
+                self.config
+                    .functions
+                    .auto_values(|auto| auto.used_a_table());
             }
         }
         Ok(())

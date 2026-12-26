@@ -712,7 +712,8 @@ impl SessionFunctions {
 
     pub(crate) fn bring_back_insert_ids(&self, aside: InsertIdsAside) {
         let mut data = self.data();
-        data.auto_values = aside.auto_values;
+        let of_trigger = std::mem::replace(&mut data.auto_values, aside.auto_values);
+        data.auto_values.after_trigger(&of_trigger);
         data.last_insert_id = aside.last_insert_id;
         data.shows_argument = false;
     }
