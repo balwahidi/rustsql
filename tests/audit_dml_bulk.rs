@@ -373,6 +373,51 @@ fn old_snapshots_read_rows_that_later_commits_changed() {
 }
 
 #[test]
+fn a_unique_key_over_a_column_that_is_not_assigned_is_checked() {
+    on_both(|sc| {
+        let mut s = session(sc);
+        // A stored column, one that is set on update, and an expression.
+        let tables = [
+            (
+                "g",
+                "(id INT PRIMARY KEY, a INT, b INT AS (a*2) STORED, UNIQUE KEY (b))",
+                "UPDATE g SET a = 2 WHERE id = 1",
+            ),
+            (
+                "m",
+                "(id INT PRIMARY KEY, a INT, ts DATETIME NULL ON UPDATE CURRENT_TIMESTAMP, \
+                 UNIQUE KEY (ts))",
+                "UPDATE m SET a = a + 1",
+            ),
+            (
+                "x",
+                "(id INT PRIMARY KEY, a INT, UNIQUE KEY ((a+1)))",
+                "UPDATE x SET a = 2",
+            ),
+        ];
+        for (name, columns, update) in tables {
+            check(
+                &mut s,
+                &[
+                    (&format!("CREATE TABLE {name} {columns}"), "0/"),
+                    (
+                        &format!("INSERT INTO {name} (id, a) VALUES (1,1), (2,2)"),
+                        "2/Records: 2  Duplicates: 0  Warnings: 0",
+                    ),
+                    // In a transaction, where nothing but the statement checks the keys.
+                    ("BEGIN", "0/"),
+                    (update, "E1062"),
+                    (&format!("SELECT id, a FROM {name} ORDER BY id"), "1,1;2,2"),
+                    ("COMMIT", "0/"),
+                    (update, "E1062"),
+                    (&format!("SELECT id, a FROM {name} ORDER BY id"), "1,1;2,2"),
+                ],
+            );
+        }
+    });
+}
+
+#[test]
 fn a_timestamp_in_the_primary_key_updated_from_another_time_zone() {
     on_stored(|sc| {
         let mut s = session(sc);
