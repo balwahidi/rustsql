@@ -15143,6 +15143,32 @@ fn compare_operands<'a>(
     span: Span,
     digits: impl Fn(usize) -> u8,
 ) -> Result<TriBool, SqlError> {
+    // A strict write must reject a truncated parameter before comparison
+    // converts it to a valid time or year and selects the wrong rows.
+    if ctx.config.functions.strict_writes() {
+        for (expr, value, other) in [(left, &l, &r), (right, &r, &l)] {
+            if matches!(expr.kind, ExprKind::Placeholder(_))
+                && let EvalValue::Text(text) = value
+            {
+                let kind = match other {
+                    EvalValue::Time(_) if convert::time_of_text(text).is_none() => "time",
+                    EvalValue::Year(_) => {
+                        let prefix = convert::number_prefix(text);
+                        if !prefix.rest && !prefix.digits.is_empty() {
+                            continue;
+                        }
+                        "INTEGER"
+                    }
+                    _ => continue,
+                };
+                convert::truncated(
+                    ctx,
+                    format!("Truncated incorrect {kind} value: '{text}'"),
+                    span,
+                )?;
+            }
+        }
+    }
     // Next to a string, date or time a `NULLIF` of a date or time is its text.
     let compared_as_text =
         |v: &EvalValue<'_>| matches!(v, EvalValue::Text(_)) || scan::is_temporal(v);
@@ -15309,7 +15335,11 @@ fn is_between<'a>(
         // constant.
         if matches!(target.kind, ExprKind::Column { .. }) {
             let of_column = |bound: &Expr<'_>, value: &EvalValue<'a>| {
-                if expr_has_any_column(bound) {
+                if expr_has_any_column(bound)
+                    || matches!(v, EvalValue::Year(_))
+                        && matches!(bound.kind, ExprKind::Placeholder(_))
+                        && is_date(value)
+                {
                     None
                 } else {
                     convert::read_as_column(value, &v)

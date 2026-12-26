@@ -229,6 +229,12 @@ pub(super) fn nullif<'a>(
     }
     let [first, second] = [0, 1].map(|i| named(&args[i], call.aliases));
     let (mut x, mut y) = together((first, given.clone()), (second, call.operand(1)?));
+    if matches!(first.kind, ExprKind::Placeholder(_))
+        && let EvalValue::DateTime(micros) = x
+        && matches!(y, EvalValue::Time(_))
+    {
+        x = EvalValue::Time(micros.rem_euclid(MICROS_PER_DAY));
+    }
     let digits = |i: usize| call.arg_types().map_or(0, |types| types[i].fsp);
     conform((first, &mut x), (second, &mut y), ctx, digits);
     reject_invalid_temporal((first, &x), (second, &y), ctx)?;

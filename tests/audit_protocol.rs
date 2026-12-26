@@ -563,6 +563,59 @@ fn parameter(literal: &str) -> (u8, Vec<u8>) {
     (code, [&[value.len() as u8][..], &value].concat())
 }
 
+fn execute_one(client: &mut Client, id: u32, literal: &str) -> Reply {
+    let (code, value) = parameter(literal);
+    let mut execute = id.to_le_bytes().to_vec();
+    execute.extend([0, 1, 0, 0, 0, 0, 1, code, 0]);
+    execute.extend(value);
+    client.command(COM_STMT_EXECUTE, &execute);
+    client.reply().0
+}
+
+#[test]
+fn strict_prepared_predicates_fail_without_partial_writes() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, dt DATETIME, y YEAR)");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-05 12:30:00',2024),(2,'2024-01-06',2024)");
+    for (predicate, value) in [
+        (
+            "id=1 OR dt BETWEEN TIMESTAMP '2024-01-05 10:00:00' AND ?",
+            "-10000",
+        ),
+        ("id=1 OR dt >= ?", "99999999"),
+        ("CAST(dt AS TIME) IN (?)", "'2024-01-05'"),
+        ("y = ?", "'10:00:00'"),
+        ("y IN (?, 20240105, '240105')", "'10:00:00'"),
+    ] {
+        let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
+        let reply = execute_one(&mut client, id, value);
+        assert!(
+            matches!(reply, Reply::Err(ServerError(1292, ..))),
+            "{predicate}: {reply:?}"
+        );
+        assert_eq!(
+            client.cell("SELECT GROUP_CONCAT(id ORDER BY id) FROM t"),
+            "1,2"
+        );
+    }
+    for (predicate, value) in [
+        ("id < 0 AND dt > ?", "-10000"),
+        ("? NOT BETWEEN y AND NULL", "'100000'"),
+        ("y BETWEEN ? AND dt", "DATE'2024-01-05'"),
+        ("NULLIF(?, TIME(dt)) >= dt", "DATETIME'2024-01-05 12:30:00'"),
+    ] {
+        let (id, _) = prepare(&mut client, &format!("DELETE FROM t WHERE {predicate}"));
+        let reply = execute_one(&mut client, id, value);
+        assert!(matches!(reply, Reply::Ok { .. }), "{predicate}: {reply:?}");
+        assert_eq!(
+            client.cell("SELECT GROUP_CONCAT(id ORDER BY id) FROM t"),
+            "1,2",
+            "{predicate}"
+        );
+    }
+}
+
 #[test]
 fn zero_in_a_prepared_date_update_does_not_erase_rows() {
     let server = server();
@@ -579,16 +632,8 @@ fn zero_in_a_prepared_date_update_does_not_erase_rows() {
         ("CASE WHEN id=2 THEN ? ELSE d END", false),
     ] {
         let (id, _) = prepare(&mut client, &format!("UPDATE t SET d={expr}"));
-        let execute = |client: &mut Client, zero: &str| {
-            let (code, value) = parameter(zero);
-            let mut execute = id.to_le_bytes().to_vec();
-            execute.extend([0, 1, 0, 0, 0, 0, 1, code, 0]);
-            execute.extend(value);
-            client.command(COM_STMT_EXECUTE, &execute);
-            client.reply().0
-        };
         for zero in ["0", "0.0", "0e0"] {
-            let reply = execute(&mut client, zero);
+            let reply = execute_one(&mut client, id, zero);
             if succeeds {
                 assert!(
                     matches!(reply, Reply::Ok { .. }),
@@ -619,7 +664,7 @@ fn zero_in_a_prepared_date_update_does_not_erase_rows() {
                 "'0000-00-00'",
             ] {
                 client.ok("BEGIN");
-                let reply = execute(&mut client, zero);
+                let reply = execute_one(&mut client, id, zero);
                 assert!(
                     matches!(reply, Reply::Ok { .. }),
                     "{expr} {zero}: {reply:?}"

@@ -34,7 +34,7 @@
 //! date next to a number is the number of its digits, and a whole `DOUBLE` next to an integer
 //! column is that integer. Where the other operands of a comparison are of different kinds (a
 //! date and a number, a date and a time), the values are read as they are. Results of `CASE`, `IF` and the like still read whole dates as dates.
-//! For a `BETWEEN` of dates see `dates_of_parameters`.
+//! For a `BETWEEN` of dates see `compares_each_bound`.
 //!
 //! In a strict session a statement that stores rows fails for a string that is not wholly a value
 //! of its type, where it reads it. Such a string stays as it is.
@@ -127,7 +127,8 @@ enum Place {
     NullSafe,
     /// `<`, `<=`, `>` or `>=`, and what a `BETWEEN` compares.
     Order,
-    /// The bounds of a `BETWEEN`.
+    /// The target and bounds of a `BETWEEN`.
+    Target,
     Low,
     High,
     /// An item of an `IN` list.
@@ -298,6 +299,8 @@ fn year(value: &Value, place: Place) -> Option<Value> {
     };
     let is_year = |n: i64| n == 0 || (1901..=2155).contains(&n);
     let year = match place {
+        // BETWEEN compares its target directly, without packing a year.
+        Place::Target => n,
         Place::Low | Place::High if n < 0 && !matches!(value, Value::Text(_)) => i64::MAX,
         Place::Low | Place::High if !(0..=2155).contains(&n) || is_year(n) => n,
         Place::Low | Place::High => NO_YEAR,
@@ -424,6 +427,8 @@ impl ParamType {
                 return;
             }
             Reads::Compared(place) => Some(place),
+            // NULLIF returns its first argument, not its comparison value.
+            Reads::Nullif if matches!(value, Value::DateTime(_)) => return,
             Reads::Nullif if matches!(self.kind, ParamKind::Date | ParamKind::DateTime) => {
                 if let Some(date) = date_of(ParamKind::Date, None, value) {
                     *value = date;
@@ -433,6 +438,20 @@ impl ParamType {
             Reads::Nullif => None,
         };
         if strict && self.cannot_read(value) {
+            return;
+        }
+        // Defer the error to evaluation: a predicate that is never reached
+        // must not fail the statement. Like invalid text, keep the digits
+        // available for the date conversion instead of binding SQL NULL.
+        if strict
+            && !again
+            && matches!(self.kind, ParamKind::Date | ParamKind::DateTime)
+            && let Some(place) = place
+            && !matches!(value, Value::Text(_))
+            && let Some(n) = number(value)
+        {
+            *value = date_of(self.kind, Some(place), value)
+                .unwrap_or_else(|| Value::Text(n.to_string()));
             return;
         }
         if let Some(converted) = self.converted(place, value, again) {
@@ -548,7 +567,10 @@ impl ParamType {
                 time_of(value).is_none()
                     || crate::temporal::parse_time(text).is_none_or(|t| t.truncated)
             }
-            ParamKind::Integer { .. } | ParamKind::Decimal | ParamKind::Double => {
+            ParamKind::Integer { .. }
+            | ParamKind::Decimal
+            | ParamKind::Double
+            | ParamKind::Year => {
                 let prefix = convert::number_prefix(text);
                 prefix.rest || prefix.digits.is_empty()
             }
@@ -578,7 +600,9 @@ pub(super) fn has_no_bound(column: ColumnType, value: &EvalValue<'_>) -> bool {
         (_, EvalValue::Null) => false,
         (ColumnType::Time, EvalValue::Time(time)) => *time == NO_TIME,
         // A year compares as YYYY-00-00, not as the year extracted from the parameter.
-        (ColumnType::Year, EvalValue::Date(_) | EvalValue::DateTime(_)) => true,
+        (ColumnType::Year, EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Text(_)) => {
+            true
+        }
         (ColumnType::Date, _) if convert::has_time_of_day(value) => true,
         (ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp, _) => {
             matches!(value, EvalValue::Time(_)) || convert::is_nowhere_among_dates(value)
@@ -1011,7 +1035,11 @@ impl Context<'_, '_> {
             ExprKind::Between {
                 expr, low, high, ..
             } => {
-                self.compare(&[(expr, Place::Order), (low, Place::Low), (high, Place::High)]);
+                self.compare(&[
+                    (expr, Place::Target),
+                    (low, Place::Low),
+                    (high, Place::High),
+                ]);
             }
             ExprKind::InList { expr, list, .. } => {
                 let place = match list.len() {
