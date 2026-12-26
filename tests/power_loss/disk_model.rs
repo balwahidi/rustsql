@@ -18,16 +18,15 @@
 //! - An operation that has not ended at the cut may have happened in part; a sync that has not
 //!   ended made nothing durable.
 
-// Until the harness uses it.
-#![allow(dead_code)]
-
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rustsql::storage::disk::{self, DiskObserver, FileId, Go, Observing, Op};
 
@@ -117,9 +116,56 @@ impl Event {
     }
 }
 
+/// The bytes of a file, with their hash so that equal images are found without reading them
+/// again.
+#[derive(Debug, Clone)]
+pub struct Content {
+    bytes: Arc<Vec<u8>>,
+    hash: u64,
+}
+
+impl Content {
+    fn new(bytes: Arc<Vec<u8>>) -> Self {
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Content {
+            hash: hasher.finish(),
+            bytes,
+        }
+    }
+}
+
+impl Default for Content {
+    fn default() -> Self {
+        Content::new(Arc::default())
+    }
+}
+
+impl std::ops::Deref for Content {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.bytes
+    }
+}
+
+impl PartialEq for Content {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.bytes == other.bytes
+    }
+}
+
+impl Eq for Content {}
+
+impl Hash for Content {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Node {
-    File(Arc<Vec<u8>>),
+    File(Content),
     Dir(BTreeMap<String, NodeId>),
 }
 
@@ -153,8 +199,8 @@ impl Tree {
                 self.nodes.push(Node::Dir(BTreeMap::new()));
                 self.read_into(&entry.path(), child, ids)?;
             } else {
-                self.nodes
-                    .push(Node::File(Arc::new(fs::read(entry.path())?)));
+                let content = Content::new(Arc::new(fs::read(entry.path())?));
+                self.nodes.push(Node::File(content));
                 ids.insert(FileId::of(&metadata), child);
             }
             match &mut self.nodes[node] {
@@ -194,7 +240,10 @@ struct Recording {
 }
 
 /// Observes a directory and writes down what happens below it.
-pub struct Recorder(Mutex<Recording>);
+pub struct Recorder {
+    recording: Mutex<Recording>,
+    sync_delay_us: AtomicU64,
+}
 
 impl Recorder {
     /// Starts to record what happens below `root`, which has to exist and be canonical. What is
@@ -208,20 +257,31 @@ impl Recorder {
     fn new(root: &Path) -> Self {
         let mut ids = HashMap::new();
         let initial = Tree::read(root, &mut ids).expect("read the directory");
-        Recorder(Mutex::new(Recording {
-            root: root.to_path_buf(),
-            live: initial.clone(),
-            initial,
-            events: Vec::new(),
-            ids,
-            started: HashMap::new(),
-            errors: Vec::new(),
-            active: true,
-        }))
+        Recorder {
+            recording: Mutex::new(Recording {
+                root: root.to_path_buf(),
+                live: initial.clone(),
+                initial,
+                events: Vec::new(),
+                ids,
+                started: HashMap::new(),
+                errors: Vec::new(),
+                active: true,
+            }),
+            sync_delay_us: AtomicU64::new(0),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Recording> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.recording
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes each sync of a file take at least `delay` from now on.
+    pub fn slow_syncs(&self, delay: Duration) {
+        self.sync_delay_us
+            .store(delay.as_micros() as u64, Ordering::Relaxed);
     }
 
     /// The workload is about to do step `step`.
@@ -303,7 +363,7 @@ impl Recording {
         Some(match *op {
             Op::Create { path, .. } => {
                 let (dir, name) = self.entry(path)?;
-                let node = self.new_node(Node::File(Arc::default()));
+                let node = self.new_node(Node::File(Content::default()));
                 Action::Create { dir, name, node }
             }
             Op::Write {
@@ -394,6 +454,11 @@ impl DiskObserver for Recorder {
                 None => recording.errors.push(format!("unknown file: {op:?}")),
             }
         }
+        drop(recording);
+        let delay = self.sync_delay_us.load(Ordering::Relaxed);
+        if delay > 0 && matches!(op, Op::Sync { .. }) {
+            std::thread::sleep(Duration::from_micros(delay));
+        }
         Ok(Go::All)
     }
 
@@ -427,8 +492,66 @@ pub struct Recorded {
     pub events: Vec<Event>,
 }
 
+impl Recorded {
+    /// The operations before `position`, at most `last` of them, one line each.
+    pub fn describe(&self, position: usize, last: usize) -> String {
+        let mut lines = Vec::new();
+        let mut ended = BTreeSet::new();
+        for (index, event) in self.events[..position].iter().enumerate().rev() {
+            let line = match event {
+                Event::Start { seq, action } => {
+                    let open = if ended.contains(seq) {
+                        ""
+                    } else {
+                        "  (in flight)"
+                    };
+                    format!("    {index}: {}{open}", action.describe())
+                }
+                Event::End { seq, ok, .. } => {
+                    ended.insert(*seq);
+                    match ok {
+                        true => continue,
+                        false => format!("    {index}: the last one failed"),
+                    }
+                }
+                Event::Begin(step) => format!("    {index}: step {step} begins"),
+                Event::Confirm(step) => format!("    {index}: step {step} is confirmed"),
+            };
+            lines.push(line);
+            if lines.len() == last {
+                break;
+            }
+        }
+        lines.reverse();
+        lines.join("\n")
+    }
+}
+
+impl Action {
+    pub fn describe(&self) -> String {
+        match self {
+            Action::Create { name, .. } => format!("create {name}"),
+            Action::Write {
+                path, offset, data, ..
+            } => format!("write {path} @{offset} +{}", data.len()),
+            Action::SetLen { path, len, .. } => format!("set_len {path} {len}"),
+            Action::Sync {
+                path, data_only, ..
+            } => {
+                let call = if *data_only { "fdatasync" } else { "fsync" };
+                format!("{call} {path}")
+            }
+            Action::SyncDir { path, .. } => format!("sync_dir {path}"),
+            Action::Rename { from, to, .. } => format!("rename {} {}", from.1, to.1),
+            Action::Remove { name, .. } => format!("remove {name}"),
+            Action::Mkdir { name, .. } => format!("mkdir {name}"),
+        }
+    }
+}
+
 /// A sync, as given to the filter of [`Replay::forget_syncs`].
 #[derive(Debug)]
+#[allow(dead_code)]
 pub struct SyncInfo<'a> {
     /// What the file or directory (`.` is the root) was called.
     pub path: &'a str,
@@ -463,7 +586,7 @@ struct NameChange {
 
 #[derive(Debug, Clone, Default)]
 struct FileState {
-    durable: Arc<Vec<u8>>,
+    durable: Content,
     pending: Vec<(usize, Change)>,
 }
 
@@ -539,7 +662,7 @@ impl Rng {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Image {
     /// Paths below the root; `None` is a directory. A directory comes before what is in it.
-    pub entries: BTreeMap<String, Option<Arc<Vec<u8>>>>,
+    pub entries: BTreeMap<String, Option<Content>>,
     /// Something that was not durable is missing from it.
     pub dropped: bool,
     /// Some write is there in part.
@@ -555,7 +678,7 @@ impl Image {
     }
 
     pub fn file(&self, path: &str) -> Option<&[u8]> {
-        self.entries.get(path)?.as_deref().map(Vec::as_slice)
+        Some(self.entries.get(path)?.as_ref()?.as_slice())
     }
 
     /// Makes `dir` hold exactly this image.
@@ -705,10 +828,11 @@ impl<'a> Replay<'a> {
                 let file = self.state.files.entry(*node).or_default();
                 let done = file.pending.partition_point(|(order, _)| *order < start);
                 if done > 0 {
-                    let content = Arc::make_mut(&mut file.durable);
+                    let mut content = file.durable.to_vec();
                     for (_, change) in file.pending.drain(..done) {
-                        apply_change(content, &change);
+                        apply_change(&mut content, &change);
                     }
+                    file.durable = Content::new(Arc::new(content));
                 }
             }
             Action::SyncDir { dir, path } => self.sync_dir(*dir, path, start),
@@ -865,13 +989,6 @@ impl<'a> Replay<'a> {
         state
     }
 
-    /// Whether anything is not durable here.
-    pub fn has_volatile(&self) -> bool {
-        !self.in_flight.is_empty()
-            || self.state.files.values().any(|f| !f.pending.is_empty())
-            || self.state.dirs.values().any(|d| !d.pending.is_empty())
-    }
-
     /// One directory that a cut here may leave. `seed` matters for the random patterns and for
     /// writes of one sector that are torn.
     pub fn image(&self, pattern: Pattern, rule: Rule, seed: u64) -> Image {
@@ -904,11 +1021,11 @@ impl<'a> Replay<'a> {
             let content = if file.pending.is_empty() {
                 file.durable.clone()
             } else {
-                Arc::new(match pattern {
+                Content::new(Arc::new(match pattern {
                     Pattern::Random512 => random_content(file, SECTOR, &mut rng, &mut image),
                     Pattern::Random4096 => random_content(file, 4096, &mut rng, &mut image),
                     _ => chosen_content(file, pattern, &keeps, &mut rng, &mut image),
-                })
+                }))
             };
             contents.insert(*node, content);
         }
@@ -1177,23 +1294,11 @@ fn random_content(file: &FileState, unit: usize, rng: &mut Rng, image: &mut Imag
     content
 }
 
-/// The files of `image` whose content differs from `other`, for messages.
-pub fn differences(image: &Image, other: &Image) -> Vec<String> {
-    let paths: BTreeSet<&String> = image.entries.keys().chain(other.entries.keys()).collect();
-    paths
-        .into_iter()
-        .filter(|path| image.entries.get(*path) != other.entries.get(*path))
-        .cloned()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Seek, SeekFrom, Write};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use rustsql::storage::disk::File;
+    use std::io::{Seek, SeekFrom, Write};
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
 

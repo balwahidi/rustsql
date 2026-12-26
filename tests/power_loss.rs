@@ -1,6 +1,41 @@
 //! Proves that no committed data is lost when the power fails: workloads run with the real
 //! storage code on real files while every file operation is recorded, and from the recording
-//! disks are built as a power cut could have left them.
+//! disks are built as a power cut could have left them. `power_loss/harness.rs` says how to add
+//! a workload and how to run longer.
+#![cfg(unix)]
 
 #[path = "power_loss/disk_model.rs"]
 mod disk_model;
+#[path = "power_loss/harness.rs"]
+mod harness;
+#[path = "power_loss/sql.rs"]
+mod sql;
+#[path = "power_loss/workloads.rs"]
+mod workloads;
+
+use harness::assert_no_loss;
+
+#[test]
+fn autocommit() {
+    assert_no_loss(&workloads::AUTOCOMMIT);
+}
+
+#[test]
+fn group_commit() {
+    assert_no_loss(&workloads::GROUP_COMMIT);
+}
+
+#[test]
+fn large_transaction() {
+    assert_no_loss(&workloads::LARGE_TRANSACTION);
+}
+
+#[test]
+fn checkpoint() {
+    assert_no_loss(&workloads::CHECKPOINT);
+}
+
+#[test]
+fn creation() {
+    assert_no_loss(&workloads::CREATION);
+}
