@@ -964,6 +964,12 @@ fn zero_in_a_prepared_date_update_does_not_erase_rows() {
                 "0",
                 "'0000-00-00'",
                 "DATE'2020-01-01'",
+                "'100000'",
+                "100000.5",
+                "'2024-00-00'",
+                "20240100",
+                "'000000'",
+                "'2023-12-31 23:59:59.999999'",
                 "'0'",
                 "'0000-00-00'",
             ] {
@@ -986,6 +992,19 @@ fn zero_in_a_prepared_date_update_does_not_erase_rows() {
                 );
                 client.ok("ROLLBACK");
             }
+            client.ok("BEGIN");
+            client.ok("UPDATE t SET d='1970-01-02' WHERE id=2");
+            // 100000 means 2010-00-00, which would win for the second row.
+            // Reject the unsupported date without overwriting either row.
+            assert!(matches!(
+                execute_one(&mut client, id, "'100000'"),
+                Reply::Err(ServerError(1292, ..))
+            ));
+            assert_eq!(
+                client.cell("SELECT GROUP_CONCAT(IFNULL(d,'NULL') ORDER BY id) FROM t"),
+                "2024-01-01,1970-01-02,NULL"
+            );
+            client.ok("ROLLBACK");
             client.ok("SET sql_mode=DEFAULT");
         }
     }

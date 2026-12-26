@@ -700,7 +700,7 @@ pub(super) fn place_of_number(number: &EvalValue<'_>) -> Option<i64> {
     moment_at(number)
 }
 
-fn exact_moment(number: &EvalValue<'_>) -> Option<i64> {
+pub(super) fn exact_moment(number: &EvalValue<'_>) -> Option<i64> {
     moment_from(number, Reading::Value)
 }
 

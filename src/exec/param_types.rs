@@ -215,6 +215,7 @@ fn date_of(kind: ParamKind, place: Option<Place>, value: &Value) -> Option<Value
                 _ => end,
             },
             None => match value {
+                Value::Text(text) if place.is_none() => convert::parse_moment(text)?.micros,
                 Value::Text(text) => convert::compared_moment(text)?.micros,
                 value => {
                     let n = number(value)?;
@@ -224,7 +225,9 @@ fn date_of(kind: ParamKind, place: Option<Place>, value: &Value) -> Option<Value
                     } else {
                         value_to_eval(value)
                     };
-                    if n.trunc() == 0.0 {
+                    if place.is_none() {
+                        convert::exact_moment(&value)?
+                    } else if n.trunc() == 0.0 {
                         i64::MIN
                     } else {
                         convert::place_of_number(&value)?
@@ -233,10 +236,6 @@ fn date_of(kind: ParamKind, place: Option<Place>, value: &Value) -> Option<Value
             },
         },
     };
-    // A result shows no date with a zero month or day.
-    if place.is_none() && !convert::is_moment(micros) {
-        return None;
-    }
     let is_day = micros != i64::MIN && micros.rem_euclid(MICROS_PER_DAY) == 0;
     Some(if kind == ParamKind::Date && is_day {
         Value::Date(micros.div_euclid(MICROS_PER_DAY) as i32)
@@ -477,20 +476,30 @@ impl ParamType {
             return;
         }
         if let Some(converted) = self.converted(place, value, again) {
-            // A zero date can lose a comparison (GREATEST(0, d)), but SQL NULL
-            // would poison the entire result. Let the destination validate it.
-            if converted == Value::Null
-                && place.is_none()
-                && (strict
-                    || matches!(self.kind, ParamKind::Date | ParamKind::DateTime)
-                        && match value {
-                            Value::Text(text) => {
-                                convert::compared_moment(text).is_some_and(|m| m.micros == i64::MIN)
-                            }
-                            _ => number(value) == Some(0.0),
-                        })
-            {
-                return;
+            // A date with a zero part still has a place in GREATEST/LEAST.
+            // Preserve the operand, not a synthetic instant or SQL NULL.
+            if converted == Value::Null && place.is_none() {
+                if matches!(self.kind, ParamKind::Date | ParamKind::DateTime)
+                    && date_of(self.kind, Some(Place::Item), value).is_some()
+                {
+                    // Expand YYMMDD so 100000 sorts as 2010-00-00 rather
+                    // than before 1970. A selected zero date cannot be stored.
+                    let text = match value {
+                        Value::Text(text) => text.trim().to_owned(),
+                        _ => number(value).unwrap_or_default().trunc().to_string(),
+                    };
+                    if matches!(text.len(), 6 | 8)
+                        && text.bytes().all(|b| b.is_ascii_digit())
+                        && let Some(d) = crate::temporal::parse_datetime(&text)
+                    {
+                        let year = if text == "000000" { 0 } else { d.year };
+                        *value = Value::Text(format!("{year:04}-{:02}-{:02}", d.month, d.day));
+                    }
+                    return;
+                }
+                if strict {
+                    return;
+                }
             }
             *value = converted;
         }
