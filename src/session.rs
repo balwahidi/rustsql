@@ -27569,10 +27569,8 @@ fn stage_one_insert_row<'a>(
     alloc_auto_inc: &mut impl FnMut(usize) -> Result<u64, SqlError>,
     observe_explicit: &mut impl FnMut(u64),
 ) -> Result<StagedInsertEntry, SqlError> {
-    let mut col_present = vec![false; schema.columns.len()];
-    for &idx in target_indices {
-        col_present[idx] = true;
-    }
+    // Asked last where it is asked: a vector of flags for every row costs more.
+    let is_named = |idx: usize| target_indices.contains(&idx);
     let mut row: Vec<Value> = (0..schema.columns.len())
         .map(|idx| {
             let col = &schema.columns[idx];
@@ -27583,7 +27581,7 @@ fn stage_one_insert_row<'a>(
                 ))
             } else if let Some(def) = schema.column_default(idx) {
                 def.into_owned()
-            } else if !col_present[idx] && has_implicit_default(col) {
+            } else if has_implicit_default(col) && !is_named(idx) {
                 omitted_default(col).unwrap_or(Value::Null)
             } else {
                 Value::Null
@@ -27685,7 +27683,7 @@ fn stage_one_insert_row<'a>(
         }
     }
 
-    fill_default_exprs(schema, &mut row, |idx| col_present[idx], row_num, ctx)?;
+    fill_default_exprs(schema, &mut row, is_named, row_num, ctx)?;
     if schema.has_generated_column() {
         compute_inserted_columns(schema, &mut row, ctx.config)?;
     }
