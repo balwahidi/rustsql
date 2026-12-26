@@ -2921,7 +2921,7 @@ impl<'c> Compiler<'c> {
                 list,
                 negated,
             } => {
-                if self.depends_on_use(value) {
+                if self.depends_on_use(value) || choices::is_nullif(value) {
                     return self
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));

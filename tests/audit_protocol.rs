@@ -1155,6 +1155,16 @@ fn parameters_next_to_dates_and_times() {
     // Each statement gives one string.
     let cases: &[(&str, &[&str], &str)] = &[
         (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d BETWEEN -10000 AND ?",
+            &["'10:00:00'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d BETWEEN -10000 AND ?",
+            &["'24:01:05'"],
+            "1,2",
+        ),
+        (
             "SELECT GROUP_CONCAT(CONCAT_WS(',', IFNULL(d IN (?,?), 'N'), IFNULL(d IN (?,?), 'N')) ORDER BY id) FROM t",
             &["0", "''", "20240105", "''"],
             "0,1,0,0,0,0,N,N",

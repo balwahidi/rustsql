@@ -260,6 +260,13 @@ pub(super) fn nullif<'a>(
     }
     let [first, second] = [0, 1].map(|i| named(&args[i], call.aliases));
     let (mut x, mut y) = together((first, given.clone()), (second, call.operand(1)?));
+    if has_nullif_branch(first)
+        && constants::is_year_function(second)
+        && let EvalValue::Text(text) = &x
+        && let Some(moment) = convert::compared_moment(text)
+    {
+        x = convert::temporal_number(&EvalValue::DateTime(moment.micros));
+    }
     if matches!(first.kind, ExprKind::Placeholder(_))
         && let EvalValue::DateTime(micros) = x
         && matches!(y, EvalValue::Time(_))
@@ -1162,6 +1169,10 @@ pub(super) fn is_read_by_use(expr: &Expr<'_>) -> bool {
 
 pub(super) fn is_nullif(expr: &Expr<'_>) -> bool {
     value_of_nullif(expr).is_some()
+}
+
+pub(super) fn has_nullif_branch(expr: &Expr<'_>) -> bool {
+    is_choice(expr) && branches(expr).into_iter().any(is_nullif)
 }
 
 /// Whether MySQL types what `expr` gives as a string although it can be a date or time: a `NULLIF`

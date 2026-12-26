@@ -59,6 +59,26 @@ fn check(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn nullif_in_lists_and_choices_preserves_the_selected_branch() {
+    check(&[
+        ("CREATE TABLE t(d DATE, dt DATETIME(3), tm TIME)", "OK 0"),
+        (
+            "INSERT INTO t VALUES ('1970-01-02','2024-01-05','12:30:00')",
+            "OK 1",
+        ),
+        (
+            "SELECT NULLIF(dt,tm) IN (20240105100000,'','2024-01-05 00:00:00'), NULLIF(dt,tm) IN ('','2024-01-05 00:00:00.000') FROM t",
+            "0|1",
+        ),
+        ("SELECT IF(1,d,+NULLIF(dt,tm)) FROM t", "1970-01-02"),
+        (
+            "SELECT NULLIF(CASE WHEN 0 THEN dt ELSE NULLIF(d,tm) END,YEAR(d)) FROM t",
+            "1970-01-02",
+        ),
+    ]);
+}
+
+#[test]
 fn nullif_keeps_calendar_digits_in_numeric_choices_and_date_arithmetic() {
     check(&[
         ("CREATE TABLE t(d DATE, dt DATETIME)", "OK 0"),

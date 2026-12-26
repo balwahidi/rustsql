@@ -11207,7 +11207,10 @@ fn infer_common_type(
             all_not_null = false;
         }
         // Beside others MySQL takes a `NULLIF` of a date or time for a string.
-        if exprs.len() > 1 && choices::is_nullif(e) && scan::is_temporal_type(ct) {
+        if exprs.len() > 1
+            && choices::is_nullif(choices::selected(e, None))
+            && scan::is_temporal_type(ct)
+        {
             ct = ColumnType::Varchar(26);
         }
         non_null_types.push(ct);
@@ -12104,6 +12107,11 @@ fn infer_expr_type(
                 infer_expr_type(base, scope, store, outer, ctes, ctx, params, depth)?;
             let _ = infer_expr_type(amount, scope, store, outer, ctes, ctx, params, depth)?;
             let out_ct = match base_ct {
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                    if choices::is_nullif(base) =>
+                {
+                    ColumnType::Char(29)
+                }
                 ColumnType::Date if !unit.has_time_field() => ColumnType::Date,
                 ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
                     ColumnType::DateTime
@@ -14689,6 +14697,17 @@ fn eval_bool_with_upsert(
                 && listed::compares_as_moments(compared, list, &|e| {
                     operand_type(e, scope, ctx, params, subq.as_deref())
                 });
+            let text_nullif = list.len() > 1
+                && choices::is_nullif(compared)
+                && list.iter().all(|e| {
+                    matches!(
+                        e.kind,
+                        ExprKind::IntLit(_)
+                            | ExprKind::DecLit(_)
+                            | ExprKind::StrLit(_)
+                            | ExprKind::NullLit
+                    )
+                });
             for item in list {
                 let (iv, number) = match compared_value.number_first(item, &mut subq)? {
                     Some((iv, number)) => (iv, Some(number)),
@@ -14743,6 +14762,24 @@ fn eval_bool_with_upsert(
                         let item = choices::named(item, aliases);
                         let subq = subq.as_deref();
                         exact_time::fraction_digits(item, scope, aliases, ctx, params, subq)
+                    });
+                }
+                let item = if list.len() == 1 {
+                    choices::named_beside(item, target, aliases)
+                } else {
+                    item
+                };
+                let mut v = v;
+                if text_nullif && scan::is_temporal(&v) && convert::is_string(&iv) {
+                    listed::as_column_text(&mut v, || {
+                        exact_time::fraction_digits(
+                            target,
+                            scope,
+                            aliases,
+                            ctx,
+                            params,
+                            subq.as_deref(),
+                        )
                     });
                 }
                 let eq = equals_item(
@@ -15258,6 +15295,28 @@ fn is_between<'a>(
     if matches!(v, EvalValue::Null) {
         return Ok(TriBool::Unknown);
     }
+    // After reprepare a numeric bound can force a TIME range to compare as numbers.
+    if matches!(target.kind, ExprKind::Column { .. })
+        && matches!(v, EvalValue::Time(_))
+        && matches!(low.kind, ExprKind::Placeholder(_))
+        && matches!(high.kind, ExprKind::Placeholder(_))
+        && convert::is_plain_number(&hi)
+        && matches!(lo, EvalValue::Text(_))
+    {
+        v = convert::temporal_number(&v);
+    }
+    // A DATETIME parameter beside a TIME column contributes the clock
+    // only when the opposite bound is a numeric literal.
+    if matches!(v, EvalValue::Time(_)) && matches!(target.kind, ExprKind::Column { .. }) {
+        for (expr, bound, opposite) in [(low, &mut lo, high), (high, &mut hi, low)] {
+            if matches!(expr.kind, ExprKind::Placeholder(_))
+                && matches!(opposite.kind, ExprKind::IntLit(_) | ExprKind::DecLit(_))
+                && let EvalValue::DateTime(us) = bound
+            {
+                *bound = EvalValue::Time(us.rem_euclid(MICROS_PER_DAY));
+            }
+        }
+    }
     if ctx.config.functions.strict_writes()
         && matches!(target.kind, ExprKind::Column { .. })
         && (matches!(v, EvalValue::Year(_)) || convert::is_plain_number(&v))
@@ -15354,7 +15413,9 @@ fn is_between<'a>(
     }
     // A date string types the opposite parameter at bind time. If a
     // reprepare left a number there, do not turn it into SQL NULL again.
-    if is_date(&v) && matches!(target.kind, ExprKind::Column { .. }) {
+    if is_date(&v)
+        && (matches!(target.kind, ExprKind::Column { .. }) || choices::is_extremum_call(target))
+    {
         // A valid numeric date parameter still denotes a date beside a
         // string-valued row expression; do not parse the row as a DOUBLE.
         let read = |expr: &Expr<'_>, value: &mut EvalValue<'a>, other: &EvalValue<'_>| {
@@ -15368,6 +15429,8 @@ fn is_between<'a>(
         };
         read(low, &mut lo, &hi);
         read(high, &mut hi, &lo);
+    }
+    if is_date(&v) && matches!(target.kind, ExprKind::Column { .. }) {
         let date_bound = |expr: &Expr<'_>, value: &EvalValue<'_>| {
             matches!(expr.kind, ExprKind::Placeholder(_))
                 && convert::is_plain_number(value)
@@ -15640,6 +15703,7 @@ fn conform<'a>(
     // unlike a bare date column which compares by calendar year.
     let numeric_date = |e: &Expr<'_>| {
         choices::is_nullif(e)
+            || choices::has_nullif_branch(e)
             || matches!(&e.kind, ExprKind::DateAddSub {base, ..} if choices::is_nullif(base))
     };
     if numeric_date(left.0)
@@ -15798,6 +15862,27 @@ fn compares_each_bound(
     let count = operands.iter().filter(|o| is_bound(o)).count();
     if count == 0 || count == operands.len() {
         return false;
+    }
+    // Negative numbers cannot denote dates, but they do not turn a
+    // valid text parameter on the other side into a number.
+    if matches!(operands[0].1, EvalValue::Date(_))
+        && matches!(operands[1].1, EvalValue::Int(n) if *n < 0)
+        && is_bound(&operands[2])
+        && matches!(operands[2].1, EvalValue::Text(text) if convert::compared_moment(text).is_some())
+    {
+        return true;
+    }
+    if matches!(
+        operands[0].0.kind,
+        ExprKind::Cast {
+            target: CastType::DateTime(_),
+            ..
+        }
+    ) && is_bound(&operands[2])
+        && matches!(operands[2].1, EvalValue::Time(_))
+        && matches!(operands[1].1, EvalValue::Text(_))
+    {
+        return true;
     }
     // A NULLIF branch can make a datetime choice text. Mixed temporal
     // parameters still compare with the result separately: promoting
