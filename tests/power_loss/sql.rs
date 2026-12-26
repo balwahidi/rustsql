@@ -61,6 +61,9 @@ pub fn row_fact(values: &[&str]) -> String {
 struct Index {
     name: String,
     columns: Vec<String>,
+    fulltext: bool,
+    /// Of the first part, if that is not a column.
+    expression: Option<String>,
 }
 
 fn indexes(session: &mut Session, table: &str) -> Result<Vec<Index>, String> {
@@ -73,6 +76,8 @@ fn indexes(session: &mut Session, table: &str) -> Result<Vec<Index>, String> {
             None => indexes.push(Index {
                 name,
                 columns: vec![column],
+                fulltext: key[10] == "FULLTEXT",
+                expression: (key[4] == "NULL").then(|| key[14].clone()),
             }),
         }
     }
@@ -141,17 +146,28 @@ pub fn state(session: &mut Session, checked: bool) -> Result<State, String> {
         }
         let mut sorted = all;
         sorted.sort();
-        for index in indexes.iter().filter(|index| index.name != "PRIMARY") {
+        // `CHECK TABLE` below reads the full-text indexes.
+        for index in indexes
+            .iter()
+            .filter(|index| index.name != "PRIMARY" && !index.fulltext)
+        {
             // A condition that all rows with a value meet, so that the plan reads the index.
-            let first = &index.columns[0];
-            let at = columns.iter().position(|c| c == first).expect("its column");
-            let numbers: Result<Vec<i64>, _> = sorted.iter().map(|row| row[at].parse()).collect();
-            let least = match numbers {
-                Ok(numbers) => numbers.into_iter().min().unwrap_or(0).to_string(),
-                Err(_) => "''".to_owned(),
+            let (first, least) = match &index.expression {
+                Some(expression) => (format!("({expression})"), "''".to_owned()),
+                None => {
+                    let first = &index.columns[0];
+                    let at = columns.iter().position(|c| c == first).expect("its column");
+                    let numbers: Result<Vec<i64>, _> =
+                        sorted.iter().map(|row| row[at].parse()).collect();
+                    let least = match numbers {
+                        Ok(numbers) => numbers.into_iter().min().unwrap_or(0).to_string(),
+                        Err(_) => "''".to_owned(),
+                    };
+                    (format!("`{first}`"), least)
+                }
             };
             let select = format!(
-                "SELECT * FROM `{table}` FORCE INDEX (`{}`) WHERE `{first}` >= {least}",
+                "SELECT * FROM `{table}` FORCE INDEX (`{}`) WHERE {first} >= {least}",
                 index.name,
             );
             let plan = rows(session, &format!("EXPLAIN {select}"))?.1;

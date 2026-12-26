@@ -14,6 +14,8 @@ mod negative;
 mod schema;
 #[path = "power_loss/sql.rs"]
 mod sql;
+#[path = "power_loss/upgrade.rs"]
+mod upgrade;
 #[path = "power_loss/workloads.rs"]
 mod workloads;
 
@@ -57,4 +59,9 @@ fn alter() {
 #[test]
 fn load_data() {
     assert_no_loss(&schema::LOAD_DATA);
+}
+
+#[test]
+fn index_rebuild() {
+    assert_no_loss(&upgrade::INDEX_REBUILD);
 }
