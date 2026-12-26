@@ -15361,6 +15361,18 @@ fn compare_operands<'a>(
     if !ctx.config.functions.strict_writes() {
         for (expr, own, other, value) in [(left, &l, right, &r), (right, &r, left, &l)] {
             if matches!(own, EvalValue::Date(_) | EvalValue::DateTime(_))
+                && choices::is_extremum_call(expr)
+                && matches!(other.kind, ExprKind::Placeholder(_))
+                && convert::is_plain_number(value)
+                && convert::is_nowhere_among_dates(value)
+                && matches!(
+                    op,
+                    BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+                )
+            {
+                return Ok(TriBool::Unknown);
+            }
+            if matches!(own, EvalValue::Date(_) | EvalValue::DateTime(_))
                 && matches!(expr.kind, ExprKind::DateAddSub { .. })
                 && matches!(other.kind, ExprKind::Placeholder(_))
                 && let EvalValue::Text(text) = value
@@ -15531,21 +15543,28 @@ fn is_between<'a>(
     // A date string types the opposite parameter at bind time. If a
     // reprepare left a number there, do not turn it into SQL NULL again.
     if is_date(&v)
-        && (matches!(target.kind, ExprKind::Column { .. }) || choices::is_extremum_call(target))
+        && (matches!(target.kind, ExprKind::Column { .. })
+            || choices::is_extremum_call(target)
+            || matches!(&target.kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("TIMESTAMP")))
     {
         // A valid numeric date parameter still denotes a date beside a
         // string-valued row expression; do not parse the row as a DOUBLE.
-        let read = |expr: &Expr<'_>, value: &mut EvalValue<'a>, other: &EvalValue<'_>| {
+        let read = |expr: &Expr<'_>,
+                    value: &mut EvalValue<'a>,
+                    other_expr: &Expr<'_>,
+                    other: &EvalValue<'_>| {
             if matches!(expr.kind, ExprKind::Placeholder(_))
                 && convert::is_plain_number(value)
-                && matches!(other, EvalValue::Text(_))
+                && (matches!(other, EvalValue::Text(_))
+                    || matches!(other, EvalValue::Null)
+                        && type_of(other_expr).is_ok_and(|(ty, _)| ty.is_text_like()))
                 && let Some(date) = convert::read_as_column(value, &v)
             {
                 *value = date;
             }
         };
-        read(low, &mut lo, &hi);
-        read(high, &mut hi, &lo);
+        read(low, &mut lo, high, &hi);
+        read(high, &mut hi, low, &lo);
     }
     if is_date(&v) && matches!(target.kind, ExprKind::Column { .. }) {
         let date_bound = |expr: &Expr<'_>, value: &EvalValue<'_>| {

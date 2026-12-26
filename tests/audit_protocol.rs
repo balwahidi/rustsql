@@ -1678,10 +1678,66 @@ fn parameters_next_to_dates_and_times() {
             "1,1,1;1,1,1",
         ),
     ];
+    assert_prepared_strings(&mut client, cases);
+}
+
+#[test]
+fn retyped_parameters_keep_their_date_context_in_ranges_lists_and_aliases() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("SET time_zone='+00:00'");
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY,d DATE,dt DATETIME,ts TIMESTAMP NULL,tm TIME,i INT,y YEAR,db DOUBLE,s VARCHAR(40))");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-05','2024-01-05','2024-01-05','10:00:00',1,2024,100000,NULL),(2,'2024-01-05','2024-01-06','2024-01-05','10:00:00',2,2023,100000,NULL),(3,'1970-01-02','2024-02-29',NULL,'00:00:00',3,1970,1,'2024-01-05')");
+    let cases: &[(&str, &[&str], &str)] = &[
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE NOT (dt BETWEEN s AND ?)",
+            &["20240105"],
+            "2,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE TIMESTAMP(d) BETWEEN +COALESCE(ts,NULLIF(d,dt)) AND ?",
+            &["20231231"],
+            "3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(IF(y <= ?,id,NULL) ORDER BY id) FROM t",
+            &["20240105.0"],
+            "1,2,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE ts <> ? AND CASE WHEN ? IN (TIME '12:30:00',ts,?) THEN dt ELSE d END <=> 20240105",
+            &["DATE'2023-12-31'", "20240105e0", "NULL"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE TIMESTAMP(ts) NOT BETWEEN CAST(db AS SIGNED) AND IF(dt NOT IN (DATE '2023-12-31', ?), ?, ts)",
+            &["20240106e0", "20240106"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE ? <> NULLIF(-10000, db) AND dt BETWEEN ? AND TIME '00:00:00'",
+            &["DATETIME'2024-01-05 10:00:00'", "20240105.5"],
+            "1,2,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE NOT ((GREATEST(COALESCE(d,ts),TIMESTAMP(d)),CASE tm WHEN ? THEN ? ELSE ? END) < (?,IF(i <= '2024-01-05 10:00:00',dt,?)))",
+            &["'2024'", "NULL", "99999999", "7", "240105"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM (SELECT id, ? AS a1, d AS a2 FROM t HAVING a1 >= ?) q",
+            &["DATE'2024-01-05'", "DATETIME'2023-12-31 23:59:59'"],
+            "1,2,3",
+        ),
+    ];
+    assert_prepared_strings(&mut client, cases);
+}
+
+fn assert_prepared_strings(client: &mut Client, cases: &[(&str, &[&str], &str)]) {
     let mut failures = Vec::new();
     for &(sql, literals, expected) in cases {
-        let (id, _) = prepare(&mut client, sql);
-        execute_params(&mut client, id, literals);
+        let (id, _) = prepare(client, sql);
+        execute_params(client, id, literals);
         let first = client.recv();
         assert_eq!(first, [1], "{sql}: {}", String::from_utf8_lossy(&first));
         client.recv();

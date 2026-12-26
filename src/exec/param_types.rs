@@ -286,6 +286,13 @@ fn time_of(value: &Value) -> Option<Value> {
 /// list what is no year matches nothing. A bound of `BETWEEN` is not wrapped, but a negative
 /// integer is a very large one.
 fn year(value: &Value, place: Place) -> Option<Value> {
+    // A decimal outside the YEAR range compares by magnitude, even with scale zero.
+    if matches!(value, Value::Decimal(_))
+        && matches!(place, Place::Order | Place::YearRange)
+        && number(value).is_some_and(|n| n > 2155.0)
+    {
+        return None;
+    }
     // A fraction is cut off, but nothing below the year 1 or so becomes the year 0.
     if !matches!(value, Value::Text(_))
         && let Some(n) = number(value).filter(|n| n.fract() != 0.0)
@@ -485,6 +492,17 @@ impl ParamType {
             Reads::Nullif => None,
         };
         if strict && self.cannot_read(value) {
+            return;
+        }
+        if again
+            && matches!(place, Some(Place::Low | Place::High))
+            && matches!(self.kind, ParamKind::Date | ParamKind::DateTime)
+            && self.column.is_some()
+            && matches!(value, Value::Decimal(_))
+            && number(value).is_some_and(|n| (100_000.0..1e8).contains(&n) && n.fract() != 0.0)
+            && let Some(date) = date_of(self.kind, place, value)
+        {
+            *value = date;
             return;
         }
         // A list still reads a numeric calendar date after another parameter
@@ -1107,6 +1125,12 @@ impl Context<'_, '_> {
         }
         let typed = operands.iter().map(|&(e, _)| e).find(|e| !is_open(e));
         let kind = match typed {
+            Some(typed)
+                if matches!(typed.kind, ExprKind::SelectRef(_))
+                    && is_placeholder(choices::selected(typed, self.aliases)) =>
+            {
+                ParamKind::Text
+            }
             Some(typed) => self.kind_of(typed).unwrap_or_default(),
             None => ParamKind::Text,
         };
@@ -1158,6 +1182,7 @@ impl Context<'_, '_> {
             let reads = match typed {
                 Some(_) if constant_time_list && place == Place::Item => Reads::ConstantTimeItem,
                 Some(_) if dated_time_list && place == Place::Item => Reads::DatedTimeItem,
+                Some(_) if dated_time_list && place == Place::ListTarget => Reads::Sent,
                 Some(_)
                     if place == Place::Order
                         && column == Some(ColumnType::Year)
@@ -1256,7 +1281,19 @@ impl Context<'_, '_> {
                 // A datetime string chosen in a TIME branch still supplies
                 // its date when the range is evaluated as calendar values.
                 if matches!(self.kind_of(expr), Some(Date | DateTime)) {
-                    for bound in [low, high] {
+                    for (bound, other) in [(low, high), (high, low)] {
+                        // A numeric bound keeps a selected numeric IF parameter
+                        // from acquiring the opposite branch's calendar type.
+                        if matches!(&bound.kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("IF"))
+                            && matches!(other.kind, ExprKind::Cast { .. })
+                            && self.column_type(other).is_some_and(ColumnType::is_integer)
+                        {
+                            for branch in choices::branches(bound) {
+                                if matches!(branch.kind, ExprKind::Placeholder(_)) {
+                                    self.describe(branch, Double);
+                                }
+                            }
+                        }
                         if choices::is_choice(bound) && self.kind_of(bound) == Some(Time) {
                             for branch in choices::branches(bound) {
                                 if matches!(branch.kind, ExprKind::Placeholder(_)) {
