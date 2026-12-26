@@ -16,7 +16,8 @@ impl Session {
         op: TableOp,
         tables: &[QualifiedTable<'_>],
     ) -> Result<QueryOutput, SqlError> {
-        if self.active_tx.is_some() {
+        // All of these but `CHECKSUM TABLE` commit, as in MySQL.
+        if self.active_tx.is_some() && op != TableOp::Checksum {
             self.commit_active_tx()?;
         }
         let mut rows = Vec::new();
@@ -134,11 +135,8 @@ impl Session {
             };
             let names = target.lock_names(&sc.lock(), session_db.as_deref());
             let mut locks = TxMetadataLocks::new(Arc::clone(sc.metadata_locks()));
-            let interrupted = || match is_stopped() {
-                true => Err(SqlError::query_interrupted()),
-                false => Ok(()),
-            };
-            locks.lock(&names, &interrupted)?;
+            let interrupted = waits::definition_wait(sc, &self.config, self.cancel_flag.as_deref());
+            locks.lock(self.config.lock_owner, &names, &interrupted)?;
             _definition = Some(locks);
         }
         let (_, key, _) = self.lookup_table_schema(table, false)?;

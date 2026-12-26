@@ -21,8 +21,6 @@ pub(super) fn locks_reads(isolation: IsolationLevel) -> bool {
 /// The locks of one statement, or of a part of it, that may have to run more than once.
 #[derive(Default)]
 pub(super) struct ReadLocks {
-    /// When a `SELECT` stops waiting (`max_execution_time`). Writes wait on, as in MySQL.
-    until: Option<Instant>,
     rounds: u32,
     /// Every commit up to this one is in what the current attempt reads.
     seen: u64,
@@ -32,23 +30,14 @@ pub(super) struct ReadLocks {
     locked: Vec<LockKey>,
 }
 
-/// How long a statement may wait for one lock: `innodb_lock_wait_timeout`, and no longer than
-/// until `until`.
-pub(super) fn wait_limit(config: &SessionConfig, until: Option<Instant>) -> Duration {
+/// How long a statement may wait for one row lock that it is about to ask for:
+/// `innodb_lock_wait_timeout`, and no longer than until `max_execution_time` ends a `SELECT`.
+pub(super) fn wait_limit(config: &SessionConfig) -> Duration {
     let limit = Duration::from_millis(config.lock_wait_timeout_ms);
-    until.map_or(limit, |end| {
-        limit.min(end.saturating_duration_since(Instant::now()))
-    })
+    waits::within_deadline(config, limit)
 }
 
 impl ReadLocks {
-    pub(super) fn until(until: Option<Instant>) -> Self {
-        Self {
-            until,
-            ..Self::default()
-        }
-    }
-
     /// Starts an attempt to read. `L2` must not be held.
     pub(super) fn begin_attempt(&mut self, tx: &ConcurrentTx, sc: &SharedCatalog) {
         tx.await_seen_commits(sc);
@@ -96,9 +85,9 @@ impl ReadLocks {
         if !self.held.is_empty() {
             keys.retain(|key| !self.held.contains(key));
         }
-        let timeout = wait_limit(config, self.until);
         let mut unchanged = true;
         for key in &keys {
+            let timeout = wait_limit(config);
             acquire_tx_lock_mode(tx, sc, key.clone(), LockMode::Shared, timeout, cancel_flag)?;
             unchanged &= sc.lock_mgr().released_by_commit(key) <= self.seen;
         }
@@ -113,19 +102,9 @@ pub(super) fn read_and_lock<R>(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
     ctx: EvalCtx<'_>,
-    read: impl FnMut(&mut ConcurrentTx) -> Result<R, SqlError>,
-) -> Result<R, SqlError> {
-    read_and_lock_with(ReadLocks::default(), tx, sc, ctx, read)
-}
-
-/// [`read_and_lock`] with locks that may have a time limit.
-pub(super) fn read_and_lock_with<R>(
-    mut locks: ReadLocks,
-    tx: &mut ConcurrentTx,
-    sc: &SharedCatalog,
-    ctx: EvalCtx<'_>,
     mut read: impl FnMut(&mut ConcurrentTx) -> Result<R, SqlError>,
 ) -> Result<R, SqlError> {
+    let mut locks = ReadLocks::default();
     if !locks_reads(ctx.config.isolation_level) {
         return read(tx);
     }

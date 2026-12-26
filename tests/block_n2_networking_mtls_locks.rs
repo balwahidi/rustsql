@@ -1487,6 +1487,7 @@ fn cross_session_lock_tables_all_entry_points_and_cleanup() {
     a.exec_ok("INSERT INTO t2 VALUES (1, 'two')");
     a.exec_ok("CREATE VIEW v1 AS SELECT id, v FROM t1");
     b.exec_ok("SET SESSION innodb_lock_wait_timeout = 1");
+    b.exec_ok("SET SESSION lock_wait_timeout = 1");
 
     // 1. Same-owner reentrancy: READ lock rejects write (1099), unlocked table returns 1100,
     //    while virtual schemas, SET, SHOW WARNINGS/VARIABLES/STATUS/PROCESSLIST/GRANTS remain allowed.
@@ -1706,6 +1707,7 @@ fn round1_audit_lock_tables_privs_readonly_fk_views_and_ddl_deadlocks() {
     b.exec_ok("SET SESSION innodb_lock_wait_timeout = 1");
     b.exec_ok("SET SESSION lock_wait_timeout = 1");
     c.exec_ok("SET SESSION innodb_lock_wait_timeout = 1");
+    c.exec_ok("SET SESSION lock_wait_timeout = 1");
 
     // 1. As in MySQL, LOCK TABLES needs LOCK TABLES on the database (1044) and SELECT on what the
     // statement names (1142). A view's tables are locked with the rights of its definer, or of the
@@ -1957,7 +1959,9 @@ fn review_pending_write_must_not_publish_under_peer_read_lock() {
     writer.exec_ok("CREATE TABLE lock_probe (id INT PRIMARY KEY, n INT)");
     writer.exec_ok("INSERT INTO lock_probe VALUES (1,0)");
     reader.exec_ok("SET SESSION innodb_lock_wait_timeout=1");
+    reader.exec_ok("SET SESSION lock_wait_timeout = 1");
     writer.exec_ok("SET SESSION innodb_lock_wait_timeout=1");
+    writer.exec_ok("SET SESSION lock_wait_timeout = 1");
     writer.exec_ok("BEGIN");
     writer.exec_ok("UPDATE lock_probe SET n=1 WHERE id=1");
     let unexpectedly_granted = match reader.query("LOCK TABLES lock_probe READ") {
@@ -2022,6 +2026,7 @@ fn review_view_lock_blocks_replacement() {
     owner.exec_ok("INSERT INTO view_data VALUES (1)");
     owner.exec_ok("CREATE VIEW locked_view AS SELECT id FROM view_data");
     ddl.exec_ok("SET SESSION innodb_lock_wait_timeout=1");
+    ddl.exec_ok("SET SESSION lock_wait_timeout = 1");
     owner.exec_ok("LOCK TABLES locked_view READ");
     let held = owner.query_rows("SELECT id FROM locked_view");
     let replacement =
@@ -2046,6 +2051,7 @@ fn dropping_database_waits_for_locked_view_without_base_tables() {
     owner.exec_ok("CREATE VIEW viewdb.v AS SELECT 1 AS n");
     owner.exec_ok("LOCK TABLES viewdb.v READ");
     ddl.exec_ok("SET SESSION innodb_lock_wait_timeout=1");
+    ddl.exec_ok("SET SESSION lock_wait_timeout = 1");
     assert!(matches!(
         ddl.query("DROP DATABASE viewdb"),
         WireReply::Err { errno: 1205, .. }
@@ -2071,6 +2077,8 @@ fn trigger_writes_respect_table_locks_and_keep_the_lease_until_commit() {
     owner.exec_ok("CREATE TABLE audit_t (id INT PRIMARY KEY)");
     owner.exec_ok("CREATE TRIGGER audit_insert AFTER INSERT ON source_t FOR EACH ROW INSERT INTO audit_t VALUES (NEW.id)");
     owner.exec_ok("SET SESSION innodb_lock_wait_timeout=1");
+    owner.exec_ok("SET SESSION lock_wait_timeout = 1");
+    writer.exec_ok("SET SESSION lock_wait_timeout = 1");
     owner.exec_ok("LOCK TABLES audit_t READ");
     assert!(matches!(
         writer.query("INSERT INTO source_t VALUES (1)"),

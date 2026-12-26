@@ -44,11 +44,16 @@ report and notes on how the code works are in `docs/audit/`.
 - **Triggers and table locks.** A statement takes the locks of its own tables and of all that their triggers and
   views use at once, before it reads (`src/session/trigger_locks.rs`, `src/storage/lock_mgr.rs`). `LOCK TABLES`
   does the same. If the schema has changed until it holds them, it is planned again. A transaction that has
-  rows locked passes DDL that waits, or the two would wait for each other. A circle of a table lock and a row
-  lock is not found and ends with 1205; circles of table locks give 1213.
+  rows locked passes DDL that waits, or the two would wait for each other.
   A transaction keeps these table locks, those for reading too, until it ends, so that `LOCK TABLES ...
-  WRITE` waits for it as in MySQL. `LOCK TABLES` waits for `innodb_lock_wait_timeout`, in MySQL for
-  `lock_wait_timeout`.
+  WRITE` waits for it as in MySQL, unless the statement could not open its tables, or `ROLLBACK TO` a
+  savepoint gives them back (only without row locks).
+  Waits for table locks and metadata locks end after `lock_wait_timeout` (a year by default). So their
+  circles must be found: `TableLockManager::must_give_up` looks at table locks, metadata locks and waiting
+  DDL together, and each waiter for a statement or transaction asks it again and again, because DDL comes
+  and goes in the queue between its attempts. A circle with a row lock is not found, as in MySQL; the wait
+  for the row ends after `innodb_lock_wait_timeout`. A new kind of wait without a short limit has to be part
+  of that graph. `GET_LOCK` is not.
 - **Rows around triggers.** Each row of `VALUES` or of a plain `SELECT` is computed after the triggers of the row
   before it, as in MySQL. Rows that MySQL keeps in a temporary table (`DISTINCT`, `GROUP BY`, `UNION`) are read first.
 - **Chains of triggers** end only when the stack does (1436), see `enter_trigger` in `src/parser.rs`.
@@ -243,8 +248,10 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 
 - `FIELD`, `GREATEST`, `LEAST` and `NULLIF` over a user variable and a column of another collation fail
   with 1267 where MySQL takes one of the two.
-- `max_execution_time` gives 1317, in MySQL 3024, and does not end the wait of a `SELECT` for a table that
-  is locked by `LOCK TABLES` or changed by DDL.
+- With `autocommit=0`, `EXPLAIN SELECT` as the first statement of a transaction keeps no table lock
+  (MySQL: `LOCK TABLES ... WRITE` waits for it).
+- A `SELECT` that `max_execution_time` ends while it computes gives 1317, in MySQL 3024 (a wait gives
+  3024). It also ends DDL, `LOAD DATA` and `BACKUP DATABASE`, which MySQL lets run.
 
 ## Not a problem
 

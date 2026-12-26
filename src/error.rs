@@ -1229,6 +1229,17 @@ impl SqlError {
         )
     }
 
+    /// `max_execution_time` ended a `SELECT`.
+    pub fn query_timeout() -> Self {
+        Self::new(
+            ErrorCategory::QueryInterrupted,
+            3024,
+            "HY000",
+            "Query execution was interrupted, maximum statement execution time exceeded",
+            None,
+        )
+    }
+
     pub fn account_operation_failed(op: &str, user: &str, host: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Auth,

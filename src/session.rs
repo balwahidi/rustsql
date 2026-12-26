@@ -114,6 +114,7 @@ mod used_tables;
 mod view_access;
 mod view_names;
 mod view_writes;
+mod waits;
 use crate::storage::text_key::LongTexts;
 pub(crate) use alter_syntax::{Reshape, reshape};
 pub(crate) use alter_trial::try_alter;
@@ -878,8 +879,13 @@ pub struct SessionConfig {
     pub force_full_scan: bool,
     /// Bounded row-lock wait timeout in milliseconds (default: `5000` ms -> `1205 / HY000`).
     pub lock_wait_timeout_ms: u64,
-    /// `@@lock_wait_timeout`: seconds DDL waits for transactions that use its tables.
+    /// `@@lock_wait_timeout`: seconds a statement waits for a table lock or a metadata lock.
     pub metadata_lock_wait_timeout_secs: u64,
+    /// The session, to the managers of table locks and metadata locks.
+    #[doc(hidden)]
+    pub lock_owner: u64,
+    #[doc(hidden)]
+    pub statement: waits::StatementLimit,
     /// Session transaction isolation level (default: `IsolationLevel::RepeatableRead`).
     pub isolation_level: IsolationLevel,
     // Stage 7 + Block N2: authenticated account identity, peer/TLS metadata, and query budget.
@@ -977,6 +983,8 @@ impl Default for SessionConfig {
             force_full_scan: false,
             lock_wait_timeout_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
             metadata_lock_wait_timeout_secs: DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
+            lock_owner: 0,
+            statement: Default::default(),
             isolation_level: IsolationLevel::RepeatableRead,
             // Stage 7 + Block N2:
             current_user: None,
@@ -1515,10 +1523,12 @@ fn lock_for_ddl(
             (names, sc.schema_version())
         };
         let left = limit.saturating_sub(started.elapsed());
-        if let Some(metadata_locks) =
-            sc.metadata_locks()
-                .try_exclusive(names, window.min(left), &interrupted)?
-            && let Some(schema_lock) = sc.schema_lock().write_within(DDL_SCHEMA_LOCK_WINDOW)
+        if let Some(metadata_locks) = sc.metadata_locks().try_exclusive(
+            config.lock_owner,
+            names,
+            window.min(left),
+            &interrupted,
+        )? && let Some(schema_lock) = sc.schema_lock().write_within(DDL_SCHEMA_LOCK_WINDOW)
         {
             if sc.schema_version() == schema_version {
                 return Ok(DdlLocks {
@@ -1747,6 +1757,8 @@ struct ConcurrentTx {
     /// Per-statement accumulated row-lock wait time in microseconds, drained into
     /// `Session::session_counters` at the end of each concurrent statement.
     lock_wait_us: u64,
+    /// A locking read ran, which locks tables in the storage engine even where it finds no row.
+    locked_rows: bool,
     // Declared after the schema guard so L0 drops before these leases.
     table_leases: Option<TxTableLeases>,
 }
@@ -1778,6 +1790,7 @@ impl ConcurrentTx {
             is_autocommit,
             wal: sc.wal_coordinator().cloned(),
             lock_wait_us: 0,
+            locked_rows: false,
             table_leases: None,
         }
     }
@@ -1833,7 +1846,7 @@ impl ConcurrentTx {
         let find = |cache: &mut SessionSchemaCache, holds_l0| {
             cache.metadata_lock_names(sc, tables, session_db, access, ctx.config, holds_l0)
         };
-        self.lock_definitions(sc, cache, find, &|| ctx.check_cancelled())
+        self.lock_definitions(sc, cache, find, ctx.config, ctx.cancel_flag)
     }
 
     /// Takes the metadata locks with the names that `find` gives, and then `L0`.
@@ -1845,13 +1858,16 @@ impl ConcurrentTx {
         sc: &SharedCatalog,
         cache: &mut SessionSchemaCache,
         find: impl Fn(&mut SessionSchemaCache, bool) -> Arc<Vec<String>>,
-        check_cancelled: &dyn Fn() -> Result<(), SqlError>,
+        config: &SessionConfig,
+        cancel_flag: Option<&AtomicBool>,
     ) -> Result<Arc<Vec<String>>, SqlError> {
         self.end_table_access();
+        let interrupted = waits::definition_wait(sc, config, cancel_flag);
         loop {
             let version = sc.schema_version();
             let names = find(cache, self.schema_read_guard.is_some());
-            self.metadata_locks.lock(&names, check_cancelled)?;
+            self.metadata_locks
+                .lock(config.lock_owner, &names, &interrupted)?;
             self.ensure_schema_read(sc);
             if version == sc.schema_version() {
                 return Ok(names);
@@ -1958,8 +1974,9 @@ enum SavepointSnapshot {
         has_writes: bool,
     },
     Persistent(OverlaySavepoint),
-    /// The buffered writes, and whether the transaction had not used any table yet.
-    Concurrent(WriteBufferSavepoint, bool),
+    /// The buffered writes, whether the transaction had not used any table yet, and its locks
+    /// on tables.
+    Concurrent(WriteBufferSavepoint, bool, waits::Definitions),
 }
 
 fn capture_savepoint_snapshot(state: &ActiveTxState) -> SavepointSnapshot {
@@ -1973,7 +1990,8 @@ fn capture_savepoint_snapshot(state: &ActiveTxState) -> SavepointSnapshot {
             SavepointSnapshot::Persistent(overlay.capture_savepoint())
         }
         ActiveTxState::Concurrent(ctx) => {
-            SavepointSnapshot::Concurrent(ctx.write_buf.capture_savepoint(), ctx.is_unused())
+            let written = ctx.write_buf.capture_savepoint();
+            SavepointSnapshot::Concurrent(written, ctx.is_unused(), ctx.definitions())
         }
     }
 }
@@ -2058,6 +2076,9 @@ struct StmtTableLockGuard {
     held_keys: Vec<TableLockKey>,
     /// Those of `held_keys` that the transaction keeps.
     lease_keys: Vec<TableLockKey>,
+    /// Those that the transaction had and the statement needed in a stronger mode, with what it
+    /// had.
+    upgraded: Vec<(TableLockKey, TableLockMode)>,
 }
 
 impl Drop for StmtTableLockGuard {
@@ -2075,13 +2096,20 @@ impl StmtTableLockGuard {
             owner_id,
             held_keys: Vec::new(),
             lease_keys: Vec::new(),
+            upgraded: Vec::new(),
         }
     }
 
     /// Leaves the locks to the open transaction after a statement that ended with `result`. A
-    /// statement that failed keeps them too, unless it did not find a table, as in MySQL.
+    /// statement that failed keeps them too, unless it could not open its tables, as in MySQL.
     fn retain<T>(&mut self, active: Option<&mut ActiveTx>, result: &Result<T, SqlError>) {
-        if result.as_ref().is_err_and(|err| err.errno == 1146) {
+        let not_opened = |err: &SqlError| matches!(err.errno, 1049 | 1146 | 1356);
+        if result.as_ref().is_err_and(not_opened) {
+            if let Some(mgr) = &self.mgr {
+                for (key, mode) in &self.upgraded {
+                    mgr.downgrade(self.owner_id, key, *mode);
+                }
+            }
             return;
         }
         let Some(ActiveTx {
@@ -2427,6 +2455,7 @@ impl Session {
         config.functions = Default::default();
         config.memory = config.memory.for_new_session();
         let table_lock_owner_id = catalog.table_lock_mgr().alloc_owner_id();
+        config.lock_owner = table_lock_owner_id;
         if let Some(ref db) = config.database {
             let _ = catalog.ensure_startup_database(db, false);
             if db.eq_ignore_ascii_case(DEFAULT_DATABASE) {
@@ -2692,6 +2721,12 @@ impl Session {
     pub(crate) fn compute_deadline(&self) -> Option<Instant> {
         if self.load_deadline.is_some() {
             return self.load_deadline;
+        }
+        if self.config.statement.changes_rows {
+            return None;
+        }
+        if self.config.statement.select_deadline.is_some() {
+            return self.config.statement.select_deadline;
         }
         self.config
             .max_execution_time_ms
@@ -3252,6 +3287,7 @@ impl Session {
                 return (Err(err), None);
             }
         };
+        self.note_optimizer_hints(sql);
         // Text for a client with another character set has to be converted, which needs the values.
         self.text_rows = matches!(
             &stmt,
@@ -3533,6 +3569,7 @@ impl Session {
         prepare_db: Option<&str>,
         string_wire_params: &[bool],
     ) -> Result<QueryOutput, SqlError> {
+        self.note_optimizer_hints(sql);
         let cache_key = (sql.len() <= MAX_CACHED_PLAN_SQL_BYTES).then(|| PlanCacheKey {
             sql: sql.to_owned(),
             prepare_db: prepare_db.map(str::to_owned),
@@ -3562,18 +3599,19 @@ impl Session {
                 this.check_cancelled_no_lock()?;
                 reject_unsupported_nested_locks(&cached.stmt)?;
                 this.check_stmt_privileges(&cached.stmt)?;
-                let mut table_locks = (this.acquire_stmt_table_locks(&cached.stmt))
-                    .inspect_err(|err| this.table_locks_failed(err))?;
                 let Statement::Select(ref s) = *cached.stmt else {
                     return Err(SqlError::unsupported("unexpected cached statement", None));
                 };
-                let result = this.with_stmt_env(client_rules::flags(&cached.stmt), |this| {
+                this.with_stmt_env(client_rules::flags(&cached.stmt), |this| {
+                    let mut table_locks = (this.acquire_stmt_table_locks(&cached.stmt))
+                        .inspect_err(|err| this.table_locks_failed(err))?;
                     this.apply_tx_rules(&cached.stmt)?;
-                    this.exec_query_stmt_inner(QueryRef::Select(s), params, false)
-                        .map(|(out, _)| out)
-                });
-                table_locks.retain(this.active_tx.as_mut(), &result);
-                result
+                    let result = this
+                        .exec_query_stmt_inner(QueryRef::Select(s), params, false)
+                        .map(|(out, _)| out);
+                    table_locks.retain(this.active_tx.as_mut(), &result);
+                    result
+                })
             };
             let res = if self.config.database.as_deref() == prepare_db {
                 run_cached(self)
@@ -6343,7 +6381,6 @@ impl Session {
             .and_then(|()| reject_unsupported_nested_locks(stmt))
             .and_then(|()| self.check_stmt_privileges(stmt))
             .and_then(|()| self.check_temporary_reads(stmt))
-            .and_then(|()| dml_forms::check_target_not_read(stmt, self.config.database.as_deref()))
             .and_then(|()| {
                 // Standby account metadata is local and never touches replicated pages.
                 let local_account_change = self.standby_locked()
@@ -6420,6 +6457,16 @@ impl Session {
                 return Err(err);
             }
         };
+
+        // With the locks on the tables taken, which the transaction keeps.
+        if let Err(err) = dml_forms::check_target_not_read(stmt, self.config.database.as_deref()) {
+            let err = match self.keep_definitions(&mut _stmt_table_locks) {
+                Ok(()) => err,
+                Err(wait) => wait,
+            };
+            self.record_error_warning(&err);
+            return Err(err);
+        }
 
         let found_rows = self.config.functions.found_rows();
         if crate::exec::found_rows::is_used(stmt) {
@@ -6655,6 +6702,10 @@ impl Session {
             crate::exec::found_rows::note_written(stmt, output, functions, found_rows);
         }
 
+        // What `EXPLAIN` of a write has locked is kept like what the write would lock.
+        if matches!(stmt, Statement::Explain { options, .. } if options.dml.is_some()) {
+            self.begin_if_autocommit_is_off();
+        }
         _stmt_table_locks.retain(self.active_tx.as_mut(), &result);
         if result.is_ok() {
             self.follow_renames(stmt, &mut _stmt_table_locks);
@@ -6783,10 +6834,13 @@ impl Session {
                 };
                 overlay.restore_savepoint(ov_sp);
             }
-            SavepointSnapshot::Concurrent(wb_sp, was_unused) => {
+            SavepointSnapshot::Concurrent(wb_sp, was_unused, definitions) => {
                 let ActiveTxState::Concurrent(ctx) = &mut tx.state else {
                     unreachable!("Concurrent savepoint implies Concurrent tx state");
                 };
+                if let CatalogBackend::Shared(sc) = &self.catalog {
+                    ctx.release_definitions_since(definitions, sc);
+                }
                 ctx.write_buf.restore_savepoint(wb_sp);
                 // As in MySQL, it gives its locks back only if it had none at the savepoint.
                 if *was_unused && let CatalogBackend::Shared(sc) = &self.catalog {
@@ -9116,7 +9170,7 @@ impl Session {
     }
 
     fn table_lock_timeout(&self) -> Duration {
-        Duration::from_millis(self.config.lock_wait_timeout_ms)
+        Duration::from_secs(self.config.metadata_lock_wait_timeout_secs)
     }
 
     fn lookup_table_or_view_meta_for_lock(
@@ -9704,7 +9758,7 @@ impl Session {
                     )?;
                 }
             }
-            Statement::Explain { body, .. } => {
+            Statement::Explain { options, body } => {
                 let mut refs = Vec::new();
                 collect_query_table_refs(body, &mut refs);
                 for (sc, tbl) in refs {
@@ -9713,6 +9767,28 @@ impl Session {
                         sc,
                         tbl,
                         TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+                // As in MySQL, `EXPLAIN` of a change locks its target as the change would.
+                let target = match body.as_ref() {
+                    QueryBody::Select(select) => select.from.as_ref(),
+                    QueryBody::Union(union) => match union.first.as_ref() {
+                        QueryBody::Select(select) => select.from.as_ref(),
+                        QueryBody::Union(_) => None,
+                    },
+                };
+                if options.dml.is_some()
+                    && let Some(target) = target
+                    && let TableSource::Named { name, .. } = &target.source
+                {
+                    add_ref(
+                        self,
+                        target.schema_name(),
+                        name.name.as_ref(),
+                        TableLockMode::StmtWrite,
                         &mut tables,
                         &mut views,
                         &mut visited_views,
@@ -10406,15 +10482,26 @@ impl Session {
         let timeout = if already_schema_pinned {
             Duration::ZERO
         } else {
-            self.table_lock_timeout()
+            waits::within_deadline(&self.config, self.table_lock_timeout())
         };
         let mgr = Arc::clone(sc.table_lock_mgr());
-        let held_keys = mgr.acquire_sorted(
-            self.table_lock_owner_id,
-            &reqs,
-            timeout,
-            self.cancel_flag.as_deref(),
-        )?;
+        let owner = self.table_lock_owner_id;
+        let leases = match self.active_tx.as_ref().map(|tx| &tx.state) {
+            Some(ActiveTxState::Concurrent(tx)) => tx.table_leases.as_ref(),
+            _ => None,
+        };
+        let upgraded = leases.map_or_else(Vec::new, |leases| {
+            (reqs.iter().filter(|(key, _)| leases.keys.contains(key)))
+                .filter_map(|(key, mode)| {
+                    let held = mgr.held_mode(owner, key)?;
+                    (held.strength() < mode.strength()).then(|| (key.clone(), held))
+                })
+                .collect()
+        });
+        let cancel_flag = self.cancel_flag.as_deref();
+        let held_keys = mgr
+            .acquire_sorted(owner, &reqs, timeout, cancel_flag)
+            .map_err(|err| waits::past_deadline(err, &self.config, cancel_flag))?;
         let mut lease_keys: Vec<_> = held_keys
             .iter()
             .filter(|key| {
@@ -10433,6 +10520,7 @@ impl Session {
             owner_id: self.table_lock_owner_id,
             held_keys,
             lease_keys,
+            upgraded,
         })
     }
 
@@ -10491,6 +10579,7 @@ impl Session {
                 owner_id: self.table_lock_owner_id,
                 held_keys,
                 lease_keys: Vec::new(),
+                upgraded: Vec::new(),
             });
         }
     }
@@ -10942,6 +11031,7 @@ impl Session {
                     owner_id: owner,
                     held_keys: Vec::new(),
                     lease_keys: Vec::new(),
+                    upgraded: Vec::new(),
                 };
                 let schema_write = loop {
                     let locks = lock_for_ddl(
@@ -16618,6 +16708,10 @@ impl SessionConfig {
 /// What the statement environment needs to know about a statement.
 #[derive(Debug, Clone, Copy)]
 struct StatementKindFlags {
+    /// A `SELECT`, which `max_execution_time` limits.
+    query: bool,
+    /// `INSERT`, `REPLACE`, `UPDATE` or `DELETE`.
+    changes_rows: bool,
     writes: bool,
     rewrites_table: bool,
 }
@@ -34304,7 +34398,8 @@ impl DmlRowSource<'_> {
             };
         }
         let cancel_flag = self.ctx.cancel_flag;
-        acquire_tx_lock_mode(tx, sc, key, lock_mode, lock_timeout, cancel_flag).map(|_| ())
+        let timeout = waits::within_deadline(self.ctx.config, lock_timeout);
+        acquire_tx_lock_mode(tx, sc, key, lock_mode, timeout, cancel_flag).map(|_| ())
     }
 
     /// Selects and locks the first `limit` rows in `ORDER BY` order. Locks only those rows.
@@ -41713,13 +41808,7 @@ impl Session {
             names
         };
         let cancel = self.cancel_flag.as_deref();
-        let check_cancelled = || match cancel {
-            Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
-                Err(SqlError::query_interrupted())
-            }
-            _ => Ok(()),
-        };
-        tx.lock_definitions(&sc, &mut self.schema_cache, find, &check_cancelled)?;
+        tx.lock_definitions(&sc, &mut self.schema_cache, find, config, cancel)?;
         if let Some(version) = self.planned_with.take()
             && version != sc.schema_version()
         {
@@ -41825,7 +41914,7 @@ impl Session {
                 && let CatalogBackend::Shared(sc) = &self.catalog
             {
                 let mark = match &saved_sp {
-                    Some(SavepointSnapshot::Concurrent(sp, _)) => Some(sp.mark()),
+                    Some(SavepointSnapshot::Concurrent(sp, _, _)) => Some(sp.mark()),
                     _ => None,
                 };
                 if let Err(err) = removed_keys::lock_removed_entries(tx, sc, mark) {
@@ -44168,7 +44257,7 @@ impl Session {
                         overlay.restore_savepoint(&ov_sp);
                     }
                 }
-                SavepointSnapshot::Concurrent(wb_sp, _) => {
+                SavepointSnapshot::Concurrent(wb_sp, _, _) => {
                     if let ActiveTxState::Concurrent(ref mut ctx) = tx.state {
                         ctx.write_buf.restore_savepoint(&wb_sp);
                     }
