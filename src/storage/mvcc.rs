@@ -1958,11 +1958,8 @@ mod tests {
         mvcc.stage_commit(20, vec![replaced(b"a", 2), replaced(b"b", 3)]);
         mvcc.stage_commit(30, vec![replaced(b"a", 4)]);
         mvcc.publish_synced_lsns(&[10]);
-        // Without a snapshot, a read at the published sequence finds the rows behind the others.
-        assert_eq!(qty_at(&mvcc, b"a", mvcc.visible_seq()), Some(2));
+        // Nothing is read before the next publish: a read would index the blocks by itself.
         let first = mvcc.register_snapshot();
-        assert_eq!(qty_at(&mvcc, b"a", first.snap_seq()), Some(2));
-        assert_eq!(qty_at(&mvcc, b"b", first.snap_seq()), Some(3));
         mvcc.publish_synced_lsns(&[20, 30]);
         assert_eq!(qty_at(&mvcc, b"a", first.snap_seq()), Some(2));
         assert_eq!(qty_at(&mvcc, b"b", first.snap_seq()), Some(3));
@@ -1974,6 +1971,17 @@ mod tests {
         // Published before anybody asked for them: nothing is left.
         mvcc.stage_commit(40, vec![replaced(b"a", 5)]);
         mvcc.publish_synced_lsns(&[40]);
+        assert_no_versions(&mvcc);
+    }
+
+    #[test]
+    fn a_read_without_a_snapshot_finds_what_unindexed_commits_replace() {
+        let mvcc = Arc::new(MvccVersionStore::new());
+        mvcc.stage_commit(10, vec![replaced(b"a", 1)]);
+        mvcc.stage_commit(20, vec![replaced(b"a", 2)]);
+        mvcc.publish_synced_lsns(&[10]);
+        assert_eq!(qty_at(&mvcc, b"a", mvcc.visible_seq()), Some(2));
+        mvcc.publish_synced_lsns(&[20]);
         assert_no_versions(&mvcc);
     }
 
