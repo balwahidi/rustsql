@@ -2830,10 +2830,9 @@ impl<'c> Compiler<'c> {
                     self.round_constant(high_expr, &mut high, &value);
                 }
                 // A parameter has its type from when it was bound.
-                let has_parameter = !super::param_types::rt('g')
-                    && [low_expr, high_expr]
-                        .iter()
-                        .any(|e| matches!(e.kind, ExprKind::Placeholder(_)));
+                let has_parameter = [low_expr, high_expr]
+                    .iter()
+                    .any(|e| matches!(e.kind, ExprKind::Placeholder(_)));
                 let mixed = if !has_parameter
                     && self
                         .column_type(&value)
@@ -3100,7 +3099,10 @@ impl<'c> Compiler<'c> {
         // Only what is written in the statement is a constant to the comparison.
         // To a year, a column of an outer query is a number like any other.
         if matches!(expr.kind, ExprKind::ScalarSubquery(_))
-            || col_type == ColumnType::Year && expr_reads_columns(expr)
+            || col_type == ColumnType::Year
+                && (expr_reads_columns(expr)
+                    || matches!(expr.kind, ExprKind::Placeholder(_))
+                        && matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_)))
         {
             return;
         }

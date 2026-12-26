@@ -59,6 +59,16 @@ impl Constants<'_> {
                 self.beside(x, &items, expr.span, false)
             }
             ExprKind::Between {
+                expr: x,
+                low,
+                high,
+                negated: false,
+            } if matches!(low.kind, ExprKind::StrLit(_) | ExprKind::HexLit(_))
+                && low.kind == high.kind =>
+            {
+                self.beside(x, &[low], expr.span, true)
+            }
+            ExprKind::Between {
                 expr: x, low, high, ..
             } => self.bounds(x, [low, high], expr.span),
             _ => Ok(()),
@@ -454,7 +464,7 @@ fn are_of_one_kind(constants: &[&Expr<'_>]) -> bool {
 }
 
 /// The expression that a subquery without tables selects.
-fn selected_constant<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
+pub(super) fn selected_constant<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
     match &expr.kind {
         ExprKind::ScalarSubquery(query) => selected(query),
         _ => None,

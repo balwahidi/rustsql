@@ -83,21 +83,8 @@ impl Session {
     ) -> Result<(usize, Vec<ColumnMeta>, ParamTypes), SqlError> {
         // Read first, so that a change while the statement is checked counts as a later one.
         let schema = self.settled_schema();
-        let (num_params, columns) = self.prepare_statement(sql)?;
+        let (num_params, columns, writes) = self.prepare_statement_info(sql)?;
         let types = self.config.functions.take_param_types();
-        let writes = num_params > 0
-            && matches!(
-                parse_statement_with_param_count(sql, &self.config),
-                Ok((
-                    Statement::Insert(_)
-                        | Statement::Update(_)
-                        | Statement::Delete(_)
-                        | Statement::MultiUpdate(_)
-                        | Statement::MultiDelete(_)
-                        | Statement::CreateTable(_),
-                    _,
-                ))
-            );
         let types = ParamTypes {
             types,
             schema,

@@ -3703,6 +3703,14 @@ impl Session {
     // privilege checks, and prepare-time table/column validation (returning `1054 / 42S22` on
     // unknown columns), and returning `(num_params, result_columns)`.
     pub fn prepare_statement(&mut self, sql: &str) -> Result<(usize, Vec<ColumnMeta>), SqlError> {
+        self.prepare_statement_info(sql)
+            .map(|(count, columns, _)| (count, columns))
+    }
+
+    fn prepare_statement_info(
+        &mut self,
+        sql: &str,
+    ) -> Result<(usize, Vec<ColumnMeta>, bool), SqlError> {
         self.sync_live_observability_config();
         let (stmt, num_params) = match parse_statement_with_param_count(sql, &self.config) {
             Ok(pair) => pair,
@@ -3735,7 +3743,16 @@ impl Session {
         match res {
             Ok(cols) => {
                 self.last_warnings.clear();
-                Ok((num_params, cols))
+                let writes = matches!(
+                    stmt,
+                    Statement::Insert(_)
+                        | Statement::Update(_)
+                        | Statement::Delete(_)
+                        | Statement::MultiUpdate(_)
+                        | Statement::MultiDelete(_)
+                        | Statement::CreateTable(_)
+                );
+                Ok((num_params, cols, writes))
             }
             Err(err) => {
                 self.last_info = None;

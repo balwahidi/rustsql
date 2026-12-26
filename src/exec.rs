@@ -15224,15 +15224,7 @@ fn is_between<'a>(
     }
     let is_date =
         |value: &EvalValue<'_>| matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_));
-    let are_dates = param_types::rt('e')
-        && moments_of_parameters(
-            [(target, &mut v), (low, &mut lo), (high, &mut hi)],
-            ctx,
-            span,
-        )?;
-    if !param_types::rt('e')
-        && compares_each_bound([(target, &mut v), (low, &mut lo), (high, &mut hi)])
-    {
+    if compares_each_bound([(target, &mut v), (low, &mut lo), (high, &mut hi)]) {
         let compare = |bound, value, op| {
             compare_operands(
                 (target, v.clone()),
@@ -15272,7 +15264,6 @@ fn is_between<'a>(
                     // A hexadecimal literal is a string here.
                     kinds.add(value);
                 } else if !is_null_of_no_type(operand, params)
-                    && !(are_dates && matches!(operand.kind, ExprKind::Placeholder(_)))
                     && let Ok((col, _)) = type_of(operand)
                 {
                     kinds.add_type(col);
@@ -15339,7 +15330,10 @@ fn equals_item<'a>(
         return listed::moments_equal(&v, &iv, ctx, span);
     }
     let is_converted = listed.is_converted_beside_value(&v);
-    let is_column = matches!(target.kind, ExprKind::Column { .. });
+    let is_column = matches!(
+        constants::selected_constant(target).unwrap_or(target).kind,
+        ExprKind::Column { .. }
+    );
     if matches!(v, EvalValue::Date(_)) && is_column && listed.are_numbers() && is_converted {
         convert::beside_date(&mut iv);
     }
@@ -15506,13 +15500,8 @@ fn conform<'a>(
     if !is_exact(right.0, left.0) {
         convert::read_quietly(right.0, right.1, left.1);
     }
-    if param_types::rt('f') {
-        null_if_no_date(left.0, left.1, right.1);
-        null_if_no_date(right.0, right.1, left.1);
-    } else {
-        before_all_dates(left.0, left.1, right.1, ctx);
-        before_all_dates(right.0, right.1, left.1, ctx);
-    }
+    date_parameter(left.0, left.1, right.1, ctx);
+    date_parameter(right.0, right.1, left.1, ctx);
     let is_date_column = |expr: &Expr<'_>, value: &EvalValue<'_>| {
         matches!(expr.kind, ExprKind::Column { .. }) && matches!(value, EvalValue::Date(_))
     };
@@ -15632,26 +15621,28 @@ fn compares_each_bound(mut operands: [(&Expr<'_>, &mut EvalValue<'_>); 3]) -> bo
     false
 }
 
-/// Next to a date a parameter that is a `TIME` or a string that is no date is before all dates.
-/// A statement that stores rows in a strict session fails for such a string instead.
-fn before_all_dates(
+/// A time precedes every date. An unbound invalid date in the session API
+/// must match nothing, just as it does after wire parameter binding.
+fn date_parameter(
     expr: &Expr<'_>,
     value: &mut EvalValue<'_>,
     other: &EvalValue<'_>,
     ctx: EvalCtx<'_>,
 ) {
-    let is_no_date = match value {
-        EvalValue::Time(_) => true,
-        EvalValue::Text(text) => {
-            !ctx.config.functions.strict_writes() && convert::compared_moment(text).is_none()
-        }
-        _ => false,
-    };
-    if is_no_date
-        && matches!(expr.kind, ExprKind::Placeholder(_))
+    if let ExprKind::Placeholder(index) = expr.kind
         && matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_))
     {
-        *value = EvalValue::DateTime(i64::MIN);
+        if matches!(value, EvalValue::Time(_)) {
+            *value = EvalValue::DateTime(i64::MIN);
+        } else if !ctx.config.functions.strict_writes() && convert::is_nowhere_among_dates(value) {
+            // Prepared statements can be retyped by another argument. A number
+            // left unconverted by binding then compares as a number.
+            if ctx.string_wire_params.get(index).is_none() {
+                *value = EvalValue::Null;
+            } else if matches!(value, EvalValue::Text(_)) {
+                *value = EvalValue::DateTime(i64::MIN);
+            }
+        }
     }
 }
 
@@ -40772,108 +40763,6 @@ fn build_reordered_join_plan<'a>(
         steps,
         enforced_where,
     })
-}
-
-/// Parameters of a `BETWEEN` are read as times if the other operands are times, and as dates if they
-/// are dates: what is no date is `NULL`, and next to a number a time is before all dates. Next to operands of type
-/// `DATE` a time and a date with a time of day are of another type. MySQL then finds the types again,
-/// and all are numbers if a parameter is a number that is no date. Returns whether the parameters
-/// are dates.
-fn moments_of_parameters(
-    operands: [(&Expr<'_>, &mut EvalValue<'_>); 3],
-    ctx: EvalCtx<'_>,
-    span: Span,
-) -> Result<bool, SqlError> {
-    let is_parameter = |expr: &Expr<'_>| matches!(expr.kind, ExprKind::Placeholder(_));
-    let others = || (operands.iter()).filter(|(expr, _)| !is_parameter(expr));
-    let parameters = || (operands.iter()).filter(|(expr, _)| is_parameter(expr));
-    if others().next().is_none() || parameters().next().is_none() {
-        return Ok(false);
-    }
-    if others().all(|(_, value)| matches!(value, EvalValue::Time(_))) {
-        for (expr, value) in operands {
-            if is_parameter(expr)
-                && let convert::ForColumn::As(time) =
-                    convert::for_column(ColumnType::Time, value, true)
-            {
-                *value = time;
-            }
-        }
-        return Ok(false);
-    }
-    let is_day = |value: &EvalValue<'_>| matches!(value, EvalValue::Date(_));
-    let is_date = |value: &EvalValue<'_>| is_day(value) || matches!(value, EvalValue::DateTime(_));
-    if !is_date(operands[0].1) && !is_parameter(operands[0].0) {
-        return Ok(false);
-    }
-    if !others().all(|(expr, value)| is_date(value) && !choices::is_nullif(expr)) {
-        return Ok(false);
-    }
-    let is_no_date = |value: &EvalValue<'_>| {
-        !matches!(value, EvalValue::Null | EvalValue::Time(_))
-            && convert::is_nowhere_among_dates(value)
-    };
-    let of_days = others().all(|(_, value)| is_day(value));
-    let is_of_other_type = parameters().any(|(_, value)| {
-        matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_))
-            || convert::has_time_of_day(value)
-    });
-    let is_no_date_number =
-        |value: &EvalValue<'_>| convert::is_plain_number(value) && is_no_date(value);
-    if of_days && is_of_other_type && parameters().any(|(_, value)| is_no_date_number(value)) {
-        for (expr, value) in operands {
-            let operand = std::mem::replace(value, EvalValue::Null);
-            *value = match operand {
-                EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
-                    convert::temporal_number(&operand)
-                }
-                operand => convert::operand_number(expr, operand),
-            };
-        }
-        return Ok(false);
-    }
-    // Without a number, strings compare with dates like others.
-    let has_number = parameters().any(|(_, value)| convert::is_plain_number(value));
-    let keeps_times = has_number || is_parameter(operands[0].0);
-    for (expr, value) in operands {
-        if !is_parameter(expr) {
-            continue;
-        }
-        let col_type = match of_days && !convert::has_time_of_day(value) {
-            true => ColumnType::Date,
-            false => ColumnType::DateTime,
-        };
-        if matches!(value, EvalValue::Time(_)) {
-            *value = match keeps_times {
-                true => EvalValue::DateTime(i64::MIN),
-                false => EvalValue::Null,
-            };
-        } else if has_number && is_no_date(value) {
-            if matches!(value, EvalValue::Text(text) if text.is_empty()) {
-                *value = EvalValue::DateTime(i64::MIN);
-                continue;
-            }
-            if let EvalValue::Text(text) = &*value {
-                convert::truncated(ctx, format!("Incorrect DATETIME value: '{text}'"), span)?;
-            }
-            *value = EvalValue::Null;
-        } else if convert::is_plain_number(value)
-            && let convert::ForColumn::As(moment) = convert::for_column(col_type, value, true)
-        {
-            *value = moment;
-        }
-    }
-    Ok(has_number)
-}
-fn null_if_no_date(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
-    if !matches!(expr.kind, ExprKind::Placeholder(_))
-        || !matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_))
-    {
-        return;
-    }
-    if convert::is_nowhere_among_dates(value) {
-        *value = EvalValue::Null;
-    }
 }
 
 #[cfg(test)]

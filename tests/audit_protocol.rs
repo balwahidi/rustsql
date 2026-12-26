@@ -563,6 +563,50 @@ fn parameter(literal: &str) -> (u8, Vec<u8>) {
     (code, [&[value.len() as u8][..], &value].concat())
 }
 
+#[test]
+fn zero_in_a_prepared_date_update_does_not_erase_rows() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t (id INT PRIMARY KEY, d DATE, KEY(d))");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-01'), (2,'2025-03-15'), (3,NULL)");
+    for (expr, succeeds) in [
+        ("GREATEST(?,d)", true),
+        ("GREATEST(d,?)", true),
+        ("LEAST(?,d)", false),
+        ("COALESCE(?,d)", false),
+        ("IFNULL(?,d)", false),
+        ("IF(id=2,?,d)", false),
+        ("CASE WHEN id=2 THEN ? ELSE d END", false),
+    ] {
+        let (id, _) = prepare(&mut client, &format!("UPDATE t SET d={expr}"));
+        for zero in ["0", "0.0", "0e0"] {
+            let (code, value) = parameter(zero);
+            let mut execute = id.to_le_bytes().to_vec();
+            execute.extend([0, 1, 0, 0, 0, 0, 1, code, 0]);
+            execute.extend(value);
+            client.command(COM_STMT_EXECUTE, &execute);
+            let reply = client.reply().0;
+            if succeeds {
+                assert!(
+                    matches!(reply, Reply::Ok { .. }),
+                    "{expr} {zero}: {reply:?}"
+                );
+            } else {
+                // RustSQL rejects zero dates rather than storing MySQL's 0000-00-00.
+                assert!(
+                    matches!(reply, Reply::Err(ServerError(1292, ..))),
+                    "{expr} {zero}: {reply:?}"
+                );
+            }
+            assert_eq!(
+                client.cell("SELECT GROUP_CONCAT(IFNULL(d,'NULL') ORDER BY id) FROM t"),
+                "2024-01-01,2025-03-15,NULL",
+                "{expr} {zero}"
+            );
+        }
+    }
+}
+
 /// A parameter takes the type of its place, unless one of the statement does not take its value.
 /// Each parameter here is written as the literal that gives the value to send. The results are
 /// those of MySQL 8.4.
@@ -615,6 +659,21 @@ fn parameters_next_to_dates_and_times() {
             "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = ?",
             &["2024"],
             "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (?)",
+            &["DATE'2024-01-05'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> ?",
+            &["TIMESTAMP'2024-01-05 10:00:00'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE ? > y",
+            &["TIMESTAMP'2023-12-31 10:00:00'"],
+            "2,3",
         ),
         (
             "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d >= ?",

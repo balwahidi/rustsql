@@ -1998,6 +1998,8 @@ pub(super) fn beside<'a>(
     }
     if constant
         && matches!(other, EvalValue::Year(_))
+        && !(matches!(expr.kind, ExprKind::Placeholder(_))
+            && matches!(value, EvalValue::Date(_) | EvalValue::DateTime(_)))
         && let (Some(year), _) = converted(ColumnType::Year, value)
     {
         *value = year;
