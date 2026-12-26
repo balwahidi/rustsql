@@ -14,6 +14,8 @@ mod disk_model;
 mod harness;
 #[path = "power_loss/negative.rs"]
 mod negative;
+#[path = "power_loss/replica.rs"]
+mod replica;
 #[path = "power_loss/restore.rs"]
 mod restore;
 #[path = "power_loss/schema.rs"]
@@ -85,4 +87,20 @@ fn restore() {
 #[test]
 fn archive() {
     assert_no_loss(&archive::ARCHIVE);
+}
+
+#[test]
+fn replica() {
+    assert_no_loss(&replica::APPLY);
+    replica::stop_primary();
+}
+
+#[test]
+fn promote_offline() {
+    assert_no_loss(&replica::PROMOTE_OFFLINE);
+}
+
+#[test]
+fn promote_online() {
+    assert_no_loss(&replica::PROMOTE_ONLINE);
 }

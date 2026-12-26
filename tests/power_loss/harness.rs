@@ -114,6 +114,11 @@ impl Ledger {
         }
     }
 
+    /// Whether what is done now is recorded and will be cut.
+    pub fn is_recorded(&self) -> bool {
+        self.recorder.is_some()
+    }
+
     /// Makes each sync of the log take at least this long, so that commits gather behind it.
     pub fn slow_syncs(&self, delay: Duration) {
         if let Some(recorder) = &self.recorder {
