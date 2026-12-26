@@ -3237,7 +3237,10 @@ impl Session {
         sql: &str,
         stream: Option<RowStream>,
     ) -> (Result<WireQueryOutput, SqlError>, Option<RowStream>) {
-        let stmt = match parse_statement(sql, &self.config) {
+        let (parsed, _parsed_bytes) = crate::memory::count_parsing(&self.config.memory, || {
+            parse_statement(sql, &self.config)
+        });
+        let stmt = match parsed {
             Ok(s) => s,
             Err(err) => {
                 self.last_info = None;
@@ -3601,7 +3604,10 @@ impl Session {
             }
         }
 
-        let stmt = match parse_statement(sql, &self.config) {
+        let (parsed, _parsed_bytes) = crate::memory::count_parsing(&self.config.memory, || {
+            parse_statement(sql, &self.config)
+        });
+        let stmt = match parsed {
             Ok(s) => s,
             Err(err) => {
                 self.last_info = None;
@@ -3704,7 +3710,10 @@ impl Session {
     // unknown columns), and returning `(num_params, result_columns)`.
     pub fn prepare_statement(&mut self, sql: &str) -> Result<(usize, Vec<ColumnMeta>), SqlError> {
         self.sync_live_observability_config();
-        let (stmt, num_params) = match parse_statement_with_param_count(sql, &self.config) {
+        let (parsed, _parsed_bytes) = crate::memory::count_parsing(&self.config.memory, || {
+            parse_statement_with_param_count(sql, &self.config)
+        });
+        let (stmt, num_params) = match parsed {
             Ok(pair) => pair,
             Err(err) => {
                 self.last_info = None;
@@ -31813,11 +31822,36 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
         };
         Ok::<_, SqlError>((commit_seq, ticket))
     };
+    // Commits that wait for their log keep their pages. All of them together may keep as many as
+    // one transaction may change before the next one waits.
+    let is_full = || {
+        let pages = sc
+            .wal_coordinator()
+            .map_or(0, |wal| wal.unpublished_pages());
+        pages.saturating_mul(crate::storage::format::PAGE_SIZE) >= sc.max_transaction_bytes()
+            && sc.mvcc().has_unpublished()
+    };
+    let wait_for_room = || sc.mvcc().wait_published(sc.mvcc().staged_seq());
     let (commit_seq, maybe_ticket) = {
-        let _cp_read = sc.checkpoint_gate().read();
+        while is_full() {
+            wait_for_room();
+        }
         match write_bytes > MAX_SHARED_COMMIT_BYTES {
-            true => stage(sc, &mut sc.lock())?,
-            false => sc.run_locked(false, stage)?,
+            // Others that waited may have come first.
+            true => loop {
+                let cp_read = sc.checkpoint_gate().read();
+                let mut cat = sc.lock();
+                if !is_full() {
+                    break stage(sc, &mut cat)?;
+                }
+                drop(cat);
+                drop(cp_read);
+                wait_for_room();
+            },
+            false => {
+                let _cp_read = sc.checkpoint_gate().read();
+                sc.run_locked(false, stage)?
+            }
         }
     }; // L2 and L1.5 released!
 

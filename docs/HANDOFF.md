@@ -120,6 +120,64 @@ report and notes on how the code works are in `docs/audit/`.
 - **`KILL QUERY`.** It does nothing between `CancelGuard::end_command` and `begin_command`, and the
   statements in `ignores_kill_query` always run.
 
+### Memory
+
+Measured 2026-12-26. Under small limits the server answers with an error or uses temporary files.
+What the process may need at most:
+
+| Part | Limit |
+|---|---|
+| Program, catalog, buffers of the log | about 40 MiB |
+| Page cache | 32 MiB |
+| Row history of open snapshots | `--max-undo-bytes` |
+| Page images of running reads | larger of `--max-undo-bytes` and a quarter of `--max-total-query-memory-bytes` |
+| Queries, temporary tables, write buffers, large packets, long data | `--max-total-query-memory-bytes` |
+| Commits: pages and log of those that wait, pages of the one being made | 4 x `--max-transaction-bytes` |
+| Connections | about 1 MiB each |
+| SQL text of prepared statements | up to 1 GiB |
+
+- With the defaults on a 16 GB machine these add up to about the whole machine. On a smaller budget set
+  the four flags.
+- A limit of the server as a whole comes from these settings, so there are no new flags.
+- Not strictly limited: pages that commit during the early rounds of a checkpoint stay in the cache
+  until it has written them; making them wait there could deadlock with the writer gate. `ALTER TABLE`,
+  backups and replication were not looked at.
+- glibc keeps what an arena held once, and there is no `malloc_trim` without `unsafe`. With many
+  connections the process can be two to three times as large as what it uses: set `MALLOC_ARENA_MAX=2`
+  where memory is short. What that costs in speed was not measured. `tests/audit_memory_process.rs`
+  sets it, so that it does not depend on the number of cores.
+- Estimates against the growth of the process: rows of sorts, windows and derived tables 0.7 to 1.1,
+  long statements 0.8 to 1.3, hash joins 2.3 before and 1.1 now.
+
+`tools/compare/memory.cjs` with query 32 MB, all queries 64 MB, undo 32 MB, transaction 64 MB and
+200,000 rows of 200 bytes; most memory of the process in MB (4 cores):
+
+| Case | Before | After | After, 2 arenas |
+|---|---|---|---|
+| Large sort | 77 | 80 | 80 |
+| Hash join without index | 70 | 73 | 73 |
+| `GROUP BY` with many groups | 51 | 54 | 55 |
+| Window function | 61 | 64 | 65 |
+| Large derived table | 70 | 75 | 75 |
+| Large result to a slow client | 47 | 50 | 50 |
+| `UPDATE` of 50,000 rows in a transaction | 106 | 109 | 109 |
+| `INSERT ... SELECT` of 50,000 rows | 73 | 75 | 76 |
+| Autocommit insert over the limit | 73 | 75 | 75 |
+| Transaction over the limit | 79 | 81 | 81 |
+| Open snapshot while all rows change 40 times | 133 | 135 | 135 |
+| 8 long reads while rows change | 494 | 125, reads get 1412 | 125 |
+| `INSERT` of 2 million short literals | 2086 | 34, 1038 | 33 |
+| `IN` list of 4 million literals | 852 | 42, 1038 | 43 |
+| 32 packets of 24 MB | 2897 | 112 | 111 |
+| 8 x 56 MB of long data | 521 | 99 | 50 |
+| 200 prepared statements of 20,000 literals | 25 | 27 | 27 |
+| 200 connections that sort | 433 | 523 | 209 |
+| 32 transactions of `UPDATE` | 382 | 282 | 219 |
+| 32 transactions of inserts | 275 | 286 | 102 |
+| 32 transactions with rows all over the table | 599 | 592 | 201 |
+| Temporary tables in 16 sessions | 447 | 209 | 95 |
+| 32 connections that sort one after the other | 396 | 399 | 68 |
+
 ## Known problems
 
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
@@ -349,7 +407,8 @@ whole catalog only if the root of an index moved or the stored bytes are not the
 
 ## Not done
 
-- Limits on page memory, and the remaining places that hold the catalog lock for long.
+- A limit on the page cache during a checkpoint ("Memory" above), and the remaining places that hold the
+  catalog lock for long.
 - Runs on macOS and Windows, and power-loss evidence.
 
 ## Needs the owner's decision

@@ -19,7 +19,7 @@ use crate::catalog::SharedCatalog;
 use crate::collation::Collation;
 use crate::error::SqlError;
 use crate::log;
-use crate::memory::SessionMemory;
+use crate::memory::{Charge, SessionMemory};
 use crate::observability::{
     ObservabilityRegistry, QueryEvent, SimpleCommand, classify_sql_statement,
 };
@@ -476,6 +476,13 @@ pub enum PacketReadError {
     Corrupted {
         seq: u8,
     },
+    /// The server had no memory left for a large packet. It was read and thrown away, but for its
+    /// first bytes.
+    OutOfMemory {
+        seq: u8,
+        head: Vec<u8>,
+        error: Box<SqlError>,
+    },
     Io(io::Error),
 }
 
@@ -525,6 +532,11 @@ pub fn read_packet<R: Read>(
     Ok(Some((seq, payload)))
 }
 
+/// A payload of more counts for the memory of the server while it is held: twice its size, for the
+/// buffer and for what is copied of it.
+const COUNTED_PACKET_BYTES: usize = 1024 * 1024;
+/// What is kept of a packet that is thrown away: the command and what it is for.
+const REFUSED_HEAD_BYTES: usize = 16;
 const PACKET_READER_INITIAL_BUF: usize = 8192;
 const PACKET_READER_MAX_RETAINED_BUF: usize = 16 * 1024;
 const SPLIT_READ_STEP: usize = 256 * 1024;
@@ -539,9 +551,12 @@ struct PacketReader {
     buf: Vec<u8>,
     pos: usize,
     filled: usize,
-    /// A payload of 16 MiB - 1 or more, which arrives as several packets, while it is put
-    /// together. Freed before the next packet is awaited.
+    /// A large payload, or one of 16 MiB - 1 or more, which arrives as several packets, while it
+    /// is put together. Freed before the next packet is awaited.
     split: Option<SplitPayload>,
+    /// Counts what a large payload takes, for the server.
+    memory: Option<SessionMemory>,
+    held: Option<Charge>,
     /// Bytes taken from the socket, to tell a slow transfer from an idle connection.
     received: u64,
     /// Whether the numbers of the packets are checked. Under the compressed protocol those of its
@@ -558,6 +573,10 @@ struct SplitPayload {
     seq: u8,
     /// Handed to the caller.
     complete: bool,
+    /// There was no memory for it: only its first bytes are kept.
+    refused: Option<Box<SqlError>>,
+    /// How long a refused payload is so far.
+    discarded: usize,
 }
 
 fn truncated_payload() -> PacketReadError {
@@ -574,6 +593,8 @@ impl PacketReader {
             pos: 0,
             filled: 0,
             split: None,
+            memory: None,
+            held: None,
             received: 0,
             numbers_count: true,
         }
@@ -637,6 +658,7 @@ impl PacketReader {
         if let Some(split) = self.split.take() {
             return self.read_split(reader, split, max_packet_bytes);
         }
+        self.held = None;
         self.shrink_if_oversized();
         if self.filled - self.pos < 4 {
             self.compact();
@@ -675,14 +697,22 @@ impl PacketReader {
                 seq,
             });
         }
-        if len == MAX_MYSQL_PACKET_CHUNK {
+        if len > COUNTED_PACKET_BYTES {
             self.pos += 4;
+            let more = len == MAX_MYSQL_PACKET_CHUNK;
+            let refused = self.hold(len).err();
+            let mut data = Vec::new();
+            if !more && refused.is_none() {
+                data.reserve_exact(len);
+            }
             let split = SplitPayload {
-                data: Vec::new(),
+                data,
                 chunk_left: len,
-                more: true,
+                more,
                 seq,
                 complete: false,
+                discarded: if refused.is_some() { len } else { 0 },
+                refused,
             };
             return self.read_split(reader, split, max_packet_bytes);
         }
@@ -725,7 +755,23 @@ impl PacketReader {
         let split = self.split.insert(split);
         result?;
         split.complete = true;
+        if let Some(error) = split.refused.take() {
+            return Err(PacketReadError::OutOfMemory {
+                seq: split.seq,
+                head: std::mem::take(&mut split.data),
+                error,
+            });
+        }
         Ok(Some((split.seq, &split.data)))
+    }
+
+    /// Counts a payload of `len` bytes.
+    fn hold(&mut self, len: usize) -> Result<(), Box<SqlError>> {
+        let Some(memory) = &self.memory else {
+            return Ok(());
+        };
+        let held = self.held.get_or_insert_with(|| memory.charge(u64::MAX));
+        held.grow_to(len.saturating_mul(2)).map_err(Box::new)
     }
 
     fn fill_split<R: Read>(
@@ -736,11 +782,22 @@ impl PacketReader {
     ) -> Result<(), PacketReadError> {
         loop {
             let buffered = split.chunk_left.min(self.filled - self.pos);
+            let kept = match split.refused {
+                None => buffered,
+                Some(_) => buffered.min(REFUSED_HEAD_BYTES.saturating_sub(split.data.len())),
+            };
             split
                 .data
-                .extend_from_slice(&self.buf[self.pos..self.pos + buffered]);
+                .extend_from_slice(&self.buf[self.pos..self.pos + kept]);
             self.pos += buffered;
             split.chunk_left -= buffered;
+            if split.chunk_left > 0 && split.refused.is_some() {
+                self.compact();
+                if self.read_more(reader)? == 0 {
+                    return Err(truncated_payload());
+                }
+                continue;
+            }
             if split.chunk_left > 0 {
                 // Nothing is buffered any more: read straight into the payload.
                 self.pos = 0;
@@ -780,12 +837,27 @@ impl PacketReader {
             if self.numbers_count && seq != expected {
                 return Err(PacketReadError::OutOfOrder { expected });
             }
-            if split.data.len() + len >= max_packet_bytes {
+            // What is thrown away counts for the limit of a packet all the same.
+            let so_far = match split.refused {
+                None => split.data.len(),
+                Some(_) => split.discarded,
+            };
+            if so_far + len >= max_packet_bytes {
                 return Err(PacketReadError::TooLarge {
-                    len: split.data.len() + len,
+                    len: so_far + len,
                     max: max_packet_bytes,
                     seq,
                 });
+            }
+            if split.refused.is_none()
+                && let Err(error) = self.hold(so_far + len)
+            {
+                split.refused = Some(error);
+                split.data.truncate(REFUSED_HEAD_BYTES);
+                split.data.shrink_to_fit();
+            }
+            if split.refused.is_some() {
+                split.discarded = so_far + len;
             }
             self.pos += 4;
             split.chunk_left = len;
@@ -1903,6 +1975,7 @@ fn refused_packet(error: &PacketReadError, max_packet_bytes: usize) -> (u8, SqlE
             SqlError::packet_too_large(max_packet_bytes),
         ),
         PacketReadError::OutOfOrder { expected } => (*expected, SqlError::packets_out_of_order()),
+        PacketReadError::OutOfMemory { seq, error, .. } => (seq.wrapping_add(1), (**error).clone()),
         PacketReadError::Corrupted { seq } => {
             (seq.wrapping_add(1), SqlError::corrupted_compressed_packet())
         }
@@ -2217,6 +2290,11 @@ fn handle_com_query(
                                 ) && !configured_read_timeout
                                     .is_some_and(|lim| wait_start.elapsed() >= lim) => {}
                             Ok(None) | Err(PacketReadError::Io(_)) => break Some((1158, None)),
+                            Err(PacketReadError::OutOfMemory { seq, error, .. }) => {
+                                wait_start = Instant::now();
+                                next_seq = seq.wrapping_add(1);
+                                file_error.get_or_insert(*error);
+                            }
                             Err(error) => {
                                 let refusal = refused_packet(&error, eff_max_pkt);
                                 break Some((refusal.1.errno, Some(refusal)));
@@ -2957,8 +3035,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     // The limit is the server's `max_prepared_stmt_count`, so one connection has none of its own.
     let prepared_stmt_gauge = ctx.observability.prepared_stmt_gauge();
     let mut prepared_stmts = PreparedStmtStore::new(usize::MAX)
-        .counted_in(Arc::clone(&prepared_stmt_gauge), ctx.runtime_config.clone());
+        .counted_in(Arc::clone(&prepared_stmt_gauge), ctx.runtime_config.clone())
+        .with_long_data_memory(&session.config().memory);
     let mut pkt_reader = PacketReader::new();
+    pkt_reader.memory = Some(session.config().memory.of_server());
     if (negotiated & CLIENT_COMPRESS) != 0 {
         conn = conn.compress();
         pkt_reader.numbers_count = false;
@@ -3019,6 +3099,35 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     continue;
                 }
                 Err(PacketReadError::Io(_)) => break 'cmd_loop,
+                // The connection goes on: the whole packet was read.
+                Err(PacketReadError::OutOfMemory { seq, head, error }) => {
+                    ctx.observability.record_command_error();
+                    session.record_session_error();
+                    match head.split_first() {
+                        // Has no answer. The next execution tells.
+                        Some((&COM_STMT_SEND_LONG_DATA, body)) => {
+                            prepared_stmts.refuse_long_data(body, *error);
+                        }
+                        _ => {
+                            write_packet_in_place(&mut out_buf, seq.wrapping_add(1), |buf| {
+                                encode_err_packet_into(
+                                    buf,
+                                    error.errno,
+                                    &error.sqlstate,
+                                    &error.message,
+                                );
+                            });
+                            let Ok(sent) =
+                                flush_wire_buf(&mut conn, &mut out_buf, &ctx.observability)
+                            else {
+                                break 'cmd_loop;
+                            };
+                            session.record_bytes_sent(sent);
+                        }
+                    }
+                    idle_start = Instant::now();
+                    conn.begin_command();
+                }
                 Err(error) => {
                     ctx.observability.record_command_error();
                     session.record_session_error();

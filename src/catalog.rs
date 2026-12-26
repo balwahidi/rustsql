@@ -2038,6 +2038,9 @@ pub struct Table {
     pub next_auto_inc: u64,
     /// Secondary/unique/fulltext index trees parallel to `schema.indexes`.
     pub secondary_indexes: Vec<InMemIndexTree>,
+    /// The size of all rows that were ever written, so that what a table takes is measured again
+    /// after many bytes and not only after many rows.
+    pub(crate) written_bytes: usize,
 }
 
 impl Table {
@@ -2070,6 +2073,7 @@ impl Table {
             next_row_id: 1,
             next_auto_inc: next_auto_inc.max(1),
             secondary_indexes,
+            written_bytes: 0,
         }
     }
 
@@ -2473,6 +2477,7 @@ impl Table {
 
     /// Inserts a pre-validated row into primary storage, optional PK map, and all secondary indexes.
     pub fn insert_row(&mut self, row: Vec<Value>) -> Result<(), StorageError> {
+        self.written_bytes += crate::spill::estimate_row_bytes(&row);
         let maybe_pk = encode_raw_pk(&self.schema, &row)?;
         let observed_auto_inc = self
             .schema
@@ -2612,6 +2617,7 @@ impl Table {
                     idx_inserts[i].push(new_sk);
                 }
             }
+            self.written_bytes += crate::spill::estimate_row_bytes(&new_row);
             match self.layout_mode {
                 TableLayoutMode::Clustered => {
                     if new_primary_key != old_primary_key {
@@ -4906,6 +4912,13 @@ impl SharedCatalog {
 
     pub fn max_transaction_bytes(&self) -> usize {
         self.max_transaction_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Changes how many bytes of replaced pages are kept for running statements.
+    pub(crate) fn set_max_page_history_bytes(&self, bytes: usize) {
+        if let Some(store) = self.lock().persistent_store_mut() {
+            store.pager_mut().set_max_page_history_bytes(bytes);
+        }
     }
 
     /// Changes how much one transaction may change (`--max-transaction-bytes`).

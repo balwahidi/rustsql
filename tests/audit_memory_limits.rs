@@ -2,17 +2,30 @@
 //! wait on disk.
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use rustsql::memory::MemoryLimits;
-use rustsql::protocol::COM_QUERY;
-use rustsql::{LoopbackServer, ServerConfig};
+use rustsql::protocol::{CLIENT_DEPRECATE_EOF, COM_QUERY};
+use rustsql::storage::format::StorageError;
+use rustsql::storage::pager::FilePageStore;
+use rustsql::storage::wal::{FileWalStore, WAL_HEADER_SIZE, WalStore};
+use rustsql::{
+    Catalog, LoopbackServer, PersistentStore, PersistentStoreConfig, ServerConfig, Session,
+    SessionConfig, SharedCatalog,
+};
 
 #[path = "support/wire.rs"]
 mod wire;
 use wire::{Client, Login, Reply, TempDir};
 
 const MIB: u64 = 1 << 20;
+const COM_STMT_PREPARE: u8 = 0x16;
+const COM_STMT_EXECUTE: u8 = 0x17;
+const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
+const COM_STMT_RESET: u8 = 0x1A;
 
 fn config() -> ServerConfig {
     ServerConfig::new(0, "root", "root", "app").with_memory_limits(MemoryLimits {
@@ -212,4 +225,330 @@ fn the_server_has_a_limit() {
         matches!(other.query(sql), Reply::Rows { .. })
     });
     assert!(freed, "the variables of a closed session still count");
+}
+
+/// The pages that running reads see are kept up to a limit. A read that would need more fails,
+/// writers and the connection go on, and a read within the limit sees one moment.
+#[test]
+fn the_pages_kept_for_running_reads_have_a_limit() {
+    let dir = TempDir::new("pages");
+    let server = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "root", "app")
+            .with_memory_limits(MemoryLimits {
+                query: 8 * MIB,
+                total: 8 * MIB,
+            })
+            .with_max_undo_bytes(MIB as usize)
+            .with_data_dir(&dir.0),
+    )
+    .unwrap();
+    let mut writer = root(&server);
+    writer.ok("SET cte_max_recursion_depth = 2000");
+    writer.ok("CREATE TABLE p (i INT PRIMARY KEY, v INT, pad VARCHAR(2000))");
+    writer.ok("INSERT INTO p WITH RECURSIVE r (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 2000) SELECT i, 0, REPEAT('p', 1500) FROM r");
+    // One read sleeps while the writer changes `rows` rows, then reads on.
+    let read_during = |writer: &mut Client, rows: u32| {
+        let mut reader = root(&server);
+        let sql = "SELECT COUNT(*), MIN(v), MAX(v) FROM p WHERE i <> 10 OR SLEEP(1.5) = 0";
+        reader.command(COM_QUERY, sql.as_bytes());
+        std::thread::sleep(Duration::from_millis(500));
+        writer.ok(&format!("UPDATE p SET v = v + 1 WHERE i <= {rows}"));
+        let reply = reader.reply().0;
+        assert_eq!(reader.cell("SELECT 1"), "1");
+        reply
+    };
+    // About 1.6 MiB of pages change: within the limit, a quarter of that of all queries.
+    let Reply::Rows { rows, .. } = read_during(&mut writer, 1000) else {
+        panic!("no rows");
+    };
+    let row: Vec<_> = rows[0].iter().map(|c| c.clone().unwrap()).collect();
+    assert_eq!(row, ["2000", "0", "0"]);
+    // The table takes about 3.2 MiB, and all of it changes.
+    let Reply::Err(err) = read_during(&mut writer, 2000) else {
+        panic!("no error");
+    };
+    assert_eq!(err.0, 1412, "{}", err.2);
+    assert_eq!(writer.cell("SELECT SUM(v) FROM p"), "3000");
+}
+
+/// The tree of a statement takes many times the memory of its text, and counts for the query.
+#[test]
+fn a_long_statement_counts_for_its_query() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE l (v INT)");
+    // Four tokens for each row: 8 MiB take about 65,000 tokens.
+    let insert = |rows: usize| format!("INSERT INTO l VALUES {}(1)", "(1),".repeat(rows - 1));
+    client.denied(&insert(30_000), 1038, TOO_MUCH);
+    let list = format!("SELECT 1 IN ({}1)", "0,".repeat(50_000));
+    client.denied(&list, 1038, TOO_MUCH);
+    client.command(COM_STMT_PREPARE, list.as_bytes());
+    let Reply::Err(err) = client.reply().0 else {
+        panic!("no error");
+    };
+    assert_eq!((err.0, err.2.as_str()), (1038, TOO_MUCH));
+    client.ok(&insert(10_000));
+    assert_eq!(client.cell("SELECT SUM(v) FROM l"), "10000");
+    // Nothing of them is still counted.
+    let rest = "SELECT LENGTH(CONCAT(REPEAT('a', 3000000), 'b'))";
+    assert_eq!(client.cell(rest), "3000001");
+}
+
+/// Reads the answer to a preparation with one parameter and one column.
+fn prepared(client: &mut Client) -> u32 {
+    let ok = client.recv();
+    assert_eq!((ok[0], ok[5], ok[7]), (0, 1, 1));
+    // The definitions of the parameter and of the column, each with its end unless the client
+    // does without.
+    let packets = 2 + 2 * usize::from(client.caps & CLIENT_DEPRECATE_EOF == 0);
+    for _ in 0..packets {
+        client.recv();
+    }
+    u32::from_le_bytes([ok[1], ok[2], ok[3], ok[4]])
+}
+
+/// Large packets and long data count for the server. What does not fit is read and thrown away,
+/// and the connection goes on.
+#[test]
+fn large_packets_count_for_the_server() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut client = root(&server);
+    const NO_MEMORY: &str = "Out of sort memory; all queries together need more than the server's \
+                             memory limit of 20971520 bytes";
+    let length = |mib: usize| format!("SELECT LENGTH('{}')", "x".repeat(mib * MIB as usize));
+    // Twice its size counts, for the text and for what is copied of it. 17 MiB arrive in two
+    // packets.
+    for mib in [12, 17] {
+        client.denied(&length(mib), 1038, NO_MEMORY);
+        assert_eq!(client.cell("SELECT 1"), "1", "after {mib} MiB");
+    }
+    let size = 3 * MIB as usize;
+    for _ in 0..8 {
+        assert_eq!(client.cell(&length(3)), size.to_string());
+    }
+
+    // The same for a value that is sent ahead of an execution.
+    client.command(COM_STMT_PREPARE, b"SELECT LENGTH(?)");
+    let id = prepared(&mut client);
+    let piece = vec![b'x'; 2 * MIB as usize];
+    let long_data = |client: &mut Client, pieces: usize| {
+        for _ in 0..pieces {
+            let mut body = id.to_le_bytes().to_vec();
+            body.extend([0, 0]);
+            body.extend(&piece);
+            client.command(COM_STMT_SEND_LONG_DATA, &body);
+        }
+    };
+    let mut execute = id.to_le_bytes().to_vec();
+    // No cursor, one execution, not null, new types: a string, which is not in this packet.
+    execute.extend([0, 1, 0, 0, 0, 0, 1, 253, 0]);
+    // Under 20 MiB, 3 pieces count 12 MiB, and 4 more for the packet at hand; 6 count 24.
+    long_data(&mut client, 6);
+    client.command(COM_STMT_EXECUTE, &execute);
+    let Reply::Err(err) = client.reply().0 else {
+        panic!("no error");
+    };
+    assert_eq!((err.0, err.2.as_str()), (1038, NO_MEMORY));
+    client.command(COM_STMT_RESET, &id.to_le_bytes());
+    assert!(matches!(client.reply().0, Reply::Ok { .. }));
+    // Nothing of it is still counted, again and again.
+    for _ in 0..3 {
+        long_data(&mut client, 3);
+        client.command(COM_STMT_EXECUTE, &execute);
+        let column_count = client.recv();
+        assert_eq!(column_count, [1]);
+        // The definition of the column, its end if the client wants one, and the row. A binary
+        // row begins with 0, the end of the rows with 0xFE.
+        client.recv();
+        while client.recv()[0] != 0xFE {}
+        if client.caps & CLIENT_DEPRECATE_EOF == 0 {
+            while client.recv()[0] != 0xFE {}
+        }
+    }
+    assert_eq!(client.cell(&length(8)), (8 * MIB).to_string());
+}
+
+/// The temporary tables of all sessions share what the server may hold.
+#[test]
+fn temporary_tables_count_for_the_server() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut setup = root(&server);
+    fill(&mut setup);
+    let create = "CREATE TEMPORARY TABLE t AS SELECT * FROM big WHERE i <= 8";
+    // 4 MB of rows, which count one and a half times, so three sessions fit into 20 MiB.
+    let mut sessions: Vec<Client> = (0..3).map(|_| root(&server)).collect();
+    for client in &mut sessions {
+        client.ok(create);
+    }
+    let mut fourth = root(&server);
+    let smaller = "CREATE TEMPORARY TABLE t AS SELECT * FROM big WHERE i <= 5";
+    fourth.denied(smaller, 1114, "The table 't' is full");
+    // The table is not there, and the session goes on.
+    let Reply::Err(err) = fourth.query("SELECT COUNT(*) FROM t") else {
+        panic!("the table is there");
+    };
+    assert_eq!(err.0, 1146);
+    // A table that grows refuses the next write. Its rows come in one at a time, and count long
+    // before 4,096 of them are there.
+    fourth.ok("CREATE TEMPORARY TABLE t (i INT AUTO_INCREMENT PRIMARY KEY, b LONGTEXT)");
+    let insert = format!("INSERT INTO t (b) VALUES ('{}')", "x".repeat(200_000));
+    let mut rows = 0;
+    let err = loop {
+        match fourth.query(&insert) {
+            Reply::Err(err) => break err,
+            _ => rows += 1,
+        }
+        assert!(rows < 100, "nothing stopped the table");
+    };
+    assert_eq!((err.0, err.2.as_str()), (1114, "The table 't' is full"));
+    assert_eq!(fourth.cell("SELECT COUNT(*) FROM t"), rows.to_string());
+    // What another session frees can be used.
+    sessions[0].ok("DROP TEMPORARY TABLE t");
+    sessions[1].ok("DROP TEMPORARY TABLE t");
+    fourth.ok(&insert);
+    drop(sessions);
+    drop(fourth);
+    // Nothing is counted any more when the sessions are gone: one session can take what three had.
+    let mut client = root(&server);
+    client.ok("CREATE TEMPORARY TABLE u LIKE big");
+    for i in 1..=18 {
+        std::thread::sleep(Duration::from_millis(if i == 1 { 500 } else { 0 }));
+        client.ok(&format!("INSERT INTO u SELECT * FROM big WHERE i = {i}"));
+    }
+    client.ok("DROP TEMPORARY TABLE u");
+    let all = "SELECT LENGTH(CONCAT(REPEAT('a', 3000000), 'b'))";
+    assert_eq!(client.cell(all), "3000001");
+}
+
+/// A log whose syncs wait for as long as the test holds them.
+struct HeldWal(FileWalStore, Arc<AtomicBool>);
+
+impl HeldWal {
+    fn wait(&self) {
+        while self.1.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl WalStore for HeldWal {
+    fn len(&self) -> Result<u64, StorageError> {
+        self.0.len()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.0.read_at(offset, buf)
+    }
+    fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+        self.0.append(bytes)
+    }
+    fn sync_data(&mut self) -> Result<(), StorageError> {
+        self.wait();
+        self.0.sync_data()
+    }
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        self.wait();
+        self.0.sync_all()
+    }
+    fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+        self.0.truncate(new_len)
+    }
+    fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.0.reset(header)
+    }
+}
+
+/// Commits that wait for their log keep their pages, so that only so many of them wait there.
+#[test]
+fn commits_wait_when_the_unpublished_ones_hold_too_much() {
+    const WRITERS: usize = 12;
+    let dir = TempDir::new("unpublished_pages");
+    let held = Arc::new(AtomicBool::new(false));
+    let pages = FilePageStore::open(&dir.0).unwrap();
+    let log = HeldWal(FileWalStore::open(&dir.0).unwrap(), Arc::clone(&held));
+    let (store, _) = PersistentStore::open_with_stores(
+        Box::new(pages),
+        Box::new(log),
+        PersistentStoreConfig::default(),
+    )
+    .unwrap();
+    let shared = SharedCatalog::from_catalog(Catalog::from_persistent_store(store));
+    shared.set_max_transaction_bytes(1 << 20);
+    let session = |shared: &SharedCatalog| {
+        Session::with_shared_catalog(SessionConfig::default(), shared.clone())
+    };
+    let mut setup = session(&shared);
+    setup
+        .execute_one("CREATE TABLE t (i INT PRIMARY KEY, b TEXT)")
+        .unwrap();
+    for i in 0..WRITERS * 100 {
+        let row = format!("INSERT INTO t VALUES ({i}, REPEAT('a', 3000))");
+        setup.execute_one(&row).unwrap();
+    }
+    held.store(true, Ordering::Release);
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| {
+            let mut writer = session(&shared);
+            thread::spawn(move || {
+                let (from, to) = (w * 100, w * 100 + 99);
+                let update =
+                    format!("UPDATE t SET b = REPEAT('b', 3000) WHERE i BETWEEN {from} AND {to}");
+                writer.execute_one(&update).unwrap();
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(1000));
+    // Each writes 400 KB of pages, and 1 MiB may wait.
+    let staged = shared.mvcc_metrics().staged_commits;
+    assert!((1..=4).contains(&staged), "{staged} commits are staged");
+    held.store(false, Ordering::Release);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    assert_eq!(shared.mvcc_metrics().staged_commits, 0);
+    let count = setup
+        .execute_one("SELECT COUNT(*) FROM t WHERE b LIKE 'b%'")
+        .unwrap();
+    assert!(format!("{count:?}").contains("1200"), "{count:?}");
+}
+
+/// The rows that a transaction keeps to know what its updates replaced count for the server.
+#[test]
+fn replaced_rows_count_for_the_server() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut setup = root(&server);
+    fill(&mut setup);
+    let (mut first, mut second) = (root(&server), root(&server));
+    for (client, rows) in [(&mut first, "i <= 10"), (&mut second, "i > 10")] {
+        client.ok("BEGIN");
+        client.ok(&format!("UPDATE big SET b = 'y' WHERE {rows}"));
+    }
+    // 10 MB of old rows are kept, so that 6 MB of temporary table leave less than a query takes.
+    let mut other = root(&server);
+    other.ok("CREATE TEMPORARY TABLE t AS SELECT i, REPEAT('t', 500000) b FROM n WHERE i <= 8");
+    let large = "SELECT LENGTH(CONCAT(REPEAT('a', 7000000), 'b'))";
+    let Reply::Err(err) = other.query(large) else {
+        panic!("the query is within the limit of the server");
+    };
+    assert_eq!(err.0, 1038, "{}", err.2);
+    first.ok("ROLLBACK");
+    second.ok("COMMIT");
+    assert_eq!(other.cell(large), "7000001");
+}
+
+/// The hash table of a join counts for its query, and spills when there is no room for it.
+#[test]
+fn the_table_of_a_hash_join_counts() {
+    let server = LoopbackServer::bind(config()).unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE k (i INT PRIMARY KEY, s VARCHAR(20))");
+    client.ok("CREATE TABLE n (i INT PRIMARY KEY)");
+    client.ok("INSERT INTO n WITH RECURSIVE r (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 250) SELECT i FROM r");
+    for part in 0..6 {
+        client.ok(&format!("INSERT INTO k SELECT a.i * 10000 + b.i, CONCAT('k', a.i * 10000 + b.i) FROM n a, n b WHERE a.i BETWEEN {} AND {}", part * 40 + 1, part * 40 + 40));
+    }
+    let join = "SELECT COUNT(*) FROM k a JOIN k b ON a.s = b.s";
+    // 2 MB of rows and 10 MB of table.
+    assert_eq!(client.cell(join), "60000");
+    let plan = client.cell(&format!("EXPLAIN ANALYZE {join}"));
+    assert!(plan.contains("spilled"), "{plan}");
 }

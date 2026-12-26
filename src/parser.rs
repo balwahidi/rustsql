@@ -269,6 +269,8 @@ struct Parser<'a> {
     current: Token<'a>,
     peeked: Option<Token<'a>>,
     last_token_end: usize,
+    /// Tokens taken so far, for the memory that the statement holds.
+    tokens: usize,
     /// Query blocks (subqueries, derived tables, CTEs) allowed inside each other.
     current_exec_comment: Option<usize>,
     last_token_exec_comment: Option<usize>,
@@ -376,6 +378,7 @@ impl<'a> Parser<'a> {
             current,
             peeked: None,
             last_token_end: 0,
+            tokens: 0,
             max_nesting: config.max_nesting,
             query_depth: 0,
             depth: 0,
@@ -392,6 +395,10 @@ impl<'a> Parser<'a> {
     fn advance(&mut self) -> Result<Token<'a>, SqlError> {
         self.last_token_end = self.current.span.end;
         self.last_token_exec_comment = self.current_exec_comment;
+        self.tokens += 1;
+        if self.tokens.is_multiple_of(crate::memory::PARSE_STEP_TOKENS) {
+            crate::memory::tokens_were_parsed()?;
+        }
         let next = match self.peeked.take() {
             Some(tok) => tok,
             None => self.lexer.next_token()?,
@@ -4219,7 +4226,9 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                 }
                 self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
-                let mut values = Vec::with_capacity(columns.len().max(2));
+                // Rows have the same length, so that a long list keeps no more than it needs.
+                let width = rows.last().map(Vec::len);
+                let mut values = Vec::with_capacity(width.unwrap_or_else(|| columns.len().max(2)));
                 // `VALUES ()` is a row of defaults.
                 while !matches!(self.current.kind, TokenKind::RParen) {
                     let val = if self.is_kw("DEFAULT")

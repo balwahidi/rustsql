@@ -1191,11 +1191,14 @@ impl StepBuild {
             .collect();
         let domains: Vec<HashJoinDomain> = keys.iter().map(|k| k.domain).collect();
         let ctx = env.ctx;
+        // A table that there is no room for spills as well.
+        let table_bytes = HashJoinTable::estimated_bytes(&domains, rows.len());
+        let reserved = rows.bytes() <= self.tmp_limit && self.charge.add(table_bytes).is_ok();
         if let Some((arena, live, keep_unkeyed)) = spill
             && typed_build
             && typed_probe
             && let Some(probe_cols) = probe_cols.clone()
-            && rows.bytes() > self.tmp_limit
+            && !reserved
         {
             let start = self.collect_timing.then(Instant::now);
             let mut unkeyed = Vec::new();
@@ -1239,11 +1242,16 @@ impl StepBuild {
                 && !typed_build
                 && slice_has_unexpected_non_null_key(cand, &build_cols, &domains)
             {
+                if reserved {
+                    self.charge.sub(table_bytes);
+                }
                 return Ok(Err(rows));
             }
         }
-        // Index entries, on top of the rows themselves.
-        self.charge.add(rows.len().saturating_mul(32))?;
+        // The table, on top of the rows themselves.
+        if !reserved {
+            self.charge.add(table_bytes)?;
+        }
         stats.build =
             start.map(|s| OpTiming::from_elapsed(s.elapsed(), table.indexed_rows() as u64, 1));
         stats.distinct_keys = table.distinct_keys();

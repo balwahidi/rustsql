@@ -170,6 +170,8 @@ pub enum StorageError {
     IndexExpression(Box<SqlError>),
     /// The query holds more than it may.
     OutOfMemory(String),
+    /// The pages that a read view needs were given up to make room.
+    SnapshotTooOld,
 }
 
 impl fmt::Display for StorageError {
@@ -245,6 +247,7 @@ impl fmt::Display for StorageError {
             }
             Self::DiskFull(reason) => write!(f, "storage disk full: {reason}"),
             Self::OutOfMemory(message) => f.write_str(message),
+            Self::SnapshotTooOld => write!(f, "the pages of a read view were given up"),
             Self::QueryCancelled => write!(f, "Query execution was interrupted"),
             Self::IndexExpression(error) => write!(f, "{error}"),
         }
@@ -275,6 +278,7 @@ impl From<StorageError> for SqlError {
             StorageError::QueryCancelled => SqlError::query_interrupted(),
             StorageError::IndexExpression(error) => *error,
             StorageError::OutOfMemory(message) => crate::memory::out_of_memory(message),
+            StorageError::SnapshotTooOld => SqlError::snapshot_expired(),
             other => SqlError::storage(other.to_string()),
         }
     }

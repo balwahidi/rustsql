@@ -29,6 +29,7 @@ use crate::protocol::{
 };
 use crate::spill::DEFAULT_MAX_SPILL_BYTES;
 use crate::storage::PersistentStoreConfig;
+use crate::storage::mvcc::DEFAULT_MAX_UNDO_BYTES;
 
 /// Default hard cap on concurrent authenticated/handshaking connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
@@ -814,6 +815,11 @@ impl LoopbackServer {
         if let Some(bytes) = config.max_transaction_bytes {
             catalog.set_max_transaction_bytes(bytes);
         }
+        // Pages that running statements still see are history too. Like all queries together they
+        // may also take a quarter of their limit, however little row history is allowed.
+        let row_history = config.max_undo_bytes.unwrap_or(DEFAULT_MAX_UNDO_BYTES);
+        let query_share = usize::try_from(config.memory_limits.total / 4).unwrap_or(usize::MAX);
+        catalog.set_max_page_history_bytes(row_history.max(query_share));
         let runtime_config = crate::runtime_config::RuntimeConfig::from_server_config(
             &config,
             effective_wal_archive_dir.as_deref(),

@@ -62,6 +62,7 @@ use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     generate_timeline_id, stamp_page_checksum, verify_page,
 };
+use crate::storage::mvcc::DEFAULT_MAX_UNDO_BYTES;
 
 /// Default bounded page cache size (`4096 * 8 KiB = 32 MiB`, allocated lazily on touch).
 pub const DEFAULT_MAX_CACHED_PAGES: usize = 4096;
@@ -285,12 +286,70 @@ struct RetainedPage {
     data: Option<PageRef>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PageVersionState {
     /// Reference-counted epochs of the open read views.
     active: BTreeMap<u64, usize>,
     /// Replaced images per page, ascending by `until`.
     retained: HashMap<u32, Vec<RetainedPage>>,
+    /// How many images `retained` holds, and how many it may hold.
+    images: usize,
+    max_images: usize,
+    /// Read views of this epoch and of older ones have lost their images.
+    given_up: u64,
+}
+
+impl Default for PageVersionState {
+    fn default() -> Self {
+        Self {
+            active: BTreeMap::new(),
+            retained: HashMap::new(),
+            images: 0,
+            max_images: DEFAULT_MAX_UNDO_BYTES / PAGE_SIZE,
+            given_up: 0,
+        }
+    }
+}
+
+impl PageVersionState {
+    /// The oldest and the newest epoch of a view that still needs images.
+    fn needed(&self) -> Option<(u64, u64)> {
+        let mut epochs = self
+            .active
+            .range(self.given_up + 1..)
+            .map(|(&epoch, _)| epoch);
+        let oldest = epochs.next()?;
+        Some((oldest, epochs.next_back().unwrap_or(oldest)))
+    }
+
+    /// Frees the images that only views before `oldest` needed.
+    fn drop_before(&mut self, oldest: u64, freed: &mut Vec<RetainedPage>) {
+        let before = freed.len();
+        self.retained.retain(|_, versions| {
+            let keep_from = versions.partition_point(|v| v.until <= oldest);
+            freed.extend(versions.drain(..keep_from));
+            !versions.is_empty()
+        });
+        self.images -= freed.len() - before;
+    }
+
+    /// Gives up the oldest views until the images fit, so that it is a reader that fails and
+    /// never a writer.
+    fn fit(&mut self) {
+        while self.images > self.max_images {
+            let Some((oldest, _)) = self.needed() else {
+                break;
+            };
+            self.given_up = oldest;
+            match self.needed() {
+                Some((next, _)) => self.drop_before(next, &mut Vec::new()),
+                None => {
+                    self.retained = HashMap::new();
+                    self.images = 0;
+                }
+            }
+        }
+    }
 }
 
 /// Old page images kept alive for open read views.
@@ -318,7 +377,7 @@ impl PageVersions {
         let mut freed: Vec<RetainedPage> = Vec::new();
         let mut freed_map = HashMap::new();
         let mut st = self.lock();
-        let was_oldest = st.active.keys().next() == Some(&epoch);
+        let was_oldest = st.needed().is_some_and(|(oldest, _)| oldest == epoch);
         let Some(count) = st.active.get_mut(&epoch) else {
             return;
         };
@@ -327,14 +386,13 @@ impl PageVersions {
             return;
         }
         st.active.remove(&epoch);
-        match st.active.keys().next().copied() {
-            None => freed_map = std::mem::take(&mut st.retained),
-            Some(oldest) if was_oldest && !st.retained.is_empty() => {
-                st.retained.retain(|_, versions| {
-                    let keep_from = versions.partition_point(|v| v.until <= oldest);
-                    freed.extend(versions.drain(..keep_from));
-                    !versions.is_empty()
-                });
+        match st.needed() {
+            None => {
+                freed_map = std::mem::take(&mut st.retained);
+                st.images = 0;
+            }
+            Some((oldest, _)) if was_oldest && !st.retained.is_empty() => {
+                st.drop_before(oldest, &mut freed);
             }
             Some(_) => {}
         }
@@ -343,31 +401,60 @@ impl PageVersions {
         drop(freed_map);
     }
 
-    /// Lowest epoch with an open read view.
+    /// Lowest epoch with an open read view that was not given up.
     fn oldest_active(&self) -> Option<u64> {
-        self.lock().active.keys().next().copied()
+        self.lock().needed().map(|(oldest, _)| oldest)
     }
 
-    /// Highest epoch with an open read view.
+    /// Highest epoch with an open read view that was not given up.
     fn newest_active(&self) -> Option<u64> {
-        self.lock().active.keys().next_back().copied()
+        self.lock().needed().map(|(_, newest)| newest)
+    }
+
+    /// Changes how many bytes of replaced images are kept.
+    fn set_max_bytes(&self, bytes: usize) {
+        let mut st = self.lock();
+        st.max_images = bytes / PAGE_SIZE;
+        st.fit();
     }
 
     fn retain(&self, page_id: u32, page: RetainedPage) {
         let mut st = self.lock();
-        let PageVersionState { active, retained } = &mut *st;
+        if st.needed().is_none() {
+            return;
+        }
+        let PageVersionState {
+            active,
+            retained,
+            images,
+            given_up,
+            ..
+        } = &mut *st;
         let versions = retained.entry(page_id).or_default();
         // Keeps the list of a frequently updated page as short as the number of open views.
-        versions.retain(|v| active.range(v.since..v.until).next().is_some());
+        let before = versions.len();
+        versions.retain(|v| {
+            let from = v.since.max(*given_up + 1);
+            from < v.until && active.range(from..v.until).next().is_some()
+        });
+        *images -= before - versions.len();
         versions.push(page);
+        *images += 1;
+        st.fit();
     }
 
     /// Image of `page_id` at `epoch`, or `None` when the current image is still the right one.
-    fn image_at(&self, page_id: u32, epoch: u64) -> Option<Option<PageRef>> {
+    /// Fails for a view whose images were given up.
+    fn image_at(&self, page_id: u32, epoch: u64) -> Result<Option<Option<PageRef>>, StorageError> {
         let st = self.lock();
-        let versions = st.retained.get(&page_id)?;
+        if epoch <= st.given_up {
+            return Err(StorageError::SnapshotTooOld);
+        }
+        let Some(versions) = st.retained.get(&page_id) else {
+            return Ok(None);
+        };
         let idx = versions.partition_point(|v| v.until <= epoch);
-        versions.get(idx).map(|v| v.data.clone())
+        Ok(versions.get(idx).map(|v| v.data.clone()))
     }
 
     /// `(open read views, retained old page images)`.
@@ -857,7 +944,7 @@ impl Pager {
     /// Returns the image of `page_id` as of `epoch` for an open read view (caller holds `L2`).
     pub fn read_page_at(&mut self, page_id: u32, epoch: u64) -> Result<PageRef, StorageError> {
         if epoch < self.epoch
-            && let Some(old) = self.versions.image_at(page_id, epoch)
+            && let Some(old) = self.versions.image_at(page_id, epoch)?
         {
             return old.ok_or_else(|| StorageError::CorruptPage {
                 page_id,
@@ -900,6 +987,11 @@ impl Pager {
                 data,
             },
         );
+    }
+
+    /// Changes how many bytes of replaced pages are kept for read views.
+    pub fn set_max_page_history_bytes(&mut self, bytes: usize) {
+        self.versions.set_max_bytes(bytes);
     }
 
     /// Lock-free telemetry handle (read without any storage lock).
@@ -1707,6 +1799,65 @@ impl Drop for Pager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_history_has_a_budget_and_the_oldest_view_goes_first() {
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 8).unwrap();
+        let page = |pid: u32, mark: u8| {
+            let mut page = Box::new([0u8; PAGE_SIZE]);
+            PageHeader::new(PageType::BTreeLeaf, pid).encode(page.as_mut());
+            page[PAGE_SIZE - 1] = mark;
+            page
+        };
+        let pids: Vec<u32> = (0..10).map(|_| pager.alloc_page().unwrap()).collect();
+        for &pid in &pids {
+            pager.write_page(pid, page(pid, 1)).unwrap();
+        }
+        pager.set_max_page_history_bytes(5 * PAGE_SIZE);
+        let mark = |pager: &mut Pager, pid, epoch| {
+            pager
+                .read_page_at(pid, epoch)
+                .map(|page| page[PAGE_SIZE - 1])
+        };
+
+        let (first, versions) = pager.register_read_view();
+        for &pid in &pids[..3] {
+            pager.write_page(pid, page(pid, 2)).unwrap();
+        }
+        let (second, _) = pager.register_read_view();
+        assert_eq!(versions.metrics(), (2, 3));
+        assert_eq!(mark(&mut pager, pids[0], first).unwrap(), 1);
+        // Three more images do not fit: the older view loses its three, and nothing else.
+        for &pid in &pids[..3] {
+            pager.write_page(pid, page(pid, 3)).unwrap();
+        }
+        assert_eq!(versions.metrics(), (2, 3));
+        assert_eq!(pager.oldest_read_view(), Some(second));
+        for &pid in &pids[..4] {
+            // Also pages that did not change: nobody knows that any more.
+            assert!(matches!(
+                mark(&mut pager, pid, first),
+                Err(StorageError::SnapshotTooOld)
+            ));
+        }
+        assert_eq!(mark(&mut pager, pids[0], second).unwrap(), 2);
+        assert_eq!(mark(&mut pager, pids[9], second).unwrap(), 1);
+        // The last view goes too, and nothing is kept for it any more.
+        for &pid in &pids {
+            pager.write_page(pid, page(pid, 4)).unwrap();
+        }
+        assert_eq!(versions.metrics(), (2, 0));
+        assert_eq!(pager.oldest_read_view(), None);
+        assert!(mark(&mut pager, pids[9], second).is_err());
+        // A view from now on reads what it should.
+        let (third, _) = pager.register_read_view();
+        pager.write_page(pids[0], page(pids[0], 5)).unwrap();
+        assert_eq!(mark(&mut pager, pids[0], third).unwrap(), 4);
+        for epoch in [first, second, third] {
+            versions.release(epoch);
+        }
+        assert_eq!(versions.metrics(), (0, 0));
+    }
 
     #[test]
     fn mem_pager_alloc_free_reuse_and_eviction() {
