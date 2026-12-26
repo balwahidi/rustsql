@@ -411,6 +411,34 @@ has 32 MB. With 3.9 million rows a cache of 64 MB alone gained nothing, but with
 256 MB of log instead of 64 MB inserts at 32 connections were 10-16% faster (measured on an earlier build). It costs the memory, a
 log of up to four times the size, and a recovery that has as much more to replay. The defaults stay.
 
+### After the work on bulk writes (branch `work/b1-speed`, 2026-12-26)
+
+One run of `perf2.cjs` with `REPS=50 OLD=<port>`: build `f6776ad`, build `01d8988` before it and MySQL 8.4.10 took
+turns, 100,000 rows, same settings and kind of machine as above (2.3 GHz). Medians relative to MySQL:
+
+| Query | Before | After | After, minima |
+|---|---|---|---|
+| `b update no index` | 1.27x | 1.03x | 1.08x |
+| `b update index` | 1.18x | 1.03x | 0.92x |
+| `b insert select` | 1.19x | 1.06x | 1.12x |
+| `b insert unique` | 1.12x | 0.96x | 1.00x |
+| `b insert` | 1.07x | 0.85x | 0.86x |
+| `b insert fk` | 1.04x | 0.92x | 0.94x |
+| `z update 1000` | 1.13x | 0.96x | 1.02x |
+| `b update same` (`SET a=a`) | 1.99x | 1.57x | 1.69x |
+| `z upsert` | 0.74x | 0.99x | 1.08x |
+| `r filter idx order` | 0.99x | 1.10x | 1.05x |
+
+- `z upsert` (one row) took 0.33 ms after 0.25 ms, its minimum 0.18 ms after 0.13 ms: perhaps a regression, not
+  looked into. Repeat it first, then count its instructions.
+- `SET a=a` still decodes every row, takes its lock and evaluates `SET`. Less than that needs rows that are decoded
+  only where they are read.
+- Rates (`rates.cjs`, seven rounds of 0.7 s) did not change: reads by key 0.85 of MySQL's with 8 connections and
+  0.84 with 32, inserts of one row 0.76 and 0.57, updates of one row 1.12 with 8. MySQL's own rates jump: in the run
+  before, inserts were at 0.95 and 1.18. Statements of trivial cost, the inserts with many connections, the
+  catalog lock and the load of 3.9 million rows were not worked on.
+- All queries of `perf2.cjs` were not run again, only the writes and a few reads.
+
 To find what became slower, count instructions with callgrind: wall times of two builds differ by up to
 20% for no reason, counts by about 1% if the pages
 are in the cache. But compare the time as well. A value that is written in
