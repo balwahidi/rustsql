@@ -61,19 +61,21 @@ mod create_like;
 mod ctas;
 mod ctas_types;
 mod foreign_key_rules;
+mod join_deletes;
 mod key_lengths;
 mod key_list;
+mod live_reads;
 mod maintenance;
 mod metadata_access;
 pub(crate) use column_extra::{column_extra, stored_default};
 use column_extra::{stamp_on_update, without_default};
 mod auto_ids;
 mod buffered_rows;
-mod cascades;
 mod comments;
 mod dml_forms;
 mod dml_reads;
 mod dml_syntax;
+mod fk_walk;
 mod foreign_key_details;
 mod ignored_rows;
 mod load_rows;
@@ -201,12 +203,13 @@ use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, SearchedColumn, Value, lob_max_bytes,
     lob_type_name, truncate_datetime_us_to_fsp,
 };
-use cascades::Cascades;
 use dml_syntax::SetSubquery;
+use fk_walk::{FkRows, FkTable, Order, Stop, plan_deletes};
 use ignored_rows::{
     AfterNull, is_uncounted, null_from_trigger, skip_new_row, skip_update, unless_ignored,
     zero_from_trigger,
 };
+use join_deletes::Reading;
 use key_text::{index_key_text, primary_key_text};
 use new_rows::{NewRow, NewRowChecks, Probe};
 use row_faults::KeyFault;
@@ -13603,7 +13606,8 @@ impl Session {
                 &resolved.schema.name,
                 Some(stmt.table.span()),
             )?;
-            let needs_trigs = resolved.triggers.has_insert()
+            let needs_trigs = self.insert_reads_live(stmt)?
+                || resolved.triggers.has_insert()
                 || (stmt.mode == InsertMode::Replace
                     && (resolved.triggers.has_delete() || resolved.hidden_rows().is_some()))
                 || (!stmt.on_duplicate.is_empty() && resolved.triggers.has_update())
@@ -14224,7 +14228,15 @@ impl Session {
                 &resolved.schema.name,
                 Some(stmt.table.span()),
             )?;
-            if resolved.triggers.has_delete()
+            let live = match &resolved.view_chain {
+                Some(_) => None,
+                None => {
+                    let (db, key) = (&resolved.db, &resolved.storage_key);
+                    self.live_delete_read(stmt, db, &resolved.schema, key)?
+                }
+            };
+            if live.is_some()
+                || resolved.triggers.has_delete()
                 || stmt.ignore && !matches!(self.catalog, CatalogBackend::Shared(_))
             {
                 let mut read = Vec::new();
@@ -14234,7 +14246,7 @@ impl Session {
                     collect_expr_table_refs(expr, &mut read);
                 }
                 self.trigger_stack.read_tables = self.tables_used(&read);
-                return self.exec_delete_with_triggers(stmt, params, resolved);
+                return self.exec_delete_with_triggers(stmt, params, resolved, live);
             }
         }
         let acct = self.account_store.clone();
@@ -22837,7 +22849,6 @@ type FkCascadeUpdateMap = BTreeMap<String, TableRowUpdates>;
 /// A changed table, its changes, and the tables that led to them, itself included.
 type FkCascadeQueueItem = (String, Vec<RowDelta>, Vec<String>);
 type FkMatchedChildUpdate = (Vec<u8>, Vec<Value>, Vec<Value>, Vec<Value>);
-type ConcurrentSetNullMap = BTreeMap<String, (u32, TableRowUpdates)>;
 
 fn find_table_in_all<'a>(
     all_tables: &'a [(String, TableSchema)],
@@ -26110,6 +26121,7 @@ fn plan_delete_with_fks_in_memory(
         tables,
         vec![(target_key.to_owned(), matched)],
         eff_default,
+        Order::AsGiven,
         ctx,
     )
 }
@@ -26118,448 +26130,35 @@ fn plan_multi_delete_with_fks_in_memory(
     tables: &BTreeMap<String, Table>,
     seeds: Vec<(String, Vec<KeyedRow>)>,
     eff_default: &str,
+    order: Order<'_>,
     ctx: EvalCtx<'_>,
 ) -> Result<DeleteFkPlan, SqlError> {
-    let mut plan = DeleteFkPlan::default();
-    let mut scheduled: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
-    let mut set_null_map: FkCascadeUpdateMap = BTreeMap::new();
-    let mut queue: Vec<(String, Vec<KeyedRow>)> = Vec::new();
-
-    for (tbl_key, matched) in seeds {
-        if matched.is_empty() {
-            continue;
-        }
-        let entry_set = scheduled.entry(tbl_key.clone()).or_default();
-        let mut deduped = Vec::with_capacity(matched.len());
-        for (k, r) in matched {
-            if entry_set.insert(k.clone()) {
-                deduped.push((k, r));
-            }
-        }
-        if !deduped.is_empty() {
-            plan.deletes
-                .entry(tbl_key.clone())
-                .or_default()
-                .extend(deduped.clone());
-            queue.push((tbl_key, deduped));
+    struct Rows<'a>(&'a BTreeMap<String, Table>);
+    impl FkRows for Rows<'_> {
+        fn rows(&mut self, table: &str) -> Result<Vec<KeyedRow>, SqlError> {
+            Ok(self
+                .0
+                .get(table)
+                .map(Table::scan_all_keyed)
+                .unwrap_or_default())
         }
     }
-    if queue.is_empty() || !ctx.config.foreign_key_checks {
-        return Ok(plan);
-    }
-    for (tbl_key, rows) in &queue {
-        let Some(schema) = tables.get(tbl_key).map(|table| &table.schema) else {
-            continue;
-        };
-        let (db, _) = split_storage_table_key(tbl_key, eff_default);
-        let is_own = |fk: &ForeignKeyDef| {
-            fk_targets_table_in_map(tables, db, fk, db, &schema.name, eff_default)
-        };
-        own_references::check_own_deletes(schema, db, is_own, rows)?;
-    }
-    let schemas: Vec<_> = (tables.iter())
-        .map(|(key, table)| (key.as_str(), &table.schema))
-        .collect();
-    let refers = |child: &str, fk: &ForeignKeyDef, parent: &str| {
-        let (db, _) = split_storage_table_key(child, eff_default);
-        let (parent_db, _) = split_storage_table_key(parent, eff_default);
-        (tables.get(parent)).is_some_and(|parent| {
-            let name = &parent.schema.name;
-            fk_targets_table_in_map(tables, db, fk, parent_db, name, eff_default)
+    let of_tables: Vec<FkTable<'_>> = (tables.iter())
+        .map(|(key, table)| FkTable {
+            key,
+            db: split_storage_table_key(key, eff_default).0,
+            schema: &table.schema,
+            layout: table.layout_mode,
         })
+        .collect();
+    let dbs: Vec<(&str, &str)> = (of_tables.iter())
+        .map(|table| (table.db, table.schema.name.as_str()))
+        .collect();
+    let refers = |child: usize, fk: &ForeignKeyDef, parent: usize| {
+        let (parent_db, name) = dbs[parent];
+        fk_targets_table_in_map(tables, dbs[child].0, fk, parent_db, name, eff_default)
     };
-    let mut cascades = Cascades::new(&schemas, refers, &queue);
-    while let Some((parent_key, newly_deleted)) = queue.pop() {
-        let Some(parent_table) = tables.get(&parent_key) else {
-            continue;
-        };
-        let (parent_db, _) = split_storage_table_key(&parent_key, eff_default);
-        let parent_schema = &parent_table.schema;
-
-        for (child_key, child_table) in tables {
-            let (child_db, _) = split_storage_table_key(child_key, eff_default);
-            for fk in &child_table.schema.foreign_keys {
-                if !fk_targets_table_in_map(
-                    tables,
-                    child_db,
-                    fk,
-                    parent_db,
-                    &parent_schema.name,
-                    eff_default,
-                ) {
-                    continue;
-                }
-                let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
-                else {
-                    continue;
-                };
-                let parent_sched = scheduled.get(&parent_key);
-                let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
-                for (_, prow) in &newly_deleted {
-                    let Some(tuple) = extract_fk_tuple(prow, &pcol_indices) else {
-                        continue;
-                    };
-                    if fk_tuple_in_collated(
-                        &removed_tuples,
-                        &tuple,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) {
-                        continue;
-                    }
-                    let still_in_parent = parent_schema.pk_cols() != pcol_indices.as_slice()
-                        && parent_table.rows.iter().any(|(pk, r)| {
-                            !parent_sched.is_some_and(|s| s.contains(pk))
-                                && row_matches_fk_tuple_collated(
-                                    r,
-                                    &pcol_indices,
-                                    &parent_schema.columns,
-                                    &tuple,
-                                )
-                        });
-                    if !still_in_parent {
-                        removed_tuples.push(tuple);
-                    }
-                }
-                if removed_tuples.is_empty() {
-                    continue;
-                }
-
-                let mut child_matches: Vec<KeyedRow> = Vec::new();
-                for (ck, orig_crow) in child_table.scan_all_keyed() {
-                    if scheduled.get(child_key).is_some_and(|s| s.contains(&ck)) {
-                        continue;
-                    }
-                    let cur_row = set_null_map
-                        .get(child_key)
-                        .and_then(|m| m.get(&ck))
-                        .map(|(_, nr)| nr)
-                        .unwrap_or(&orig_crow);
-                    if let Some(ct) = extract_fk_tuple(cur_row, &fk.columns)
-                        && fk_tuple_in_collated(
-                            &removed_tuples,
-                            &ct,
-                            &fk.columns,
-                            &child_table.schema.columns,
-                        )
-                    {
-                        child_matches.push((ck, orig_crow));
-                    }
-                }
-                if child_matches.is_empty() {
-                    continue;
-                }
-
-                match fk.on_delete {
-                    OnDeleteAction::Restrict
-                    | OnDeleteAction::NoAction
-                    | OnDeleteAction::SetDefault => {
-                        return Err(fk.has_children_error(child_db, &child_table.schema));
-                    }
-                    OnDeleteAction::Cascade => {
-                        let cset = scheduled.entry(child_key.clone()).or_default();
-                        let mut sn = set_null_map.get_mut(child_key);
-                        for (ck, _) in &child_matches {
-                            cset.insert(ck.clone());
-                            if let Some(m) = sn.as_deref_mut() {
-                                m.remove(ck);
-                            }
-                        }
-                        plan.deletes
-                            .entry(child_key.clone())
-                            .or_default()
-                            .extend(child_matches.clone());
-                        if let Some(cascades) = &mut cascades {
-                            cascades.add(child_key, &child_matches);
-                        }
-                        queue.push((child_key.clone(), child_matches));
-                    }
-                    OnDeleteAction::SetNull => {
-                        let child_map = set_null_map.entry(child_key.clone()).or_default();
-                        for (ck, orig_row) in child_matches {
-                            let entry = child_map
-                                .entry(ck)
-                                .or_insert_with(|| (orig_row.clone(), orig_row));
-                            for &cidx in &fk.columns {
-                                if child_table.schema.columns[cidx].not_null {
-                                    return Err(SqlError::cannot_be_null(
-                                        &child_table.schema.columns[cidx].name,
-                                    ));
-                                }
-                                entry.1[cidx] = Value::Null;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    plan.cascaded_matches = cascades.map_or(0, |cascades| cascades.count_gone());
-
-    // Propagate downstream ON UPDATE FK rules triggered by ON DELETE SET NULL updates
-    // (e.g. parent DELETE -> child ON DELETE SET NULL -> grandchild ON UPDATE RESTRICT/CASCADE/SET NULL).
-    let mut upd_queue: Vec<FkCascadeQueueItem> = Vec::new();
-    for (tbl_key, row_map) in &mut set_null_map {
-        let Some(tbl) = tables.get(tbl_key) else {
-            continue;
-        };
-        let sched = scheduled.get(tbl_key);
-        let mut deltas: Vec<RowDelta> = Vec::new();
-        for (ck, (orow, nrow)) in row_map.iter_mut() {
-            if sched.is_some_and(|s| s.contains(ck)) || orow == nrow {
-                continue;
-            }
-            if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, orow, nrow, ctx.config)?;
-            }
-            deltas.push((orow.clone(), nrow.clone()));
-        }
-        if !deltas.is_empty() {
-            upd_queue.push((tbl_key.clone(), deltas, vec![tbl_key.clone()]));
-        }
-    }
-    while let Some((upd_parent_key, deltas, path)) = upd_queue.pop() {
-        let Some(parent_table) = tables.get(&upd_parent_key) else {
-            continue;
-        };
-        let parent_schema = &parent_table.schema;
-        if path.len() > MAX_FK_CASCADE_DEPTH + 1 {
-            return Err(SqlError::fk_depth_exceeded());
-        }
-        let (parent_db, _) = split_storage_table_key(&upd_parent_key, eff_default);
-
-        for (gc_key, gc_table) in tables {
-            let (gc_db, _) = split_storage_table_key(gc_key, eff_default);
-            let gc_schema = &gc_table.schema;
-            for fk in &gc_schema.foreign_keys {
-                if !fk_targets_table_in_map(
-                    tables,
-                    gc_db,
-                    fk,
-                    parent_db,
-                    &parent_schema.name,
-                    eff_default,
-                ) {
-                    continue;
-                }
-                let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
-                else {
-                    continue;
-                };
-                let mut transitions: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
-                for (old_row, new_row) in &deltas {
-                    let Some(old_tuple) = extract_fk_tuple(old_row, &pcol_indices) else {
-                        continue;
-                    };
-                    let new_vals: Vec<Value> =
-                        pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
-                    }
-                }
-                if transitions.is_empty() {
-                    continue;
-                }
-
-                // An update does not cascade to a table that it changes already.
-                let action = if path.contains(gc_key) {
-                    OnDeleteAction::Restrict
-                } else {
-                    fk.on_update
-                };
-                match action {
-                    OnDeleteAction::Restrict
-                    | OnDeleteAction::NoAction
-                    | OnDeleteAction::SetDefault => {
-                        let psched = scheduled.get(&upd_parent_key);
-                        let pupd = set_null_map.get(&upd_parent_key);
-                        let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
-                        for (old_tuple, _) in &transitions {
-                            if fk_tuple_in_collated(
-                                &removed_tuples,
-                                old_tuple,
-                                &pcol_indices,
-                                &parent_schema.columns,
-                            ) {
-                                continue;
-                            }
-                            let still_in_parent = parent_table.rows.iter().any(|(pk, orig_r)| {
-                                if psched.is_some_and(|s| s.contains(pk)) {
-                                    return false;
-                                }
-                                let cur_r = pupd
-                                    .and_then(|m| m.get(pk))
-                                    .map(|(_, nr)| nr)
-                                    .unwrap_or(orig_r);
-                                row_matches_fk_tuple_collated(
-                                    cur_r,
-                                    &pcol_indices,
-                                    &parent_schema.columns,
-                                    old_tuple,
-                                )
-                            });
-                            if !still_in_parent {
-                                removed_tuples.push(old_tuple.clone());
-                            }
-                        }
-                        if removed_tuples.is_empty() {
-                            continue;
-                        }
-                        let gc_sched = scheduled.get(gc_key);
-                        let gc_upd = set_null_map.get(gc_key);
-                        let has_ref = gc_table.rows.iter().any(|(ck, orig_r)| {
-                            if gc_sched.is_some_and(|s| s.contains(ck)) {
-                                return false;
-                            }
-                            let cur_r = gc_upd
-                                .and_then(|m| m.get(ck))
-                                .map(|(_, nr)| nr)
-                                .unwrap_or(orig_r);
-                            extract_fk_tuple(cur_r, &fk.columns).is_some_and(|t| {
-                                fk_tuple_in_collated(
-                                    &removed_tuples,
-                                    &t,
-                                    &fk.columns,
-                                    &gc_schema.columns,
-                                )
-                            })
-                        });
-                        if has_ref {
-                            return Err(fk.has_children_error(gc_db, gc_schema));
-                        }
-                    }
-                    OnDeleteAction::Cascade | OnDeleteAction::SetNull => {
-                        let gc_sched = scheduled.get(gc_key);
-                        let mut matched_updates: Vec<FkMatchedChildUpdate> = Vec::new();
-                        for (ck, orig_crow) in gc_table.scan_all_keyed() {
-                            if gc_sched.is_some_and(|s| s.contains(&ck)) {
-                                continue;
-                            }
-                            let cur_row = set_null_map
-                                .get(gc_key)
-                                .and_then(|m| m.get(&ck))
-                                .map(|(_, nr)| nr.clone())
-                                .unwrap_or_else(|| orig_crow.clone());
-                            let Some(cur_tuple) = extract_fk_tuple(&cur_row, &fk.columns) else {
-                                continue;
-                            };
-                            let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
-                                fk_tuple_eq_collated(
-                                    ot,
-                                    &cur_tuple,
-                                    &fk.columns,
-                                    &gc_schema.columns,
-                                )
-                            }) else {
-                                continue;
-                            };
-                            let mut next_row = cur_row.clone();
-                            if fk.on_update == OnDeleteAction::SetNull {
-                                for &cidx in &fk.columns {
-                                    if gc_schema.columns[cidx].not_null {
-                                        return Err(SqlError::cannot_be_null(
-                                            &gc_schema.columns[cidx].name,
-                                        ));
-                                    }
-                                    next_row[cidx] = Value::Null;
-                                }
-                            } else {
-                                for (&cidx, pval) in fk.columns.iter().zip(new_parent_vals.iter()) {
-                                    next_row[cidx] = coerce_fk_cascade_value(
-                                        pval,
-                                        &gc_schema.columns[cidx],
-                                        ctx.config.strict_mode,
-                                    )?;
-                                }
-                            }
-                            if next_row != cur_row {
-                                if gc_schema.has_generated_column() {
-                                    compute_generated_columns(
-                                        gc_schema,
-                                        &cur_row,
-                                        &mut next_row,
-                                        ctx.config,
-                                    )?;
-                                }
-                                matched_updates.push((ck, orig_crow, cur_row, next_row));
-                            }
-                        }
-                        if !matched_updates.is_empty() {
-                            let mut next_deltas: Vec<RowDelta> =
-                                Vec::with_capacity(matched_updates.len());
-                            let gc_map = set_null_map.entry(gc_key.clone()).or_default();
-                            for (ck, orig_row, prev_row, next_row) in matched_updates {
-                                next_deltas.push((prev_row, next_row.clone()));
-                                gc_map
-                                    .entry(ck)
-                                    .and_modify(|(_, latest)| *latest = next_row.clone())
-                                    .or_insert((orig_row, next_row));
-                            }
-                            let mut path = path.clone();
-                            path.push(gc_key.clone());
-                            upd_queue.push((gc_key.clone(), next_deltas, path));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Finalize SET NULL updates: recompute generated columns, validate CHECK/UNIQUE/keys, and build PreparedUpdate entries.
-    for (tbl_key, row_map) in set_null_map {
-        if row_map.is_empty() {
-            continue;
-        }
-        let tbl = tables.get(&tbl_key).expect("validated table");
-        let mut preps = Vec::with_capacity(row_map.len());
-        let mut updated_keys: HashSet<Vec<u8>> = HashSet::with_capacity(row_map.len());
-        let mut updated_new_rows: Vec<Vec<Value>> = Vec::with_capacity(row_map.len());
-        for (old_pk, (old_row, mut new_row)) in row_map {
-            if scheduled.get(&tbl_key).is_some_and(|s| s.contains(&old_pk)) {
-                continue;
-            }
-            if new_row == old_row {
-                continue;
-            }
-            if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, &old_row, &mut new_row, ctx.config)?;
-            }
-            eval_check_constraints(&tbl.schema, &new_row, ctx, None)?;
-            let old_raw_pk = encode_raw_pk(&tbl.schema, &old_row).map_err(SqlError::from)?;
-            let new_raw_pk = encode_raw_pk(&tbl.schema, &new_row).map_err(SqlError::from)?;
-            if old_raw_pk != new_raw_pk {
-                return Err(SqlError::generated_col_unsupported(
-                    "FOREIGN KEY ON DELETE SET NULL modifying PRIMARY KEY",
-                    None,
-                ));
-            }
-            updated_keys.insert(old_pk.clone());
-            updated_new_rows.push(new_row.clone());
-            preps.push(PreparedUpdate {
-                old_primary_key: old_pk,
-                old_raw_pk,
-                new_raw_pk,
-                old_row,
-                new_row,
-                changed: true,
-            });
-        }
-        if !preps.is_empty() {
-            let existing = tbl.scan_all_keyed();
-            validate_set_null_unique_and_keys(
-                tbl.layout_mode,
-                &tbl.schema,
-                &existing,
-                scheduled.get(&tbl_key),
-                &updated_keys,
-                &updated_new_rows,
-            )?;
-            plan.set_null_updates.insert(tbl_key, preps);
-        }
-    }
-
-    Ok(plan)
+    plan_deletes(of_tables, refers, &mut Rows(tables), seeds, order, ctx).map_err(Stop::into_error)
 }
 
 fn plan_delete_with_fks_persistent(
@@ -26576,6 +26175,7 @@ fn plan_delete_with_fks_persistent(
         store,
         overlay,
         vec![(target_key.to_owned(), matched)],
+        Order::AsGiven,
         ctx,
     )
 }
@@ -26584,499 +26184,52 @@ fn plan_multi_delete_with_fks_persistent(
     store: &mut PersistentStore,
     overlay: &TxOverlay,
     seeds: Vec<(String, Vec<KeyedRow>)>,
+    order: Order<'_>,
     ctx: EvalCtx<'_>,
 ) -> Result<DeleteFkPlan, SqlError> {
-    let mut plan = DeleteFkPlan::default();
-    let mut scheduled: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
-    let mut set_null_map: FkCascadeUpdateMap = BTreeMap::new();
-    let mut queue: Vec<(String, Vec<KeyedRow>)> = Vec::new();
-
-    for (tbl_key, matched) in seeds {
-        if matched.is_empty() {
-            continue;
-        }
-        let entry_set = scheduled.entry(tbl_key.clone()).or_default();
-        let mut deduped = Vec::with_capacity(matched.len());
-        for (k, r) in matched {
-            if entry_set.insert(k.clone()) {
-                deduped.push((k, r));
-            }
-        }
-        if !deduped.is_empty() {
-            plan.deletes
-                .entry(tbl_key.clone())
-                .or_default()
-                .extend(deduped.clone());
-            queue.push((tbl_key, deduped));
+    struct Rows<'a>(&'a mut PersistentStore, &'a TxOverlay);
+    impl FkRows for Rows<'_> {
+        fn rows(&mut self, table: &str) -> Result<Vec<KeyedRow>, SqlError> {
+            self.0
+                .scan_rows_in_tx(Some(self.1), table)
+                .map_err(SqlError::from)
         }
     }
-    if queue.is_empty() || !ctx.config.foreign_key_checks {
-        return Ok(plan);
-    }
-
     let eff_default = overlay
         .staged_default_db
         .as_deref()
         .unwrap_or(DEFAULT_DATABASE);
-    let all_schemas: Vec<(String, TableSchema)> = overlay
-        .staged_entries
-        .iter()
-        .map(|(k, e)| (k.clone(), TableSchema::clone(&e.schema)))
-        .collect();
-
-    for (tbl_key, rows) in &queue {
-        let Some((_, schema)) = all_schemas.iter().find(|(key, _)| key == tbl_key) else {
-            continue;
-        };
-        let (db, _) = split_storage_table_key(tbl_key, eff_default);
-        let is_own = |fk: &ForeignKeyDef| {
-            fk_targets_table_in_schemas(&all_schemas, db, fk, db, &schema.name, eff_default)
-        };
-        own_references::check_own_deletes(schema, db, is_own, rows)?;
-    }
-    let schemas: Vec<_> = (all_schemas.iter())
-        .map(|(key, schema)| (key.as_str(), schema))
-        .collect();
-    let refers = |child: &str, fk: &ForeignKeyDef, parent: &str| {
-        let (db, _) = split_storage_table_key(child, eff_default);
-        let (parent_db, _) = split_storage_table_key(parent, eff_default);
-        (all_schemas.iter().find(|(key, _)| key == parent)).is_some_and(|(_, parent)| {
-            let name = &parent.name;
-            fk_targets_table_in_schemas(&all_schemas, db, fk, parent_db, name, eff_default)
+    let of_tables: Vec<FkTable<'_>> = (overlay.staged_entries.iter())
+        .map(|(key, entry)| FkTable {
+            key,
+            db: split_storage_table_key(key, eff_default).0,
+            schema: &entry.schema,
+            layout: entry.layout_mode,
         })
+        .collect();
+    let dbs: Vec<(&str, &str)> = (of_tables.iter())
+        .map(|table| (table.db, table.schema.name.as_str()))
+        .collect();
+    let refers = |child: usize, fk: &ForeignKeyDef, parent: usize| {
+        let (parent_db, name) = dbs[parent];
+        fk_targets_table_in_map(
+            &overlay.staged_entries,
+            dbs[child].0,
+            fk,
+            parent_db,
+            name,
+            eff_default,
+        )
     };
-    let mut cascades = Cascades::new(&schemas, refers, &queue);
-    while let Some((parent_key, newly_deleted)) = queue.pop() {
-        let Some((_, parent_schema)) = all_schemas.iter().find(|(k, _)| k == &parent_key) else {
-            continue;
-        };
-        let (parent_db, _) = split_storage_table_key(&parent_key, eff_default);
-
-        let mut cached_parent_rows: Option<Vec<KeyedRow>> = None;
-        for (child_key, child_schema) in &all_schemas {
-            let (child_db, _) = split_storage_table_key(child_key, eff_default);
-            for fk in &child_schema.foreign_keys {
-                if !fk_targets_table_in_schemas(
-                    &all_schemas,
-                    child_db,
-                    fk,
-                    parent_db,
-                    &parent_schema.name,
-                    eff_default,
-                ) {
-                    continue;
-                }
-                let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
-                else {
-                    continue;
-                };
-                let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
-                for (_, prow) in &newly_deleted {
-                    let Some(tuple) = extract_fk_tuple(prow, &pcol_indices) else {
-                        continue;
-                    };
-                    if fk_tuple_in_collated(
-                        &removed_tuples,
-                        &tuple,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) {
-                        continue;
-                    }
-                    let still_in_parent = if parent_schema.pk_cols() == pcol_indices.as_slice() {
-                        false
-                    } else {
-                        if cached_parent_rows.is_none() {
-                            cached_parent_rows = Some(
-                                store
-                                    .scan_rows_in_tx(Some(overlay), &parent_key)
-                                    .map_err(SqlError::from)?,
-                            );
-                        }
-                        let parent_sched = scheduled.get(&parent_key);
-                        cached_parent_rows
-                            .as_ref()
-                            .expect("loaded")
-                            .iter()
-                            .any(|(pk, r)| {
-                                !parent_sched.is_some_and(|s| s.contains(pk))
-                                    && row_matches_fk_tuple_collated(
-                                        r,
-                                        &pcol_indices,
-                                        &parent_schema.columns,
-                                        &tuple,
-                                    )
-                            })
-                    };
-                    if !still_in_parent {
-                        removed_tuples.push(tuple);
-                    }
-                }
-                if removed_tuples.is_empty() {
-                    continue;
-                }
-
-                let child_rows = store
-                    .scan_rows_in_tx(Some(overlay), child_key)
-                    .map_err(SqlError::from)?;
-                let mut child_matches: Vec<KeyedRow> = Vec::new();
-                for (ck, orig_crow) in child_rows {
-                    if scheduled.get(child_key).is_some_and(|s| s.contains(&ck)) {
-                        continue;
-                    }
-                    let cur_row = set_null_map
-                        .get(child_key)
-                        .and_then(|m| m.get(&ck))
-                        .map(|(_, nr)| nr)
-                        .unwrap_or(&orig_crow);
-                    if let Some(ct) = extract_fk_tuple(cur_row, &fk.columns)
-                        && fk_tuple_in_collated(
-                            &removed_tuples,
-                            &ct,
-                            &fk.columns,
-                            &child_schema.columns,
-                        )
-                    {
-                        child_matches.push((ck, orig_crow));
-                    }
-                }
-                if child_matches.is_empty() {
-                    continue;
-                }
-
-                match fk.on_delete {
-                    OnDeleteAction::Restrict
-                    | OnDeleteAction::NoAction
-                    | OnDeleteAction::SetDefault => {
-                        return Err(fk.has_children_error(child_db, child_schema));
-                    }
-                    OnDeleteAction::Cascade => {
-                        let cset = scheduled.entry(child_key.clone()).or_default();
-                        let mut sn = set_null_map.get_mut(child_key);
-                        for (ck, _) in &child_matches {
-                            cset.insert(ck.clone());
-                            if let Some(m) = sn.as_deref_mut() {
-                                m.remove(ck);
-                            }
-                        }
-                        plan.deletes
-                            .entry(child_key.clone())
-                            .or_default()
-                            .extend(child_matches.clone());
-                        if let Some(cascades) = &mut cascades {
-                            cascades.add(child_key, &child_matches);
-                        }
-                        queue.push((child_key.clone(), child_matches));
-                    }
-                    OnDeleteAction::SetNull => {
-                        let child_map = set_null_map.entry(child_key.clone()).or_default();
-                        for (ck, orig_row) in child_matches {
-                            let entry = child_map
-                                .entry(ck)
-                                .or_insert_with(|| (orig_row.clone(), orig_row));
-                            for &cidx in &fk.columns {
-                                if child_schema.columns[cidx].not_null {
-                                    return Err(SqlError::cannot_be_null(
-                                        &child_schema.columns[cidx].name,
-                                    ));
-                                }
-                                entry.1[cidx] = Value::Null;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    plan.cascaded_matches = cascades.map_or(0, |cascades| cascades.count_gone());
-
-    // Propagate downstream ON UPDATE FK rules triggered by ON DELETE SET NULL updates.
-    let mut upd_queue: Vec<FkCascadeQueueItem> = Vec::new();
-    for (tbl_key, row_map) in &mut set_null_map {
-        let Some((_, tbl_schema)) = all_schemas.iter().find(|(k, _)| k == tbl_key) else {
-            continue;
-        };
-        let sched = scheduled.get(tbl_key);
-        let mut deltas: Vec<RowDelta> = Vec::new();
-        for (ck, (orow, nrow)) in row_map.iter_mut() {
-            if sched.is_some_and(|s| s.contains(ck)) || orow == nrow {
-                continue;
-            }
-            if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, orow, nrow, ctx.config)?;
-            }
-            deltas.push((orow.clone(), nrow.clone()));
-        }
-        if !deltas.is_empty() {
-            upd_queue.push((tbl_key.clone(), deltas, vec![tbl_key.clone()]));
-        }
-    }
-    while let Some((upd_parent_key, deltas, path)) = upd_queue.pop() {
-        let Some((_, parent_schema)) = all_schemas.iter().find(|(k, _)| k == &upd_parent_key)
-        else {
-            continue;
-        };
-        if path.len() > MAX_FK_CASCADE_DEPTH + 1 {
-            return Err(SqlError::fk_depth_exceeded());
-        }
-        let (parent_db, _) = split_storage_table_key(&upd_parent_key, eff_default);
-        let mut cached_parent_rows: Option<Vec<KeyedRow>> = None;
-
-        for (gc_key, gc_schema) in &all_schemas {
-            let (gc_db, _) = split_storage_table_key(gc_key, eff_default);
-            for fk in &gc_schema.foreign_keys {
-                if !fk_targets_table_in_schemas(
-                    &all_schemas,
-                    gc_db,
-                    fk,
-                    parent_db,
-                    &parent_schema.name,
-                    eff_default,
-                ) {
-                    continue;
-                }
-                let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
-                else {
-                    continue;
-                };
-                let mut transitions: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
-                for (old_row, new_row) in &deltas {
-                    let Some(old_tuple) = extract_fk_tuple(old_row, &pcol_indices) else {
-                        continue;
-                    };
-                    let new_vals: Vec<Value> =
-                        pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
-                    }
-                }
-                if transitions.is_empty() {
-                    continue;
-                }
-
-                // An update does not cascade to a table that it changes already.
-                let action = if path.contains(gc_key) {
-                    OnDeleteAction::Restrict
-                } else {
-                    fk.on_update
-                };
-                match action {
-                    OnDeleteAction::Restrict
-                    | OnDeleteAction::NoAction
-                    | OnDeleteAction::SetDefault => {
-                        if cached_parent_rows.is_none() {
-                            cached_parent_rows = Some(
-                                store
-                                    .scan_rows_in_tx(Some(overlay), &upd_parent_key)
-                                    .map_err(SqlError::from)?,
-                            );
-                        }
-                        let psched = scheduled.get(&upd_parent_key);
-                        let pupd = set_null_map.get(&upd_parent_key);
-                        let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
-                        for (old_tuple, _) in &transitions {
-                            if fk_tuple_in_collated(
-                                &removed_tuples,
-                                old_tuple,
-                                &pcol_indices,
-                                &parent_schema.columns,
-                            ) {
-                                continue;
-                            }
-                            let still_in_parent =
-                                cached_parent_rows.as_ref().expect("loaded").iter().any(
-                                    |(pk, orig_r)| {
-                                        if psched.is_some_and(|s| s.contains(pk)) {
-                                            return false;
-                                        }
-                                        let cur_r = pupd
-                                            .and_then(|m| m.get(pk))
-                                            .map(|(_, nr)| nr)
-                                            .unwrap_or(orig_r);
-                                        row_matches_fk_tuple_collated(
-                                            cur_r,
-                                            &pcol_indices,
-                                            &parent_schema.columns,
-                                            old_tuple,
-                                        )
-                                    },
-                                );
-                            if !still_in_parent {
-                                removed_tuples.push(old_tuple.clone());
-                            }
-                        }
-                        if removed_tuples.is_empty() {
-                            continue;
-                        }
-                        let gc_rows = store
-                            .scan_rows_in_tx(Some(overlay), gc_key)
-                            .map_err(SqlError::from)?;
-                        let gc_sched = scheduled.get(gc_key);
-                        let gc_upd = set_null_map.get(gc_key);
-                        let has_ref = gc_rows.iter().any(|(ck, orig_r)| {
-                            if gc_sched.is_some_and(|s| s.contains(ck)) {
-                                return false;
-                            }
-                            let cur_r = gc_upd
-                                .and_then(|m| m.get(ck))
-                                .map(|(_, nr)| nr)
-                                .unwrap_or(orig_r);
-                            extract_fk_tuple(cur_r, &fk.columns).is_some_and(|t| {
-                                fk_tuple_in_collated(
-                                    &removed_tuples,
-                                    &t,
-                                    &fk.columns,
-                                    &gc_schema.columns,
-                                )
-                            })
-                        });
-                        if has_ref {
-                            return Err(fk.has_children_error(gc_db, gc_schema));
-                        }
-                    }
-                    OnDeleteAction::Cascade | OnDeleteAction::SetNull => {
-                        let gc_rows = store
-                            .scan_rows_in_tx(Some(overlay), gc_key)
-                            .map_err(SqlError::from)?;
-                        let gc_sched = scheduled.get(gc_key);
-                        let mut matched_updates: Vec<FkMatchedChildUpdate> = Vec::new();
-                        for (ck, orig_crow) in gc_rows {
-                            if gc_sched.is_some_and(|s| s.contains(&ck)) {
-                                continue;
-                            }
-                            let cur_row = set_null_map
-                                .get(gc_key)
-                                .and_then(|m| m.get(&ck))
-                                .map(|(_, nr)| nr.clone())
-                                .unwrap_or_else(|| orig_crow.clone());
-                            let Some(cur_tuple) = extract_fk_tuple(&cur_row, &fk.columns) else {
-                                continue;
-                            };
-                            let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
-                                fk_tuple_eq_collated(
-                                    ot,
-                                    &cur_tuple,
-                                    &fk.columns,
-                                    &gc_schema.columns,
-                                )
-                            }) else {
-                                continue;
-                            };
-                            let mut next_row = cur_row.clone();
-                            if fk.on_update == OnDeleteAction::SetNull {
-                                for &cidx in &fk.columns {
-                                    if gc_schema.columns[cidx].not_null {
-                                        return Err(SqlError::cannot_be_null(
-                                            &gc_schema.columns[cidx].name,
-                                        ));
-                                    }
-                                    next_row[cidx] = Value::Null;
-                                }
-                            } else {
-                                for (&cidx, pval) in fk.columns.iter().zip(new_parent_vals.iter()) {
-                                    next_row[cidx] = coerce_fk_cascade_value(
-                                        pval,
-                                        &gc_schema.columns[cidx],
-                                        ctx.config.strict_mode,
-                                    )?;
-                                }
-                            }
-                            if next_row != cur_row {
-                                if gc_schema.has_generated_column() {
-                                    compute_generated_columns(
-                                        gc_schema,
-                                        &cur_row,
-                                        &mut next_row,
-                                        ctx.config,
-                                    )?;
-                                }
-                                matched_updates.push((ck, orig_crow, cur_row, next_row));
-                            }
-                        }
-                        if !matched_updates.is_empty() {
-                            let mut next_deltas: Vec<RowDelta> =
-                                Vec::with_capacity(matched_updates.len());
-                            let gc_map = set_null_map.entry(gc_key.clone()).or_default();
-                            for (ck, orig_row, prev_row, next_row) in matched_updates {
-                                next_deltas.push((prev_row, next_row.clone()));
-                                gc_map
-                                    .entry(ck)
-                                    .and_modify(|(_, latest)| *latest = next_row.clone())
-                                    .or_insert((orig_row, next_row));
-                            }
-                            let mut path = path.clone();
-                            path.push(gc_key.clone());
-                            upd_queue.push((gc_key.clone(), next_deltas, path));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (tbl_key, row_map) in set_null_map {
-        if row_map.is_empty() {
-            continue;
-        }
-        let (_, tbl_schema) = all_schemas
-            .iter()
-            .find(|(k, _)| k == &tbl_key)
-            .expect("validated table");
-        let layout_mode = overlay
-            .staged_entries
-            .get(&tbl_key)
-            .map_or(TableLayoutMode::Clustered, |e| e.layout_mode);
-        let mut preps = Vec::with_capacity(row_map.len());
-        let mut updated_keys: HashSet<Vec<u8>> = HashSet::with_capacity(row_map.len());
-        let mut updated_new_rows: Vec<Vec<Value>> = Vec::with_capacity(row_map.len());
-        for (old_pk, (old_row, mut new_row)) in row_map {
-            if scheduled.get(&tbl_key).is_some_and(|s| s.contains(&old_pk)) {
-                continue;
-            }
-            if new_row == old_row {
-                continue;
-            }
-            if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &old_row, &mut new_row, ctx.config)?;
-            }
-            eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
-            let old_raw_pk = encode_raw_pk(tbl_schema, &old_row).map_err(SqlError::from)?;
-            let new_raw_pk = encode_raw_pk(tbl_schema, &new_row).map_err(SqlError::from)?;
-            if old_raw_pk != new_raw_pk {
-                return Err(SqlError::generated_col_unsupported(
-                    "FOREIGN KEY ON DELETE SET NULL modifying PRIMARY KEY",
-                    None,
-                ));
-            }
-            updated_keys.insert(old_pk.clone());
-            updated_new_rows.push(new_row.clone());
-            preps.push(PreparedUpdate {
-                old_primary_key: old_pk,
-                old_raw_pk,
-                new_raw_pk,
-                old_row,
-                new_row,
-                changed: true,
-            });
-        }
-        if !preps.is_empty() {
-            let existing = store
-                .scan_rows_in_tx(Some(overlay), &tbl_key)
-                .map_err(SqlError::from)?;
-            validate_set_null_unique_and_keys(
-                layout_mode,
-                tbl_schema,
-                &existing,
-                scheduled.get(&tbl_key),
-                &updated_keys,
-                &updated_new_rows,
-            )?;
-            plan.set_null_updates.insert(tbl_key, preps);
-        }
-    }
-
-    Ok(plan)
+    plan_deletes(
+        of_tables,
+        refers,
+        &mut Rows(store, overlay),
+        seeds,
+        order,
+        ctx,
+    )
+    .map_err(Stop::into_error)
 }
 
 // ============================================================================
@@ -28729,10 +27882,14 @@ fn exec_insert_replace_in_memory(
 
         let is_same = replaces_with_itself(schema, &conflicts, &proposed_row)
             && !is_named_by_foreign_key(tables.values().map(|t| &t.schema), schema);
-        let deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
+        let mut deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
         if !conflicts.is_empty() {
+            let seeds = vec![(storage_key.to_owned(), conflicts)];
+            let order = Order::Replaced(&proposed_row);
             let fk_plan =
-                plan_delete_with_fks_in_memory(tables, storage_key, conflicts, eff_default, ctx)?;
+                plan_multi_delete_with_fks_in_memory(tables, seeds, eff_default, order, ctx)?;
+            // What a key took away before `REPLACE` came to it is not counted.
+            deleted_count = deleted_count.saturating_sub(fk_plan.cascaded_matches);
             for (tbl_key, preps) in fk_plan.set_null_updates {
                 let ops: Vec<crate::catalog::TableUpdateOp> = preps
                     .into_iter()
@@ -29525,10 +28682,14 @@ fn exec_insert_replace_persistent(
             let entries = store.table_names().filter_map(|t| store.get_entry(t));
             !is_named_by_foreign_key(entries.map(|e| e.schema.as_ref()), schema)
         };
-        let deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
+        let mut deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
         if !conflicts.is_empty() {
+            let seeds = vec![(storage_key.to_owned(), conflicts)];
+            let order = Order::Replaced(&proposed_row);
             let fk_plan =
-                plan_delete_with_fks_persistent(store, &*overlay, storage_key, conflicts, ctx)?;
+                plan_multi_delete_with_fks_persistent(store, &*overlay, seeds, order, ctx)?;
+            // What a key took away before `REPLACE` came to it is not counted.
+            deleted_count = deleted_count.saturating_sub(fk_plan.cascaded_matches);
             for (tbl_key, preps) in fk_plan.set_null_updates {
                 let ops: Vec<RowUpdateOp> = preps
                     .into_iter()
@@ -32592,18 +31753,16 @@ fn exec_insert_replace_concurrent(
                         }
                         let is_same = !has_referencing_fks
                             && replaces_with_itself(schema, &conflicts, &proposed_row);
-                        let deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
+                        let mut deleted_count = if is_same { 0 } else { conflicts.len() as u64 };
 
                         if !conflicts.is_empty() && has_referencing_fks {
-                            let mut fk_plan = plan_delete_with_fks_concurrent(
-                                &mut cat,
-                                sc,
-                                tx,
-                                table_id,
-                                storage_key,
-                                conflicts,
-                                ctx,
+                            let seeds = vec![(table_id, storage_key.to_owned(), conflicts)];
+                            let order = Order::Replaced(&proposed_row);
+                            let mut fk_plan = plan_multi_delete_with_fks_concurrent(
+                                &mut cat, sc, tx, seeds, order, ctx,
                             )?;
+                            // What a key took away before `REPLACE` came to it is not counted.
+                            deleted_count = deleted_count.saturating_sub(fk_plan.cascaded_matches);
                             for &(del_tid, ref del_ck) in &fk_plan.deletes {
                                 let already_locked = is_synthetic_heap_key(del_ck)
                                     || (del_tid == table_id
@@ -36307,6 +35466,7 @@ fn plan_delete_with_fks_concurrent(
         sc,
         tx,
         vec![(target_tid, target_key.to_owned(), matched)],
+        Order::AsGiven,
         ctx,
     )
 }
@@ -36316,525 +35476,101 @@ fn plan_multi_delete_with_fks_concurrent(
     sc: &SharedCatalog,
     tx: &ConcurrentTx,
     seeds: Vec<(u32, String, Vec<KeyedRow>)>,
+    order: Order<'_>,
     ctx: EvalCtx<'_>,
 ) -> Result<ConcurrentDeleteFkPlan, SqlError> {
+    struct Rows<'a> {
+        cat: &'a mut Catalog,
+        sc: &'a SharedCatalog,
+        tx: &'a ConcurrentTx,
+        all_metas: &'a [TableMetaRow],
+        /// The row to wait for, once a `RESTRICT` check has found one.
+        wait: Option<LockKey>,
+    }
+    impl FkRows for Rows<'_> {
+        fn rows(&mut self, table: &str) -> Result<Vec<KeyedRow>, SqlError> {
+            let Some((key, _, tid, schema, layout)) =
+                self.all_metas.iter().find(|meta| meta.0 == table)
+            else {
+                return Ok(Vec::new());
+            };
+            let write_buf = &self.tx.write_buf;
+            scan_latest_canonical_rows(self.cat, key, schema, *layout, *tid, write_buf)
+        }
+
+        fn waits_for(&mut self, table: &str, keys: &[Vec<u8>]) -> bool {
+            let meta = self.all_metas.iter().find(|meta| meta.0 == table);
+            self.wait = meta.and_then(|meta| restrict_wait_key(self.sc, self.tx, meta.2, keys));
+            self.wait.is_some()
+        }
+    }
     let all_metas = catalog_all_table_metas(cat);
-    let mut plan = ConcurrentDeleteFkPlan::default();
-    let mut scheduled: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
-    let mut set_null_map: ConcurrentSetNullMap = BTreeMap::new();
-    let mut queue: Vec<(String, Vec<KeyedRow>)> = Vec::new();
-
-    for (tid, tbl_key, matched) in seeds {
-        if matched.is_empty() {
-            continue;
-        }
-        let tset = scheduled.entry(tbl_key.clone()).or_default();
-        let mut deduped = Vec::with_capacity(matched.len());
-        for (ck, row) in matched {
-            if tset.insert(ck.clone()) {
-                plan.deletes.push((tid, ck.clone()));
-                deduped.push((ck, row));
-            }
-        }
-        if !deduped.is_empty() {
-            queue.push((tbl_key, deduped));
-        }
-    }
-    if queue.is_empty() || !ctx.config.foreign_key_checks {
-        return Ok(plan);
-    }
-
-    for (tbl_key, rows) in &queue {
-        let Some((_, db, _, schema, _)) = all_metas.iter().find(|meta| meta.0 == *tbl_key) else {
-            continue;
-        };
-        let is_own =
-            |fk: &ForeignKeyDef| fk_targets_table_in_metas(&all_metas, db, fk, db, &schema.name);
-        own_references::check_own_deletes(schema, db, is_own, rows)?;
-    }
-    let schemas: Vec<_> = (all_metas.iter())
-        .map(|(key, _, _, schema, _)| (key.as_str(), schema))
+    let of_tables: Vec<FkTable<'_>> = (all_metas.iter())
+        .map(|(key, db, _, schema, layout)| FkTable {
+            key,
+            db,
+            schema,
+            layout: *layout,
+        })
         .collect();
-    let refers = |child: &str, fk: &ForeignKeyDef, parent: &str| {
-        let meta_of = |table: &str| all_metas.iter().find(|meta| meta.0 == table);
-        let (Some(child), Some(parent)) = (meta_of(child), meta_of(parent)) else {
-            return false;
-        };
-        fk_targets_table_in_metas(&all_metas, &child.1, fk, &parent.1, &parent.3.name)
+    let refers = |child: usize, fk: &ForeignKeyDef, parent: usize| {
+        let (parent_db, name) = (&all_metas[parent].1, &all_metas[parent].3.name);
+        fk_targets_table_in_metas(&all_metas, &all_metas[child].1, fk, parent_db, name)
     };
-    let mut cascades = Cascades::new(&schemas, refers, &queue);
-    while let Some((parent_key, newly_deleted)) = queue.pop() {
-        let Some((_, parent_db, ptid, parent_schema, playout)) = all_metas
-            .iter()
-            .find(|(k, _, _, _, _)| k == &parent_key)
-            .cloned()
-        else {
-            continue;
-        };
-
-        let indexes = referenced_unique_indexes(&all_metas, &parent_db, &parent_schema);
-        for (_, prow) in &newly_deleted {
-            want_removed_entry_locks(
-                &mut plan.locks,
-                sc,
-                tx,
-                ptid,
-                &parent_schema,
-                &indexes,
-                prow,
-                None,
-            )?;
+    let mut tids: HashMap<String, u32> = (all_metas.iter())
+        .map(|meta| (meta.0.clone(), meta.2))
+        .collect();
+    for (tid, key, _) in &seeds {
+        tids.entry(key.clone()).or_insert(*tid);
+    }
+    let seeds = (seeds.into_iter())
+        .map(|(_, key, rows)| (key, rows))
+        .collect();
+    let mut rows = Rows {
+        cat,
+        sc,
+        tx,
+        all_metas: &all_metas,
+        wait: None,
+    };
+    let mut plan = ConcurrentDeleteFkPlan::default();
+    let walked = match plan_deletes(of_tables, refers, &mut rows, seeds, order, ctx) {
+        Ok(walked) => walked,
+        Err(Stop::Error(error)) => return Err(error),
+        Err(Stop::Wait) => {
+            let wait = rows.wait.take().map(|key| (key, LockMode::Shared));
+            plan.locks.extend(wait);
+            return Ok(plan);
         }
-
-        let mut cached_parent: Option<Vec<KeyedRow>> = None;
-        for (child_key, child_db, child_tid, child_schema, child_layout) in &all_metas {
-            for fk in &child_schema.foreign_keys {
-                if !fk_targets_table_in_metas(
-                    &all_metas,
-                    child_db,
-                    fk,
-                    &parent_db,
-                    &parent_schema.name,
-                ) {
-                    continue;
-                }
-                let Some(pcol_indices) = resolve_fk_ref_indices(&parent_schema, &fk.ref_columns)
-                else {
-                    continue;
-                };
-                let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
-                for (_, prow) in &newly_deleted {
-                    let Some(tuple) = extract_fk_tuple(prow, &pcol_indices) else {
-                        continue;
-                    };
-                    if fk_tuple_in_collated(
-                        &removed_tuples,
-                        &tuple,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    ) {
-                        continue;
-                    }
-                    let still_in_parent = if parent_schema.pk_cols() == pcol_indices.as_slice() {
-                        false
-                    } else {
-                        if cached_parent.is_none() {
-                            cached_parent = Some(scan_latest_canonical_rows(
-                                cat,
-                                &parent_key,
-                                &parent_schema,
-                                playout,
-                                ptid,
-                                &tx.write_buf,
-                            )?);
-                        }
-                        let psched = scheduled.get(&parent_key);
-                        cached_parent
-                            .as_ref()
-                            .expect("loaded")
-                            .iter()
-                            .any(|(k, r)| {
-                                !psched.is_some_and(|s| s.contains(k))
-                                    && row_matches_fk_tuple_collated(
-                                        r,
-                                        &pcol_indices,
-                                        &parent_schema.columns,
-                                        &tuple,
-                                    )
-                            })
-                    };
-                    if !still_in_parent {
-                        removed_tuples.push(tuple);
-                    }
-                }
-                if removed_tuples.is_empty() {
-                    continue;
-                }
-
-                let child_rows = scan_latest_canonical_rows(
-                    cat,
-                    child_key,
-                    child_schema,
-                    *child_layout,
-                    *child_tid,
-                    &tx.write_buf,
+    };
+    plan.cascaded_matches = walked.cascaded_matches;
+    for (key, deleted) in walked.deletes {
+        let tid = tids[&key];
+        // What the rows had in the keys that are referred to stays taken until the end.
+        if let Some((_, db, _, schema, _)) = all_metas.iter().find(|meta| meta.0 == key) {
+            let indexes = referenced_unique_indexes(&all_metas, db, schema);
+            for (_, row) in &deleted {
+                want_removed_entry_locks(
+                    &mut plan.locks,
+                    sc,
+                    tx,
+                    tid,
+                    schema,
+                    &indexes,
+                    row,
+                    None,
                 )?;
-                let mut child_matches: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
-                for (ck, orig_crow) in child_rows {
-                    if scheduled.get(child_key).is_some_and(|s| s.contains(&ck)) {
-                        continue;
-                    }
-                    let cur_row = set_null_map
-                        .get(child_key)
-                        .and_then(|(_, m)| m.get(&ck))
-                        .map(|(_, nr)| nr)
-                        .unwrap_or(&orig_crow);
-                    if let Some(ct) = extract_fk_tuple(cur_row, &fk.columns)
-                        && fk_tuple_in_collated(
-                            &removed_tuples,
-                            &ct,
-                            &fk.columns,
-                            &child_schema.columns,
-                        )
-                    {
-                        child_matches.push((ck, orig_crow));
-                    }
-                }
-                if child_matches.is_empty() {
-                    continue;
-                }
-
-                match fk.on_delete {
-                    OnDeleteAction::Restrict
-                    | OnDeleteAction::NoAction
-                    | OnDeleteAction::SetDefault => {
-                        let found = child_matches.iter().map(|(ck, _)| ck);
-                        if let Some(key) = restrict_wait_key(sc, tx, *child_tid, found) {
-                            plan.locks.push((key, LockMode::Shared));
-                            return Ok(plan);
-                        }
-                        return Err(fk.has_children_error(child_db, child_schema));
-                    }
-                    OnDeleteAction::Cascade => {
-                        let cset = scheduled.entry(child_key.clone()).or_default();
-                        let mut sn = set_null_map.get_mut(child_key);
-                        for (ck, _) in &child_matches {
-                            cset.insert(ck.clone());
-                            plan.deletes.push((*child_tid, ck.clone()));
-                            if let Some((_, m)) = sn.as_deref_mut() {
-                                m.remove(ck);
-                            }
-                        }
-                        if let Some(cascades) = &mut cascades {
-                            cascades.add(child_key, &child_matches);
-                        }
-                        queue.push((child_key.clone(), child_matches));
-                    }
-                    OnDeleteAction::SetNull => {
-                        let (_, child_map) = set_null_map
-                            .entry(child_key.clone())
-                            .or_insert_with(|| (*child_tid, BTreeMap::new()));
-                        for (ck, orig_row) in child_matches {
-                            let entry = child_map
-                                .entry(ck)
-                                .or_insert_with(|| (orig_row.clone(), orig_row));
-                            for &cidx in &fk.columns {
-                                if child_schema.columns[cidx].not_null {
-                                    return Err(SqlError::cannot_be_null(
-                                        &child_schema.columns[cidx].name,
-                                    ));
-                                }
-                                entry.1[cidx] = Value::Null;
-                            }
-                        }
-                    }
-                }
             }
         }
+        plan.deletes
+            .extend(deleted.into_iter().map(|(ck, _)| (tid, ck)));
     }
-
-    plan.cascaded_matches = cascades.map_or(0, |cascades| cascades.count_gone());
-
-    // Propagate downstream ON UPDATE FK rules triggered by ON DELETE SET NULL updates.
-    // All resulting grandchild updates are added to `set_null_map` -> `plan.set_null_updates`,
-    // which causes the caller's lock-then-revalidate loop to acquire every required L1 lock
-    // outside L2 before re-running this planner.
-    let mut upd_queue: Vec<FkCascadeQueueItem> = Vec::new();
-    for (tbl_key, (_, row_map)) in &mut set_null_map {
-        let Some((_, _, _, tbl_schema, _)) = all_metas.iter().find(|(k, _, _, _, _)| k == tbl_key)
-        else {
-            continue;
-        };
-        let sched = scheduled.get(tbl_key);
-        let mut deltas: Vec<RowDelta> = Vec::new();
-        for (ck, (orow, nrow)) in row_map.iter_mut() {
-            if sched.is_some_and(|s| s.contains(ck)) || orow == nrow {
-                continue;
-            }
-            if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, orow, nrow, ctx.config)?;
-            }
-            deltas.push((orow.clone(), nrow.clone()));
-        }
-        if !deltas.is_empty() {
-            upd_queue.push((tbl_key.clone(), deltas, vec![tbl_key.clone()]));
-        }
+    for (key, updates) in walked.set_null_updates {
+        let tid = tids[&key];
+        plan.set_null_updates.extend(
+            (updates.into_iter()).map(|update| (tid, update.old_primary_key, update.new_row)),
+        );
     }
-    while let Some((upd_parent_key, deltas, path)) = upd_queue.pop() {
-        let Some((_, parent_db, ptid, parent_schema, playout)) = all_metas
-            .iter()
-            .find(|(k, _, _, _, _)| k == &upd_parent_key)
-            .cloned()
-        else {
-            continue;
-        };
-        if path.len() > MAX_FK_CASCADE_DEPTH + 1 {
-            return Err(SqlError::fk_depth_exceeded());
-        }
-        let mut cached_parent: Option<Vec<KeyedRow>> = None;
-
-        for (gc_key, gc_db, gc_tid, gc_schema, gc_layout) in &all_metas {
-            for fk in &gc_schema.foreign_keys {
-                if !fk_targets_table_in_metas(
-                    &all_metas,
-                    gc_db,
-                    fk,
-                    &parent_db,
-                    &parent_schema.name,
-                ) {
-                    continue;
-                }
-                let Some(pcol_indices) = resolve_fk_ref_indices(&parent_schema, &fk.ref_columns)
-                else {
-                    continue;
-                };
-                let mut transitions: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
-                for (old_row, new_row) in &deltas {
-                    let Some(old_tuple) = extract_fk_tuple(old_row, &pcol_indices) else {
-                        continue;
-                    };
-                    let new_vals: Vec<Value> =
-                        pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
-                    }
-                }
-                if transitions.is_empty() {
-                    continue;
-                }
-
-                // An update does not cascade to a table that it changes already.
-                let action = if path.contains(gc_key) {
-                    OnDeleteAction::Restrict
-                } else {
-                    fk.on_update
-                };
-                match action {
-                    OnDeleteAction::Restrict
-                    | OnDeleteAction::NoAction
-                    | OnDeleteAction::SetDefault => {
-                        if cached_parent.is_none() {
-                            cached_parent = Some(scan_latest_canonical_rows(
-                                cat,
-                                &upd_parent_key,
-                                &parent_schema,
-                                playout,
-                                ptid,
-                                &tx.write_buf,
-                            )?);
-                        }
-                        let psched = scheduled.get(&upd_parent_key);
-                        let pupd = set_null_map.get(&upd_parent_key).map(|(_, m)| m);
-                        let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
-                        for (old_tuple, _) in &transitions {
-                            if fk_tuple_in_collated(
-                                &removed_tuples,
-                                old_tuple,
-                                &pcol_indices,
-                                &parent_schema.columns,
-                            ) {
-                                continue;
-                            }
-                            let still_in_parent =
-                                cached_parent.as_ref().expect("loaded").iter().any(
-                                    |(pk, orig_r)| {
-                                        if psched.is_some_and(|s| s.contains(pk)) {
-                                            return false;
-                                        }
-                                        let cur_r = pupd
-                                            .and_then(|m| m.get(pk))
-                                            .map(|(_, nr)| nr)
-                                            .unwrap_or(orig_r);
-                                        row_matches_fk_tuple_collated(
-                                            cur_r,
-                                            &pcol_indices,
-                                            &parent_schema.columns,
-                                            old_tuple,
-                                        )
-                                    },
-                                );
-                            if !still_in_parent {
-                                removed_tuples.push(old_tuple.clone());
-                            }
-                        }
-                        if removed_tuples.is_empty() {
-                            continue;
-                        }
-                        let gc_rows = scan_latest_canonical_rows(
-                            cat,
-                            gc_key,
-                            gc_schema,
-                            *gc_layout,
-                            *gc_tid,
-                            &tx.write_buf,
-                        )?;
-                        let gc_sched = scheduled.get(gc_key);
-                        let gc_upd = set_null_map.get(gc_key).map(|(_, m)| m);
-                        let has_ref = gc_rows.iter().any(|(ck, orig_r)| {
-                            if gc_sched.is_some_and(|s| s.contains(ck)) {
-                                return false;
-                            }
-                            let cur_r = gc_upd
-                                .and_then(|m| m.get(ck))
-                                .map(|(_, nr)| nr)
-                                .unwrap_or(orig_r);
-                            extract_fk_tuple(cur_r, &fk.columns).is_some_and(|t| {
-                                fk_tuple_in_collated(
-                                    &removed_tuples,
-                                    &t,
-                                    &fk.columns,
-                                    &gc_schema.columns,
-                                )
-                            })
-                        });
-                        if has_ref {
-                            return Err(fk.has_children_error(gc_db, gc_schema));
-                        }
-                    }
-                    OnDeleteAction::Cascade | OnDeleteAction::SetNull => {
-                        let gc_rows = scan_latest_canonical_rows(
-                            cat,
-                            gc_key,
-                            gc_schema,
-                            *gc_layout,
-                            *gc_tid,
-                            &tx.write_buf,
-                        )?;
-                        let gc_sched = scheduled.get(gc_key);
-                        let mut matched_updates: Vec<FkMatchedChildUpdate> = Vec::new();
-                        for (ck, orig_crow) in gc_rows {
-                            if gc_sched.is_some_and(|s| s.contains(&ck)) {
-                                continue;
-                            }
-                            let cur_row = set_null_map
-                                .get(gc_key)
-                                .and_then(|(_, m)| m.get(&ck))
-                                .map(|(_, nr)| nr.clone())
-                                .unwrap_or_else(|| orig_crow.clone());
-                            let Some(cur_tuple) = extract_fk_tuple(&cur_row, &fk.columns) else {
-                                continue;
-                            };
-                            let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
-                                fk_tuple_eq_collated(
-                                    ot,
-                                    &cur_tuple,
-                                    &fk.columns,
-                                    &gc_schema.columns,
-                                )
-                            }) else {
-                                continue;
-                            };
-                            let mut next_row = cur_row.clone();
-                            if fk.on_update == OnDeleteAction::SetNull {
-                                for &cidx in &fk.columns {
-                                    if gc_schema.columns[cidx].not_null {
-                                        return Err(SqlError::cannot_be_null(
-                                            &gc_schema.columns[cidx].name,
-                                        ));
-                                    }
-                                    next_row[cidx] = Value::Null;
-                                }
-                            } else {
-                                for (&cidx, pval) in fk.columns.iter().zip(new_parent_vals.iter()) {
-                                    next_row[cidx] = coerce_fk_cascade_value(
-                                        pval,
-                                        &gc_schema.columns[cidx],
-                                        ctx.config.strict_mode,
-                                    )?;
-                                }
-                            }
-                            if next_row != cur_row {
-                                if gc_schema.has_generated_column() {
-                                    compute_generated_columns(
-                                        gc_schema,
-                                        &cur_row,
-                                        &mut next_row,
-                                        ctx.config,
-                                    )?;
-                                }
-                                matched_updates.push((ck, orig_crow, cur_row, next_row));
-                            }
-                        }
-                        if !matched_updates.is_empty() {
-                            let mut next_deltas: Vec<RowDelta> =
-                                Vec::with_capacity(matched_updates.len());
-                            let (_, gc_map) = set_null_map
-                                .entry(gc_key.clone())
-                                .or_insert_with(|| (*gc_tid, BTreeMap::new()));
-                            for (ck, orig_row, prev_row, next_row) in matched_updates {
-                                next_deltas.push((prev_row, next_row.clone()));
-                                gc_map
-                                    .entry(ck)
-                                    .and_modify(|(_, latest)| *latest = next_row.clone())
-                                    .or_insert((orig_row, next_row));
-                            }
-                            let mut path = path.clone();
-                            path.push(gc_key.clone());
-                            upd_queue.push((gc_key.clone(), next_deltas, path));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (tbl_key, (tid, row_map)) in set_null_map {
-        let Some((_, _, _, tbl_schema, layout_mode)) =
-            all_metas.iter().find(|(k, _, _, _, _)| k == &tbl_key)
-        else {
-            continue;
-        };
-        let mut updated_keys: HashSet<Vec<u8>> = HashSet::with_capacity(row_map.len());
-        let mut updated_new_rows: Vec<Vec<Value>> = Vec::with_capacity(row_map.len());
-        let mut pending: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(row_map.len());
-        for (ck, (old_row, mut new_row)) in row_map {
-            if scheduled.get(&tbl_key).is_some_and(|s| s.contains(&ck)) {
-                continue;
-            }
-            if new_row == old_row {
-                continue;
-            }
-            if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &old_row, &mut new_row, ctx.config)?;
-            }
-            eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
-            if tbl_schema.has_pk() {
-                let old_raw_pk = encode_raw_pk(tbl_schema, &old_row).map_err(SqlError::from)?;
-                let new_raw_pk = encode_raw_pk(tbl_schema, &new_row).map_err(SqlError::from)?;
-                if old_raw_pk != new_raw_pk {
-                    return Err(SqlError::generated_col_unsupported(
-                        "FOREIGN KEY ON DELETE SET NULL modifying PRIMARY KEY",
-                        None,
-                    ));
-                }
-            }
-            updated_keys.insert(ck.clone());
-            updated_new_rows.push(new_row.clone());
-            pending.push((ck, new_row));
-        }
-        if !pending.is_empty() {
-            let existing = scan_latest_canonical_rows(
-                cat,
-                &tbl_key,
-                tbl_schema,
-                *layout_mode,
-                tid,
-                &tx.write_buf,
-            )?;
-            validate_set_null_unique_and_keys(
-                *layout_mode,
-                tbl_schema,
-                &existing,
-                scheduled.get(&tbl_key),
-                &updated_keys,
-                &updated_new_rows,
-            )?;
-            for (ck, new_row) in pending {
-                plan.set_null_updates.push((tid, ck, new_row));
-            }
-        }
-    }
-
     Ok(plan)
 }
 
@@ -39721,7 +38457,9 @@ fn exec_multi_delete_in_memory(
         ctx.config.database.as_deref(),
     );
 
-    let (seeds, mut count) = {
+    let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
+        Vec::with_capacity(1 + stmt.joins.len());
+    let (seeds, mut count, scope, jrows, target_slots) = {
         let info_tables = build_in_memory_info_schema_opt(
             needs_is,
             tables,
@@ -39733,8 +38471,6 @@ fn exec_multi_delete_in_memory(
             user_filter,
             true,
         );
-        let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
-            Vec::with_capacity(1 + stmt.joins.len());
         let mut push_slot = |tr: &TableRef<'_>| match &tr.source {
             TableSource::Named { schema, name } => {
                 let rows = resolve_named_slot_key(
@@ -39780,12 +38516,16 @@ fn exec_multi_delete_in_memory(
             &stmt.targets,
             ctx.config.database.as_deref(),
         )?;
-        collect_multi_delete_seeds(&scope, &jrows, &target_slots)
+        let (seeds, count) = collect_multi_delete_seeds(&scope, &jrows, &target_slots);
+        (seeds, count, scope, jrows, target_slots)
     };
 
     let seeds = temp_tables::delete_temporary_rows(seeds)?;
     if count > 0 {
-        let fk_plan = plan_multi_delete_with_fks_in_memory(tables, seeds, eff_default, ctx)?;
+        let rows = &table_rows_by_slot;
+        let reading = Reading::new(scope, jrows, &target_slots, rows, stmt, ctx, params)?;
+        let order = Order::Joined(&reading);
+        let fk_plan = plan_multi_delete_with_fks_in_memory(tables, seeds, eff_default, order, ctx)?;
         count -= fk_plan.cascaded_matches;
         for (tbl_key, preps) in fk_plan.set_null_updates {
             let ops: Vec<crate::catalog::TableUpdateOp> = preps
@@ -39874,7 +38614,7 @@ fn exec_multi_delete_persistent(
         true,
     )?;
 
-    let (seeds, mut count) = {
+    let (seeds, mut count, scope, jrows, target_slots) = {
         let mut qs = QueryStore::Persistent {
             store,
             overlay: Some(&*overlay),
@@ -39898,12 +38638,16 @@ fn exec_multi_delete_persistent(
             &stmt.targets,
             ctx.config.database.as_deref(),
         )?;
-        collect_multi_delete_seeds(&scope, &jrows, &target_slots)
+        let (seeds, count) = collect_multi_delete_seeds(&scope, &jrows, &target_slots);
+        (seeds, count, scope, jrows, target_slots)
     };
 
     let seeds = temp_tables::delete_temporary_rows(seeds)?;
     if count > 0 {
-        let fk_plan = plan_multi_delete_with_fks_persistent(store, &*overlay, seeds, ctx)?;
+        let rows = &table_rows_by_slot;
+        let reading = Reading::new(scope, jrows, &target_slots, rows, stmt, ctx, params)?;
+        let order = Order::Joined(&reading);
+        let fk_plan = plan_multi_delete_with_fks_persistent(store, &*overlay, seeds, order, ctx)?;
         count -= fk_plan.cascaded_matches;
         for (tbl_key, preps) in fk_plan.set_null_updates {
             let ops: Vec<RowUpdateOp> = preps
@@ -39981,19 +38725,25 @@ fn exec_multi_delete_concurrent(
     }
 
     let mut locked_modes: HashMap<(u32, Vec<u8>), LockMode> = HashMap::new();
-    let (seeds, mut count) = loop {
+    struct Joined {
+        seeds: Vec<(String, Vec<KeyedRow>)>,
+        count: u64,
+        scope: QueryScope,
+        rows: Vec<crate::exec::KeyedJoinRow>,
+        targets: Vec<usize>,
+    }
+    let (joined, table_rows_by_slot) = loop {
         ctx.check_cancelled()?;
         enum MultiDeleteProbe {
-            Ready(Vec<(String, Vec<KeyedRow>)>, u64),
+            Ready(Box<Joined>),
             NeedLocks(Vec<(u32, Vec<u8>, LockMode)>),
         }
 
         tx.await_seen_commits(sc);
+        let mut table_rows: Vec<Option<Vec<KeyedRow>>> = Vec::with_capacity(slot_metas.len());
         let probe = {
             let mut cat = sc.lock();
             tx.observe_latest_rows(sc, &cat);
-            let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
-                Vec::with_capacity(slot_metas.len());
             for m in &slot_metas {
                 if let Some(meta) = m {
                     let rows = scan_latest_canonical_rows(
@@ -40004,9 +38754,9 @@ fn exec_multi_delete_concurrent(
                         meta.table_id,
                         &tx.write_buf,
                     )?;
-                    table_rows_by_slot.push(Some(rows));
+                    table_rows.push(Some(rows));
                 } else {
-                    table_rows_by_slot.push(None);
+                    table_rows.push(None);
                 }
             }
             let snap_ctx = SnapshotReadCtx {
@@ -40027,7 +38777,7 @@ fn exec_multi_delete_concurrent(
                         &stmt.from,
                         &stmt.joins,
                         stmt.where_clause.as_ref(),
-                        &table_rows_by_slot,
+                        &table_rows,
                         ctx,
                         params,
                     )?;
@@ -40076,13 +38826,19 @@ fn exec_multi_delete_concurrent(
                     }
 
                     let (seeds, count) = collect_multi_delete_seeds(&scope, &jrows, &target_slots);
-                    Ok(MultiDeleteProbe::Ready(seeds, count))
+                    Ok(MultiDeleteProbe::Ready(Box::new(Joined {
+                        seeds,
+                        count,
+                        scope,
+                        rows: jrows,
+                        targets: target_slots,
+                    })))
                 },
             )?
         }; // Release L2!
 
         match probe {
-            MultiDeleteProbe::Ready(seeds, count) => break (seeds, count),
+            MultiDeleteProbe::Ready(joined) => break (*joined, table_rows),
             MultiDeleteProbe::NeedLocks(to_lock) => {
                 for (tid, ck, mode) in to_lock {
                     acquire_tx_lock_mode(
@@ -40102,6 +38858,13 @@ fn exec_multi_delete_concurrent(
         }
     };
 
+    let Joined {
+        seeds,
+        mut count,
+        scope,
+        rows,
+        targets,
+    } = joined;
     let seeds = temp_tables::delete_temporary_rows(seeds)?;
     if count > 0 {
         let mut meta_by_key: BTreeMap<String, CachedTableMeta> = BTreeMap::new();
@@ -40123,6 +38886,8 @@ fn exec_multi_delete_concurrent(
                 .into_iter()
                 .map(|(key, rows)| (meta_by_key[&key].table_id, key, rows))
                 .collect();
+            let of_slots = &table_rows_by_slot;
+            let reading = Reading::new(scope, rows, &targets, of_slots, stmt, ctx, params)?;
             // Lock-then-reverify cascade loop (strict L0 -> L1 -> L2) covering BOTH deletes AND
             // ON DELETE SET NULL / downstream ON UPDATE updates!
             let mut locked_extra: HashSet<(u32, Vec<u8>)> = HashSet::new();
@@ -40141,6 +38906,7 @@ fn exec_multi_delete_concurrent(
                         sc,
                         tx,
                         typed_seeds.clone(),
+                        Order::Joined(&reading),
                         ctx,
                     )?;
                     let mut need_locks: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -43516,6 +42282,7 @@ impl Session {
                         NewRows::Values(rows.iter(), target)
                     }
                     InsertSource::Query(query) => {
+                        let live = sess.insert_reads_live(eff_stmt)?;
                         if let Some(col) = target_indices
                             .iter()
                             .map(|&i| &schema.columns[i])
@@ -43531,7 +42298,18 @@ impl Session {
                         let read = &sess.trigger_stack.read_tables;
                         let reads_target = read.contains(&(db_ci.clone(), tname.clone()));
                         let memory = &mut query_memory;
-                        sess.query_new_rows(query, params, &schema, targets, reads_target, memory)?
+                        if live {
+                            sess.query_live_rows(query, params, targets)?
+                        } else {
+                            sess.query_new_rows(
+                                query,
+                                params,
+                                &schema,
+                                targets,
+                                reads_target,
+                                memory,
+                            )?
+                        }
                     }
                 }
             };
@@ -43576,7 +42354,11 @@ impl Session {
                         row_num,
                         keeps_nulls,
                     )?;
-                    let mut vals = next.expect("the rows were counted");
+                    // A row of a query can be gone by the time it is its turn.
+                    let Some(mut vals) = next else {
+                        records -= 1;
+                        continue;
+                    };
                     if let Some(input) = &mut load_input {
                         let row = std::mem::take(&mut input.rows[idx]);
                         let mut ctx = sess.make_eval_ctx();
@@ -44453,6 +43235,7 @@ impl Session {
         stmt: &DeleteStmt<'_>,
         params: &[Value],
         found: ResolvedDmlTriggerTarget,
+        live: Option<live_reads::LiveRead>,
     ) -> Result<QueryOutput, SqlError> {
         self.run_on_trigger_target(&stmt.table, &[], found, |sess, resolved| {
             let db_ci = resolved.db.to_ascii_lowercase();
@@ -44504,9 +43287,12 @@ impl Session {
                     eff_stmt.table.table_name(),
                     eff_stmt.table.span(),
                     None,
-                    eff_stmt.where_clause.as_ref(),
+                    match &live {
+                        Some(live) => live.candidates.as_ref(),
+                        None => eff_stmt.where_clause.as_ref(),
+                    },
                     &eff_stmt.order_by,
-                    resolved_limit,
+                    resolved_limit.filter(|_| live.is_none()),
                     params,
                 )
             })?;
@@ -44519,6 +43305,16 @@ impl Session {
                     else {
                         continue;
                     };
+                    // The foreign keys may have changed what the condition reads.
+                    if live.is_some() {
+                        if resolved_limit.is_some_and(|limit| count >= limit as u64) {
+                            break;
+                        }
+                        let condition = eff_stmt.where_clause.as_ref().expect("live read");
+                        if !sess.holds_now(condition, &target_db, &schema, &old_row, params)? {
+                            continue;
+                        }
+                    }
                     if !trigs.before_delete.is_empty() {
                         let _ = sess.fire_triggers(
                             &target_db,

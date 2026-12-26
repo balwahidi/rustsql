@@ -72,7 +72,7 @@ pub(super) fn reads_before_insert(stmt: &InsertStmt<'_>) -> bool {
 }
 
 /// The literal that stores the same as `value`, the result of `expr`.
-fn literal(value: Value, expr: &Expr<'_>) -> Expr<'static> {
+pub(super) fn literal(value: Value, expr: &Expr<'_>) -> Expr<'static> {
     let span = expr.span;
     let kind = match value {
         Value::Null => ExprKind::NullLit,
@@ -116,7 +116,8 @@ impl Session {
         let InsertSource::Values(rows) = &stmt.source else {
             return Ok(None);
         };
-        if !rows.iter().flatten().any(expr_has_subquery) {
+        // What the keys change while the rows go in is read for each row when it is its turn.
+        if !rows.iter().flatten().any(expr_has_subquery) || self.insert_reads_live(stmt)? {
             return Ok(None);
         }
         if let Some(at) = (rows.iter()).position(|row| row.len() != rows[0].len()) {

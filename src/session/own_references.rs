@@ -162,36 +162,3 @@ pub(super) fn check_own_updates<'r>(
     }
     Ok(())
 }
-
-/// Checks that none of the `rows` that a `DELETE` matched goes before one that refers to it. A row
-/// that refers to itself cannot be deleted at all.
-pub(super) fn check_own_deletes(
-    schema: &TableSchema,
-    db: &str,
-    is_own: impl Fn(&ForeignKeyDef) -> bool,
-    rows: &[KeyedRow],
-) -> Result<(), SqlError> {
-    let mut restricting = own_keys(schema, is_own);
-    restricting.retain(|key| {
-        !matches!(
-            key.fk.on_delete,
-            OnDeleteAction::SetNull | OnDeleteAction::Cascade
-        )
-    });
-    let last_references: Vec<BTreeMap<Key, usize>> = (restricting.iter())
-        .map(|key| {
-            (rows.iter().enumerate())
-                .filter_map(|(at, (_, row))| Some((key.child(schema, row)?, at)))
-                .collect()
-        })
-        .collect();
-    for (at, (_, row)) in rows.iter().enumerate() {
-        for (key, last_reference) in restricting.iter().zip(&last_references) {
-            let last = (key.parent(schema, row)).and_then(|parent| last_reference.get(&parent));
-            if last.is_some_and(|last| *last >= at) {
-                return Err(key.fk.has_children_error(db, schema));
-            }
-        }
-    }
-    Ok(())
-}
