@@ -540,3 +540,27 @@ fn a_timestamp_reads_the_ends_of_a_between_as_a_datetime_does() {
         ),
     ]);
 }
+
+#[test]
+fn nullif_date_bounds_in_text_ranges_stay_text_even_when_null() {
+    check(&[
+        (
+            "CREATE TABLE t(id INT PRIMARY KEY,s VARCHAR(32),dt DATETIME,other DATETIME)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES(1,'x','2024-01-05','2024-01-05'),(2,'2024','2024-01-05',NULL),(3,'20240105','2024-01-05',NULL)",
+            "OK 3",
+        ),
+        (
+            "DELETE FROM t WHERE s BETWEEN '0' AND NULLIF(dt,other)",
+            "OK 1",
+        ),
+        ("SELECT id FROM t ORDER BY id", "1;3"),
+        (
+            "DELETE FROM t WHERE s BETWEEN NULLIF(dt,other) AND 'z'",
+            "OK 1",
+        ),
+        ("SELECT id FROM t", "1"),
+    ]);
+}

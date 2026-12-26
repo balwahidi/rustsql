@@ -1670,7 +1670,24 @@ impl Pred<'_> {
                     };
                     let is_stored = || false;
                     return is_between(
-                        values, *collation, env.ctx, env.params, *span, type_of, is_stored, None,
+                        values,
+                        *collation,
+                        env.ctx,
+                        env.params,
+                        *span,
+                        type_of,
+                        |e| {
+                            exact_time::fraction_digits(
+                                e,
+                                Some(env.scope),
+                                None,
+                                env.ctx,
+                                env.params,
+                                None,
+                            )
+                        },
+                        is_stored,
+                        None,
                     );
                 }
                 convert::between_operands(

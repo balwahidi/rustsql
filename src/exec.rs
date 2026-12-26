@@ -14616,6 +14616,7 @@ fn eval_bool_with_upsert(
                         sq.map_or(0, |sq| sq.depth),
                     )
                 },
+                |e| exact_time::fraction_digits(e, scope, aliases, ctx, params, sq),
                 || {
                     // A write fails for what a `TIMESTAMP` does not read.
                     let is_timestamp = || {
@@ -15234,11 +15235,28 @@ fn is_between<'a>(
     params: &[Value],
     span: Span,
     type_of: impl Fn(&Expr<'_>) -> Result<(ColumnType, bool), SqlError>,
+    digits: impl Fn(&Expr<'_>) -> u8,
     is_stored: impl FnOnce() -> bool,
     aliases: Option<&AliasMap<'_>>,
 ) -> Result<TriBool, SqlError> {
     if matches!(v, EvalValue::Null) {
         return Ok(TriBool::Unknown);
+    }
+    // NULLIF returns a date as text in a string range. Treating the
+    // column as a date instead can reject ordinary text in strict writes.
+    let text_range = matches!(v, EvalValue::Text(_))
+        && [(low, &lo), (high, &hi)].into_iter().all(|(bound, value)| {
+            matches!(
+                value,
+                EvalValue::Text(_) | EvalValue::Time(_) | EvalValue::Null
+            ) || choices::is_nullif(bound) && scan::is_temporal(value)
+        });
+    if text_range {
+        for (bound, value) in [(low, &mut lo), (high, &mut hi)] {
+            if choices::is_nullif(bound) && scan::is_temporal(value) {
+                *value = EvalValue::Text(Cow::Owned(temporal_text(value, digits(bound))));
+            }
+        }
     }
     if matches!(
         v,
@@ -15387,7 +15405,8 @@ fn is_between<'a>(
                 if !matches!(value, EvalValue::Null) {
                     // A hexadecimal literal is a string here.
                     kinds.add(value);
-                } else if !is_null_of_no_type(operand, params)
+                } else if !(text_range && choices::is_nullif(operand))
+                    && !is_null_of_no_type(operand, params)
                     && let Ok((col, _)) = type_of(operand)
                 {
                     kinds.add_type(col);
