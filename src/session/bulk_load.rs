@@ -328,7 +328,7 @@ impl Session {
             }
             sc.lock_mgr().release_claim(tx.tx_id, target.table_id);
             for key in conflicts.locked.drain(..) {
-                acquire_tx_lock(tx, sc, key, lock_timeout)?;
+                acquire_tx_lock(tx, sc, key, lock_timeout, ctx.cancel_flag)?;
             }
         };
         let rows = &mut places[0];

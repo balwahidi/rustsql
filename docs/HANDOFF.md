@@ -238,8 +238,9 @@ Found by the random comparisons (`tools/compare`) and left as they are:
   `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` locks child tables of tables that it only reads.
 
 - `FIELD`, `GREATEST`, `LEAST` and `NULLIF` over a user variable and a column of another collation fail
-  with 1267 where MySQL takes one of the two. `KILL QUERY` does not interrupt an insert that waits for
-  the uncommitted duplicate of another transaction; it ends with 1205.
+  with 1267 where MySQL takes one of the two.
+- `max_execution_time` gives 1317, in MySQL 3024, and does not end the wait of a `SELECT` for a table that
+  is locked by `LOCK TABLES` or changed by DDL.
 
 ## Not a problem
 

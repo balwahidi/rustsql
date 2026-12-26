@@ -31852,8 +31852,9 @@ fn acquire_tx_lock(
     sc: &SharedCatalog,
     key: LockKey,
     timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<(), SqlError> {
-    acquire_tx_lock_mode(tx, sc, key, LockMode::Exclusive, timeout, None).map(|_| ())
+    acquire_tx_lock_mode(tx, sc, key, LockMode::Exclusive, timeout, cancel_flag).map(|_| ())
 }
 
 fn acquire_tx_lock_mode(
@@ -32170,6 +32171,7 @@ fn allocate_and_lock_auto_inc_concurrent_row(
     maybe_pk: &mut Option<Vec<u8>>,
     remaining: &[StagedInsertEntry],
     lock_timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<(), SqlError> {
     let col = &schema.columns[ai_idx];
     let max_ai = max_auto_inc_for_col(col);
@@ -32224,6 +32226,7 @@ fn allocate_and_lock_auto_inc_concurrent_row(
                 key: pk.as_slice().into(),
             },
             lock_timeout,
+            cancel_flag,
         )?;
     }
     for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -32240,6 +32243,7 @@ fn allocate_and_lock_auto_inc_concurrent_row(
                         key: prefix.into(),
                     },
                     lock_timeout,
+                    cancel_flag,
                 )?;
             }
         }
@@ -32334,6 +32338,7 @@ fn exec_insert_ignore_concurrent(
                         &mut maybe_pk,
                         &[],
                         lock_timeout,
+                        ctx.cancel_flag,
                     )?;
                     pending_auto_inc = false;
                 }
@@ -32357,6 +32362,7 @@ fn exec_insert_ignore_concurrent(
                         &mut maybe_pk,
                         staged_iter.as_slice(),
                         lock_timeout,
+                        ctx.cancel_flag,
                     )?;
                 }
                 Probe::Duplicate { error: err, .. } | Probe::Refused(err) => {
@@ -32708,6 +32714,7 @@ fn exec_insert_replace_concurrent(
                         &mut maybe_pk,
                         staged_iter.as_slice(),
                         lock_timeout,
+                        ctx.cancel_flag,
                     )?;
                 }
                 ReplaceProbe::FkLocks(locks) => {
@@ -32724,6 +32731,7 @@ fn exec_insert_replace_concurrent(
                                     key: lk_ck.as_slice().into(),
                                 },
                                 lock_timeout,
+                                ctx.cancel_flag,
                             )?;
                         }
                         locked_extra.insert((lk_tid, lk_ck));
@@ -32986,9 +32994,9 @@ fn exec_insert_concurrent(
         }
     }
 
-    read_locks::lock_table_for_write(tx, sc, table_id, lock_timeout, None)?;
+    read_locks::lock_table_for_write(tx, sc, table_id, lock_timeout, ctx.cancel_flag)?;
     for lk in lock_keys {
-        acquire_tx_lock(tx, sc, lk, lock_timeout)?;
+        acquire_tx_lock(tx, sc, lk, lock_timeout, ctx.cancel_flag)?;
     }
 
     if stmt.mode == InsertMode::Replace {
@@ -33129,6 +33137,7 @@ fn exec_insert_concurrent(
                         key: pk.into(),
                     },
                     lock_timeout,
+                    ctx.cancel_flag,
                 )?;
             }
             for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -33146,6 +33155,7 @@ fn exec_insert_concurrent(
                                 key: prefix.into(),
                             },
                             lock_timeout,
+                            ctx.cancel_flag,
                         )?;
                     }
                 }
@@ -33319,6 +33329,7 @@ fn exec_insert_concurrent(
                         &mut maybe_pk,
                         &[],
                         lock_timeout,
+                        ctx.cancel_flag,
                     )?;
                     pending_auto_inc = false;
                     continue;
@@ -33343,6 +33354,7 @@ fn exec_insert_concurrent(
                         &mut maybe_pk,
                         staged_iter.as_slice(),
                         lock_timeout,
+                        ctx.cancel_flag,
                     )?;
                     continue;
                 }
@@ -33395,6 +33407,7 @@ fn exec_insert_concurrent(
                                 key: ck.as_slice().into(),
                             },
                             lock_timeout,
+                            ctx.cancel_flag,
                         )?;
                     }
                     locked_conflict_ck = Some(ck);
@@ -33475,7 +33488,7 @@ fn exec_insert_concurrent(
                     }
 
                     for lk in extra_locks {
-                        acquire_tx_lock(tx, sc, lk, lock_timeout)?;
+                        acquire_tx_lock(tx, sc, lk, lock_timeout, ctx.cancel_flag)?;
                     }
 
                     let single_prep = || {
@@ -34496,6 +34509,7 @@ fn delete_with_cascades_concurrent(
                                 key: ck.as_slice().into(),
                             },
                             lock_timeout,
+                            ctx.cancel_flag,
                         )?;
                     }
                     locked_extra.insert((child_tid, ck));
@@ -34896,7 +34910,7 @@ fn exec_update_concurrent(
                 }
             }
             for lk in extra_locks {
-                acquire_tx_lock(tx, sc, lk, lock_timeout)?;
+                acquire_tx_lock(tx, sc, lk, lock_timeout, ctx.cancel_flag)?;
             }
 
             let mut cat = sc.lock();
@@ -42799,6 +42813,7 @@ impl Session {
                             key: old_ck.as_slice().into(),
                         },
                         lock_timeout,
+                        ctx.cancel_flag,
                     )?;
                 }
                 let has_ref_fks = {
@@ -43125,6 +43140,7 @@ impl Session {
                             key: old_ck.as_slice().into(),
                         },
                         lock_timeout,
+                        ctx.cancel_flag,
                     )?;
                 }
                 if pk_chg || unique_changed {
@@ -43137,6 +43153,7 @@ impl Session {
                                 key: new_ck.as_slice().into(),
                             },
                             lock_timeout,
+                            ctx.cancel_flag,
                         )?;
                     }
                     if unique_changed {
@@ -43156,6 +43173,7 @@ impl Session {
                                         key: np.into(),
                                     },
                                     lock_timeout,
+                                    ctx.cancel_flag,
                                 )?;
                             }
                         }
