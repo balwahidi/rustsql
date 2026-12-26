@@ -592,3 +592,24 @@ fn a_date_column_reads_a_chosen_time_as_text() {
         ),
     ]);
 }
+
+#[test]
+fn a_timestamp_reads_a_time_bound_on_the_same_day_in_strict_writes() {
+    check(&[
+        ("SET timestamp=1704672000", "OK 0"),
+        (
+            "CREATE TABLE t(id INT PRIMARY KEY, ts TIMESTAMP, n BIGINT)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES(1,'2023-12-31 23:59:59',20240105000000)",
+            "OK 1",
+        ),
+        ("SELECT ts BETWEEN TIME '00:00:00' AND n FROM t", "0"),
+        (
+            "DELETE FROM t WHERE ts BETWEEN TIME '00:00:00' AND n",
+            "OK 0",
+        ),
+        ("SELECT id FROM t", "1"),
+    ]);
+}

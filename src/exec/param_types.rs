@@ -512,6 +512,13 @@ impl ParamType {
             {
                 None
             }
+            // On reprepare a date-only string no longer supplies six
+            // fractional digits to a datetime result such as IF(?, ?, ts).
+            (ParamKind::DateTime, Value::Text(_))
+                if again && self.reads == Reads::Result && !has_time_of_day(value) =>
+            {
+                date_of(ParamKind::Date, place, value)
+            }
             (ParamKind::Date | ParamKind::DateTime, _) if !as_sent => {
                 or_null(date_of(self.kind, place, value))
             }

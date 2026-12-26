@@ -14606,6 +14606,10 @@ fn eval_bool_with_upsert(
                     }
                 }
             }
+            // A typed TIME constant already has a valid conversion for
+            // TIMESTAMP. A strict write must compare it on today's date too.
+            let time_bound = matches!(lo, EvalValue::Time(_)) && constants::is_constant(low)
+                || matches!(hi, EvalValue::Time(_)) && constants::is_constant(high);
             let operands = [(target, v), (low, lo), (high, hi)];
             let outer = sq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
             let res = is_between(
@@ -14634,7 +14638,7 @@ fn eval_bool_with_upsert(
                         col == Some(ColumnType::Timestamp)
                     };
                     choices::is_stored_column(selected, scope, aliases)
-                        && !(ctx.config.functions.strict_writes() && is_timestamp())
+                        && (time_bound || !(ctx.config.functions.strict_writes() && is_timestamp()))
                 },
                 aliases,
             )?;

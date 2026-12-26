@@ -1330,3 +1330,36 @@ fn parameters_next_to_dates_and_times() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+#[test]
+fn date_text_in_a_reprepared_choice_uses_the_other_branch_precision() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME(3), s TEXT)");
+    client.ok("INSERT INTO t VALUES (1,'2024-01-06','2024-01-05',NULL)");
+    for (first, second, expected) in [
+        (
+            "DATETIME'2024-01-06 00:00:00'",
+            "'2024-01-05'",
+            "2024-01-05 00:00:00.000",
+        ),
+        (
+            "DATE'2024-01-06'",
+            "'2024-01-05'",
+            "2024-01-05 00:00:00.000000",
+        ),
+        (
+            "DATETIME'2024-01-06 00:00:00'",
+            "'2024-01-05 10:00:00'",
+            "2024-01-05 10:00:00.000000",
+        ),
+    ] {
+        let (id, _) = prepare(
+            &mut client,
+            "UPDATE t SET s=CAST(IF(d >= ?, ?, dt) AS CHAR)",
+        );
+        execute_params(&mut client, id, &[first, second]);
+        assert!(matches!(client.reply().0, Reply::Ok { .. }));
+        assert_eq!(client.cell("SELECT s FROM t"), expected);
+    }
+}
