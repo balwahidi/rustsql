@@ -3,6 +3,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::Duration;
 
 use crate::catalog::TableSchema;
 use crate::error::SqlError;
@@ -15,6 +16,9 @@ use crate::storage::{
     TableLayoutMode, build_secondary_index_key_for_def, encode_index_prefix_for_def,
 };
 use crate::types::Value;
+
+/// How often a waiter for a publication looks whether the log is halted.
+const LOOK_FOR_HALT: Duration = Duration::from_millis(20);
 
 /// Default upper bound on retained in-memory MVCC undo history (`512 MiB`, `--max-undo-bytes`).
 pub const DEFAULT_MAX_UNDO_BYTES: usize = 512 * 1024 * 1024;
@@ -395,33 +399,43 @@ impl MvccVersionStore {
         st.next_commit_seq - 1
     }
 
-    /// Whether a commit is staged that new snapshots do not contain yet.
-    pub(crate) fn has_unpublished(&self) -> bool {
-        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        st.visible_seq < st.next_commit_seq - 1 && !st.staged_undo_queue.is_empty()
-    }
-
     /// Waits until new snapshots contain every commit up to `seq`, or none is staged any more
     /// because they were given up. The thread that publishes needs `L2`, so never call this with
     /// `L2` held.
     pub fn wait_published(&self, seq: u64) {
+        self.wait_published_unless(seq, || false);
+    }
+
+    /// [`Self::wait_published`], which also ends when `halted` says that the log is halted: nothing
+    /// is published any more then, and nobody may wake the waiters.
+    pub(crate) fn wait_published_unless(&self, seq: u64, halted: impl Fn() -> bool) {
         let settled = || {
             let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
             st.visible_seq >= seq || st.staged_undo_queue.is_empty()
         };
-        if settled() {
-            return;
+        if !settled() {
+            while !self.await_publication(LOOK_FOR_HALT, || settled() || halted()) {}
         }
+    }
+
+    /// Waits until `done`, which is looked at again after every publication. Returns `false` if
+    /// `limit` passed without one and `done` is still not.
+    pub(crate) fn await_publication(&self, limit: Duration, done: impl Fn() -> bool) -> bool {
         let mut guard = self
             .publish_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while !settled() {
-            guard = self
+        while !done() {
+            let (next, waited) = self
                 .published
-                .wait(guard)
+                .wait_timeout(guard, limit)
                 .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+            if waited.timed_out() {
+                return done();
+            }
         }
+        true
     }
 
     fn wake_publish_waiters(&self) {

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rustsql::memory::MemoryLimits;
 use rustsql::protocol::{CLIENT_DEPRECATE_EOF, COM_QUERY};
+use rustsql::runtime_config::RuntimeConfig;
 use rustsql::storage::format::StorageError;
 use rustsql::storage::pager::FilePageStore;
 use rustsql::storage::wal::{FileWalStore, WAL_HEADER_SIZE, WalStore};
@@ -457,11 +458,8 @@ impl WalStore for HeldWal {
     }
 }
 
-/// Commits that wait for their log keep their pages, so that only so many of them wait there.
-#[test]
-fn commits_wait_when_the_unpublished_ones_hold_too_much() {
-    const WRITERS: usize = 12;
-    let dir = TempDir::new("unpublished_pages");
+/// A database whose log can be held.
+fn held_database(dir: &TempDir) -> (SharedCatalog, Arc<AtomicBool>) {
     let held = Arc::new(AtomicBool::new(false));
     let pages = FilePageStore::open(&dir.0).unwrap();
     let log = HeldWal(FileWalStore::open(&dir.0).unwrap(), Arc::clone(&held));
@@ -472,43 +470,158 @@ fn commits_wait_when_the_unpublished_ones_hold_too_much() {
     )
     .unwrap();
     let shared = SharedCatalog::from_catalog(Catalog::from_persistent_store(store));
-    shared.set_max_transaction_bytes(1 << 20);
-    let session = |shared: &SharedCatalog| {
-        Session::with_shared_catalog(SessionConfig::default(), shared.clone())
-    };
-    let mut setup = session(&shared);
-    setup
-        .execute_one("CREATE TABLE t (i INT PRIMARY KEY, b TEXT)")
-        .unwrap();
-    for i in 0..WRITERS * 100 {
-        let row = format!("INSERT INTO t VALUES ({i}, REPEAT('a', 3000))");
+    (shared, held)
+}
+
+fn session(shared: &SharedCatalog) -> Session {
+    Session::with_shared_catalog(SessionConfig::default(), shared.clone())
+}
+
+/// A table `t` of `rows` rows, four of them to a page, with eight indexes.
+fn wide_table(shared: &SharedCatalog, rows: usize) -> Session {
+    let mut setup = session(shared);
+    let columns: Vec<String> = (1..=8).map(|k| format!("k{k} INT, KEY (k{k})")).collect();
+    let create = format!(
+        "CREATE TABLE t (i INT PRIMARY KEY, b VARCHAR(2000), {})",
+        columns.join(", ")
+    );
+    setup.execute_one(&create).unwrap();
+    for i in 0..rows {
+        let k = (i * 7919) % rows;
+        let row = format!(
+            "INSERT INTO t VALUES ({i}, REPEAT('a', 1900), {})",
+            [k; 8].map(|k| k.to_string()).join(", ")
+        );
         setup.execute_one(&row).unwrap();
     }
+    setup
+}
+
+/// Commits that wait for their log keep their pages, so that only so many of them wait there.
+/// Small ones are handed to whoever has the catalog, and look again under its lock.
+#[test]
+fn commits_wait_when_the_unpublished_ones_hold_too_much() {
+    const WRITERS: usize = 12;
+    let dir = TempDir::new("unpublished_pages");
+    let (shared, held) = held_database(&dir);
+    let mut setup = wide_table(&shared, 240);
+    shared.set_max_transaction_bytes(1 << 20);
+    let mut writers: Vec<Session> = (0..WRITERS).map(|_| session(&shared)).collect();
+    for (w, writer) in writers.iter_mut().enumerate() {
+        writer.execute_one("BEGIN").unwrap();
+        let rows: Vec<String> = (0..20).map(|j| (w + WRITERS * j).to_string()).collect();
+        let changes: Vec<String> = (1..=8).map(|k| format!("k{k} = k{k} + 100")).collect();
+        let update = format!(
+            "UPDATE t SET {} WHERE i IN ({})",
+            changes.join(", "),
+            rows.join(", ")
+        );
+        writer.execute_one(&update).unwrap();
+    }
+    held.store(true, Ordering::Release);
+    // All of them are on their way before the first is staged.
+    let catalog = shared.lock();
+    let writers: Vec<_> = writers
+        .into_iter()
+        .map(|mut writer| thread::spawn(move || writer.execute_one("COMMIT").map(|_| ())))
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    drop(catalog);
+    thread::sleep(Duration::from_millis(500));
+    // Each changes more than 25 pages, and 128 may wait.
+    let staged = shared.mvcc_metrics().staged_commits;
+    assert!((1..=6).contains(&staged), "{staged} commits are staged");
+    held.store(false, Ordering::Release);
+    for writer in writers {
+        writer.join().unwrap().unwrap();
+    }
+    assert_eq!(shared.mvcc_metrics().staged_commits, 0);
+    let count = setup
+        .execute_one("SELECT COUNT(*) FROM t WHERE k1 >= 100")
+        .unwrap();
+    assert!(format!("{count:?}").contains("240"), "{count:?}");
+}
+
+/// So do updates of one row, which are handed to the log in a way of their own.
+#[test]
+fn single_row_updates_wait_for_room_too() {
+    const WRITERS: usize = 24;
+    let dir = TempDir::new("unpublished_point_updates");
+    let (shared, held) = held_database(&dir);
+    let _setup = wide_table(&shared, 8 * WRITERS);
+    shared.set_max_transaction_bytes(8 * 8192);
     held.store(true, Ordering::Release);
     let writers: Vec<_> = (0..WRITERS)
         .map(|w| {
             let mut writer = session(&shared);
             thread::spawn(move || {
-                let (from, to) = (w * 100, w * 100 + 99);
-                let update =
-                    format!("UPDATE t SET b = REPEAT('b', 3000) WHERE i BETWEEN {from} AND {to}");
-                writer.execute_one(&update).unwrap();
+                let update = format!("UPDATE t SET b = REPEAT('b', 1900) WHERE i = {}", w * 8);
+                writer.execute_one(&update).map(|_| ())
             })
         })
         .collect();
     thread::sleep(Duration::from_millis(1000));
-    // Each writes 400 KB of pages, and 1 MiB may wait.
+    // Each changes a page, and 8 may wait.
     let staged = shared.mvcc_metrics().staged_commits;
-    assert!((1..=4).contains(&staged), "{staged} commits are staged");
+    assert!((1..=9).contains(&staged), "{staged} commits are staged");
     held.store(false, Ordering::Release);
     for writer in writers {
-        writer.join().unwrap();
+        writer.join().unwrap().unwrap();
     }
-    assert_eq!(shared.mvcc_metrics().staged_commits, 0);
-    let count = setup
-        .execute_one("SELECT COUNT(*) FROM t WHERE b LIKE 'b%'")
+}
+
+/// And bulk loads, which hold the checkpoint gate while they write their pages.
+#[test]
+fn a_bulk_load_waits_for_room() {
+    let dir = TempDir::new("unpublished_bulk_load");
+    let files = TempDir::new("unpublished_bulk_load_files");
+    std::fs::create_dir_all(&files.0).unwrap();
+    let (shared, held) = held_database(&dir);
+    let mut setup = wide_table(&shared, 240);
+    setup
+        .execute_one("CREATE TABLE c (i INT PRIMARY KEY, b VARCHAR(2000))")
         .unwrap();
-    assert!(format!("{count:?}").contains("1200"), "{count:?}");
+    // More rows than are read at once, so that the load writes its pages itself.
+    let rows: String = (0..12_000).map(|i| format!("{i}\ta\n")).collect();
+    std::fs::write(files.0.join("rows.txt"), rows).unwrap();
+    let server = ServerConfig::new(0, "root", "root", "app").with_secure_file_priv(&files.0);
+    let runtime = RuntimeConfig::from_server_config(&server, None, None).unwrap();
+    let mut loader = session(&shared).with_runtime_config(runtime);
+    shared.set_max_transaction_bytes(2 << 20);
+    held.store(true, Ordering::Release);
+    let writers: Vec<_> = (0..12)
+        .map(|w| {
+            let mut writer = session(&shared);
+            thread::spawn(move || {
+                let rows: Vec<String> = (0..20).map(|j| (w + 12 * j).to_string()).collect();
+                let changes: Vec<String> = (1..=8).map(|k| format!("k{k} = k{k} + 100")).collect();
+                let update = format!(
+                    "UPDATE t SET {} WHERE i IN ({})",
+                    changes.join(", "),
+                    rows.join(", ")
+                );
+                writer.execute_one(&update).map(|_| ())
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    let full = shared.mvcc_metrics().staged_commits;
+    assert!(full > 0);
+    let load = format!(
+        "LOAD DATA INFILE '{}' INTO TABLE c",
+        files.0.join("rows.txt").display()
+    );
+    let load = thread::spawn(move || loader.execute_one(&load).map(|_| ()));
+    thread::sleep(Duration::from_millis(1000));
+    assert_eq!(shared.mvcc_metrics().staged_commits, full);
+    assert!(!load.is_finished());
+    held.store(false, Ordering::Release);
+    for writer in writers {
+        writer.join().unwrap().unwrap();
+    }
+    load.join().unwrap().unwrap();
+    let count = setup.execute_one("SELECT COUNT(*) FROM c").unwrap();
+    assert!(format!("{count:?}").contains("12000"), "{count:?}");
 }
 
 /// The rows that a transaction keeps to know what its updates replaced count for the server.

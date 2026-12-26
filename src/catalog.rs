@@ -18,7 +18,7 @@ use crate::storage::format::{
 };
 use crate::storage::lock_mgr::{
     ActiveLockSnapshot, LockManagerMetrics, LockWaitSnapshot, MetadataLocks, RowLockManager,
-    SchemaLock, TableLockManager,
+    SchemaLock, SchemaReadGuard, TableLockManager,
 };
 use crate::storage::mvcc::{
     BeforeImage, MvccMetrics, MvccVersionStore, RowMutation, TxWriteBuffer,
@@ -4693,8 +4693,7 @@ impl SharedCatalog {
             return Ok(());
         };
         let maybe_ticket = {
-            let _cp_read = self.checkpoint_gate.read();
-            let mut cat = self.lock();
+            let (_cp_read, mut cat) = self.lock_to_commit().map_err(SqlError::from)?;
             let marks: HashMap<u32, u64> = self
                 .auto_inc
                 .lock()
@@ -4918,6 +4917,57 @@ impl SharedCatalog {
     pub(crate) fn set_max_page_history_bytes(&self, bytes: usize) {
         if let Some(store) = self.lock().persistent_store_mut() {
             store.pager_mut().set_max_page_history_bytes(bytes);
+        }
+    }
+
+    /// Whether the commits that wait for their log hold as many pages as one transaction may
+    /// change (`--max-transaction-bytes`). Another one would add its pages to theirs.
+    ///
+    /// Every commit that can come in numbers is staged only when this is `false` under the lock
+    /// of the catalog. A change of a definition holds the schema lock until its commit is
+    /// published, so there is never more than one of those on top.
+    pub(crate) fn commit_room_is_full(&self) -> bool {
+        let pages = self.wal.as_ref().map_or(0, |wal| wal.unpublished_pages());
+        pages > 0 && pages.saturating_mul(PAGE_SIZE) >= self.max_transaction_bytes()
+    }
+
+    /// Waits while [`Self::commit_room_is_full`]. The caller holds neither the lock of the catalog
+    /// nor the checkpoint gate, which a publisher and a checkpoint need; row locks, the schema
+    /// lock to read and a writer slot are theirs to wait with. Fails when the log is halted, as
+    /// nothing is published any more then.
+    pub(crate) fn wait_for_commit_room(&self) -> Result<(), StorageError> {
+        /// Commits that nobody waits for are led after this long.
+        const LEFT_OVER: Duration = Duration::from_millis(100);
+        let Some(wal) = self.wal.as_ref() else {
+            return Ok(());
+        };
+        while self.commit_room_is_full() {
+            if wal.is_halted() {
+                let reason = wal.halted_reason().unwrap_or_default();
+                return Err(StorageError::WalHalted(reason));
+            }
+            let has_room = || !self.commit_room_is_full() || wal.is_halted();
+            if !self.mvcc.await_publication(LEFT_OVER, has_room) {
+                wal.wait_until_quiescent(|action| self.apply_wal_action(action))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The checkpoint gate and the catalog, for a commit that is made and staged under them, once
+    /// there is room for its pages.
+    pub(crate) fn lock_to_commit(
+        &self,
+    ) -> Result<(SchemaReadGuard, CatalogLock<'_>), StorageError> {
+        loop {
+            let gate = self.checkpoint_gate.read();
+            let catalog = self.lock();
+            if !self.commit_room_is_full() {
+                return Ok((gate, catalog));
+            }
+            drop(catalog);
+            drop(gate);
+            self.wait_for_commit_room()?;
         }
     }
 
@@ -5669,5 +5719,74 @@ mod tests {
             ddl.contains("`plain_dt3` datetime(3) DEFAULT NULL"),
             "unexpected ddl:\n{ddl}"
         );
+    }
+
+    /// A store in memory in which commits may keep 8 pages, of which 7 are taken.
+    fn nearly_full() -> SharedCatalog {
+        let (store, _) = PersistentStore::open_with_stores(
+            Box::new(crate::storage::pager::MemPageStore::new()),
+            Box::new(crate::storage::wal::MemWalStore::new()),
+            PersistentStoreConfig::default(),
+        )
+        .unwrap();
+        let shared = SharedCatalog::from_catalog(Catalog::from_persistent_store(store));
+        let mut session = crate::session::Session::with_shared_catalog(
+            crate::session::SessionConfig::default(),
+            shared.clone(),
+        );
+        session
+            .execute_one("CREATE TABLE t (i INT AUTO_INCREMENT PRIMARY KEY)")
+            .unwrap();
+        shared.set_max_transaction_bytes(8 * PAGE_SIZE);
+        let wal = shared.wal_coordinator().unwrap();
+        wal.add_unpublished_pages(7);
+        shared
+    }
+
+    /// Stages a commit and hands back what to wait for it with.
+    fn stage(shared: &SharedCatalog) -> StagedCommitTicket {
+        let mut catalog = shared.lock();
+        let store = catalog.persistent_store_mut().unwrap();
+        let mut overlay = store.begin_overlay().unwrap();
+        let row = vec![Value::Int(1)];
+        let key = encode_raw_pk(&store.get_entry("t").unwrap().schema, &row).unwrap();
+        store
+            .insert_rows_in_tx(&mut overlay, "t", vec![(key, row)])
+            .unwrap();
+        store.stage_commit(overlay).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_wait_for_room_ends_when_the_log_is_halted() {
+        let shared = nearly_full();
+        let ticket = stage(&shared);
+        let seq = shared.mvcc().stage_commit(ticket.commit_lsn, Vec::new());
+        assert!(shared.commit_room_is_full());
+        let wal = Arc::clone(shared.wal_coordinator().unwrap());
+        std::thread::scope(|scope| {
+            let room = scope.spawn(|| shared.wait_for_commit_room());
+            let seen = scope.spawn(|| {
+                let halted = || wal.is_halted();
+                shared.mvcc().wait_published_unless(seq, halted);
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!seen.is_finished());
+            // As a checkpoint does that fails: nothing is published or rolled back.
+            wal.complete_halt(Vec::new(), "of this test".to_owned());
+            let err = room.join().unwrap().unwrap_err();
+            assert!(matches!(err, StorageError::WalHalted(_)), "{err}");
+            seen.join().unwrap();
+        });
+        drop(ticket);
+    }
+
+    /// A commit whose thread does not wait for it is written by one that waits for its room.
+    #[test]
+    fn a_wait_for_room_writes_what_nobody_waits_for() {
+        let shared = nearly_full();
+        drop(stage(&shared));
+        assert!(shared.commit_room_is_full());
+        shared.wait_for_commit_room().unwrap();
+        assert!(!shared.commit_room_is_full());
     }
 }
