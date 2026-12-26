@@ -622,7 +622,8 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
         let sc1 = shared.clone();
         let sc2 = shared.clone();
 
-        // Start Tx1 BEFORE Tx2 so Tx1 is strictly older (smaller tx_id) than Tx2!
+        // Start Tx1 BEFORE Tx2 so Tx1 is strictly older (smaller tx_id) than Tx2: the age must not
+        // decide. Both weigh the same, so the one that closes the circle is the victim, as in MySQL.
         let mut s1 = Session::with_shared_catalog(SessionConfig::default(), sc1);
         let mut s2 = Session::with_shared_catalog(SessionConfig::default(), sc2);
         s1.execute_one("BEGIN;").unwrap();
@@ -637,7 +638,7 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
         let t0 = Instant::now();
         let sc_for_wait = shared.clone();
         let (r1, r2) = if !older_requests_second {
-            // Tx1 waits on row 2 first; Tx2 requests row 1 -> Tx2 (younger) is self-victim!
+            // Tx1 waits on row 2 first; Tx2 requests row 1 -> Tx2 is self-victim!
             let h1 = thread::spawn(move || {
                 let res = s1.execute_one("UPDATE stock SET qty = qty + 10 WHERE id = 2;");
                 if res.is_ok() {
@@ -652,48 +653,52 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
             let in_tx2 = s2.in_transaction();
             (h1.join().unwrap(), (res2, in_tx2))
         } else {
-            // Tx2 waits on row 1 first; Tx1 requests row 2 -> Tx2 (younger) woken as remote victim!
+            // Tx2 waits on row 1 first; Tx1 requests row 2 -> Tx1 is self-victim!
             let h2 = thread::spawn(move || {
                 let res = s2.execute_one("UPDATE stock SET qty = qty + 20 WHERE id = 1;");
+                if res.is_ok() {
+                    s2.execute_one("COMMIT;").unwrap();
+                }
                 (res, s2.in_transaction())
             });
             assert!(wait_until(Duration::from_secs(2), || {
                 sc_for_wait.mvcc_metrics().active_waiters == 1
             }));
             let res1 = s1.execute_one("UPDATE stock SET qty = qty + 10 WHERE id = 2;");
-            if res1.is_ok() {
-                s1.execute_one("COMMIT;").unwrap();
-            }
             let in_tx1 = s1.in_transaction();
-            ((res1, in_tx1), h2.join().unwrap())
+            (h2.join().unwrap(), (res1, in_tx1))
         };
 
         assert!(
             t0.elapsed() < Duration::from_millis(200),
             "deadlock must be detected immediately (< 200ms), not timeout!"
         );
-        // Survivor = older Tx1; Victim = younger Tx2!
-        assert!(r1.0.is_ok(), "older tx1 should survive, got {:?}", r1.0);
-        assert!(!r1.1, "tx1 committed cleanly");
+        // Survivor = the one that waited first; Victim = the one that closed the circle!
+        assert!(
+            r1.0.is_ok(),
+            "the first waiter should survive, got {:?}",
+            r1.0
+        );
+        assert!(!r1.1, "it committed cleanly");
         let err = r2.0.unwrap_err();
         assert_eq!(err.category, ErrorCategory::Deadlock);
         assert_eq!(err.errno, 1213);
         assert_eq!(err.sqlstate, "40001");
         assert!(
             !r2.1,
-            "MySQL parity: deadlocked tx2 must be wholly rolled back (in_transaction == false)"
+            "MySQL parity: the victim must be wholly rolled back (in_transaction == false)"
         );
     }
 
-    // Two surviving Tx1 transfers moved 10 twice from id=1 to id=2; both deadlocked Tx2s rolled back!
+    // Tx1 moved 10 from id=1 to id=2, then Tx2 moved 20 back; both victims were rolled back!
     let mut check = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
     assert_eq!(
         query_single_i32(&mut check, "SELECT qty FROM stock WHERE id = 1;"),
-        80
+        110
     );
     assert_eq!(
         query_single_i32(&mut check, "SELECT qty FROM stock WHERE id = 2;"),
-        120
+        90
     );
 
     // --- Part B: 3-Tx Cycle (A -> B -> C -> A) ---
@@ -727,7 +732,7 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
         shared.mvcc_metrics().active_waiters == 2
     }));
 
-    // s3 is youngest (highest tx_id) -> completing A->B->C->A aborts s3 immediately with 1213/40001!
+    // All weigh the same: completing A->B->C->A aborts s3 immediately with 1213/40001!
     let err3 = s3
         .execute_one("UPDATE stock SET qty = qty + 1 WHERE id = 1;")
         .unwrap_err();
@@ -743,11 +748,11 @@ fn deadlock_detection_2tx_and_3tx_cycles_returns_1213_40001() {
     // s1 added +1 to id=1, +1 to id=2; s2 added +1 to id=2, +1 to id=3; s3 rolled back!
     assert_eq!(
         query_single_i32(&mut check, "SELECT qty FROM stock WHERE id = 1;"),
-        81
+        111
     );
     assert_eq!(
         query_single_i32(&mut check, "SELECT qty FROM stock WHERE id = 2;"),
-        122
+        92
     );
     assert_eq!(
         query_single_i32(&mut check, "SELECT qty FROM stock WHERE id = 3;"),

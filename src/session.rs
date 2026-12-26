@@ -184,8 +184,8 @@ use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
 use crate::storage::format::{StorageError, decode_u64_key, next_prefix_key};
 use crate::storage::lock_mgr::{
     AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, MetadataWriteGuard,
-    SchemaReadGuard, SchemaWriteGuard, TableLockKey, TableLockManager, TableLockMode,
-    TryLockResult, TxLockToken, TxMetadataLocks,
+    Owner as LockOwner, SchemaReadGuard, SchemaWriteGuard, TableLockKey, TableLockManager,
+    TableLockMode, TryLockResult, TxLockToken, TxMetadataLocks,
 };
 use crate::storage::mvcc::{
     BeforeImage, IsolationLevel, KeyBounds, ReadViewGuard, RowMutation, TxWriteBuffer,
@@ -31847,6 +31847,15 @@ fn finish_concurrent_commit(
     Ok(())
 }
 
+/// What the lock manager has to know about a transaction that asks for a lock.
+fn lock_owner(tx: &ConcurrentTx) -> LockOwner {
+    LockOwner {
+        tx_id: tx.tx_id,
+        stmt: 0,
+        rows_changed: tx.write_buf.rows_changed(),
+    }
+}
+
 fn acquire_tx_lock(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
@@ -31870,7 +31879,7 @@ fn acquire_tx_lock_mode(
         read_locks::lock_table_for_write(tx, sc, table_id, timeout, cancel_flag)?;
     }
     let (res, waited_us) = sc.lock_mgr().acquire_mode_cancellable_timed(
-        tx.tx_id,
+        lock_owner(tx),
         key.clone(),
         mode,
         timeout,
@@ -35193,6 +35202,11 @@ fn lock_key_rank(k: &LockKey) -> (u8, u32, u32, &[u8]) {
             table_id,
             index_id,
             key,
+        }
+        | LockKey::Entry {
+            table_id,
+            index_id,
+            key,
         } => (1, *table_id, *index_id, &key[..]),
         LockKey::NewKeys { table_id } => (2, *table_id, 0, &[]),
         LockKey::Table { table_id } => (0, *table_id, 0, &[]),
@@ -35589,7 +35603,7 @@ fn lock_fk_references(
     for key in keys {
         let (res, waited_us) =
             sc.lock_mgr()
-                .acquire_reference(tx.tx_id, key.clone(), timeout, cancel_flag);
+                .acquire_reference(lock_owner(tx), key.clone(), timeout, cancel_flag);
         tx.lock_wait_us = tx.lock_wait_us.saturating_add(waited_us);
         if res? == AcquireResult::NewlyAcquired {
             tx.write_buf.record_stmt_lock(key);

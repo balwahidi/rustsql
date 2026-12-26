@@ -895,6 +895,7 @@ struct LogicalStatementSavepoint {
     journal_len: usize,
     prev_approx_bytes: usize,
     prev_next_heap_seq: u64,
+    prev_rows_changed: u64,
     /// Nothing was buffered or marked before. Then the way back needs no journal.
     was_empty: bool,
     /// Row/unique locks newly acquired ONLY during this statement (released if statement errors!).
@@ -906,6 +907,7 @@ struct LogicalStatementSavepoint {
 pub struct WriteBufferSavepoint {
     journal_len: usize,
     next_heap_seq: u64,
+    rows_changed: u64,
     approx_bytes: usize,
     /// While this is held the buffer keeps what it takes to come back here.
     _keeps_journal: Arc<()>,
@@ -1001,6 +1003,8 @@ pub struct TxWriteBuffer {
     pub approx_bytes: usize,
     pub max_bytes: usize,
     savepoint: Option<LogicalStatementSavepoint>,
+    /// How many changes of rows are in effect, as InnoDB counts its undo records.
+    rows_changed: u64,
     /// Changes to undo, for the open statement and for SQL savepoints.
     journal: Vec<JournalEntry>,
     journal_bytes: usize,
@@ -1032,6 +1036,7 @@ impl TxWriteBuffer {
             approx_bytes: 0,
             max_bytes: max_bytes.max(1024),
             savepoint: None,
+            rows_changed: 0,
             journal: Vec::new(),
             journal_bytes: 0,
             journal_users: Arc::new(()),
@@ -1115,6 +1120,7 @@ impl TxWriteBuffer {
         WriteBufferSavepoint {
             journal_len: self.journal.len(),
             next_heap_seq: self.next_heap_seq,
+            rows_changed: self.rows_changed,
             approx_bytes: self.approx_bytes,
             _keeps_journal: Arc::clone(&self.journal_users),
         }
@@ -1124,6 +1130,7 @@ impl TxWriteBuffer {
     pub fn restore_savepoint(&mut self, sp: &WriteBufferSavepoint) {
         self.undo_to(sp.journal_len);
         self.next_heap_seq = sp.next_heap_seq;
+        self.rows_changed = sp.rows_changed;
         self.approx_bytes = sp.approx_bytes;
         self.savepoint = None;
     }
@@ -1313,6 +1320,7 @@ impl TxWriteBuffer {
             journal_len: self.journal.len(),
             prev_approx_bytes: self.approx_bytes,
             prev_next_heap_seq: self.next_heap_seq,
+            prev_rows_changed: self.rows_changed,
             was_empty: self.is_empty() && !self.has_savepoints(),
             stmt_acquired_locks: Vec::new(),
         });
@@ -1387,6 +1395,7 @@ impl TxWriteBuffer {
         }
         self.approx_bytes = sp.prev_approx_bytes;
         self.next_heap_seq = sp.prev_next_heap_seq;
+        self.rows_changed = sp.prev_rows_changed;
     }
 
     /// Rolls back ONLY the changes and newly-acquired locks of the failing statement, keeping all
@@ -1520,7 +1529,13 @@ impl TxWriteBuffer {
             self.put(table_id, key, new_val);
         }
         self.approx_bytes = projected;
+        self.rows_changed += 1;
         Ok(())
+    }
+
+    /// How many changes of rows are in effect, for the choice of a deadlock victim.
+    pub fn rows_changed(&self) -> u64 {
+        self.rows_changed
     }
 }
 
