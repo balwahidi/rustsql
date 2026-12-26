@@ -408,6 +408,7 @@ impl ParamType {
                 }
                 return;
             }
+            Reads::Result if rt('b') => return,
             Reads::Result => None,
             Reads::Clock => {
                 let written_as_time = matches!(value, Value::Text(text)
@@ -436,6 +437,9 @@ impl ParamType {
             return;
         }
         if let Some(converted) = self.converted(place, value, again) {
+            if converted == Value::Null && (place.is_none() && rt('c') || rt('d')) {
+                return;
+            }
             *value = converted;
         }
     }
@@ -607,6 +611,7 @@ pub(crate) fn bind_param_types(types: &[Option<ParamType>], params: &mut [Value]
     let again = types.iter().zip(params.iter()).any(|(param_type, value)| {
         param_type.is_some_and(|t| !t.is_count() && t.kind.refuses(value))
     });
+    let again = again && !rt('h');
     for (param_type, value) in types.iter().zip(params) {
         if let Some(param_type) = param_type {
             param_type.bind(value, again, strict);
@@ -797,6 +802,9 @@ impl Context<'_, '_> {
     /// MySQL prepares again for a datetime next to the `NULLIF` of one, as next to text, also
     /// when another function or an interval sum gives the `NULLIF`.
     fn gives_nullif_of_datetime(&self, expr: &Expr<'_>) -> bool {
+        if rt('i') {
+            return false;
+        }
         let gives = |value: &Expr<'_>| self.gives_nullif_of_datetime(value);
         match &choices::selected(expr, self.aliases).kind {
             ExprKind::DateAddSub { base, .. } => gives(base),
@@ -1279,4 +1287,8 @@ fn argument_kind(function: &str, index: usize) -> ParamKind {
         b'J' => ParamKind::Json,
         _ => ParamKind::Text,
     }
+}
+
+pub(super) fn rt(flag: char) -> bool {
+    std::env::var("RT").is_ok_and(|v| v.contains(flag))
 }
