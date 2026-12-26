@@ -203,13 +203,16 @@ report and notes on how the code works are in `docs/audit/`.
 - `CREATE TABLE ... SELECT` of a long `GROUP_CONCAT` or XML gives `text` or `blob`, not the longer types.
 - `REGEXP` has no `\X`, `\N{}` or `(?w)`. `DECIMAL` results above 67 digits and literals of 68 to 81 digits.
 
-- A foreign key with `CASCADE` or `SET NULL` on the base column of a `STORED` column is accepted (MySQL: 1215).
+- `MODIFY` that makes the column of a foreign key a `STORED` generated one gives 3106 when the key would write
+  to it. MySQL accepts it, and its cascades then store values that differ from the expression.
+- One `ALTER TABLE` that renames a column of a foreign key and adds a `CHECK` over it gives 1846, not 3823.
 - Messages and warnings of DDL: 3144 for 3140 or 3156, 1264 for 1292, 1146 for 1049 or 1109 in a few places;
   warnings 124, 1356 and 1831 are missing; `COLUMN_DEFAULT` of view columns is `NULL`.
 - 18 of 743 strict conversions of `ALTER TABLE` differ, such as `DOUBLE` to `TIME` or text to `BIT`.
-- Foreign keys over columns that differ in the scale of a `DECIMAL`, the length of a `BIT`, or `DATETIME` and
-  `TIMESTAMP` are accepted (MySQL: 3780). Zero dates and `SET_VAR` hints are not supported, and the planner
-  does not use indexes over a prefix.
+- Zero dates and `SET_VAR` hints are not supported, and the planner does not use indexes over a prefix.
+- A foreign key over an `ENUM` or `SET` and a column of another kind (MySQL compares the member numbers): rows
+  that an older version let in are compared by value. `MODIFY` of a `SET` of more than 32 members that a foreign
+  key uses gives 3780 or 1170, MySQL 1553.
 - Character sets: others than `utf8mb4`, `utf8mb3`, `ascii`, `latin1` and `binary` give 1115; texts of the
   smaller ones compare with the nearest collation of `utf8mb4`, and `LENGTH` counts their bytes in UTF-8.
 
@@ -220,7 +223,7 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 - A `BEFORE UPDATE` trigger that restores what a multi-table `UPDATE` changes: MySQL sets
   `ON UPDATE CURRENT_TIMESTAMP` before the trigger if it updates the table as it reads the join, and
   after it if not (a later table of the plan, a self-join). RustSQL always sets it before.
-- A few refusals are missing: 3823, 1215 for some generated columns, 1235 for `LIMIT` in an `IN` subquery,
+- A few refusals are missing: 1235 for `LIMIT` in an `IN` subquery,
   and 1690 where a branch of `IF` or `CASE` with a huge `DOUBLE` is cast to an integer (it saturates).
 - Without a data directory, rows that the transaction changed are read last. If several rows have a bad
   value, error 1292 may name another one than MySQL does.

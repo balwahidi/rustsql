@@ -37215,27 +37215,6 @@ pub fn expr_sql_referenced_columns(expr_sql: &str, schema: &TableSchema) -> Vec<
     out
 }
 
-/// Returns direct column dependency lists for every generated column in `columns`.
-pub(crate) fn gen_col_deps_from_defs(columns: &[ColumnDef]) -> Vec<Vec<usize>> {
-    let cfg = SessionConfig::default();
-    columns
-        .iter()
-        .map(|col| {
-            let Some(ref g) = col.generated else {
-                return Vec::new();
-            };
-            let Ok(expr) = parse_expr_standalone(&g.expr_sql, &cfg) else {
-                return Vec::new();
-            };
-            columns
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, c)| expr_references_column(&expr, &c.name).then_some(idx))
-                .collect()
-        })
-        .collect()
-}
-
 /// Builds a canonical whitespace-, quote-, and identifier-case-insensitive key for matching
 /// single-table expressions against functional index key parts (preserving string-literal case).
 pub(crate) fn canonical_expr_key(expr: &Expr<'_>, table_name: &str) -> Option<String> {

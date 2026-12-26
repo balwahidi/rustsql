@@ -2,6 +2,7 @@
 //! place or copy the rows. The rows of a copy count as affected, and `ALGORITHM` and `LOCK` refuse
 //! what they do not allow.
 
+use super::alter_statement::drops_clustered_key;
 use super::*;
 use crate::ast::{AlterAlgorithm, AlterLock, AlterOption};
 use crate::catalog::{GeneratedStorage, legacy_max_bytes};
@@ -163,9 +164,14 @@ impl<'a> Shape<'a> {
     }
 }
 
-/// The collation that `new` gives a column of `table`.
-pub(super) fn collation_of(new: &ColumnDefAst<'_>, table: &TableSchema) -> Collation {
-    Shape::new(new, table).collation
+/// Gives `column` what `new` says about how a column of `table` stores its values.
+pub(super) fn store_as(column: &mut ColumnDef, new: &ColumnDefAst<'_>, table: &TableSchema) {
+    let shape = Shape::new(new, table);
+    column.col_type = new.col_type;
+    column.temporal_fsp = new.temporal_fsp;
+    column.enum_values.clone_from(&new.enum_values);
+    column.collation = shape.collation;
+    column.set_legacy_collation(shape.legacy);
 }
 
 /// Whether `new` stores or compares the values of `column` in another way.
@@ -212,10 +218,6 @@ impl Work {
         config: &SessionConfig,
     ) -> Result<Self, SqlError> {
         let mut work = Self::default();
-        let adds_primary_key = actions.iter().any(|a| {
-            matches!(a, AlterTableAction::AddPrimaryKey { .. })
-                || matches!(a, AlterTableAction::AddColumn(c) if c.primary_key)
-        });
         for (at, action) in actions.iter().enumerate() {
             match action {
                 AlterTableAction::RenameTable(_)
@@ -248,11 +250,16 @@ impl Work {
                 AlterTableAction::MoveColumn { name, after } => {
                     work.move_column(schema, name, after)
                 }
-                AlterTableAction::AddPrimaryKey { .. } => work.in_place(),
-                AlterTableAction::DropPrimaryKey(_) => {
-                    work.beyond_definition = true;
-                    work.primary_key_goes = !adds_primary_key;
+                AlterTableAction::AddPrimaryKey { columns, .. } => {
+                    work.in_place();
+                    // Without strict mode, MySQL copies the rows to fill in for `NULL`.
+                    work.null_values |= !config.strict_mode
+                        && columns.iter().any(|part| {
+                            let column = schema.find_column(&part.name.name);
+                            column.is_some_and(|(_, c)| !c.not_null)
+                        });
                 }
+                AlterTableAction::DropPrimaryKey(_) => work.beyond_definition = true,
                 AlterTableAction::AddIndex {
                     key_parts, kind, ..
                 } => {
@@ -272,13 +279,8 @@ impl Work {
                         })
                     });
                 }
-                AlterTableAction::DropIndex(name) => {
-                    work.beyond_definition = true;
-                    if name.name.eq_ignore_ascii_case("PRIMARY") {
-                        work.primary_key_goes = !adds_primary_key;
-                    }
-                }
-                AlterTableAction::RenameIndex { .. }
+                AlterTableAction::DropIndex(_)
+                | AlterTableAction::RenameIndex { .. }
                 | AlterTableAction::SetIndexVisibility { .. }
                 | AlterTableAction::DropForeignKey(_) => work.beyond_definition = true,
                 AlterTableAction::AddForeignKey(_) => {
@@ -296,7 +298,7 @@ impl Work {
                 AlterTableAction::Option(_) | AlterTableAction::SetDefaultCollation(..) => {
                     work.in_place();
                 }
-                AlterTableAction::NumberRows(_) => work.in_place(),
+                AlterTableAction::NumberRows { .. } => work.in_place(),
                 AlterTableAction::ConvertToCharset { collation, legacy } => {
                     work.in_place();
                     work.column_type |= schema.columns.iter().enumerate().any(|(index, column)| {
@@ -314,6 +316,10 @@ impl Work {
                 }
             }
             work.changes = true;
+        }
+        if drops_clustered_key(schema, actions) {
+            work.primary_key_goes = true;
+            work.beyond_definition = true;
         }
         Ok(work)
     }

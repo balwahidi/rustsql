@@ -50,7 +50,9 @@ use crate::user_vars::UserVars;
 mod accounts;
 mod alter_convert;
 mod alter_copy;
+mod alter_numbering;
 mod alter_plan;
+mod alter_statement;
 mod alter_syntax;
 mod alter_trial;
 mod bulk_load;
@@ -60,7 +62,14 @@ mod constraint_names;
 mod create_like;
 mod ctas;
 mod ctas_types;
+mod fk_column_rules;
+mod fk_values;
 mod foreign_key_rules;
+pub(crate) use fk_column_rules::new_check_over_keys;
+pub(crate) use fk_values::{
+    compatible as fk_columns_compatible, parent_terms as fk_parent_terms,
+    same_format as fk_same_format,
+};
 mod join_deletes;
 mod key_lengths;
 mod key_list;
@@ -81,9 +90,9 @@ mod foreign_key_details;
 mod ignored_rows;
 mod load_rows;
 mod locked_views;
+use alter_numbering::{Numbering, number_rows};
 pub(crate) use alter_plan::{
-    check_dependencies, copies_rows, implicit_default, in_session_zone, number_rows, plan_alter,
-    stored_backfill,
+    check_dependencies, copies_rows, implicit_default, in_session_zone, plan_alter, stored_backfill,
 };
 mod key_text;
 mod lock_alias;
@@ -13336,6 +13345,10 @@ impl Session {
                 };
                 let schema_write =
                     lock_for_ddl(&sc, &self.config, self.cancel_flag.as_deref(), &ddl_targets)?;
+                // A table that is not there is reported below.
+                let sets_counter = self
+                    .lookup_table_schema(&stmt.table, false)
+                    .is_ok_and(|(_, _, s)| alter_numbering::sets_counter(&s, &stmt.actions));
                 let (affected, old_key, final_key, auto_inc_sync, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -13396,10 +13409,8 @@ impl Session {
                     }
                 };
                 if let Some((tid, next_ai)) = auto_inc_sync {
-                    // `AUTO_INCREMENT = n` may also lower the counter.
-                    if stmt.actions.iter().any(|a| {
-                        matches!(a, AlterTableAction::Option(AlterOption::AutoIncrement(_)))
-                    }) {
+                    // `AUTO_INCREMENT = n` and numbering the rows may also lower the counter.
+                    if sets_counter {
                         sc.set_auto_inc(tid, next_ai);
                     } else if next_ai > 1 {
                         sc.observe_auto_inc(tid, next_ai - 1);
@@ -21669,40 +21680,6 @@ pub(crate) fn validate_generated_col_ast(col: &ColumnDefAst<'_>) -> Result<(), S
     Ok(())
 }
 
-fn stored_gen_pk_depending_on_cols(
-    columns: &[ColumnDef],
-    pk_cols: &[usize],
-    deps: &[Vec<usize>],
-    fk_cols: &[usize],
-) -> Option<usize> {
-    if fk_cols.is_empty() {
-        return None;
-    }
-    let mut visited = vec![false; columns.len()];
-    let mut stack = Vec::new();
-    for (pk_idx, col) in columns.iter().enumerate() {
-        if !(col.primary_key || pk_cols.contains(&pk_idx)) || !col.is_stored() {
-            continue;
-        }
-        visited.fill(false);
-        stack.clear();
-        stack.push(pk_idx);
-        visited[pk_idx] = true;
-        while let Some(u) = stack.pop() {
-            for &v in &deps[u] {
-                if fk_cols.contains(&v) {
-                    return Some(pk_idx);
-                }
-                if !visited[v] && columns[v].is_generated() {
-                    visited[v] = true;
-                    stack.push(v);
-                }
-            }
-        }
-    }
-    None
-}
-
 pub(crate) fn validate_all_generated_columns(
     schema: &TableSchema,
     span: Option<Span>,
@@ -21760,75 +21737,7 @@ pub(crate) fn validate_all_generated_columns(
             dfs(i, &deps, &mut state, span)?;
         }
     }
-    let pk_cols = schema.pk_cols();
-    for fk in &schema.foreign_keys {
-        if (fk.on_delete == OnDeleteAction::SetNull
-            || fk.on_update == OnDeleteAction::Cascade
-            || fk.on_update == OnDeleteAction::SetNull)
-            && stored_gen_pk_depending_on_cols(&schema.columns, pk_cols, &deps, &fk.columns)
-                .is_some()
-        {
-            return Err(SqlError::generated_col_unsupported(
-                "FOREIGN KEY referential action modifying STORED generated PRIMARY KEY",
-                span,
-            ));
-        }
-    }
     Ok(())
-}
-
-pub(crate) fn fk_column_types_compatible(child: ColumnType, parent: ColumnType) -> bool {
-    matches!(
-        (child, parent),
-        (ColumnType::TinyInt, ColumnType::TinyInt)
-            | (ColumnType::TinyIntUnsigned, ColumnType::TinyIntUnsigned)
-            | (ColumnType::SmallInt, ColumnType::SmallInt)
-            | (ColumnType::SmallIntUnsigned, ColumnType::SmallIntUnsigned)
-            | (ColumnType::MediumInt, ColumnType::MediumInt)
-            | (ColumnType::MediumIntUnsigned, ColumnType::MediumIntUnsigned)
-            | (ColumnType::Int, ColumnType::Int)
-            | (ColumnType::IntUnsigned, ColumnType::IntUnsigned)
-            | (ColumnType::BigInt, ColumnType::BigInt)
-            | (ColumnType::BigIntUnsigned, ColumnType::BigIntUnsigned)
-            | (ColumnType::Float, ColumnType::Float)
-            | (ColumnType::Double, ColumnType::Double)
-            | (ColumnType::Date, ColumnType::Date)
-            | (ColumnType::DateTime, ColumnType::DateTime)
-            | (ColumnType::Timestamp, ColumnType::Timestamp)
-            | (ColumnType::Time, ColumnType::Time)
-            | (ColumnType::Year, ColumnType::Year)
-            | (
-                ColumnType::Char(_) | ColumnType::Varchar(_),
-                ColumnType::Char(_) | ColumnType::Varchar(_)
-            )
-            | (ColumnType::Text, ColumnType::Text)
-            | (
-                ColumnType::VarBinary(_) | ColumnType::Binary(_),
-                ColumnType::VarBinary(_) | ColumnType::Binary(_)
-            )
-            // These are compared by the number of the member.
-            | (ColumnType::Enum, ColumnType::Enum)
-            | (ColumnType::Set, ColumnType::Set)
-    ) || matches!(
-        (child, parent),
-        (ColumnType::Bit(w1), ColumnType::Bit(w2)) if w1 == w2
-    ) || matches!(
-        (child, parent),
-        (
-            ColumnType::Decimal { scale: s1, .. },
-            ColumnType::Decimal { scale: s2, .. }
-        ) if s1 == s2
-    )
-}
-
-pub(crate) fn fk_column_defs_compatible(child: &ColumnDef, parent: &ColumnDef) -> bool {
-    if !fk_column_types_compatible(child.col_type, parent.col_type) {
-        return false;
-    }
-    if child.col_type.is_text_like() || parent.col_type.is_text_like() {
-        return child.collation == parent.collation;
-    }
-    true
 }
 
 pub(crate) fn evaluate_column_default(
@@ -21939,24 +21848,24 @@ fn validate_fk_against_schemas(
                 Some(c_ident.span),
             ));
         }
-        if columns[col_idx].is_virtual() {
-            return Err(SqlError::foreign_key_on_virtual_column(
-                &fk_name,
-                &columns[col_idx].name,
-                Some(c_ident.span),
-            ));
-        }
         let changing_clause = match (fk_ast.on_delete, fk_ast.on_update) {
             (OnDeleteAction::SetNull, _) => Some("ON DELETE SET NULL"),
             (_, OnDeleteAction::SetNull) => Some("ON UPDATE SET NULL"),
             (_, OnDeleteAction::Cascade) => Some("ON UPDATE CASCADE"),
             _ => None,
         };
-        if columns[col_idx].is_stored()
+        if columns[col_idx].is_generated()
             && let Some(clause) = changing_clause
         {
             return Err(SqlError::foreign_key_clause_on_generated_column(
                 clause,
+                Some(c_ident.span),
+            ));
+        }
+        if columns[col_idx].is_virtual() {
+            return Err(SqlError::foreign_key_on_virtual_column(
+                &fk_name,
+                &columns[col_idx].name,
                 Some(c_ident.span),
             ));
         }
@@ -21973,22 +21882,20 @@ fn validate_fk_against_schemas(
         col_indices.push(col_idx);
     }
 
-    if (fk_ast.on_delete == OnDeleteAction::SetNull
-        || fk_ast.on_update == OnDeleteAction::Cascade
-        || fk_ast.on_update == OnDeleteAction::SetNull)
-        && columns.iter().any(|c| c.primary_key && c.is_stored())
-    {
-        let deps = crate::exec::gen_col_deps_from_defs(columns);
-        if stored_gen_pk_depending_on_cols(columns, &[], &deps, &col_indices).is_some() {
-            return Err(SqlError::generated_col_unsupported(
-                "FOREIGN KEY referential action modifying STORED generated PRIMARY KEY",
-                Some(fk_ast.span),
-            ));
-        }
-    }
+    let ref_name = fk_ast.ref_table.table_name();
+    let ref_columns = fk_ast.ref_columns.iter();
+    let key = ForeignKeyDef {
+        name: fk_name,
+        columns: col_indices,
+        ref_db: None,
+        ref_table: ref_name.to_owned(),
+        ref_columns: ref_columns.map(|c| c.name.as_ref().to_owned()).collect(),
+        on_delete: fk_ast.on_delete,
+        on_update: fk_ast.on_update,
+    };
+    fk_column_rules::new_key_over_checks(schema, &key, Some(fk_ast.span))?;
 
     let raw_parent_db = fk_ast.ref_table.schema_name().unwrap_or(child_db);
-    let ref_name = fk_ast.ref_table.table_name();
     let check_refs_priv = |db: &str, tbl: &str| -> Result<(), SqlError> {
         if let Some(uf) = user_filter
             && let (Some(acct), Some(user)) = (uf.account_store, uf.user)
@@ -22016,19 +21923,7 @@ fn validate_fk_against_schemas(
             } else {
                 Some(raw_parent_db.to_owned())
             };
-            return Ok(ForeignKeyDef {
-                name: fk_name,
-                columns: col_indices,
-                ref_db,
-                ref_table: ref_name.to_owned(),
-                ref_columns: fk_ast
-                    .ref_columns
-                    .iter()
-                    .map(|c| c.name.as_ref().to_owned())
-                    .collect(),
-                on_delete: fk_ast.on_delete,
-                on_update: fk_ast.on_update,
-            });
+            return Ok(ForeignKeyDef { ref_db, ..key });
         }
         return Err(SqlError::foreign_key_parent_missing(
             ref_name,
@@ -22067,19 +21962,7 @@ fn validate_fk_against_schemas(
                     } else {
                         Some(canonical_parent_db)
                     };
-                    return Ok(ForeignKeyDef {
-                        name: fk_name,
-                        columns: col_indices,
-                        ref_db,
-                        ref_table: ref_name.to_owned(),
-                        ref_columns: fk_ast
-                            .ref_columns
-                            .iter()
-                            .map(|c| c.name.as_ref().to_owned())
-                            .collect(),
-                        on_delete: fk_ast.on_delete,
-                        on_update: fk_ast.on_update,
-                    });
+                    return Ok(ForeignKeyDef { ref_db, ..key });
                 }
                 return Err(SqlError::foreign_key_parent_missing(
                     ref_name,
@@ -22090,18 +21973,10 @@ fn validate_fk_against_schemas(
     };
     let parent = parent_schema_opt.as_ref().unwrap_or(schema);
     let mut fk = ForeignKeyDef {
-        name: fk_name,
-        columns: col_indices,
         ref_db: (!canonical_parent_db.eq_ignore_ascii_case(child_db))
             .then_some(canonical_parent_db),
         ref_table: parent.name.clone(),
-        ref_columns: fk_ast
-            .ref_columns
-            .iter()
-            .map(|c| c.name.as_ref().to_owned())
-            .collect(),
-        on_delete: fk_ast.on_delete,
-        on_update: fk_ast.on_update,
+        ..key
     };
     fk.ref_columns = check_parent(columns, &fk, parent, config, Some(fk_ast.span))?;
     Ok(fk)
@@ -22474,6 +22349,7 @@ fn finalize_create_table_fks(
         )?;
         schema.foreign_keys.push(fk);
     }
+    fk_column_rules::new_key_over_stored_bases(&schema, schema.foreign_keys.iter(), true)?;
     Ok(schema)
 }
 
@@ -22759,6 +22635,7 @@ fn parent_has_tuple_in_memory(
     parent_table: &str,
     parent_col_names: &[String],
     tuple: &[Value],
+    child: (&[ColumnDef], &[usize]),
     eff_default: &str,
 ) -> Result<bool, SqlError> {
     let Some(parent_key) =
@@ -22776,6 +22653,11 @@ fn parent_has_tuple_in_memory(
         };
         pcol_indices.push(idx);
     }
+    let parents = (&parent.schema.columns[..], pcol_indices.as_slice());
+    let Some(tuple) = fk_values::parent_terms(tuple, child, parents) else {
+        return Ok(false);
+    };
+    let tuple = tuple.as_ref();
     if pcol_indices.len() == 1
         && parent.schema.pk_index == Some(pcol_indices[0])
         && tuple_matches_column_types(&parent.schema, &pcol_indices, tuple)
@@ -22808,6 +22690,7 @@ fn parent_has_tuple_persistent(
     parent_table: &str,
     parent_col_names: &[String],
     tuple: &[Value],
+    child: (&[ColumnDef], &[usize]),
 ) -> Result<bool, SqlError> {
     let eff_default = store.effective_default_db_in_tx(overlay).to_owned();
     let parent_found: Option<(String, TableSchema)> = match overlay {
@@ -22850,6 +22733,11 @@ fn parent_has_tuple_persistent(
         };
         pcol_indices.push(idx);
     }
+    let parents = (&pschema.columns[..], pcol_indices.as_slice());
+    let Some(tuple) = fk_values::parent_terms(tuple, child, parents) else {
+        return Ok(false);
+    };
+    let tuple = tuple.as_ref();
     if pcol_indices.len() == 1
         && pschema.has_usable_pk()
         && pschema.pk_index == Some(pcol_indices[0])
@@ -23253,6 +23141,7 @@ pub(crate) fn plan_modify_or_change_column(
                     &new_col_def,
                     row_num,
                     ctx.config.strict_mode,
+                    copies,
                 )?;
             }
             if new_schema.has_generated_column() {
@@ -23520,7 +23409,9 @@ fn exec_alter_table_persistent(
     let row_count = store
         .table_entry_count_in_tx(Some(&*overlay), &storage_key)
         .map_err(SqlError::from)?;
-    let plan = plan_alter(&schema, &stmt.actions, ctx.config)?;
+    let counter = overlay.staged_entries[&storage_key].next_auto_inc;
+    let plan = plan_alter(&schema, &stmt.actions, counter, ctx.config)?;
+    fk_column_rules::added_together(&plan.actions)?;
     let tables = overlay.staged_entries.iter();
     let tables = tables.map(|(key, e)| (key, e.schema.as_ref()));
     let changed = changed_columns(&schema, &stmt.actions, plan.copies);
@@ -23572,6 +23463,7 @@ fn exec_alter_table_persistent(
             &eff_default,
         )?;
         check_waiting(&waiting, &entry.schema, ctx.config)?;
+        fk_column_rules::altered_stored_bases(&schema, &entry.schema, plan.copies)?;
         let altered = Altered {
             storage_key: &storage_key,
             before: &schema,
@@ -23636,7 +23528,7 @@ fn exec_alter_table_action_persistent(
                         .collect())
                 };
                 // MySQL reports no affected rows for these.
-                match reshape(&schema, action, rows, ctx)? {
+                match reshape(&schema, action, copies, rows, ctx)? {
                     Reshape::Nothing => {}
                     Reshape::Schema(new_schema) => store
                         .alter_table_replace_schema_in_tx(overlay, &storage_key, new_schema)
@@ -23955,6 +23847,8 @@ fn exec_alter_table_action_persistent(
                     user_filter,
                     ctx.config,
                 )?;
+                let new = std::iter::once(&fk);
+                fk_column_rules::new_key_over_stored_bases(&schema, new, copies)?;
                 if ctx.config.foreign_key_checks {
                     let existing = store
                         .scan_rows_in_tx(Some(&*overlay), &storage_key)
@@ -23971,6 +23865,7 @@ fn exec_alter_table_action_persistent(
                             &fk.ref_table,
                             &fk.ref_columns,
                             &tuple,
+                            (&schema.columns, &fk.columns),
                         )?;
                         if !exists {
                             return Err(fk.no_parent_error(&target_db, &schema));
@@ -24260,14 +24155,24 @@ fn exec_alter_table_action_persistent(
                 }
                 Ok(0)
             }
-            AlterTableAction::NumberRows(name) => {
+            AlterTableAction::NumberRows {
+                column,
+                start,
+                keeps_values,
+            } => {
+                let numbering = Numbering {
+                    start: *start,
+                    keeps_values: *keeps_values,
+                };
                 let rows = store
                     .scan_rows_in_tx(Some(&*overlay), &storage_key)
                     .map_err(SqlError::from)?
                     .into_iter()
                     .map(|(_, r)| r)
                     .collect();
-                let (new_schema, new_rows, next) = number_rows(&schema, name, rows)?;
+                let zero = ctx.config.no_auto_value_on_zero;
+                let (new_schema, new_rows, next) =
+                    number_rows(&schema, column, numbering, rows, zero)?;
                 store
                     .alter_table_rebuild_in_tx(
                         overlay,
@@ -24398,7 +24303,13 @@ fn exec_alter_table_in_memory(
         ));
     };
     let row_count = table.row_count() as u64;
-    let plan = plan_alter(&table.schema, &stmt.actions, ctx.config)?;
+    let plan = plan_alter(
+        &table.schema,
+        &stmt.actions,
+        table.next_auto_inc,
+        ctx.config,
+    )?;
+    fk_column_rules::added_together(&plan.actions)?;
     let before = table.schema.clone();
     let first_db = target_db.clone();
     let concerns_others = |action: &AlterTableAction<'_>| {
@@ -24467,9 +24378,12 @@ fn exec_alter_table_in_memory(
             after: &table.schema,
             actions: &stmt.actions,
         };
-        let before = (target_db == first_db).then_some(&before);
         result = check_waiting(&waiting, &table.schema, ctx.config)
+            .and_then(|()| {
+                fk_column_rules::altered_stored_bases(&before, &table.schema, plan.copies)
+            })
             .and_then(|()| altered.check_keys(others.clone(), eff_default, ctx.config));
+        let before = (target_db == first_db).then_some(&before);
         if result.is_ok() && unique_names {
             let schema = &table.schema;
             result = check_constraint_names(&storage_key, schema, before, others, eff_default);
@@ -24533,7 +24447,7 @@ fn exec_alter_table_action_in_memory(
             | AlterTableAction::RenameIndex { .. } => {
                 let table = tables.get_mut(&storage_key).expect("table exists");
                 let rows = || Ok(table.rows.values().cloned().collect());
-                let (new_schema, new_rows) = match reshape(&schema, action, rows, ctx)? {
+                let (new_schema, new_rows) = match reshape(&schema, action, copies, rows, ctx)? {
                     Reshape::Nothing => (None, None),
                     Reshape::Schema(new_schema) => (
                         Some(new_schema),
@@ -24885,6 +24799,8 @@ fn exec_alter_table_action_in_memory(
                     user_filter,
                     ctx.config,
                 )?;
+                let new = std::iter::once(&fk);
+                fk_column_rules::new_key_over_stored_bases(&schema, new, copies)?;
                 if ctx.config.foreign_key_checks {
                     let existing: Vec<Vec<Value>> = tables
                         .get(&storage_key)
@@ -24904,6 +24820,7 @@ fn exec_alter_table_action_in_memory(
                             &fk.ref_table,
                             &fk.ref_columns,
                             &tuple,
+                            (&schema.columns, &fk.columns),
                             eff_default,
                         )? {
                             return Err(fk.no_parent_error(&target_db, &schema));
@@ -25159,10 +25076,20 @@ fn exec_alter_table_action_in_memory(
                 }
                 Ok(0)
             }
-            AlterTableAction::NumberRows(name) => {
+            AlterTableAction::NumberRows {
+                column,
+                start,
+                keeps_values,
+            } => {
+                let numbering = Numbering {
+                    start: *start,
+                    keeps_values: *keeps_values,
+                };
                 let table = tables.get_mut(&storage_key).expect("table exists");
                 let rows = table.rows.values().cloned().collect();
-                let (new_schema, new_rows, next) = number_rows(&schema, name, rows)?;
+                let zero = ctx.config.no_auto_value_on_zero;
+                let (new_schema, new_rows, next) =
+                    number_rows(&schema, column, numbering, rows, zero)?;
                 table
                     .rebuild_with_schema(new_schema, new_rows, next)
                     .map_err(SqlError::from)?;
@@ -25250,7 +25177,7 @@ fn validate_convert_charset_fk_compat(
         if let Some((_, ps)) = parent_match {
             for (&cidx, rname) in fk.columns.iter().zip(fk.ref_columns.iter()) {
                 if let Some((_, pcol)) = ps.find_column(rname)
-                    && !fk_column_defs_compatible(&new_schema.columns[cidx], pcol)
+                    && !fk_values::compatible(&new_schema.columns[cidx], pcol)
                 {
                     return Err(SqlError::foreign_key_incompatible_types(
                         &new_schema.columns[cidx].name,
@@ -25280,7 +25207,7 @@ fn validate_convert_charset_fk_compat(
             }
             for (&cidx, rname) in fk.columns.iter().zip(fk.ref_columns.iter()) {
                 if let Some((_, pcol)) = new_schema.find_column(rname)
-                    && !fk_column_defs_compatible(&other.columns[cidx], pcol)
+                    && !fk_values::compatible(&other.columns[cidx], pcol)
                 {
                     return Err(SqlError::foreign_key_incompatible_types(
                         &other.columns[cidx].name,
@@ -25368,6 +25295,7 @@ fn check_insert_fks_in_memory(
                 &fk.ref_table,
                 &fk.ref_columns,
                 tuple,
+                (&schema.columns, &fk.columns),
                 eff_default,
             )
         },
@@ -25412,6 +25340,7 @@ fn check_insert_fks_persistent(
                 &fk.ref_table,
                 &fk.ref_columns,
                 tuple,
+                (&schema.columns, &fk.columns),
             )
         },
     )
@@ -25500,7 +25429,12 @@ fn plan_update_with_fks_in_memory(
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
                     if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -25701,6 +25635,11 @@ fn plan_update_with_fks_in_memory(
                 let Some(tuple) = extract_fk_tuple(new_row, &fk.columns) else {
                     continue;
                 };
+                let child = (&tbl.schema.columns[..], &fk.columns[..]);
+                let parents = (&ref_tbl.schema.columns[..], pcol_indices.as_slice());
+                let Some(tuple) = fk_values::parent_terms(&tuple, child, parents) else {
+                    return Err(fk.no_parent_error(tbl_db, &tbl.schema));
+                };
                 let exists = if let Some(ru) = ref_upd {
                     let in_new = ru.values().any(|(_, r)| {
                         row_matches_fk_tuple_collated(
@@ -25728,6 +25667,7 @@ fn plan_update_with_fks_in_memory(
                         &fk.ref_table,
                         &fk.ref_columns,
                         &tuple,
+                        parents,
                         eff_default,
                     )?
                 };
@@ -25831,7 +25771,12 @@ fn plan_update_with_fks_persistent(
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
                     if old_tuple != new_vals {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -26054,6 +25999,11 @@ fn plan_update_with_fks_persistent(
                 let Some(tuple) = extract_fk_tuple(new_row, &fk.columns) else {
                     continue;
                 };
+                let child = (&tbl_schema.columns[..], &fk.columns[..]);
+                let parents = (&ref_schema.columns[..], pcol_indices.as_slice());
+                let Some(tuple) = fk_values::parent_terms(&tuple, child, parents) else {
+                    return Err(fk.no_parent_error(tbl_db, tbl_schema));
+                };
                 let exists = if let Some(ru) = ref_upd {
                     let in_new = ru.values().any(|(_, r)| {
                         row_matches_fk_tuple_collated(r, &pcol_indices, &ref_schema.columns, &tuple)
@@ -26091,6 +26041,7 @@ fn plan_update_with_fks_persistent(
                         &fk.ref_table,
                         &fk.ref_columns,
                         &tuple,
+                        parents,
                     )?
                 };
                 if !exists {
@@ -34596,6 +34547,7 @@ fn parent_has_tuple_concurrent(
     parent_table: &str,
     parent_col_names: &[String],
     tuple: &[Value],
+    child: (&[ColumnDef], &[usize]),
 ) -> Result<bool, SqlError> {
     let Some((pkey, ptid, pschema, playout)) = fk_parent_table(cat, parent_db, parent_table) else {
         return Ok(false);
@@ -34603,6 +34555,11 @@ fn parent_has_tuple_concurrent(
     let Some(pcol_indices) = resolve_fk_ref_indices(&pschema, parent_col_names) else {
         return Ok(false);
     };
+    let parents = (&pschema.columns[..], pcol_indices.as_slice());
+    let Some(tuple) = fk_values::parent_terms(tuple, child, parents) else {
+        return Ok(false);
+    };
+    let tuple = tuple.as_ref();
     if pcol_indices.len() == 1
         && pschema.has_usable_pk()
         && pschema.pk_index == Some(pcol_indices[0])
@@ -34655,7 +34612,16 @@ fn check_insert_fks_concurrent(
         staged,
         is_own,
         |parent_db, fk, tuple| {
-            parent_has_tuple_concurrent(cat, tx, parent_db, &fk.ref_table, &fk.ref_columns, tuple)
+            let child = (&schema.columns[..], &fk.columns[..]);
+            parent_has_tuple_concurrent(
+                cat,
+                tx,
+                parent_db,
+                &fk.ref_table,
+                &fk.ref_columns,
+                tuple,
+                child,
+            )
         },
     )
 }
@@ -34786,7 +34752,12 @@ fn plan_and_lock_update_fks_concurrent(
                             let new_vals: Vec<Value> =
                                 pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
                             if old_tuple != new_vals {
-                                transitions.push((old_tuple, new_vals));
+                                let change = (old_tuple, new_vals);
+                                transitions.push(fk_values::child_change(
+                                    change,
+                                    (&parent_schema.columns, &pcol_indices),
+                                    (&child_schema.columns, &fk.columns),
+                                ));
                             }
                         }
                         if transitions.is_empty() {
@@ -35181,6 +35152,12 @@ fn plan_and_lock_update_fks_concurrent(
                             if !fk_reference_changed(tbl_schema, fk, old_row, new_row) {
                                 continue;
                             }
+                            let child = (&tbl_schema.columns[..], &fk.columns[..]);
+                            let parents = (&ref_schema.columns[..], pcol_indices.as_slice());
+                            let Some(tuple) = fk_values::parent_terms(&tuple, child, parents)
+                            else {
+                                return Err(fk.no_parent_error(tbl_db.as_str(), tbl_schema));
+                            };
                             let exists = if let Some(ru) = ref_upd {
                                 let in_new = ru.values().any(|(_, r)| {
                                     row_matches_fk_tuple_collated(
@@ -35224,6 +35201,7 @@ fn plan_and_lock_update_fks_concurrent(
                                     &fk.ref_table,
                                     &fk.ref_columns,
                                     &tuple,
+                                    parents,
                                 )?
                             };
                             if !exists {
@@ -36277,10 +36255,16 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                                 &parent_schema.name,
                                 &fk.ref_columns,
                                 &old_tuple,
+                                (&parent_schema.columns, &pcol_indices),
                                 eff_default,
                             )?)
                     {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -36424,6 +36408,7 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     &fk.ref_table,
                     &fk.ref_columns,
                     &new_tuple,
+                    (&tbl.schema.columns, &fk.columns),
                     eff_default,
                 )? {
                     return Err(fk.no_parent_error(child_db, &tbl.schema));
@@ -36477,10 +36462,15 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                             &parent_tbl.schema.name,
                             &fk.ref_columns,
                             &old_tuple,
+                            (&parent_tbl.schema.columns, &pcol_indices),
                             eff_default,
                         )?)
                 {
-                    removed_tuples.push(old_tuple);
+                    removed_tuples.push(fk_values::child_terms(
+                        old_tuple,
+                        (&parent_tbl.schema.columns, &pcol_indices),
+                        (&child_tbl.schema.columns, &fk.columns),
+                    ));
                 }
             }
             if removed_tuples.is_empty() {
@@ -36609,9 +36599,15 @@ fn verify_and_cascade_multi_update_fks_persistent(
                                 &parent_schema.name,
                                 &fk.ref_columns,
                                 &old_tuple,
+                                (&parent_schema.columns, &pcol_indices),
                             )?)
                     {
-                        transitions.push((old_tuple, new_vals));
+                        let change = (old_tuple, new_vals);
+                        transitions.push(fk_values::child_change(
+                            change,
+                            (&parent_schema.columns, &pcol_indices),
+                            (&child_schema.columns, &fk.columns),
+                        ));
                     }
                 }
                 if transitions.is_empty() {
@@ -36754,6 +36750,7 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     &fk.ref_table,
                     &fk.ref_columns,
                     &new_tuple,
+                    (&schema.columns, &fk.columns),
                 )? {
                     return Err(fk.no_parent_error(child_db, schema));
                 }
@@ -36817,9 +36814,14 @@ fn verify_and_cascade_multi_update_fks_persistent(
                             &parent_schema.name,
                             &fk.ref_columns,
                             &old_tuple,
+                            (&parent_schema.columns, &pcol_indices),
                         )?)
                 {
-                    removed_tuples.push(old_tuple);
+                    removed_tuples.push(fk_values::child_terms(
+                        old_tuple,
+                        (&parent_schema.columns, &pcol_indices),
+                        (&child_schema.columns, &fk.columns),
+                    ));
                 }
             }
             if removed_tuples.is_empty() {
@@ -36997,9 +36999,15 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                         &parent_schema.name,
                                         &fk.ref_columns,
                                         &old_tuple,
+                                        (&parent_schema.columns, &pcol_indices),
                                     )?)
                             {
-                                transitions.push((old_tuple, new_vals));
+                                let change = (old_tuple, new_vals);
+                                transitions.push(fk_values::child_change(
+                                    change,
+                                    (&parent_schema.columns, &pcol_indices),
+                                    (&child_schema.columns, &fk.columns),
+                                ));
                             }
                         }
                         if transitions.is_empty() {
@@ -37328,6 +37336,7 @@ fn verify_multi_update_fks_locked(
                     &fk.ref_table,
                     &fk.ref_columns,
                     &new_tuple,
+                    (&schema.columns, &fk.columns),
                 )? {
                     return Err(fk.no_parent_error(child_db, schema));
                 }
@@ -37376,9 +37385,14 @@ fn verify_multi_update_fks_locked(
                             &parent_schema.name,
                             &fk.ref_columns,
                             &old_tuple,
+                            (&parent_schema.columns, &pcol_indices),
                         )?)
                 {
-                    removed_tuples.push(old_tuple);
+                    removed_tuples.push(fk_values::child_terms(
+                        old_tuple,
+                        (&parent_schema.columns, &pcol_indices),
+                        (&child_schema.columns, &fk.columns),
+                    ));
                 }
             }
             if removed_tuples.is_empty() {

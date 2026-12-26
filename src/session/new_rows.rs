@@ -222,7 +222,7 @@ impl<'a> NewRowChecks<'a> {
             };
             let columns = &self.schema.columns;
             let is_new = reference.own_columns.as_ref().is_some_and(|own| {
-                let wanted = extract_fk_tuple_key(row, &fk.columns, columns);
+                let wanted = fk_values::child_key(row, (columns, &fk.columns), (columns, own));
                 // A key checked with the primary key is checked before the row itself is there.
                 let is_itself =
                     key != Some(None) && extract_fk_tuple_key(row, own, columns) == wanted;
@@ -362,6 +362,7 @@ impl NewRowStore for InMemoryNewRows<'_> {
             &fk.ref_table,
             &fk.ref_columns,
             tuple,
+            (&self.schema.columns, &fk.columns),
             self.eff_default,
         )
     }
@@ -414,6 +415,7 @@ impl NewRowStore for PersistentNewRows<'_> {
             &fk.ref_table,
             &fk.ref_columns,
             tuple,
+            (&self.schema.columns, &fk.columns),
         )
     }
 
@@ -481,7 +483,16 @@ impl NewRowStore for ConcurrentNewRows<'_> {
         fk: &ForeignKeyDef,
         tuple: &[Value],
     ) -> Result<bool, SqlError> {
-        parent_has_tuple_concurrent(self.cat, self.tx, db, &fk.ref_table, &fk.ref_columns, tuple)
+        let child = (&self.schema.columns[..], &fk.columns[..]);
+        parent_has_tuple_concurrent(
+            self.cat,
+            self.tx,
+            db,
+            &fk.ref_table,
+            &fk.ref_columns,
+            tuple,
+            child,
+        )
     }
 
     fn refers_to_itself(&mut self, fk: &ForeignKeyDef) -> bool {

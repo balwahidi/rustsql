@@ -311,14 +311,8 @@ impl<'a, 's> FkWalk<'a, 's> {
         };
         for at in 0..self.of_parent[table].len() {
             let edge = self.of_parent[table][at];
-            let Edge {
-                child,
-                fk,
-                ref parent_cols,
-                ..
-            } = self.edges[edge];
-            let schema = self.tables[table].schema;
-            let Some(value) = extract_fk_tuple_key(&current, parent_cols, &schema.columns) else {
+            let Edge { child, fk, .. } = self.edges[edge];
+            let Some(value) = self.referred(edge, &current) else {
                 continue;
             };
             let mut found = self.children_of(edge, &value)?;
@@ -327,8 +321,7 @@ impl<'a, 's> FkWalk<'a, 's> {
                 | OnDeleteAction::NoAction
                 | OnDeleteAction::SetDefault => {
                     // A row that refers to itself is in its own way.
-                    let own = extract_fk_tuple_key(&current, &fk.columns, &schema.columns);
-                    if child == table && own.as_ref() == Some(&value) {
+                    if child == table && self.reference(edge, &current).as_ref() == Some(&value) {
                         found.push(key.to_vec());
                     }
                     self.refuse(child, fk, &found)?;
@@ -419,10 +412,15 @@ impl<'a, 's> FkWalk<'a, 's> {
             {
                 continue;
             }
-            let Some(value) = extract_fk_tuple_key(&old, parent_cols, &schema.columns) else {
+            let Some(value) = self.referred(edge, &old) else {
                 continue;
             };
-            let new_values: Vec<Value> = parent_cols.iter().map(|&c| next[c].clone()).collect();
+            // What a child holds that refers to the new values.
+            let new_values = fk_values::child_terms(
+                parent_cols.iter().map(|&c| next[c].clone()).collect(),
+                (&schema.columns, parent_cols),
+                (&self.tables[child].schema.columns, &fk.columns),
+            );
             let found = self.children_of(edge, &value)?;
             // An update does not cascade to a table that it changes already.
             let action = match updated.contains(&child) {
@@ -475,16 +473,46 @@ impl<'a, 's> FkWalk<'a, 's> {
         Err(fk.has_children_error(table.db, table.schema).into())
     }
 
+    /// The key by which the children of the parent row are found: what they hold if their bytes
+    /// are those of the row.
+    fn referred(&self, edge: usize, row: &[Value]) -> Option<Key> {
+        let Edge {
+            parent,
+            child,
+            fk,
+            ref parent_cols,
+            ..
+        } = self.edges[edge];
+        let parents = (
+            &self.tables[parent].schema.columns[..],
+            parent_cols.as_slice(),
+        );
+        let children = (&self.tables[child].schema.columns[..], &fk.columns[..]);
+        let tuple = fk_values::child_terms(extract_fk_tuple(row, parent_cols)?, parents, children);
+        Some(fk_values::key_of(&tuple, parents))
+    }
+
+    /// The same key of a child row.
+    fn reference(&self, edge: usize, row: &[Value]) -> Option<Key> {
+        let Edge {
+            parent,
+            fk,
+            ref parent_cols,
+            ..
+        } = self.edges[edge];
+        let tuple = extract_fk_tuple(row, &fk.columns)?;
+        let parents = &self.tables[parent].schema.columns;
+        Some(fk_values::key_of(&tuple, (parents, parent_cols)))
+    }
+
     /// The row as it is now, if it is still there and refers to `value` through `edge`.
     fn current_child(&self, edge: usize, key: &[u8], value: &Key) -> Option<Vec<Value>> {
-        let Edge { child, fk, .. } = self.edges[edge];
+        let child = self.edges[edge].child;
         let row = match self.changes[child].get(key) {
             Some(change) => change.new.as_ref()?,
             None => self.stored[child].as_ref()?.get(key)?,
         };
-        let columns = &self.tables[child].schema.columns;
-        let refers = extract_fk_tuple_key(row, &fk.columns, columns).as_ref() == Some(value);
-        refers.then(|| row.clone())
+        (self.reference(edge, row).as_ref() == Some(value)).then(|| row.clone())
     }
 
     /// The rows that refer to `value` through `edge`, in the order in which InnoDB reads them.
@@ -555,13 +583,10 @@ impl<'a, 's> FkWalk<'a, 's> {
         only: Option<&Key>,
     ) -> Result<Option<(Key, Vec<u8>)>, SqlError> {
         let Edge {
-            child,
-            fk,
-            child_order,
-            ..
+            child, child_order, ..
         } = self.edges[edge];
         let schema = self.tables[child].schema;
-        let Some(value) = extract_fk_tuple_key(row, &fk.columns, &schema.columns) else {
+        let Some(value) = self.reference(edge, row) else {
             return Ok(None);
         };
         if only.is_some_and(|only| *only != value) {

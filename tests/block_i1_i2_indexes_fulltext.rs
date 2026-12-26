@@ -97,6 +97,28 @@ fn assert_err_code(session: &mut Session, sql: &str, expected_errno: u16) {
     );
 }
 
+/// Creates `c` with a key over the base of a `STORED` generated column, which older versions took
+/// and which has to keep working: MySQL refuses it (1215). `definition` has the key without
+/// actions.
+fn create_as_an_older_version(
+    session: &mut Session,
+    name: &str,
+    definition: &str,
+    on_delete: rustsql::OnDeleteAction,
+    on_update: rustsql::OnDeleteAction,
+) {
+    exec_ok(session, &format!("CREATE TABLE unchecked {definition}"));
+    session.with_catalog_mut(|catalog| {
+        let mut schema = catalog.get_schema("unchecked").unwrap().clone();
+        schema.name = name.to_owned();
+        schema.foreign_keys[0].name = format!("{name}_ibfk_1");
+        schema.foreign_keys[0].on_delete = on_delete;
+        schema.foreign_keys[0].on_update = on_update;
+        catalog.create_table(schema).unwrap();
+    });
+    exec_ok(session, "DROP TABLE unchecked");
+}
+
 fn val_to_string(v: &Value) -> String {
     match v {
         Value::Null => "NULL".to_owned(),
@@ -466,14 +488,17 @@ fn generated_columns_alter_fk_cascade_and_dump_import() {
         let mut s = Session::open(dir.path()).unwrap();
         exec_ok(&mut s, "CREATE TABLE p (id INT PRIMARY KEY)");
         exec_ok(&mut s, "INSERT INTO p VALUES (10), (20)");
-        exec_ok(
+        create_as_an_older_version(
             &mut s,
-            "CREATE TABLE c (
+            "c",
+            "(
                 id INT PRIMARY KEY,
                 pid INT NOT NULL,
                 p_double INT AS (pid * 2) STORED,
-                FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE
+                FOREIGN KEY (pid) REFERENCES p (id)
             )",
+            rustsql::OnDeleteAction::Restrict,
+            rustsql::OnDeleteAction::Cascade,
         );
         exec_ok(&mut s, "INSERT INTO c (id, pid) VALUES (1, 10)");
         // Cascading update to non-generated FK col recomputes dependent STORED generated col.
@@ -504,6 +529,13 @@ fn generated_columns_alter_fk_cascade_and_dump_import() {
             &mut s,
             "ALTER TABLE c DROP COLUMN p_triple, DROP COLUMN p_double, RENAME COLUMN pid TO ref_id",
         );
+        // MySQL does not add such a column next to the cascading key, which therefore goes first.
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE c ADD COLUMN p_double INT AS (ref_id * 2) STORED",
+            1215,
+        );
+        exec_ok(&mut s, "ALTER TABLE c DROP FOREIGN KEY c_ibfk_1");
         exec_ok(
             &mut s,
             "ALTER TABLE c ADD COLUMN p_double INT AS (ref_id * 2) STORED, \
@@ -1780,16 +1812,19 @@ fn audit_r1_fk_on_delete_set_null_recomputes_generated_and_checks_unique() {
     let (_dirs, mut backends) = make_all_backends("r1_fk_set_null");
     for (label, s) in &mut backends {
         exec_ok(s, "CREATE TABLE p (id INT PRIMARY KEY)");
-        exec_ok(
+        create_as_an_older_version(
             s,
-            "CREATE TABLE c (
+            "c",
+            "(
                 id INT PRIMARY KEY,
                 pid INT NULL,
                 g_stored INT AS (COALESCE(pid, 77)) STORED NOT NULL,
                 g_virt INT AS (COALESCE(pid, 88)) VIRTUAL NOT NULL,
                 KEY idx_gs (g_stored),
-                FOREIGN KEY (pid) REFERENCES p(id) ON DELETE SET NULL
+                FOREIGN KEY (pid) REFERENCES p(id)
             )",
+            rustsql::OnDeleteAction::SetNull,
+            rustsql::OnDeleteAction::Restrict,
         );
         exec_ok(s, "INSERT INTO p VALUES (1), (2)");
         exec_ok(s, "INSERT INTO c (id, pid) VALUES (10, 1), (20, 2)");
@@ -1812,15 +1847,18 @@ fn audit_r1_fk_on_delete_set_null_recomputes_generated_and_checks_unique() {
 
         // UNIQUE collision on generated col changed by ON DELETE SET NULL returns 1062.
         exec_ok(s, "CREATE TABLE pu (id INT PRIMARY KEY)");
-        exec_ok(
+        create_as_an_older_version(
             s,
-            "CREATE TABLE cu (
+            "cu",
+            "(
                 id INT PRIMARY KEY,
                 pid INT NULL,
                 gu INT AS (COALESCE(pid, 999)) STORED NOT NULL,
                 UNIQUE KEY uk_gu (gu),
-                FOREIGN KEY (pid) REFERENCES pu(id) ON DELETE SET NULL
+                FOREIGN KEY (pid) REFERENCES pu(id)
             )",
+            rustsql::OnDeleteAction::SetNull,
+            rustsql::OnDeleteAction::Restrict,
         );
         exec_ok(s, "INSERT INTO pu VALUES (1), (2)");
         exec_ok(s, "INSERT INTO cu (id, pid) VALUES (1, 1), (2, 2)");
@@ -2309,9 +2347,9 @@ fn audit_r1_functional_prefix_inmem_collation_inference_and_fulltext() {
 
 #[test]
 fn round2_audit_regressions() {
-    // #1: Reject FK ON DELETE SET NULL / ON UPDATE CASCADE|SET NULL when a STORED generated PK
-    // column depends directly or transitively on the FK column (3106) across CREATE TABLE,
-    // ALTER TABLE ADD FOREIGN KEY, and ALTER TABLE MODIFY/CHANGE COLUMN.
+    // #1: A foreign key cannot change what a STORED generated column is computed from, directly or
+    // through other columns (1215), across CREATE TABLE, ALTER TABLE ADD FOREIGN KEY and ALTER
+    // TABLE MODIFY/CHANGE COLUMN.
     {
         let mut s = Session::new();
         exec_ok(&mut s, "CREATE TABLE p (id INT PRIMARY KEY)");
@@ -2322,7 +2360,7 @@ fn round2_audit_regressions() {
                 pk INT AS (COALESCE(fk, 0)) STORED PRIMARY KEY,
                 FOREIGN KEY (fk) REFERENCES p(id) ON DELETE SET NULL
             )",
-            3106,
+            1215,
         );
         assert_err_code(
             &mut s,
@@ -2332,7 +2370,7 @@ fn round2_audit_regressions() {
                 pk INT AS (v + 1) STORED PRIMARY KEY,
                 FOREIGN KEY (fk) REFERENCES p(id) ON DELETE SET NULL
             )",
-            3106,
+            1215,
         );
         assert_err_code(
             &mut s,
@@ -2342,7 +2380,7 @@ fn round2_audit_regressions() {
                 pk INT AS (v + 1) STORED PRIMARY KEY,
                 FOREIGN KEY (fk) REFERENCES p(id) ON UPDATE CASCADE
             )",
-            3106,
+            1215,
         );
         assert_err_code(
             &mut s,
@@ -2352,16 +2390,17 @@ fn round2_audit_regressions() {
                 pk INT AS (v + 1) STORED PRIMARY KEY,
                 FOREIGN KEY (fk) REFERENCES p(id) ON UPDATE SET NULL
             )",
-            3106,
+            1215,
         );
-        // ON DELETE CASCADE is allowed because the child row is removed, not rekeyed.
-        exec_ok(
+        // Also with `ON DELETE CASCADE`.
+        assert_err_code(
             &mut s,
-            "CREATE TABLE c_ok_del_cas (
+            "CREATE TABLE c_del_cas (
                 fk INT NOT NULL,
                 pk INT AS (fk + 1) STORED PRIMARY KEY,
                 FOREIGN KEY (fk) REFERENCES p(id) ON DELETE CASCADE
             )",
+            1215,
         );
         // ALTER TABLE ADD FOREIGN KEY must reject direct and transitive cases.
         exec_ok(
@@ -2375,19 +2414,19 @@ fn round2_audit_regressions() {
         assert_err_code(
             &mut s,
             "ALTER TABLE c_add_fk ADD FOREIGN KEY (fk) REFERENCES p(id) ON DELETE SET NULL",
-            3106,
+            1215,
         );
         assert_err_code(
             &mut s,
             "ALTER TABLE c_add_fk ADD FOREIGN KEY (fk) REFERENCES p(id) ON UPDATE CASCADE",
-            3106,
+            1215,
         );
         assert_err_code(
             &mut s,
             "ALTER TABLE c_add_fk ADD FOREIGN KEY (fk) REFERENCES p(id) ON UPDATE SET NULL",
-            3106,
+            1215,
         );
-        // ALTER TABLE MODIFY/CHANGE COLUMN introducing dependency must reject with 3106.
+        // ALTER TABLE MODIFY/CHANGE COLUMN introducing dependency must reject.
         exec_ok(
             &mut s,
             "CREATE TABLE c_mod (
@@ -2401,7 +2440,7 @@ fn round2_audit_regressions() {
         assert_err_code(
             &mut s,
             "ALTER TABLE c_mod MODIFY COLUMN id INT AS (COALESCE(fk, 0)) STORED",
-            3106,
+            1215,
         );
         exec_ok(
             &mut s,
@@ -2416,7 +2455,7 @@ fn round2_audit_regressions() {
         assert_err_code(
             &mut s,
             "ALTER TABLE c_mod2 CHANGE COLUMN v v INT AS (COALESCE(fk, 0)) VIRTUAL",
-            3106,
+            1215,
         );
     }
 

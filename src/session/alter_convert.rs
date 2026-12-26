@@ -14,16 +14,18 @@ use crate::json::{JsonValue, parse_json};
 use crate::stmt_env;
 use crate::types::{ColumnType, DecimalVal, Value, bit_to_be_bytes, format_f64, normalize_f64};
 
-/// What column `to` holds after the change for a value that column `from` holds.
+/// What column `to` holds after the change for a value that column `from` holds. `copies` says
+/// whether MySQL copies the rows, or could change the table in place.
 pub(super) fn convert(
     value: &Value,
     from: &ColumnDef,
     to: &ColumnDef,
     row: usize,
     strict: bool,
+    copies: bool,
 ) -> Result<Value, SqlError> {
     if matches!(value, Value::Null) {
-        return convert_null(from, to, row, strict);
+        return convert_null(from, to, row, strict, copies);
     }
     let text = match value {
         Value::Text(text) => Some(Cow::Borrowed(text.as_str())),
@@ -48,6 +50,7 @@ fn convert_null(
     to: &ColumnDef,
     row: usize,
     strict: bool,
+    copies: bool,
 ) -> Result<Value, SqlError> {
     if !to.not_null {
         return Ok(Value::Null);
@@ -56,8 +59,8 @@ fn convert_null(
         stmt_env::warn(1265, SqlError::data_truncated(&to.name, row).message);
         return Ok(default);
     }
-    // A `NULL` that also changes type is a failed conversion to MySQL.
-    Err(if from.col_type == to.col_type {
+    // A `NULL` that is copied, or that also changes type, is a failed conversion to MySQL.
+    Err(if from.col_type == to.col_type && !copies {
         SqlError::invalid_use_of_null("Invalid use of NULL value", None)
     } else {
         SqlError::data_truncated(&to.name, row)
