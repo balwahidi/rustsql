@@ -7,22 +7,23 @@ sessions. Table locks (`LOCK TABLES`), metadata locks and `L0` are outside of th
 ## What there is to lock
 
 A row has a **canonical key** (encoded primary key, or the row id of a table without one) and one **entry**
-in each secondary index (`index key + suffix`). Both are byte strings whose order is that of the B+ tree.
-The canonical keys are treated as one more index, *the clustered one*.
+in each secondary index. The name of an entry is `index prefix + canonical key`, *also where the index
+stores a row id behind the prefix* (composite and most text primary keys): that id is unknown when a row is
+inserted, and equal values are read in the order of the primary key anyway. The canonical keys are treated as one more index, *the
+clustered one*. A new row of a table without a primary key has the canonical key "infinity", also as the suffix of its entries.
+If such a table has a unique key that MySQL clusters by, intervals that end inside a group of equal values take all of the group.
 
 | Lock | Held as | Blocks others from |
 |---|---|---|
-| Row `S`/`X` | one key of the clustered index | locking the row in a mode that conflicts |
-| Entry `S`/`X` | one key of a secondary index | the same for the entry |
+| Row `S`/`X` | one canonical key | locking the row in a mode that conflicts |
+| Entry `S`/`X` | one entry | the same for the entry |
 | Unique key `X` | prefix in a unique index (as before) | writing the same value |
 | Range | an interval of one index, `gap` or `S`/`X` | **inserting** a key into the interval; with `S`/`X` also from locking, in a mode that conflicts, any row or entry *that exists* in it |
-| Pending entries | the keys that a transaction has added to secondary indexes, not committed yet | an implicit `X` lock on each |
+| Touched entries | the entries that a transaction has added *or removed* and not committed, and "infinity" for a new row without a primary key | an implicit `X` lock on each |
 
 Ranges never conflict with ranges as such. `gap` parts are compatible with everything but inserts. A
 conflict between the `S`/`X` parts needs a row in both, and whoever asks knows the rows that he read: he
-asks for them, never for "the overlap".
-
-A next-key lock is not a kind of its own: it is a range that includes the key at its end.
+asks for them, never for "the overlap". A next-key lock is a range that includes the key at its end.
 
 ### Why intervals and not locks on every record
 
@@ -33,76 +34,71 @@ full scan holds a single range. So there is no escalation at 10,000 rows any mor
 
 ## The lock manager
 
-One mutex, as before; it is a leaf (nothing else is locked while it is held). State per table:
+One mutex, as before; it is a leaf (nothing else is locked while it is held).
 
-- `keys: BTreeMap<(index, key), entry>` with holders and a FIFO queue. Ordered, so that a range request
-  finds the locks inside its interval without looking at others.
-- `ranges`: per index and transaction three sets of disjoint, sorted intervals (`gap`, `S`, `X`); intervals that touch
-  or overlap are merged. Whether a key is covered is one binary search per transaction that
-  holds ranges on that index.
-- `pending`: per transaction, batches of the entries it added, flat in one buffer. A batch is sorted when
-  the first scan looks at it, not before: writers only append.
-- inserts that wait.
-- the newest commit that gave up locks of the table before it was published (see *Early lock release*).
+- The hash map of keys with holders and a FIFO queue stays as it is. Entries of secondary indexes are keys too.
+- **Sorted runs.** What a transaction has locked in a table, and the entries it touched, are kept per index as runs of at most
+  4,096 keys, flat in one buffer. The last run is unsorted and searched one by one; a full one is sorted (keys that
+  came in order are only checked) and has its smallest and largest key noted. A range request looks into the runs of the *other* transactions of the
+  table and asks the hash map whether what it finds is still held. Each key carries the number of the statement that added it, so that undoing one is a filter.
+- **Ranges** per index and transaction: three sets of disjoint, sorted intervals (`gap`, `S`, `X`), merged where they touch
+  or overlap. Whether a key is covered is one binary search per transaction that holds ranges on that index.
+- Per table the keys that have a queue, sorted, the inserts that wait, and the claim of a bulk load.
 
 A table without ranges costs a statement that takes none one check of an empty map per lock.
 
 ### Requests
 
-- **Row or entry, `S`/`X`.** Granted if no other transaction holds it in a conflicting mode, by itself or
+- **Row or entry, `S`/`X`.** Granted if no other transaction holds it in a conflicting mode, as a key, as a touched entry or
   through a range, and nobody waits in its queue before it whose mode conflicts. Else it is queued
   at that key. Covered by an own range of enough strength: held already, nothing is recorded.
-- **Insert** of a row: all its keys (canonical, entries, unique prefixes) at once. It waits while another transaction has
-  any range over one of them. If there is none, the entries are added to `pending` *in the same critical
-  section*: either the scan sees the new entry or the insert sees the range. Waiting inserts block
-  nobody, and nobody blocks them but the owners of ranges.
-- **Scan** of an interval of one index, `S`/`X`, with or without gaps. It goes through the interval in the
-  order of the index up to the first key that conflicts: a lock of another transaction, an entry that
-  is pending, or a row *that the caller has read* inside a range of another transaction. All before that key
+- **Write of a row**, one atomic request: the new canonical key and unique prefixes `X`, "no foreign range over a new key", and `X` on
+  each entry that goes away, against entry locks and `S`/`X` ranges. If all of it is free, the locks are taken and the
+  touched entries recorded *in the same critical section*: either the scan sees the entry or the writer sees the range.
+  If anything is not, **nothing of this row is held while it waits**, and all is checked again afterwards. The lock of a new row is always
+  recorded, also under an own range. Rows of a statement are written one after the other. Waiting for ranges, a write blocks nobody.
+- **Scan** of one index: the bounds of the predicate, the extension to the neighbours `p` and `n`, the keys that the caller
+  read inside (up to 10,000, else "unknown"), `S`/`X`, with or without gaps, and what to do with a conflict (wait, fail, skip). It goes through the bounds in
+  order up to the first key that conflicts: held or touched by another transaction, or read by the caller and inside a foreign `S`/`X` range ("unknown": any overlap). All before that key
   is granted, *the gap in front of it as well*; then the scan queues for the key itself like any other
-  request (a pending entry first becomes a real `X` lock of its owner). In a secondary index the
-  row lock follows the entry before the next entry is looked at. For more than 10,000 rows that were read the
-  caller may say "unknown", and any overlap with another transaction's `S`/`X` range counts as a conflict.
-  A scan that had to wait returns at once after it got the key: what comes behind may have changed.
+  request (a touched entry first becomes a real `X` lock of its owner). In a secondary index the
+  row lock follows the entry before the next entry is looked at. The extension never waits: it ends at the first key that
+  another transaction has added. A scan that had to wait returns as soon as it has the key. With `SKIP LOCKED` `(previous key, skipped key]` is left out of the range.
+- All of them wait for a foreign claim of the table.
 
 Without gaps (`READ COMMITTED`) the scan does the same, but keeps only locks on keys, not the range.
 
 ### Waiting, deadlocks
 
-Every waiter waits for one key, or as an insert for the owners of ranges. The edges of the wait-for
-graph are computed from the state: conflicting holders, owners of ranges over the key, conflicting waiters
-before it. The search runs before a request sleeps, *and again for a waiter whose edges grow*: a range that is granted
-over a key for which an insert is waiting adds an edge without anybody starting to wait. As the owner of that range is running then, the
-cycle can only close when he waits himself, and his own search finds it.
+The edges of the wait-for graph are computed from the state: conflicting holders, owners of ranges or touched entries, conflicting waiters
+before it. The search runs before a request sleeps. A range granted over a key for which a write is waiting adds an edge without anybody
+starting to wait; its owner is running then, so the circle can only close when he waits himself, and his own search finds it.
 
-The victim is the transaction with the least weight: rows changed plus locks held. On a tie it is the one
-that closes the circle.
+The victim is the lightest transaction: rows changed plus the number of its different (table, index, mode), as InnoDB counts
+lock structures and not keys. On a tie it is the one that closes the circle.
 
-When locks go away, the queues of the keys in question are looked at, for a range all keys in the interval with a
-queue, and the inserts that wait at the table.
+When locks go away, the queues of the keys in question are looked at, for a range all queues inside the interval, and the writes that wait at the table.
 
 ### Early lock release
 
-Locks go when a commit is staged, before it is published, and the next holder waits for the publication
-before it reads. For keys the slot table stays. For a scan the newest such commit of the *table* counts.
+Locks go when a commit is staged, before it is published. For keys the slot table stays. A scan waits for everything that is staged before it
+opens the view of its next attempt; `table_may_have_changed_since` knows staged commits too.
 
 ## How a statement scans
 
-`find` reads a view without locks, as before. The change is what happens with what it read:
+**`REPEATABLE READ`: chunk by chunk.** Read the next chunk of the index from a view, lock it in the order of the scan, and accept
+it if nothing had to wait and nothing of the table was committed since the view was opened. Otherwise read *this chunk* again from a new view; if all
+that it shows was locked before that view was opened, it is final. What was accepted cannot change any more, so each wait costs
+one chunk and not the scan from its start. Every row that was read stays locked, whether it matches or not.
 
-1. Read a view. Note the **footprint**: per index the intervals that were read, in order, and the rows in them;
-   with a `LIMIT` only up to the last row that was taken.
-2. If all of the footprint was locked *before the view was opened*, the result is final.
-3. Lock the footprint in the order of the scan. If nothing of the table was committed since the view was
-   opened (`table_may_have_changed_since`) and nothing had to wait, the result is final too.
-4. Else start again at 1. Locks are only added, so this ends.
+**`READ COMMITTED`:** lock what was read, load the latest version of just these rows, test it, and give back what does not match. New rows that were
+committed meanwhile may be missed, as in InnoDB. An `UPDATE` that scans a range of the clustered index or all of it does not wait for a
+locked row whose committed version does not match; with `=` or `IN` on the whole key it does.
 
-Under `REPEATABLE READ` *every row that was read* stays locked, whether it matches or not, as in InnoDB.
-Under `READ COMMITTED` each row that was read is locked (it waits), and given back if it does not match. `UPDATE` through the
-clustered index does not wait there for a locked row whose committed version does not match.
+**Point reads** by a full unique key lock first and read then. If the row is not there, its lock becomes a gap lock. If only a foreign range is in the way, the
+row is looked up first: one that is not there never waits.
 
-Extent of the intervals under `REPEATABLE READ`, `p` and `n` being the entries that exist (committed, own or pending)
-before and after:
+Extent of the intervals under `REPEATABLE READ`, `p` and `n` being the neighbours that exist (committed, own or added by others):
 
 | Read | Locks |
 |---|---|
@@ -123,24 +119,30 @@ that would match is always inside.
 
 ## Writes
 
-- `INSERT` and the new keys of an `UPDATE` go through the *insert* request before the change is buffered, also for
-  each cascade and trigger. A table without a primary key inserts at infinity. The row lock of a new row stays explicit.
-- An `UPDATE` that changes an entry leaves the old one (the row lock protects it) and adds the new one.
+- Every change of a row goes through the *write* request before it is buffered, also those of cascades and triggers. A table without a primary key inserts at infinity.
 - A duplicate (1062) leaves a shared lock on what it met: the row for a primary key, `(p, entry]` for a
   secondary one; `REPLACE` and `ON DUPLICATE KEY UPDATE` take it exclusively.
-- A statement that fails keeps its locks, as in InnoDB. Its pending entries go; a key that it had
-  inserted becomes a gap lock. The same for `ROLLBACK TO SAVEPOINT`.
-- Bulk inserts that claim the table (`claim_table`) do so only if no other transaction holds a range in it.
+- A statement that fails keeps its locks, as in InnoDB. The entries it touched are forgotten, with the `X` locks made from them, and whoever waited for one goes on.
+  Each index that had got a key keeps the gap `(p, n)` around it, under `READ COMMITTED` nothing. The same for `ROLLBACK TO SAVEPOINT`.
+- Foreign keys under `REPEATABLE READ`: a parent that is missing leaves a gap lock in its index, and deleting or re-keying a parent locks the gaps in the indexes of its children.
+- A bulk load checks for foreign ranges in the critical section that gives it the claim. If there are any it gives the claim up, waits for their owners like any waiter, and tries again.
 
 ## What reads but does not lock by itself
 
 `INSERT ... SELECT`, subqueries of DML, plain reads under `SERIALIZABLE`, joins and locking clauses in inner query blocks run in
 the general executor, which notes what it reads (`src/exec/read_log.rs`). The log notes
-intervals per index as well as rows, and for each the mode and the `NOWAIT` or `SKIP LOCKED` of the query block and
-table that read it. The session then locks this footprint with steps 1 to 4 above. Rows to skip are handed
-to the next attempt, whose scans leave them out.
+intervals per index and the stored keys of the rows (not keys encoded again from values), and for each the mode and the `NOWAIT` or `SKIP LOCKED` of the query block and
+table that read it. The session locks this footprint and accepts the result as above; else all is read again. Rows to skip are handed
+to the next attempt, whose scans leave them out. Under `READ COMMITTED` `INSERT ... SELECT` and subqueries of DML lock nothing that they only read.
+
+Locking joins and DML of several tables read whole tables today and lock the rows of the result. "Every row that was read" may be applied to them only
+once they read through indexes; until then they keep the locks they take now.
 
 ## Limits
 
 Each key and each interval counts as one lock against the limit (1206). A statement that only reads for a write and would
 exceed it takes a single range over the clustered index instead.
+
+## Known differences from InnoDB
+
+If several sessions insert the same key and the first one rolls back, the second one gets it and the third one waits; in InnoDB both got a shared lock and one ends with 1213.
