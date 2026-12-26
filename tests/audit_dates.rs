@@ -1069,3 +1069,24 @@ fn a_number_above_the_range_is_no_time() {
         ),
     ]);
 }
+
+/// `CAST(.. AS FLOAT)` keeps a `FLOAT`, not a `DOUBLE`.
+#[test]
+fn a_cast_to_float_rounds_the_value() {
+    check(&[
+        ("CREATE TABLE t (d DATE, dt DATETIME)", "OK 0"),
+        (
+            "INSERT INTO t VALUES ('2024-01-05','2024-01-05 10:00:00')",
+            "OK 1",
+        ),
+        (
+            "SELECT CAST(d AS FLOAT) = 20240105, CAST(d AS FLOAT) = d, CAST(d AS FLOAT) + 0, CAST(dt AS FLOAT) = dt FROM t",
+            "0|0|20240104|0",
+        ),
+        (
+            "SELECT CAST(16777217 AS FLOAT) = 16777216, CAST(1.1 AS FLOAT) = 1.1, CAST(16777217 AS REAL) = 16777217",
+            "1|0|1",
+        ),
+        ("SELECT CAST('1e39' AS FLOAT)", "E1690"),
+    ]);
+}

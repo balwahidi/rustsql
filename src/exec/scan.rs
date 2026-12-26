@@ -2396,7 +2396,8 @@ impl<'c> Compiler<'c> {
                             target: CastType::Signed
                                 | CastType::Unsigned
                                 | CastType::Decimal { .. }
-                                | CastType::Double,
+                                | CastType::Double
+                                | CastType::Float,
                             ..
                         }
                 );

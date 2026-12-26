@@ -96,6 +96,12 @@ pub(super) fn cast(
         value => value,
     };
     let (number, problems) = read(value, target);
+    if matches!(number, EvalValue::Float32(f) if f.is_infinite()) {
+        return Err(SqlError::unsigned_out_of_range(
+            "DOUBLE value is out of range in 'cast as float'",
+            Some(span),
+        ));
+    }
     for mut problem in problems {
         if matches!(problem, Problem::LargeDouble) && target != CastType::Year {
             if is_computed(operand) {
@@ -147,6 +153,10 @@ pub(super) fn read(value: &EvalValue<'_>, target: CastType) -> (EvalValue<'stati
         }
         (_, CastType::Year) => year(value, &mut problems),
         (_, CastType::Double) => EvalValue::Float(normalize_f64(double(value, &mut problems))),
+        // Rounded to the nearest `FLOAT`.
+        (_, CastType::Float) => {
+            EvalValue::Float32(normalize_f64(double(value, &mut problems)) as f32)
+        }
         _ => integer(value, target == CastType::Unsigned, &mut problems),
     };
     (number, problems)

@@ -604,7 +604,11 @@ impl<'a> Row<'_, 'a, '_> {
             ExprKind::UnaryNeg(_) => true,
             ExprKind::Cast { target, .. } => matches!(
                 target,
-                CastType::Decimal { .. } | CastType::Double | CastType::Signed | CastType::Unsigned
+                CastType::Decimal { .. }
+                    | CastType::Double
+                    | CastType::Float
+                    | CastType::Signed
+                    | CastType::Unsigned
             ),
             _ => false,
         };
@@ -626,7 +630,7 @@ impl<'a> Row<'_, 'a, '_> {
             && match &expr.kind {
                 ExprKind::UnaryNeg(_) => true,
                 ExprKind::Cast { target, .. } => match target {
-                    CastType::Decimal { .. } | CastType::Double => true,
+                    CastType::Decimal { .. } | CastType::Double | CastType::Float => true,
                     // These read a string up to its first other character, unlike a date.
                     CastType::Signed | CastType::Unsigned => {
                         matches!(

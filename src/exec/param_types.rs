@@ -615,7 +615,7 @@ impl Context<'_, '_> {
                     CastType::Decimal { .. } => Decimal,
                     CastType::Char(_) => Text,
                     CastType::Binary(_) => Binary,
-                    CastType::Double => Double,
+                    CastType::Double | CastType::Float => Double,
                     CastType::Date => Date,
                     CastType::DateTime(_) | CastType::Time(_) => DateTime,
                     CastType::Json => Json,

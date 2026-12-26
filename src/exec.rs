@@ -11590,6 +11590,7 @@ fn infer_expr_type(
                 CastType::Char(n) => ColumnType::Varchar(n.unwrap_or(255)),
                 CastType::Binary(n) => ColumnType::VarBinary(n.unwrap_or(64)),
                 CastType::Double => ColumnType::Double,
+                CastType::Float => ColumnType::Float,
                 CastType::Date => ColumnType::Date,
                 CastType::DateTime(_) => ColumnType::DateTime,
                 CastType::Time(_) => ColumnType::Time,
@@ -13335,6 +13336,7 @@ fn eval_cast_value(
         | CastType::Unsigned
         | CastType::Decimal { .. }
         | CastType::Double
+        | CastType::Float
         | CastType::Year => Ok(cast_number::read(&val, target).0),
         CastType::Time(fsp) => Ok(functions::datetime::cast_time(&val, fsp, ctx)),
         CastType::Binary(max_len) => {
@@ -17438,11 +17440,14 @@ fn apply_to_operand<'a>(
                 | CastType::Unsigned
                 | CastType::Decimal { .. }
                 | CastType::Double
+                | CastType::Float
                 | CastType::Year),
             ..
         } => {
             let value = match target {
-                CastType::Decimal { .. } | CastType::Double => convert::own_number(operand, value),
+                CastType::Decimal { .. } | CastType::Double | CastType::Float => {
+                    convert::own_number(operand, value)
+                }
                 // To an integer a `NULLIF` of a date or time is its text.
                 CastType::Signed | CastType::Unsigned
                     if scan::is_temporal(&value) && choices::is_nullif(operand) =>
@@ -37962,6 +37967,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 CastType::Binary(Some(n)) => Ok(mk(ColumnType::VarBinary(*n))),
                 CastType::Binary(None) => Ok(mk(ColumnType::Blob)),
                 CastType::Double => Ok(mk(ColumnType::Double)),
+                CastType::Float => Ok(mk(ColumnType::Float)),
                 CastType::Date => Ok(mk(ColumnType::Date)),
                 CastType::DateTime(_) => Ok(mk(ColumnType::DateTime)),
                 CastType::Time(_) => Ok(mk(ColumnType::Time)),

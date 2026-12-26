@@ -1914,9 +1914,7 @@ pub(in crate::exec) fn cast_time<'a>(
                 t.truncated && n.unsigned_abs() > (temporal::MAX_TIME_NUMBER)
             };
             let t = match split_number(v) {
-                Some((n, micro)) => {
-                    temporal::time_from_number(n, micro).filter(|t| !above(n, t))
-                }
+                Some((n, micro)) => temporal::time_from_number(n, micro).filter(|t| !above(n, t)),
                 None => temporal::parse_time(&eval_value_to_string(v)),
             };
             if t.is_none_or(|t| t.truncated) {

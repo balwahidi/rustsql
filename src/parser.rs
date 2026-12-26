@@ -8318,8 +8318,10 @@ impl<'a> Parser<'a> {
         } else if self.consume_kw("DOUBLE")? {
             let _ = self.consume_kw("PRECISION")?;
             Ok(CastType::Double)
-        } else if self.consume_kw("FLOAT")? || self.consume_kw("REAL")? {
+        } else if self.consume_kw("REAL")? {
             Ok(CastType::Double)
+        } else if self.consume_kw("FLOAT")? {
+            Ok(CastType::Float)
         } else if self.consume_kw("DATE")? {
             Ok(CastType::Date)
         } else if self.consume_kw("DATETIME")? {

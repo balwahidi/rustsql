@@ -543,7 +543,11 @@ fn returned<'a>(
             }
             Ok(text(s))
         }
-        CastType::Signed | CastType::Unsigned | CastType::Decimal { .. } | CastType::Double => {
+        CastType::Signed
+        | CastType::Unsigned
+        | CastType::Decimal { .. }
+        | CastType::Double
+        | CastType::Float => {
             let (number, problems) = cast_number::read(&scalar, to);
             if problems.is_empty() {
                 Ok(number)
@@ -602,6 +606,7 @@ fn value_of<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result_<EvalValue<'a>> {
             CastType::Unsigned => "UNSIGNED",
             CastType::Decimal { .. } => "DECIMAL",
             CastType::Double => "DOUBLE",
+            CastType::Float => "FLOAT",
             CastType::Date => "DATE",
             CastType::DateTime(_) => "DATETIME",
             CastType::Time(_) => "TIME",
@@ -670,6 +675,7 @@ fn value_type(args: &[ArgType<'_, '_>]) -> Result_<ResultType> {
             new(ColumnType::Decimal { precision, scale }).decimals(scale)
         }
         CastType::Double => ResultType::double(false),
+        CastType::Float => new(ColumnType::Float),
         CastType::Date => new(ColumnType::Date),
         CastType::DateTime(fsp) => new(ColumnType::DateTime).decimals(fsp),
         CastType::Time(fsp) => new(ColumnType::Time).decimals(fsp),
