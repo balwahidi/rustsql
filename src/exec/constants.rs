@@ -167,15 +167,19 @@ impl Constants<'_> {
     /// Fails if `text` is no date but is compared with what an expression gives as one.
     fn beside_result(&self, expr: &Expr<'_>, text: &str, span: Span) -> Result<(), SqlError> {
         let (ctx, params) = (self.ctx, self.params);
+        // A column of a derived table is not looked at here: its type does not tell whether it
+        // is a `NULLIF`, which is compared as a text.
         let is_computed = matches!(
             expr.kind,
-            ExprKind::FuncCall { .. } | ExprKind::Cast { .. } | ExprKind::DateAddSub { .. }
+            ExprKind::FuncCall { .. }
+                | ExprKind::Cast { .. }
+                | ExprKind::DateAddSub { .. }
+                | ExprKind::UnaryPos(_)
+                | ExprKind::ScalarSubquery(_)
+                | ExprKind::Aggregate { .. }
+                | ExprKind::Window { .. }
         );
-        // What a `NULLIF` gives is compared as a text.
-        if !is_computed
-            || choices::is_typed_as_text(expr)
-            || convert::compared_moment(text).is_some()
-        {
+        if !is_computed || is_nullif_value(expr) || convert::compared_moment(text).is_some() {
             return Ok(());
         }
         let inferred = infer_expr_type(expr, self.scope, None, self.outer, None, ctx, params, 0);
@@ -327,6 +331,15 @@ impl Constants<'_> {
                 .ok()?
         })?;
         Some((col_type, column.name.to_string()))
+    }
+}
+
+/// Whether an expression is what a `NULLIF` gives, moved by an interval or not.
+fn is_nullif_value(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::UnaryPos(operand) => is_nullif_value(operand),
+        ExprKind::DateAddSub { base, .. } => is_nullif_value(base),
+        _ => choices::is_typed_as_text(expr),
     }
 }
 
