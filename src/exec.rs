@@ -15514,9 +15514,6 @@ fn equals_item<'a>(
             }
             v = convert::temporal_number(&v);
         }
-        if scan::is_temporal(&iv) && choices::is_number_beside(target, &v, item) {
-            iv = convert::temporal_number(&iv);
-        }
     } else {
         if scan::is_temporal(&v)
             && is_column
@@ -15527,6 +15524,15 @@ fn equals_item<'a>(
             v = convert::temporal_number(&v);
         }
         constants::result_as_number((target, &mut v), (item, &iv));
+    }
+    // Numeric columns compare the digits of a list item even on a strict
+    // write. Expanding a number to a date would match both YYYYMMDD and
+    // YYYYMMDD000000 on a scan, but only one of them through an index.
+    if (listed.as_texts || is_column && !matches!(v, EvalValue::Year(_)))
+        && scan::is_temporal(&iv)
+        && choices::is_number_beside(target, &v, item)
+    {
+        iv = convert::temporal_number(&iv);
     }
     // A string compares with a `TIME` as with its text. In a list that is only read, an operand
     // of strings has made its dates and times text before; this is for a date that comes as text.

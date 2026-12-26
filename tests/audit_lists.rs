@@ -613,3 +613,27 @@ fn a_timestamp_reads_a_time_bound_on_the_same_day_in_strict_writes() {
         ("SELECT id FROM t", "1"),
     ]);
 }
+
+#[test]
+fn a_numeric_column_in_a_temporal_list_deletes_only_exact_digits() {
+    for index in ["", "KEY k(n),"] {
+        check(&[
+            (
+                &format!("CREATE TABLE t(id INT PRIMARY KEY, {index} n BIGINT)"),
+                "OK 0",
+            ),
+            (
+                "INSERT INTO t VALUES(1,20240105),(2,20240105000000),(3,2024)",
+                "OK 3",
+            ),
+            (
+                "DELETE FROM t WHERE n IN ('2024',TIMESTAMP '2024-01-05 00:00:00')",
+                "OK 2",
+            ),
+            ("SELECT id FROM t", "1"),
+            ("INSERT INTO t VALUES(2,20240105000000)", "OK 1"),
+            ("DELETE FROM t WHERE n IN (NULL,DATE '2024-01-05')", "OK 1"),
+            ("SELECT id FROM t", "2"),
+        ]);
+    }
+}
