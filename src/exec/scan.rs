@@ -1256,12 +1256,15 @@ struct Operands<'e, const N: usize> {
     exprs: [&'e Expr<'e>; N],
     /// What the constant strings among them are next to a date, in microseconds since 1970.
     moments: [Option<i64>; N],
+    /// The fraction digits of their types, for a time that is compared as a text.
+    digits: [u8; N],
 }
 
 impl<'e, const N: usize> Operands<'e, N> {
     fn new(exprs: [&'e Expr<'e>; N], nodes: [&Node<'_>; N]) -> Self {
         Self {
             exprs,
+            digits: [0; N],
             moments: nodes.map(|node| match node {
                 Node::Const(EvalValue::Text(text)) => whole_moment(text),
                 _ => None,
@@ -1600,7 +1603,9 @@ impl Pred<'_> {
                             return Ok(TriBool::from_bool(holds(*op, left.cmp(&right))));
                         }
                         let [l, r] = operands.exprs;
-                        compare_operands((l, left), (r, right), *op, *collation, env.ctx, *span)?
+                        let digits = |i: usize| operands.digits[i];
+                        let (l, r) = ((l, left), (r, right));
+                        compare_operands(l, r, *op, *collation, env.ctx, *span, digits)?
                     }
                     _ => compare_eval_values_collated(
                         &left, &right, *op, *collation, env.ctx, *span,
@@ -2279,9 +2284,24 @@ impl<'c> Compiler<'c> {
         exprs: [&'e Expr<'e>; 2],
         span: Span,
     ) -> Pred<'e> {
-        let operands = self.compares_by_row([&left, &right]).then(|| {
+        // A `TIME` that is compared as a text has all fraction digits of its type.
+        let digits = exprs.map(|expr| {
+            let scope = Some(self.env.scope);
+            let (ctx, params) = (Some(self.env.ctx), self.env.params);
+            infer_expr_temporal_fsp(expr, scope, None, None, None, None, ctx, params, 0)
+        });
+        let has_digits = [(&left, digits[0]), (&right, digits[1])]
+            .iter()
+            .any(|&(node, digits)| {
+                let is_time = matches!(node, Node::Const(EvalValue::Time(_)))
+                    || self.column_type(node) == Some(ColumnType::Time);
+                digits > 0 && is_time
+            });
+        let operands = (has_digits || self.compares_by_row([&left, &right])).then(|| {
             let exprs = exprs.map(|e| choices::named(e, None));
-            Box::new(Operands::new(exprs, [&left, &right]))
+            let mut operands = Operands::new(exprs, [&left, &right]);
+            operands.digits = digits;
+            Box::new(operands)
         });
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
@@ -2992,7 +3012,18 @@ impl<'c> Compiler<'c> {
             return;
         };
         if is_string_type(col_type) {
-            convert::time_as_text(value);
+            if matches!(value, EvalValue::Time(_)) {
+                let scope = Some(self.env.scope);
+                let (ctx, params) = (Some(self.env.ctx), self.env.params);
+                let digits =
+                    infer_expr_temporal_fsp(expr, scope, None, None, None, None, ctx, params, 0);
+                convert::time_with_digits(value, digits);
+            } else {
+                convert::time_as_text(value);
+            }
+        }
+        if col_type == ColumnType::Time && matches!(expr.kind, ExprKind::Placeholder(_)) {
+            convert::time_parameter(value);
         }
         // Only what is written in the statement is a constant to the comparison.
         // To a year, a column of an outer query is a number like any other.

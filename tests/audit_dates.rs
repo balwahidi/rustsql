@@ -883,3 +883,41 @@ fn a_date_and_a_time_have_datetime_in_common() {
         ),
     ]);
 }
+
+#[test]
+fn a_time_column_compares_with_a_string_that_is_no_time_as_text() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, tm TIME(6), a VARCHAR(30), KEY (id))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, '10:00:00', '10:00:00.000000'), (2, '-01:00:00', 'x'), (3, '00:20:24', '10:00:00')",
+            "OK 3",
+        ),
+        // A string that is read as a whole is a time.
+        (
+            "SELECT id, tm = '2024-01-05 10', tm = '10 :00', tm = '20240105100000', tm = '2024.01.05 10.00.00', tm > '.5', tm = '- 1' FROM t ORDER BY id",
+            "1|1|1|1|1|1|0;2|0|0|0|0|0|0;3|0|0|0|0|1|0",
+        ),
+        // Any other string is compared with the text of the time.
+        (
+            "SELECT id, tm < '2024-01-01', tm = '2024-01-01', tm > '10::00', tm > '10:00:00 x', tm < '900:00:00' FROM t ORDER BY id",
+            "1|1|0|1|1|1;2|1|0|0|0|1;3|1|0|0|0|1",
+        ),
+        (
+            "SELECT id FROM t WHERE tm < '2024-01-01' ORDER BY id",
+            "1;2;3",
+        ),
+        (
+            "SELECT id, (tm, 1) < ('2024-01-01', 2), tm >= (SELECT '2024-01-01') FROM t ORDER BY id",
+            "1|1|0;2|1|0;3|1|0",
+        ),
+        // The text has all fraction digits of the type.
+        (
+            "SELECT id, tm = a, +tm = a, COALESCE(tm) = a, TIME '10:00:00.00' = a FROM t ORDER BY id",
+            "1|1|1|1|0;2|0|0|0|0;3|0|0|0|0",
+        ),
+        ("SELECT id FROM t WHERE tm = a", "1"),
+    ]);
+}

@@ -229,7 +229,8 @@ pub(super) fn nullif<'a>(
     }
     let [first, second] = [0, 1].map(|i| named(&args[i], call.aliases));
     let (mut x, mut y) = together((first, given.clone()), (second, call.operand(1)?));
-    conform((first, &mut x), (second, &mut y));
+    let digits = |i: usize| call.arg_types().map_or(0, |types| types[i].fsp);
+    conform((first, &mut x), (second, &mut y), digits);
     reject_invalid_temporal((first, &x), (second, &y), ctx)?;
     let is_equal = compare_eval_values_collated(&x, &y, BinaryOp::Eq, collation, ctx, span)?;
     Ok(match is_equal.is_true() {

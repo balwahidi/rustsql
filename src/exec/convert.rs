@@ -11,8 +11,8 @@ use crate::catalog::ColumnDef;
 use crate::collation::Collation;
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::types::{
-    ColumnType, DecimalVal, format_date, format_datetime, format_time, normalize_f64,
-    parse_time_str, ymd_to_days, ymdhms_us_to_datetime,
+    ColumnType, DecimalVal, format_date, format_datetime, format_time, format_time_fsp,
+    normalize_f64, parse_time_str, ymd_to_days, ymdhms_us_to_datetime,
 };
 
 use super::{EvalCtx, EvalValue, TriBool, compare_eval_values_collated, compare_u64_f64};
@@ -742,7 +742,7 @@ pub(super) fn rounded(
     use super::functions::datetime::round_to;
     if column == ColumnType::Time {
         let micros = match string_of(value) {
-            Some(text) => parse_time_str(&text).ok()?,
+            Some(text) => time_of_text(&text)?,
             None => time_of_number(double(value)?)?,
         };
         return Some(EvalValue::Time(round_to(micros, fsp)));
@@ -910,18 +910,10 @@ fn time_other(
     span: Span,
 ) -> Result<Option<Ordering>, SqlError> {
     if let Some(text) = text_next_to_temporal(other) {
-        if let Ok(parsed) = parse_time_str(&text) {
+        if let Some(parsed) = time_of_text(&text) {
             return Ok(Some(time.cmp(&parsed)));
         }
         truncated(ctx, format!("Incorrect time value: '{text}'"), span)?;
-        // The digits that the string starts with, as in a date written for a time.
-        let digits = number_prefix(&text);
-        if digits.rest
-            && let Some(parsed) = time_of_number(digits.value.abs().trunc())
-            && !digits.digits.is_empty()
-        {
-            return Ok(Some(time.cmp(&parsed)));
-        }
         return Ok(Some(collation.cmp_str(&format_time(time), &text)));
     }
     // Next to a number a `TIME` is the number that its digits spell.
@@ -931,6 +923,23 @@ fn time_other(
         let own = double(&temporal_number(&EvalValue::Time(time)))?;
         Some(total(own, n))
     }))
+}
+
+/// The time that a string next to a `TIME` stands for. `None` if MySQL does not read all of it,
+/// which leaves the comparison to the texts.
+pub(super) fn time_of_text(text: &str) -> Option<i64> {
+    crate::temporal::parse_time(text)
+        .filter(|time| !time.truncated)
+        .map(|time| time.micros)
+}
+
+/// A parameter next to a `TIME` column is read as `CAST` reads it, as far as it goes.
+pub(super) fn time_parameter(value: &mut EvalValue<'_>) {
+    if let EvalValue::Text(text) = value
+        && let Some(time) = crate::temporal::parse_time(text)
+    {
+        *value = EvalValue::Time(time.micros);
+    }
 }
 
 /// The order of `l` against `r` when `l` decides how they compare.
@@ -1259,9 +1268,9 @@ fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'stati
         }
         ColumnType::Time => {
             if let Some(text) = text {
-                return match parse_time_str(&text) {
-                    Ok(time) => (Some(EvalValue::Time(time)), true),
-                    Err(_) => (None, false),
+                return match time_of_text(&text) {
+                    Some(time) => (Some(EvalValue::Time(time)), true),
+                    None => (None, false),
                 };
             }
             match value {
@@ -1633,7 +1642,7 @@ fn constant_of_column(
             EvalValue::DateTime(micros) => micros.rem_euclid(MICROS_PER_DAY),
             EvalValue::Date(_) => 0,
             constant => match string_of(constant) {
-                Some(text) => parse_time_str(&text).ok()?,
+                Some(text) => time_of_text(&text)?,
                 None => time_of_number(double(constant)?)?,
             },
         }));
@@ -1742,11 +1751,25 @@ pub(super) fn time_as_text(value: &mut EvalValue<'_>) {
     }
 }
 
+/// [`time_as_text`] with the fraction digits of the type of the time. 0 keeps what the value has.
+pub(super) fn time_with_digits(value: &mut EvalValue<'_>, digits: u8) {
+    match value {
+        EvalValue::Time(time) if digits > 0 => {
+            *value = EvalValue::Text(Cow::Owned(format_time_fsp(*time, digits)));
+        }
+        _ => time_as_text(value),
+    }
+}
+
 /// Two columns that do not convert like a column and a constant: a `TIME` next to a string
 /// column is its text, and a date next to a number column is the number that its digits spell.
-pub(super) fn beside_column<'a>(value: &mut EvalValue<'a>, column: &EvalValue<'_>) {
+pub(super) fn beside_column<'a>(
+    value: &mut EvalValue<'a>,
+    column: &EvalValue<'_>,
+    digits: impl FnOnce() -> u8,
+) {
     match (&*value, column) {
-        (EvalValue::Time(_), column) if is_string(column) => time_as_text(value),
+        (EvalValue::Time(_), column) if is_string(column) => time_with_digits(value, digits()),
         (EvalValue::Date(_) | EvalValue::DateTime(_), column)
             if is_number(column)
                 && !matches!(column, EvalValue::Date(_) | EvalValue::DateTime(_)) =>

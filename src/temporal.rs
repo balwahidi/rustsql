@@ -237,10 +237,14 @@ fn time_of(neg: bool, h: u64, m: u32, s: u32, micro: u32, fsp: u8, truncated: bo
     }
 }
 
-/// A duration: `[-][D ]HH:MM[:SS[.f]]`, packed `HHMMSS`, or the time of a date and time.
-/// `None` also for a date and time that does not exist.
+/// A duration as MySQL reads it: `[-][D ]HH[:MM[:SS]][.f]`, packed `HHMMSS`, or the time of a date
+/// and time. `None` also for a date and time that does not exist. What it could not read is
+/// `truncated`.
 pub fn parse_time(s: &str) -> Option<ParsedTime> {
     let s = s.trim();
+    let neg = s.starts_with('-');
+    let s = &s[usize::from(neg)..];
+    // A date and time gives its time of day, without the sign before it.
     if let Some(p) = parse_date_with_time(s) {
         let mut valid = p;
         // A zero date has a time too.
@@ -260,40 +264,39 @@ pub fn parse_time(s: &str) -> Option<ParsedTime> {
             p.truncated,
         ));
     }
-    let neg = s.starts_with('-');
     let mut c = Cursor {
         b: s.as_bytes(),
-        at: usize::from(neg),
+        at: 0,
     };
-    // A colon without digits after it ends the time.
-    let more = |c: &Cursor<'_>| {
-        c.peek() == Some(b':') && c.b.get(c.at + 1).is_some_and(u8::is_ascii_digit)
+    // A colon, and likewise a point, only counts with digits after it.
+    let followed = |c: &Cursor<'_>, mark: u8| {
+        c.peek() == Some(mark) && c.b.get(c.at + 1).is_some_and(u8::is_ascii_digit)
     };
     let (first, len) = c.digits(9);
-    // `:10` is ten minutes.
-    if len == 0 && !more(&c) {
+    let after_first = c.at;
+    while c.peek().is_some_and(|b| b.is_ascii_whitespace()) {
+        c.at += 1;
+    }
+    // What follows the space is the hours if at least two characters are left: `10 1` is `10`.
+    let days =
+        c.at > after_first && c.b.len() - c.at > 1 && c.peek().is_some_and(|d| d.is_ascii_digit());
+    // `:10` is ten minutes and `.5` half a second.
+    if len == 0 && !days && !followed(&c, b':') && !followed(&c, b'.') {
         return None;
     }
     let (mut h, mut m, mut sec) = (0u64, 0u32, 0u32);
-    let after_first = c.at;
-    while c.peek() == Some(b' ') {
-        c.at += 1;
-    }
-    let days = c.at > after_first && c.peek().is_some_and(|d| d.is_ascii_digit());
     if days {
         h = u64::from(first) * 24 + u64::from(c.digits(9).0);
-    } else {
-        c.at = after_first;
+    } else if followed(&c, b':') {
+        // Also with a space before the colon.
+        h = u64::from(first);
     }
-    if more(&c) {
-        if !days {
-            h = u64::from(first);
-        }
+    if followed(&c, b':') {
         c.at += 1;
-        m = c.digits(2).0;
-        if more(&c) {
+        m = c.digits(9).0;
+        if followed(&c, b':') {
             c.at += 1;
-            sec = c.digits(2).0;
+            sec = c.digits(9).0;
         }
     } else if !days {
         h = u64::from(first / 10_000);
@@ -305,10 +308,14 @@ pub fn parse_time(s: &str) -> Option<ParsedTime> {
         c.at += 1;
         (micro, fsp) = c.fraction();
     }
-    if m > 59 || sec > 59 {
+    // An exponent makes it no time.
+    let rest = &c.b[c.at..];
+    let exponent = matches!(rest, [b'e' | b'E', d, ..] if d.is_ascii_digit())
+        || matches!(rest, [b'e' | b'E', b'+' | b'-', d, ..] if d.is_ascii_digit());
+    if m > 59 || sec > 59 || exponent {
         return None;
     }
-    Some(time_of(neg, h, m, sec, micro, fsp, c.at < c.b.len()))
+    Some(time_of(neg, h, m, sec, micro, fsp, !rest.is_empty()))
 }
 
 /// A number `[-]HHHMMSS` as a `TIME`; `None` if its minutes or seconds are no such thing.

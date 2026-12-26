@@ -12547,6 +12547,9 @@ fn infer_expr_temporal_fsp(
         ExprKind::DecLit(d) => d.split_once('.').map_or(0, |(_, f)| {
             f.bytes().take_while(|b| b.is_ascii_digit()).count().min(6) as u8
         }),
+        ExprKind::UnaryPos(inner) => infer_expr_temporal_fsp(
+            inner, scope, aliases, store, outer, ctes, ctx, params, depth,
+        ),
         ExprKind::Placeholder(index) => match params.get(*index) {
             Some(Value::DateTime(_) | Value::Time(_)) => 6,
             _ => 0,
@@ -14893,7 +14896,8 @@ fn eval_bool_with_upsert(
             };
             round_beside((left, &l), (right, &mut r), || digits(selected[0]));
             round_beside((right, &r), (left, &mut l), || digits(selected[1]));
-            compare_operands((left, l), (right, r), *op, coll, ctx, expr.span)
+            let digits = |i: usize| digits(selected[i]);
+            compare_operands((left, l), (right, r), *op, coll, ctx, expr.span, digits)
         }
         _ => eval_truth(&row.number(expr, subq)?, ctx, expr.span),
     }
@@ -14937,9 +14941,10 @@ fn compare_operands<'a>(
     collation: Collation,
     ctx: EvalCtx<'_>,
     span: Span,
+    digits: impl Fn(usize) -> u8,
 ) -> Result<TriBool, SqlError> {
     dates::cut_times((left, &mut l), (right, &mut r), ctx, span)?;
-    conform((left, &mut l), (right, &mut r));
+    conform((left, &mut l), (right, &mut r), digits);
     reject_invalid_temporal((left, &l), (right, &r), ctx)?;
     compare_eval_values_collated(&l, &r, op, collation, ctx, span)
 }
@@ -15007,8 +15012,8 @@ fn is_between<'a>(
                 | EvalValue::Time(_)
         )
     {
-        conform((target, &mut v), (low, &mut lo));
-        conform((target, &mut v), (high, &mut hi));
+        conform((target, &mut v), (low, &mut lo), |_| 0);
+        conform((target, &mut v), (high, &mut hi), |_| 0);
     } else {
         let kinds_of = |operands: [(&Expr<'_>, &EvalValue<'_>); 3]| {
             let mut kinds = convert::Kinds::default();
@@ -15077,7 +15082,8 @@ fn equals_item<'a>(
     span: Span,
 ) -> Result<TriBool, SqlError> {
     if listed.items.len() == 1 {
-        return compare_operands((target, v), (item, iv), BinaryOp::Eq, collation, ctx, span);
+        let (op, pair) = (BinaryOp::Eq, ((target, v), (item, iv)));
+        return compare_operands(pair.0, pair.1, op, collation, ctx, span, |_| 0);
     }
     let is_converted = listed.is_converted_beside_value(&v);
     if matches!(v, EvalValue::Date(_))
@@ -15155,8 +15161,13 @@ fn round_beside(
     }
 }
 
-/// [`convert::beside`] for both operands of a comparison.
-fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut EvalValue<'a>)) {
+/// [`convert::beside`] for both operands of a comparison. `digits` finds how many fraction digits
+/// the type of the left (0) or right (1) operand has, for a `TIME` that is compared as a text.
+fn conform<'a>(
+    left: (&Expr<'_>, &mut EvalValue<'a>),
+    right: (&Expr<'_>, &mut EvalValue<'a>),
+    digits: impl Fn(usize) -> u8,
+) {
     // Next to a column a constant is not read as a `DOUBLE`.
     let is_exact = |constant: &Expr<'_>, other: &Expr<'_>| {
         expr_is_deterministic_const(constant) && matches!(other.kind, ExprKind::Column { .. })
@@ -15181,16 +15192,22 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
             || is_time_beside_text(left.0, left.1, right.0)
             || is_constant_of_no_time(right.0, right.1)
         {
-            convert::beside_column(left.1, right.1);
+            convert::beside_column(left.1, right.1, || digits(0));
         }
         if is_of_row(left.0)
             || is_time_beside_text(right.0, right.1, left.0)
             || is_constant_of_no_time(left.0, left.1)
         {
-            convert::beside_column(right.1, left.1);
+            convert::beside_column(right.1, left.1, || digits(1));
         }
         constants::result_as_number((left.0, left.1), (right.0, right.1));
         constants::result_as_number((right.0, right.1), (left.0, left.1));
+    }
+    if matches!(left.1, EvalValue::Time(_)) && matches!(right.0.kind, ExprKind::Placeholder(_)) {
+        convert::time_parameter(right.1);
+    }
+    if matches!(right.1, EvalValue::Time(_)) && matches!(left.0.kind, ExprKind::Placeholder(_)) {
+        convert::time_parameter(left.1);
     }
     if !is_exact(left.0, right.0) {
         convert::read_quietly(left.0, left.1, right.1);
@@ -15236,7 +15253,7 @@ fn is_time_beside_text(expr: &Expr<'_>, value: &EvalValue<'_>, other: &Expr<'_>)
 /// Whether a constant is a string that is no time, which a `TIME` column next to it compares with as
 /// text.
 fn is_constant_of_no_time(expr: &Expr<'_>, value: &EvalValue<'_>) -> bool {
-    matches!(value, EvalValue::Text(text) if parse_time_str(text).is_err())
+    matches!(value, EvalValue::Text(text) if convert::time_of_text(text).is_none())
         && !matches!(expr.kind, ExprKind::Placeholder(_))
         && expr_is_deterministic_const(expr)
 }
@@ -19530,9 +19547,9 @@ fn classify_bound_const(
             }
         }
         (ColumnType::Time, EvalValue::Time(us)) => Ok(BoundConst::Exact(Value::Time(*us))),
-        (ColumnType::Time, EvalValue::Text(s)) => match parse_time_str(s) {
-            Ok(us) => Ok(BoundConst::Exact(Value::Time(us))),
-            Err(_) => Ok(BoundConst::NonIndexable),
+        (ColumnType::Time, EvalValue::Text(s)) => match convert::time_of_text(s) {
+            Some(us) => Ok(BoundConst::Exact(Value::Time(us))),
+            None => Ok(BoundConst::NonIndexable),
         },
         (ColumnType::Year, EvalValue::Year(y)) => Ok(BoundConst::Exact(Value::Year(*y))),
         (ColumnType::Year, EvalValue::Int(n)) => {
