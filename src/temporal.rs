@@ -279,7 +279,10 @@ pub fn parse_time(s: &str) -> Option<ParsedTime> {
     while c.peek() == Some(b' ') {
         c.at += 1;
     }
-    let days = c.at > after_first && c.peek().is_some_and(|d| d.is_ascii_digit());
+    // Days need more than one character after them: `1 2` is one second with more behind it.
+    let days = c.at > after_first
+        && c.b.len() - c.at > 1
+        && c.peek().is_some_and(|d| d.is_ascii_digit());
     if days {
         h = u64::from(first) * 24 + u64::from(c.digits(9).0);
     } else {

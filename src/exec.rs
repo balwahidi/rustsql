@@ -41,6 +41,7 @@ mod sort;
 mod stored_exprs;
 mod stored_json;
 mod stored_time;
+mod temporal_delimiters;
 mod text_rows;
 mod unique_rows;
 mod unused_columns;
@@ -5605,7 +5606,7 @@ pub fn coerce_for_column(
         }
         return coerce_for_column(converted.value, col, row_num, strict_mode);
     }
-    let val = convert::for_time_column(val, col, row_num, strict_mode);
+    let val = temporal_delimiters::for_column(val, col, row_num, strict_mode);
     if strict_mode {
         return coerce_column_value(val, col, row_num, true);
     }
