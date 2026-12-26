@@ -11,8 +11,8 @@ use crate::catalog::ColumnDef;
 use crate::collation::Collation;
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::types::{
-    ColumnType, DecimalVal, format_date, format_datetime, format_time, format_time_fsp,
-    normalize_f64, parse_time_str, ymd_to_days, ymdhms_us_to_datetime,
+    ColumnType, DecimalVal, days_to_ymd, format_date, format_datetime, format_time,
+    format_time_fsp, normalize_f64, parse_time_str, ymd_to_days, ymdhms_us_to_datetime,
 };
 
 use super::{EvalCtx, EvalValue, TriBool, compare_eval_values_collated, compare_u64_f64};
@@ -975,6 +975,27 @@ fn label_order(bytes: &EvalValue<'_>, other: &EvalValue<'_>) -> Option<Ordering>
     }
 }
 
+/// A date next to a `YEAR` compares with `YYYY-00-00`, the day before the first of that year.
+fn year_order(date: &EvalValue<'_>, year: &EvalValue<'_>) -> Option<Ordering> {
+    let (own, EvalValue::Year(year)) = (year_of(date)?, year) else {
+        return None;
+    };
+    Some(match *year == 0 || own >= i32::from(*year) {
+        true => Ordering::Greater,
+        false => Ordering::Less,
+    })
+}
+
+/// The year of a date or of a date and time.
+fn year_of(value: &EvalValue<'_>) -> Option<i32> {
+    let days = match value {
+        EvalValue::Date(days) => *days,
+        EvalValue::DateTime(micros) => micros.div_euclid(MICROS_PER_DAY) as i32,
+        _ => return None,
+    };
+    Some(days_to_ymd(days).0)
+}
+
 /// How values of different types compare. `None` if MySQL has no rule for the pair.
 pub(super) fn mixed_order(
     l: &EvalValue<'_>,
@@ -983,6 +1004,12 @@ pub(super) fn mixed_order(
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<Option<Ordering>, SqlError> {
+    if let Some(order) = year_order(l, r) {
+        return Ok(Some(order));
+    }
+    if let Some(order) = year_order(r, l) {
+        return Ok(Some(order.reverse()));
+    }
     if let Some(order) = ordered(l, r, collation, ctx, span)? {
         return Ok(Some(order));
     }
@@ -1283,6 +1310,14 @@ fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'stati
             }
         }
         ColumnType::Year => {
+            // A date is its year, a time that of today.
+            let moment = match value {
+                EvalValue::Time(_) => Some(EvalValue::DateTime(crate::stmt_env::get().now_us)),
+                _ => None,
+            };
+            if let Some(year) = year_of(moment.as_ref().unwrap_or(value)) {
+                return (Some(EvalValue::Year(year as u16)), true);
+            }
             let (n, complete) = match &text {
                 Some(text) => {
                     let prefix = number_prefix(text);
@@ -1772,7 +1807,10 @@ pub(super) fn beside_column<'a>(
         (EvalValue::Time(_), column) if is_string(column) => time_with_digits(value, digits()),
         (EvalValue::Date(_) | EvalValue::DateTime(_), column)
             if is_number(column)
-                && !matches!(column, EvalValue::Date(_) | EvalValue::DateTime(_)) =>
+                && !matches!(
+                    column,
+                    EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Year(_)
+                ) =>
         {
             *value = temporal_number(value);
         }
@@ -1791,7 +1829,10 @@ pub(super) fn beside_date(value: &mut EvalValue<'_>) {
 
 /// Next to a constant number that is no date, a date is a number.
 pub(super) fn beside_no_date(date: &mut EvalValue<'_>, constant: &EvalValue<'_>) {
-    if matches!(date, EvalValue::Date(_) | EvalValue::DateTime(_)) && is_no_moment(constant) {
+    if matches!(date, EvalValue::Date(_) | EvalValue::DateTime(_))
+        && !matches!(constant, EvalValue::Year(_))
+        && is_no_moment(constant)
+    {
         *date = temporal_number(date);
     }
 }

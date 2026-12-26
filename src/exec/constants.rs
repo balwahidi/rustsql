@@ -535,7 +535,8 @@ pub(super) fn result_as_number(
     if matches!(
         value,
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
-    ) && choices::is_number_beside(other, number, expr)
+    ) && !matches!(number, EvalValue::Year(_))
+        && choices::is_number_beside(other, number, expr)
         && !matches!(
             selected_constant(expr).unwrap_or(expr).kind,
             ExprKind::Column { .. } | ExprKind::Placeholder(_)

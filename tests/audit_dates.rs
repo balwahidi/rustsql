@@ -1019,3 +1019,39 @@ fn a_number_column_takes_a_date_that_a_function_chose_as_its_text() {
         ("SELECT n, f FROM t", "2024|2024"),
     ]);
 }
+
+/// A date is after a year from the first of January of that year on, and never equal to a column
+/// of it. A constant date next to a `YEAR` column is its year.
+#[test]
+fn a_date_compares_with_a_year_as_with_the_day_before_it() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, y YEAR, d DATE, dt DATETIME, KEY k(y), KEY kd(d))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,2024,'2024-01-05','2024-01-05 10:00:00'),(2,1969,'1969-01-05','2000-01-01 00:00:00'),(3,2025,'2024-01-05','2024-01-01 00:00:00'),(4,2023,'2025-01-05',NULL)",
+            "OK 4",
+        ),
+        ("SELECT id FROM t WHERE y = DATE '2024-01-05'", "1"),
+        ("SELECT id FROM t WHERE y > DATE '2024-01-05'", "3"),
+        (
+            "SELECT id FROM t WHERE y >= TIMESTAMP '2024-01-05 00:00:00' ORDER BY id",
+            "1;3",
+        ),
+        ("SELECT id FROM t WHERE d < y", "3"),
+        (
+            "SELECT id FROM t WHERE d > CAST(2024 AS YEAR) ORDER BY id",
+            "1;3;4",
+        ),
+        ("SELECT id FROM t WHERE dt <= y", "3"),
+        (
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.d > b.y WHERE a.id = 1 ORDER BY 1,2",
+            "1|1;1|2;1|4",
+        ),
+        (
+            "SELECT id, IF(1,d,d) > y, d > IF(1,y,y) FROM t ORDER BY id",
+            "1|1|1;2|1|1;3|0|0;4|1|1",
+        ),
+    ]);
+}
