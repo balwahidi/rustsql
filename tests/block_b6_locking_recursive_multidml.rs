@@ -795,10 +795,16 @@ fn run_multi_dml_suite(s: &mut Session) {
     );
 
     // DELETE parent + child together under ON DELETE RESTRICT succeeds when ALL children of that
-    // parent are included, and triggers ON DELETE CASCADE on audit_log!
-    let (_, _, del_aff) = exec_ok(
+    // parent are included and the join reads them first, and triggers ON DELETE CASCADE on
+    // audit_log! As in MySQL the parent row, which its key finds, goes first in the other order.
+    assert_err_code(
         s,
         "DELETE d, e FROM dept d JOIN emp e ON d.id = e.dept_id WHERE d.id = 200",
+        1451,
+    );
+    let (_, _, del_aff) = exec_ok(
+        s,
+        "DELETE d, e FROM emp e JOIN dept d ON d.id = e.dept_id WHERE d.id = 200",
     );
     assert_eq!(del_aff, 2); // 1 dept + 1 emp (audit_log cascade not counted in affected_rows)
     assert_eq!(

@@ -17,6 +17,8 @@ pub(super) enum NewRows<'s, 'a> {
     Values(std::slice::Iter<'s, Vec<Expr<'a>>>, Option<RowTarget>),
     /// The rows of a query, and values that are computed from them.
     Late(std::vec::IntoIter<Vec<Value>>, LateValues),
+    /// The rows of a query that the foreign keys can change before it is their turn.
+    Live(live_reads::LiveRows),
 }
 
 /// Values of a select list that read user variables.
@@ -35,6 +37,7 @@ impl NewRows<'_, '_> {
         match self {
             Self::Given(rows) | Self::Late(rows, _) => rows.len(),
             Self::Values(rows, _) => rows.len(),
+            Self::Live(rows) => rows.len(),
         }
     }
 }
@@ -321,6 +324,24 @@ impl Session {
         Ok(NewRows::Late(rows, late))
     }
 
+    /// The rows of the query of a `REPLACE` or upsert into `targets`, which are read one by one.
+    pub(super) fn query_live_rows<'s, 'a>(
+        &mut self,
+        query: &QueryBody<'_>,
+        params: &[Value],
+        targets: &[usize],
+    ) -> Result<NewRows<'s, 'a>, SqlError> {
+        let QueryOutput::Rows { columns, .. } =
+            self.read_and_lock(|sess| sess.exec_latest_query_body(query, params))?
+        else {
+            unreachable!("QueryBody always returns Rows");
+        };
+        if columns.len() != targets.len() {
+            return Err(SqlError::column_count_mismatch(1));
+        }
+        Ok(NewRows::Live(self.live_rows(query, params)?))
+    }
+
     /// Computes a late value for the row `given`, which is stored in `column`.
     fn eval_late_value(
         &mut self,
@@ -389,6 +410,7 @@ impl Session {
     }
 
     /// The next row, with values for the columns `targets`. `row_num` is its number in errors.
+    /// `None` for a row of a query that is gone by now.
     pub(super) fn next_new_row(
         &mut self,
         rows: &mut NewRows<'_, '_>,
@@ -401,6 +423,7 @@ impl Session {
         let bound;
         let exprs = match rows {
             NewRows::Given(rows) => return Ok(rows.next()),
+            NewRows::Live(rows) => return rows.next(self, schema, targets),
             NewRows::Late(rows, late) => {
                 let Some(mut row) = rows.next() else {
                     return Ok(None);

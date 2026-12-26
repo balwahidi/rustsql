@@ -238,7 +238,7 @@ impl Session {
         any_part(expr, &reads_row)
     }
 
-    fn reads_outer_columns(&self, subquery: &Expr<'_>) -> bool {
+    pub(super) fn reads_outer_columns(&self, subquery: &Expr<'_>) -> bool {
         let mut found = false;
         let mut note = |name: &mut Expr<'_>, _| {
             found |= matches!(name.kind, ExprKind::Column { .. });
