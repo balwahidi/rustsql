@@ -113,7 +113,8 @@ report and notes on how the code works are in `docs/audit/`.
   `INSERT ... SELECT` are computed before the first trigger, as in MySQL: if the target is read, with
   `SQL_BUFFER_RESULT`, `DISTINCT`, a join with `ORDER BY`, `GROUP BY` without an index for it,
   `ORDER BY RAND()` and most windows. Where that depends on MySQL's plan they are computed first.
-  Values that read no row follow the triggers.
+  Values that read no row follow the triggers, subqueries among them. `src/session/var_rows.rs`
+  rewrites the query for what runs row by row besides the select list.
 - **Outdated plans.** A write whose definitions changed before it held its locks runs again with all
   locks taken first (`run_with_locked_definitions`), and starts over only if the plan of its own
   tables changed. A statement never takes `L0` twice; use `read_schema`.

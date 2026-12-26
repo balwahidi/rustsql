@@ -501,26 +501,26 @@ impl Session {
                     return Ok(None);
                 };
                 let given = row.split_off(late.width);
+                let columns = &late.given;
+                // MySQL makes a derived table that runs once before it computes the first row.
+                for (index, value) in &mut late.values {
+                    if let LateValue::Once(value, made @ None) = value {
+                        let column = &schema.columns[targets[*index]];
+                        *made = Some(self.eval_late_value(value, columns, &given, params, column)?);
+                    }
+                }
                 for assignment in &late.replayed {
                     let ctx = self.make_eval_ctx();
                     let scope = single_table_scope(&late.given, Some(GIVEN), ctx);
                     eval_scoped_expr(assignment, &scope, &given, ctx, params, "field list")?;
                 }
-                let columns = &late.given;
                 for (index, value) in &mut late.values {
                     let column = &schema.columns[targets[*index]];
                     row[*index] = match value {
                         LateValue::Computed(value) => {
                             self.eval_late_value(value, columns, &given, params, column)?
                         }
-                        LateValue::Once(value, made) => {
-                            if made.is_none() {
-                                *made = Some(
-                                    self.eval_late_value(value, columns, &given, params, column)?,
-                                );
-                            }
-                            made.clone().unwrap_or(Value::Null)
-                        }
+                        LateValue::Once(_, made) => made.clone().unwrap_or(Value::Null),
                         LateValue::Reassigned(name) => {
                             let ctx = self.make_eval_ctx();
                             ctx.set_user_var(name, row[*index].clone(), None)?;

@@ -43,6 +43,10 @@ fn a_derived_table_in_a_subquery_is_made_again_only_for_a_row_that_it_reads() {
         A: INSERT INTO t (src,val,w) SELECT a, (SELECT z.w FROM (SELECT @v := @v + 100 AS w) z), @v FROM s -> 3
         A: SELECT src,val,w,@v FROM t -> 1,110,110,410; 2,110,210,410; 3,110,310,410
         A: DELETE FROM t -> 3
+        A: SET @v = 10 -> 0
+        A: INSERT INTO t (src,val,w) SELECT a, @v, (SELECT z.w FROM (SELECT @v := 500 AS w) z) FROM s -> 3
+        A: SELECT src,val,w,@v FROM t -> 1,500,500,800; 2,600,500,800; 3,700,500,800
+        A: DELETE FROM t -> 3
         "#,
     );
 }
