@@ -4,6 +4,8 @@
 //! a workload and how to run longer.
 #![cfg(unix)]
 
+#[path = "power_loss/archive.rs"]
+mod archive;
 #[path = "power_loss/backup.rs"]
 mod backup;
 #[path = "power_loss/disk_model.rs"]
@@ -78,4 +80,9 @@ fn backup() {
 #[test]
 fn restore() {
     assert_no_loss(&restore::RESTORE);
+}
+
+#[test]
+fn archive() {
+    assert_no_loss(&archive::ARCHIVE);
 }

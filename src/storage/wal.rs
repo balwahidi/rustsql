@@ -4721,7 +4721,8 @@ pub fn list_archived_segments(
 
 /// Comprehensively verifies every segment in `archive_dir`:
 /// - Strictly read-only (ignores generations covered by an interrupted `.prune-in-progress` marker).
-/// - Ensures every `.wal` has a matching `.meta.json` and vice versa.
+/// - Ensures every `.wal` has a matching `.meta.json` and vice versa, but for a newest `.wal`
+///   whose archiving did not finish, which it leaves out.
 /// - Recomputes SHA-256 of every archived `.wal` and checks exact match against `.meta.json`.
 /// - Runs `inspect_wal_bytes` on every segment to verify header + frame CRCs + LSN monotonicity.
 /// - Checks strict generation, cross-segment LSN, and cross-segment timeline consistency.
@@ -4754,6 +4755,16 @@ pub fn verify_wal_archive(archive_dir: &Path) -> Result<WalArchiveReport, Storag
             }
             meta_gens.insert(wal_gen, entry.path());
         }
+    }
+
+    // A segment gets its sidecar after it has its name. A crash between the two leaves the newest
+    // segment without one: that log is not archived yet, and the database writes the sidecar at
+    // its next start. Until then, and if that disk is lost, the archive is what it was before.
+    if let Some((&newest, _)) = wal_gens.last_key_value()
+        && meta_gens.keys().all(|&wal_gen| wal_gen < newest)
+        && !meta_gens.contains_key(&newest)
+    {
+        wal_gens.remove(&newest);
     }
 
     for &wal_gen in wal_gens.keys() {

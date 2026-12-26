@@ -295,6 +295,9 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     })
 }
 
+/// The start of the name of a fact that may be there early, see [`Expected::check`].
+pub const AT_LEAST: &str = "at least: ";
+
 /// What the ledger allows after a cut.
 struct Expected<'a> {
     state: State,
@@ -330,7 +333,9 @@ impl<'a> Expected<'a> {
         }
     }
 
-    /// Every confirmed step is there, and each step in flight wholly or not at all.
+    /// Every confirmed step is there, and each step in flight wholly or not at all. A fact
+    /// whose name begins with [`AT_LEAST`] may also be there before anything said so: what is
+    /// kept can be ahead of what was confirmed.
     fn check(&self, found: &State) -> Result<(), String> {
         let mut state = self.state.clone();
         for change in &self.in_flight {
@@ -339,6 +344,11 @@ impl<'a> Expected<'a> {
                 .all(|(key, value)| found.get(key) == value.as_ref());
             if done {
                 apply(&mut state, change);
+            }
+        }
+        for (key, value) in found {
+            if key.starts_with(AT_LEAST) && !state.contains_key(key) {
+                state.insert(key.clone(), value.clone());
             }
         }
         if state == *found {
