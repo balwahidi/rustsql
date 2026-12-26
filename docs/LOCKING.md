@@ -43,6 +43,7 @@ One mutex, as before; it is a leaf (nothing else is locked while it is held).
   came in order are only checked) and has its smallest and largest key and its highest statement number noted, so that a search or an undo skips it. A range request looks into the runs of the *other* transactions of the
   table and asks the hash map whether what it finds is still held. Each key carries the number of the statement that added it, so that undoing one is a filter.
   Keys that were given back stay until half of the runs is dead; then they are compacted.
+- **Touched entries** are also in a hash map from the entry to its owners and how often they touched it, so that a point request never searches the runs of others.
 - **Ranges** per index and transaction: three sets of disjoint, sorted intervals (`gap`, `S`, `X`), merged where they touch
   or overlap. Whether a key is covered is one binary search per transaction that holds ranges on that index.
 - Per table the keys that have a queue, sorted, the inserts that wait, and the claim of a bulk load.
@@ -58,9 +59,10 @@ A table without ranges costs a statement that takes none one check of an empty m
   each entry that goes away, against entry locks and `S`/`X` ranges. If all of it is free, the locks are taken and the
   touched entries recorded *in the same critical section*: either the scan sees the entry or the writer sees the range.
   If anything is not, **what this request has added is given up before it waits**, and all is checked again afterwards. What the transaction held before stays, such as the row that
-  an `UPDATE` changes. Duplicates are looked for before ranges are waited for, and before the wait for the row that a `REPLACE` or an upsert met the new keys are given up as well.
-  A key that a queue has granted to a request whose new check fails is released like any other, so that the next waiter wakes. All waits for one row share one deadline (1205). The lock of a new row is always
-  recorded, also under an own range. Rows of a statement are written one after the other. Waiting for ranges, a write blocks nobody.
+  an `UPDATE` changes. Duplicates are looked for before ranges are waited for, and before the wait for the row that any insert met the new keys are given up as well.
+  An `X` lock that was made from a touched entry goes with the last touch.
+  A key that a queue has granted to a request whose new check fails is released like any other, so that the next waiter wakes. All waits for one row share one deadline (1205). The lock of a new row, and of each row that is written, is always
+  recorded, also under an own range: the next holder has to learn of the commit that gave it up (see *Early lock release*). Rows of a statement are written one after the other. Waiting for ranges, a write blocks nobody.
 - **Scan** of one index: the bounds of the predicate, the extension to the neighbours `p` and `n`, the keys that the caller
   read inside (up to 10,000, else "unknown"), `S`/`X`, with or without gaps, and what to do with a conflict (wait, fail, skip). It goes through the bounds in
   order up to the first key that conflicts: held or touched by another transaction, or read by the caller and inside a foreign `S`/`X` range ("unknown": any overlap). All before that key
@@ -68,7 +70,9 @@ A table without ranges costs a statement that takes none one check of an empty m
   request (a touched entry first becomes a real `X` lock of its owner; the mode that he held before is noted, and an undo of his statement restores it). In a secondary index the
   row lock follows the entry before the next entry is looked at. The gap of the extension never waits: it ends at the first key that
   another transaction has added. Where the neighbour `n` is locked itself (see the table below), the scan waits for it like for any key. A scan that had to wait returns as soon as it has the key. With `SKIP LOCKED` `(previous key, skipped key]` is left out of the range.
-- All of them wait for a foreign claim of the table.
+  **Where a conflicting foreign `S`/`X` range lies, the new range gets only the gap**, and the keys that the caller named are locked one by one: there may be a row that he has not read yet and the other one has locked.
+  He finds it when he reads again, and then has to ask for it.
+- All of them wait for a foreign claim of the table. Only a gap that an undo or a missing row leaves does not; the loader knows the key itself from the list that the claim gave him.
 
 Without gaps (`READ COMMITTED`) the scan does the same, but keeps only locks on keys, not the range.
 
