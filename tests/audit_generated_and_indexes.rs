@@ -220,3 +220,115 @@ fn a_dump_keeps_the_collation_of_each_index_of_a_table() {
         assert_eq!(insert("z", "zz"), Ok(()), "{table}");
     }
 }
+
+/// A `TIME` that is read as a date is that time of today, so the key that a row got on one day is not
+/// the value that a query computes on another. Such an index is not read. The rows expected here are
+/// those of MySQL 8.4.10 without the indexes; with them it finds rows by the day they were written.
+#[test]
+fn indexes_that_read_a_time_as_a_date_are_not_read() {
+    const EXPRESSIONS: [&str; 8] = [
+        "CAST(tm AS DATETIME)",
+        "CAST(LEAST(d, tm) AS DATETIME)",
+        "CAST(COALESCE(tm, d) AS DATETIME)",
+        "DATE(IF(id > 0, tm, d))",
+        "tm + INTERVAL 1 DAY",
+        "DATE(tm)",
+        "TO_DAYS(tm)",
+        "COALESCE(dt, tm)",
+    ];
+    let march_1 = "SET timestamp = 1709294400";
+    let march_5 = "SET timestamp = 1709640000";
+    let run = |client: &mut Client, on_disk: bool| {
+        let mut columns = String::from("id INT PRIMARY KEY, d DATE, dt DATETIME, tm TIME, x INT");
+        for (at, expression) in EXPRESSIONS.iter().enumerate() {
+            write!(columns, ", KEY k{at} (({expression}))").unwrap();
+        }
+        let setup = [
+            march_1.to_owned(),
+            format!("CREATE TABLE t ({columns})"),
+            "ALTER TABLE t ADD v DATETIME AS (CAST(tm AS DATETIME)) VIRTUAL, ADD KEY (v)"
+                .to_owned(),
+            "ALTER TABLE t ADD s DATETIME AS (tm) STORED, ADD KEY (s)".to_owned(),
+            "INSERT INTO t (id, d, dt, tm, x) VALUES (1, '2027-01-06', NULL, '10:00:00', 0)"
+                .to_owned(),
+            march_5.to_owned(),
+        ];
+        for sql in setup {
+            client.ok(&sql);
+        }
+        for (expression, value) in EXPRESSIONS.iter().zip([
+            "2024-03-05 10:00:00",
+            "2024-03-05 10:00:00",
+            "2024-03-05 10:00:00",
+            "2024-03-05",
+            "2024-03-06 10:00:00",
+            "2024-03-05",
+            "739315",
+            "2024-03-05 10:00:00",
+        ]) {
+            let sql = format!("SELECT id FROM t WHERE {expression} = '{value}'");
+            assert_eq!(answer(client, &sql), ["= 1"], "{sql}");
+        }
+        let check = |client: &mut Client, sql: &str, expected: &[&str]| {
+            assert_eq!(answer(client, sql), expected, "{sql}");
+        };
+        // Without a data directory a `VIRTUAL` column keeps the value that it was written with.
+        if on_disk {
+            check(
+                client,
+                "SELECT id FROM t WHERE v = '2024-03-05 10:00:00'",
+                &["= 1"],
+            );
+            check(
+                client,
+                "SELECT id FROM t WHERE v = '2024-03-01 10:00:00'",
+                &[],
+            );
+        }
+        // A `STORED` column keeps the day on which it was written.
+        client.ok("UPDATE t SET x = 1");
+        check(
+            client,
+            "SELECT s FROM t WHERE s = '2024-03-01 10:00:00'",
+            &["= 2024-03-01 10:00:00"],
+        );
+        // The entries of the row are found again on another day.
+        client.ok("UPDATE t SET tm = '11:00:00'");
+        check(
+            client,
+            "CHECK TABLE t",
+            &["= appdb.t | check | status | OK"],
+        );
+        client.ok("DELETE FROM t");
+        check(
+            client,
+            "CHECK TABLE t",
+            &["= appdb.t | check | status | OK"],
+        );
+        // A unique index tells two rows apart, whatever the day. MySQL takes the second one.
+        client.ok("CREATE TABLE u (tm TIME, UNIQUE KEY k ((CAST(tm AS DATETIME))))");
+        client.ok(march_1);
+        client.ok("INSERT INTO u VALUES ('10:00:00')");
+        client.ok(march_5);
+        let again = answer(client, "INSERT INTO u VALUES ('10:00:00')");
+        assert!(again[0].starts_with("! 1062"), "{again:?}");
+        // Times alone stay times, and their index is read.
+        client.ok("CREATE TABLE h (tm TIME, KEY k ((tm + INTERVAL 1 HOUR)))");
+        client.ok("INSERT INTO h VALUES ('10:00:00')");
+        client.ok(march_1);
+        check(
+            client,
+            "SELECT tm FROM h WHERE tm + INTERVAL 1 HOUR = '11:00:00'",
+            &["= 10:00:00"],
+        );
+        client.ok("UPDATE h SET tm = '12:00:00'");
+        check(
+            client,
+            "CHECK TABLE h",
+            &["= appdb.h | check | status | OK"],
+        );
+    };
+    run(&mut connect(&start(None)), false);
+    let dir = TempDir::new("times_as_dates");
+    run(&mut connect(&start(Some(&dir))), true);
+}

@@ -1,6 +1,7 @@
 // Random statements with dates, times, years, numbers and strings next to each other, against
 // MySQL and two builds of RustSQL: a difference that only the new build has was added by it.
-// node datefuzz.cjs --port 34100 [--old 34102] [--seed 1] [--count 4000] [--out file.jsonl]
+// node datefuzz.cjs --port 34100 [--old 34102] [--seed 1] [--count 4000] [--out file.jsonl] [--plain | --prepared]
+// --plain makes no parameters, --prepared makes only prepared statements with at least one parameter.
 // 'MySQL differs': MySQL gives another answer to the same statement on the table with or without
 // indexes, and that one is ours. 'format': the values are equal but written with other digits.
 // 'day stored': MySQL stores a DATE column in a BIGINT with the time 000000, an expression without.
@@ -9,8 +10,11 @@ const mysql = require('./typed.cjs');
 const fs = require('fs');
 const args = process.argv.slice(2);
 const opt = (n, d) => { const i = args.indexOf(n); return i < 0 ? d : args[i + 1]; };
+// --plain: no statement has parameters.
+const PLAIN = args.includes('--plain');
 const PORT = +opt('--port', 34100), OLD = +opt('--old', 0), COUNT = +opt('--count', 4000);
 let seed = +opt('--seed', 1);
+const PREPARED = args.includes('--prepared');
 const FIRST = seed, OUT = opt('--out', `datefuzz_${PORT}_${seed}.jsonl`);
 const R = () => { seed = (seed + 0x6d2b79f5) | 0; let x = Math.imul(seed ^ (seed >>> 15), 1 | seed); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
 const N = (n) => Math.floor(R() * n);
@@ -199,8 +203,12 @@ const onTable = (sql, t) => sql && sql.replace(/\b(FROM|UPDATE|JOIN) ti?\b/g, `$
   let rows;
   for (let k = 0; k < COUNT; k++) {
     if (k % 400 === 0) rows = await load();
-    const g = statement(), prepared = chance(0.45);
-    const st = { ...render(g.sql, prepared), check: g.check, ordered: g.ordered };
+    let g, st;
+    do {
+      g = statement();
+      const prepared = (chance(0.45) || PREPARED) && !PLAIN;
+      st = { ...render(g.sql, prepared), check: g.check, ordered: g.ordered };
+    } while (PREPARED && !st.values.length);
     const view = g.view && render(g.view, false).sql;
     const got = (await Promise.all(conns.map((c) => run(c, st, view)))).map((r) => (typeof r === 'string' ? r : JSON.stringify(r)));
     done++;

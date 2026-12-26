@@ -328,6 +328,15 @@ impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
             }
             None => self.row().value(&self.args[i], self.subq.as_deref_mut())?,
         };
+        // A function of times reads no time in a `NULLIF` of a date, only its digits.
+        let value = match value {
+            EvalValue::Date(_)
+                if datetime::reads_times(self.name) && choices::is_typed_as_text(&self.args[i]) =>
+            {
+                convert::temporal_number(&value)
+            }
+            value => value,
+        };
         self.count(value)
     }
 
@@ -544,6 +553,7 @@ impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
         arg_types(
             self.args,
             self.scope,
+            self.aliases,
             subq.map(|sq| &*sq.store),
             outer.map(OuterScope::Ctx).as_ref(),
             subq.and_then(|sq| sq.ctes),

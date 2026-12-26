@@ -11,8 +11,8 @@ use crate::catalog::ColumnDef;
 use crate::collation::Collation;
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::types::{
-    ColumnType, DecimalVal, format_date, format_datetime, format_time, normalize_f64,
-    parse_time_str, ymd_to_days, ymdhms_us_to_datetime,
+    ColumnType, DecimalVal, days_to_ymd, format_date, format_datetime, format_time,
+    format_time_fsp, normalize_f64, parse_time_str, ymd_to_days, ymdhms_us_to_datetime,
 };
 
 use super::{EvalCtx, EvalValue, TriBool, compare_eval_values_collated, compare_u64_f64};
@@ -342,6 +342,8 @@ pub(super) struct Moment {
     pub micros: i64,
     /// Whether characters were left over.
     pub truncated: bool,
+    /// Whether a time of day is written.
+    pub has_time: bool,
 }
 
 /// What a date is read for.
@@ -524,6 +526,7 @@ fn read_moment(raw: &str, reading: Reading) -> Option<Moment> {
     Some(Moment {
         micros: value,
         truncated,
+        has_time,
     })
 }
 
@@ -692,6 +695,11 @@ fn moment_at(number: &EvalValue<'_>) -> Option<i64> {
 }
 
 /// The date that a number stands for.
+/// The place among dates of a number that is a date, also with a zero month or day.
+pub(super) fn place_of_number(number: &EvalValue<'_>) -> Option<i64> {
+    moment_at(number)
+}
+
 fn exact_moment(number: &EvalValue<'_>) -> Option<i64> {
     moment_from(number, Reading::Value)
 }
@@ -725,6 +733,8 @@ pub(super) fn has_digits_to_round(column: ColumnType, value: &EvalValue<'_>) -> 
     );
     match value {
         EvalValue::Text(text) => is_time && text.contains('.'),
+        // Next to a `TIME` column a constant date is its time of day.
+        EvalValue::Date(_) | EvalValue::DateTime(_) => is_time,
         EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
             (is_time || is_date) && double(value).is_some_and(|n| n.fract() != 0.0)
         }
@@ -741,9 +751,13 @@ pub(super) fn rounded(
 ) -> Option<EvalValue<'static>> {
     use super::functions::datetime::round_to;
     if column == ColumnType::Time {
-        let micros = match string_of(value) {
-            Some(text) => parse_time_str(&text).ok()?,
-            None => time_of_number(double(value)?)?,
+        let micros = match value {
+            EvalValue::Date(_) => 0,
+            EvalValue::DateTime(micros) => micros.rem_euclid(MICROS_PER_DAY),
+            value => match string_of(value) {
+                Some(text) => time_of_text(&text)?,
+                None => time_of_number(double(value)?)?,
+            },
         };
         return Some(EvalValue::Time(round_to(micros, fsp)));
     }
@@ -769,6 +783,28 @@ pub(super) fn rounded(
 /// Whether a value is a number that is no date. `0` is the zero date, which is before every date.
 pub(super) fn is_no_moment(value: &EvalValue<'_>) -> bool {
     is_plain_number(value) && double(value) != Some(0.0) && moment_at(value).is_none()
+}
+
+/// Whether a statement that writes rows in strict mode refuses a number that is compared with a
+/// date column: it is no date, or a date with a fraction. A `TIMESTAMP` also refuses a zero month
+/// or day.
+pub(super) fn is_wrong_for_column(value: &EvalValue<'_>, is_timestamp: bool) -> bool {
+    let Some(number) = double(value).filter(|n| is_plain_number(value) && *n != 0.0) else {
+        return false;
+    };
+    let reading = match is_timestamp {
+        true => Reading::Value,
+        false => Reading::Place,
+    };
+    moment_from(value, reading).is_none() || number < 101_000_000.0 && number.fract() != 0.0
+}
+
+/// The whole part of a number that is a date without a time of day and has a fraction, which is
+/// no date.
+pub(super) fn whole_of_date_with_fraction(value: &EvalValue<'_>) -> Option<EvalValue<'static>> {
+    let number = double(value).filter(|_| is_plain_number(value))?;
+    ((101.0..101_000_000.0).contains(&number) && number.fract() != 0.0)
+        .then(|| EvalValue::Int(number.trunc() as i128))
 }
 
 /// Whether a number has more digits than a date without a time of day.
@@ -805,7 +841,7 @@ pub(super) fn whole_beside_integer(
 }
 
 /// The place of what is no date, before all dates.
-const NO_MOMENT: i64 = i64::MIN;
+pub(super) const NO_MOMENT: i64 = i64::MIN;
 
 /// Whether a place among dates is that of a date itself, and not that of one with a zero month or
 /// day.
@@ -910,18 +946,10 @@ fn time_other(
     span: Span,
 ) -> Result<Option<Ordering>, SqlError> {
     if let Some(text) = text_next_to_temporal(other) {
-        if let Ok(parsed) = parse_time_str(&text) {
+        if let Some(parsed) = time_of_text(&text) {
             return Ok(Some(time.cmp(&parsed)));
         }
         truncated(ctx, format!("Incorrect time value: '{text}'"), span)?;
-        // The digits that the string starts with, as in a date written for a time.
-        let digits = number_prefix(&text);
-        if digits.rest
-            && let Some(parsed) = time_of_number(digits.value.abs().trunc())
-            && !digits.digits.is_empty()
-        {
-            return Ok(Some(time.cmp(&parsed)));
-        }
         return Ok(Some(collation.cmp_str(&format_time(time), &text)));
     }
     // Next to a number a `TIME` is the number that its digits spell.
@@ -931,6 +959,23 @@ fn time_other(
         let own = double(&temporal_number(&EvalValue::Time(time)))?;
         Some(total(own, n))
     }))
+}
+
+/// The time that a string next to a `TIME` stands for. `None` if MySQL does not read all of it,
+/// which leaves the comparison to the texts.
+pub(super) fn time_of_text(text: &str) -> Option<i64> {
+    crate::temporal::parse_time(text)
+        .filter(|time| !time.truncated)
+        .map(|time| time.micros)
+}
+
+/// A parameter next to a `TIME` column is read as `CAST` reads it, as far as it goes.
+pub(super) fn time_parameter(value: &mut EvalValue<'_>) {
+    if let EvalValue::Text(text) = value
+        && let Some(time) = crate::temporal::parse_time(text)
+    {
+        *value = EvalValue::Time(time.micros);
+    }
 }
 
 /// The order of `l` against `r` when `l` decides how they compare.
@@ -966,6 +1011,27 @@ fn label_order(bytes: &EvalValue<'_>, other: &EvalValue<'_>) -> Option<Ordering>
     }
 }
 
+/// A date next to a `YEAR` compares with `YYYY-00-00`, the day before the first of that year.
+fn year_order(date: &EvalValue<'_>, year: &EvalValue<'_>) -> Option<Ordering> {
+    let (own, EvalValue::Year(year)) = (year_of_date(date)?, year) else {
+        return None;
+    };
+    Some(match *year == 0 || own >= i32::from(*year) {
+        true => Ordering::Greater,
+        false => Ordering::Less,
+    })
+}
+
+/// The year of a date or of a date and time.
+fn year_of_date(value: &EvalValue<'_>) -> Option<i32> {
+    let days = match value {
+        EvalValue::Date(days) => *days,
+        EvalValue::DateTime(micros) => micros.div_euclid(MICROS_PER_DAY) as i32,
+        _ => return None,
+    };
+    Some(days_to_ymd(days).0)
+}
+
 /// How values of different types compare. `None` if MySQL has no rule for the pair.
 pub(super) fn mixed_order(
     l: &EvalValue<'_>,
@@ -974,6 +1040,12 @@ pub(super) fn mixed_order(
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<Option<Ordering>, SqlError> {
+    if let Some(order) = year_order(l, r) {
+        return Ok(Some(order));
+    }
+    if let Some(order) = year_order(r, l) {
+        return Ok(Some(order.reverse()));
+    }
     if let Some(order) = ordered(l, r, collation, ctx, span)? {
         return Ok(Some(order));
     }
@@ -1030,6 +1102,8 @@ pub(super) fn numeric_operand<'a>(
 /// `2024-01-02 03:04:05` as the number `20240102030405`, with its fraction.
 pub(super) fn temporal_number(value: &EvalValue<'_>) -> EvalValue<'static> {
     let text = match value {
+        // The zero date.
+        EvalValue::DateTime(NO_MOMENT) => return EvalValue::Int(0),
         EvalValue::Date(days) => format_date(*days),
         EvalValue::DateTime(micros) => format_datetime(*micros),
         EvalValue::Time(micros) => format_time(*micros),
@@ -1111,7 +1185,9 @@ pub(super) fn for_time_column<'a>(
             EvalValue::DateTime(now - now.rem_euclid(MICROS_PER_DAY) + time)
         }
         other => {
-            let Some(us) = stored_moment(&other) else {
+            // A date with a fraction is left for the column to refuse.
+            let whole = whole_of_date_with_fraction(&other).is_none();
+            let Some(us) = stored_moment(&other).filter(|_| whole) else {
                 return other;
             };
             if col.col_type == ColumnType::Time || has_time(us) {
@@ -1215,12 +1291,28 @@ pub(super) fn for_column(col: ColumnType, value: &EvalValue<'_>, strict: bool) -
 pub(super) fn is_literal_of(col: ColumnType, item: &Expr<'_>) -> bool {
     let value = match &item.kind {
         ExprKind::StrLit(text) => EvalValue::Text(Cow::Borrowed(text)),
+        // Next to a `TIME` a hexadecimal literal is the string of its bytes.
+        ExprKind::HexLit(bytes) | ExprKind::BitLit(bytes) if col == ColumnType::Time => {
+            EvalValue::Text(Cow::Owned(String::from_utf8_lossy(bytes).into_owned()))
+        }
         ExprKind::IntLit(number) => EvalValue::Int(*number),
+        ExprKind::BoolLit(truth) => EvalValue::Int(i128::from(*truth)),
         ExprKind::DecLit(number) => EvalValue::Text(Cow::Borrowed(number)),
-        ExprKind::UnaryNeg(_) => return true,
+        // A negative number is a time but no date.
+        ExprKind::UnaryNeg(_) => return col == ColumnType::Time,
         _ => return false,
     };
+    let is_date = matches!(
+        col,
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+    );
     match (&item.kind, value) {
+        (ExprKind::DecLit(_), EvalValue::Text(digits)) if is_date => {
+            digits.parse().is_ok_and(is_date_number)
+        }
+        (ExprKind::IntLit(_) | ExprKind::BoolLit(_), value) if is_date => {
+            double(&value).is_some_and(is_date_number)
+        }
         (ExprKind::DecLit(_), EvalValue::Text(digits)) => {
             let whole = digits.split('.').next().unwrap_or_default();
             whole
@@ -1231,11 +1323,38 @@ pub(super) fn is_literal_of(col: ColumnType, item: &Expr<'_>) -> bool {
     }
 }
 
+/// Whether a number is a date to MySQL, also one with a zero month or day.
+fn is_date_number(number: f64) -> bool {
+    let number = number.trunc();
+    // Between `YYMMDD` and `YYYYMMDD` it is a date of a year before 1000.
+    if (991_232.0..10_000_101.0).contains(&number) {
+        return number % 10_000.0 < 1300.0 && number % 100.0 < 32.0;
+    }
+    number == 0.0 || number > 0.0 && moment_at(&EvalValue::Float(number)).is_some()
+}
+
 /// The value that stands for a constant next to a column, and whether all of it was read. `None`
 /// and complete means that no conversion applies.
 fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'static>>, bool) {
     let text = string_of(value);
     let none = (None, true);
+    // Next to a number column a date or time is the number that its digits spell.
+    let is_temporal = matches!(
+        value,
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
+    );
+    let is_numeric = col.is_integer()
+        || matches!(
+            col,
+            ColumnType::Float | ColumnType::Double | ColumnType::Decimal { .. }
+        );
+    if is_temporal && is_numeric {
+        let number = match temporal_number(value) {
+            EvalValue::Decimal(number) if col.is_integer() => EvalValue::Float(number.to_f64()),
+            number => number.into_owned(),
+        };
+        return (Some(number), true);
+    }
     match col {
         ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
             if let Some(text) = text {
@@ -1259,9 +1378,9 @@ fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'stati
         }
         ColumnType::Time => {
             if let Some(text) = text {
-                return match parse_time_str(&text) {
-                    Ok(time) => (Some(EvalValue::Time(time)), true),
-                    Err(_) => (None, false),
+                return match time_of_text(&text) {
+                    Some(time) => (Some(EvalValue::Time(time)), true),
+                    None => (None, false),
                 };
             }
             match value {
@@ -1274,6 +1393,14 @@ fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'stati
             }
         }
         ColumnType::Year => {
+            // A date is its year, a time that of today.
+            let moment = match value {
+                EvalValue::Time(_) => Some(EvalValue::DateTime(crate::stmt_env::get().now_us)),
+                _ => None,
+            };
+            if let Some(year) = year_of_date(moment.as_ref().unwrap_or(value)) {
+                return (Some(EvalValue::Year(year as u16)), true);
+            }
             let (n, complete) = match &text {
                 Some(text) => {
                     let prefix = number_prefix(text);
@@ -1370,7 +1497,7 @@ pub(super) fn invalid_temporal(
         EvalValue::DateTime(_) => "DATETIME",
         _ => return Ok(()),
     };
-    match string_of(constant) {
+    match numeric_text(constant) {
         Some(text) if compared_moment(&text).is_none() => Err(SqlError::new(
             ErrorCategory::TypeError,
             1525,
@@ -1522,6 +1649,8 @@ pub(super) fn bounds_of_column(
     stored: &EvalValue<'_>,
     bounds: [(&Expr<'_>, &EvalValue<'_>); 2],
     is_of_moments: impl Fn(&Expr<'_>) -> bool,
+    null_type: impl Fn(&Expr<'_>) -> Option<ColumnType>,
+    is_timestamp: bool,
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<Bounds, SqlError> {
@@ -1541,14 +1670,24 @@ pub(super) fn bounds_of_column(
     };
     let is_time = matches!(stored, EvalValue::Time(_));
     let is_operand = |(expr, _): (&Expr<'_>, &EvalValue<'_>)| !super::constants::is_constant(expr);
-    if (bounds.into_iter()).any(|bound| {
-        is_operand(bound)
-            && (matches!(bound.0.kind, ExprKind::Placeholder(_))
-                || matches!(bound.1, EvalValue::Null))
-    }) {
+    if (bounds.into_iter())
+        .any(|bound| is_operand(bound) && matches!(bound.0.kind, ExprKind::Placeholder(_)))
+    {
         return Ok(Bounds::Unread);
     }
-    let has_number = bounds.into_iter().any(is_number);
+    // A `NULL` of a date or time leaves the other end as it is next to others. Next to a `NULL` of
+    // a number the ends are numbers.
+    let type_of_null = |(expr, value): (&Expr<'_>, &EvalValue<'_>)| {
+        matches!(value, EvalValue::Null)
+            .then(|| null_type(expr))
+            .flatten()
+    };
+    if (bounds.into_iter().filter_map(type_of_null)).any(super::scan::is_temporal_type) {
+        return Ok(Bounds::Unread);
+    }
+    let has_number = bounds.into_iter().any(is_number)
+        || (bounds.into_iter().filter_map(type_of_null))
+            .any(|col| col.is_number() || col == ColumnType::Year);
     if bounds
         .into_iter()
         .any(|bound| !is_operand(bound) && matches!(bound.1, EvalValue::Float(_)))
@@ -1566,9 +1705,14 @@ pub(super) fn bounds_of_column(
     // The value of another operand stays as it is, and if it is a date or time it is not packed.
     let read = bounds.map(|(expr, value)| {
         if !is_operand((expr, value)) {
-            return constant_of_column(stored, value, ctx);
+            return constant_of_column(stored, value, is_timestamp, ctx);
         }
+        // Next to a number, a date beside a `TIME` column is its time of day.
         let operand = match value {
+            EvalValue::Date(_) if is_time && has_number => EvalValue::Time(0),
+            EvalValue::DateTime(micros) if is_time && has_number => {
+                EvalValue::Time(micros.rem_euclid(MICROS_PER_DAY))
+            }
             EvalValue::Date(days) => EvalValue::Date(*days),
             EvalValue::DateTime(micros) => EvalValue::DateTime(*micros),
             EvalValue::Time(time) => EvalValue::Time(*time),
@@ -1625,6 +1769,7 @@ pub(super) fn bounds_of_column(
 fn constant_of_column(
     stored: &EvalValue<'_>,
     constant: &EvalValue<'_>,
+    is_timestamp: bool,
     ctx: EvalCtx<'_>,
 ) -> Option<EvalValue<'static>> {
     if matches!(stored, EvalValue::Time(_)) {
@@ -1632,8 +1777,9 @@ fn constant_of_column(
             EvalValue::Time(time) => *time,
             EvalValue::DateTime(micros) => micros.rem_euclid(MICROS_PER_DAY),
             EvalValue::Date(_) => 0,
-            constant => match string_of(constant) {
-                Some(text) => parse_time_str(&text).ok()?,
+            // A hexadecimal literal is the string of its bytes here.
+            constant => match numeric_text(constant) {
+                Some(text) => time_of_text(&text)?,
                 None => time_of_number(double(constant)?)?,
             },
         }));
@@ -1643,6 +1789,7 @@ fn constant_of_column(
         EvalValue::Date(days) => i64::from(*days) * MICROS_PER_DAY,
         EvalValue::Time(time) => today(ctx) + time,
         number if is_plain_number(number) && double(number) == Some(0.0) => i64::MIN,
+        constant if is_timestamp => timestamp_of(constant)?,
         constant => match string_of(constant) {
             Some(text) => compared_moment(&text)?.micros,
             None => moment_at(constant)?,
@@ -1657,6 +1804,33 @@ fn constant_of_column(
     Some(EvalValue::DateTime(micros - time))
 }
 
+/// Whether a number written in the statement has a fraction and too few digits for a time of day,
+/// which a `TIMESTAMP` does not read and so does not round.
+pub(super) fn is_unread_by_timestamp(expr: &Expr<'_>) -> bool {
+    matches!(&expr.kind, ExprKind::DecLit(digits)
+        if digits.parse().is_ok_and(|n: f64| n < 1e8 && n.fract() != 0.0))
+}
+
+/// A constant as a date of a `TIMESTAMP`, which has none with a zero month or day but the zero
+/// date. One that is read in part only is none, and a number with a fraction and no time of day.
+fn timestamp_of(constant: &EvalValue<'_>) -> Option<i64> {
+    match string_of(constant) {
+        Some(text) => {
+            let is_zero = |m: &Moment| m.micros == NO_MOMENT && !m.truncated;
+            let zero = compared_moment(&text).filter(is_zero);
+            zero.or_else(|| parse_moment(&text).filter(|m| !m.truncated))
+                .map(|m| m.micros)
+        }
+        None => {
+            let number = double(constant)?;
+            if number < 1e8 && number.fract() != 0.0 {
+                return None;
+            }
+            exact_moment(constant)
+        }
+    }
+}
+
 /// Whether the constants of a `BETWEEN` need [`bounds_of_column`] for a column of type `col`, as
 /// converting each of them does not do.
 pub(super) fn are_bounds_apart(col: ColumnType, bounds: [&EvalValue<'_>; 2]) -> bool {
@@ -1665,6 +1839,11 @@ pub(super) fn are_bounds_apart(col: ColumnType, bounds: [&EvalValue<'_>; 2]) -> 
         ColumnType::Time => bounds.into_iter().any(is_unread),
         ColumnType::Date | ColumnType::DateTime => {
             bounds.into_iter().any(is_plain_number) && bounds.into_iter().any(is_unread)
+        }
+        ColumnType::Timestamp => {
+            bounds.into_iter().any(is_plain_number)
+                && (bounds.into_iter())
+                    .any(|bound| double(bound) != Some(0.0) && timestamp_of(bound).is_none())
         }
         _ => false,
     }
@@ -1742,19 +1921,44 @@ pub(super) fn time_as_text(value: &mut EvalValue<'_>) {
     }
 }
 
+/// [`time_as_text`] with the fraction digits of the type of the time. 0 keeps what the value has.
+pub(super) fn time_with_digits(value: &mut EvalValue<'_>, digits: u8) {
+    match value {
+        EvalValue::Time(time) if digits > 0 => {
+            *value = EvalValue::Text(Cow::Owned(format_time_fsp(*time, digits)));
+        }
+        _ => time_as_text(value),
+    }
+}
+
 /// Two columns that do not convert like a column and a constant: a `TIME` next to a string
 /// column is its text, and a date next to a number column is the number that its digits spell.
-pub(super) fn beside_column<'a>(value: &mut EvalValue<'a>, column: &EvalValue<'_>) {
+pub(super) fn beside_column<'a>(
+    value: &mut EvalValue<'a>,
+    column: &EvalValue<'_>,
+    digits: impl FnOnce() -> u8,
+) {
     match (&*value, column) {
-        (EvalValue::Time(_), column) if is_string(column) => time_as_text(value),
-        (EvalValue::Date(_) | EvalValue::DateTime(_), column)
+        (EvalValue::Time(_), column) if is_string(column) => time_with_digits(value, digits()),
+        (EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_), column)
             if is_number(column)
-                && !matches!(column, EvalValue::Date(_) | EvalValue::DateTime(_)) =>
+                && !matches!(
+                    column,
+                    EvalValue::Date(_)
+                        | EvalValue::DateTime(_)
+                        | EvalValue::Time(_)
+                        | EvalValue::Year(_)
+                ) =>
         {
             *value = temporal_number(value);
         }
         _ => {}
     }
+}
+
+/// A constant that is compared with a `YEAR` as the year that it stands for.
+pub(super) fn year_of(value: &EvalValue<'_>) -> Option<EvalValue<'static>> {
+    converted(ColumnType::Year, value).0
 }
 
 /// A number that is compared with a `DATE` column is a date without a time.
@@ -1768,7 +1972,10 @@ pub(super) fn beside_date(value: &mut EvalValue<'_>) {
 
 /// Next to a constant number that is no date, a date is a number.
 pub(super) fn beside_no_date(date: &mut EvalValue<'_>, constant: &EvalValue<'_>) {
-    if matches!(date, EvalValue::Date(_) | EvalValue::DateTime(_)) && is_no_moment(constant) {
+    if matches!(date, EvalValue::Date(_) | EvalValue::DateTime(_))
+        && !matches!(constant, EvalValue::Year(_))
+        && is_no_moment(constant)
+    {
         *date = temporal_number(date);
     }
 }

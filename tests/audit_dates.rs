@@ -883,3 +883,397 @@ fn a_date_and_a_time_have_datetime_in_common() {
         ),
     ]);
 }
+
+#[test]
+fn a_time_column_compares_with_a_string_that_is_no_time_as_text() {
+    check(&[
+        // The order of punctuation is that of the collation.
+        ("SET NAMES utf8mb4", "OK 0"),
+        (
+            "CREATE TABLE t (id INT, tm TIME(6), a VARCHAR(30), KEY (id))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, '10:00:00', '10:00:00.000000'), (2, '-01:00:00', 'x'), (3, '00:20:24', '10:00:00')",
+            "OK 3",
+        ),
+        // A string that is read as a whole is a time.
+        (
+            "SELECT id, tm = '2024-01-05 10', tm = '10 :00', tm = '20240105100000', tm = '2024.01.05 10.00.00', tm > '.5', tm = '- 1' FROM t ORDER BY id",
+            "1|1|1|1|1|1|0;2|0|0|0|0|0|0;3|0|0|0|0|1|0",
+        ),
+        // Any other string is compared with the text of the time.
+        (
+            "SELECT id, tm < '2024-01-01', tm = '2024-01-01', tm > '10::00', tm > '10:00:00 x', tm < '900:00:00' FROM t ORDER BY id",
+            "1|1|0|1|1|1;2|1|0|0|0|1;3|1|0|0|0|1",
+        ),
+        (
+            "SELECT id FROM t WHERE tm < '2024-01-01' ORDER BY id",
+            "1;2;3",
+        ),
+        (
+            "SELECT id, (tm, 1) < ('2024-01-01', 2), tm >= (SELECT '2024-01-01') FROM t ORDER BY id",
+            "1|1|0;2|1|0;3|1|0",
+        ),
+        // The text has all fraction digits of the type.
+        (
+            "SELECT id, tm = a, +tm = a, COALESCE(tm) = a, TIME '10:00:00.00' = a FROM t ORDER BY id",
+            "1|1|1|1|0;2|0|0|0|0;3|0|0|0|0",
+        ),
+        ("SELECT id FROM t WHERE tm = a", "1"),
+    ]);
+}
+
+#[test]
+fn greatest_and_least_take_aliases_of_the_select_list() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, d DATE, ts DATETIME, i INT)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, '2024-01-05', '2024-01-05 10:00:00', 3)",
+            "OK 1",
+        ),
+        (
+            "SELECT id, ts AS a1, d AS a2 FROM t HAVING GREATEST(a1, a2) <= a1",
+            "1|2024-01-05 10:00:00|2024-01-05",
+        ),
+        (
+            "SELECT id, i AS a1 FROM t ORDER BY GREATEST(a1 + 1, 2), LEAST(a1, 2)",
+            "1|3",
+        ),
+        (
+            "SELECT id, d AS a1 FROM t ORDER BY IF(1, GREATEST(a1, ts), a1) + 0",
+            "1|2024-01-05",
+        ),
+        (
+            "SELECT GREATEST(i, 2) g FROM t GROUP BY g HAVING GREATEST(g, 1) > 0",
+            "3",
+        ),
+        ("SELECT MAX(i) AS m FROM t HAVING GREATEST(m, 1) > 0", "3"),
+    ]);
+}
+
+#[test]
+fn a_nullif_of_a_date_or_time_is_compared_as_a_string() {
+    check(&[
+        ("SET NAMES utf8mb4", "OK 0"),
+        (
+            "CREATE TABLE t (id INT, d DATE, dt DATETIME, ts TIMESTAMP, tm TIME, dt3 DATETIME(3), y YEAR)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, '2024-01-05', '2024-01-05 10:00:00', '2024-01-05 10:00:00', '10:00:00', '2024-01-05 10:00:00.5', 2024)",
+            "OK 1",
+        ),
+        (
+            "SELECT NULLIF(dt, d) <=> 'x', NULLIF(dt, d) > '', NULLIF(ts, 1) = 'x', NULLIF(tm, 1) = '10:00' FROM t",
+            "0|1|0|0",
+        ),
+        (
+            "SELECT NULLIF(dt, 1) = '2024-1-5 10:00:00', NULLIF(dt3, 1) = '2024-01-05 10:00:00.500', NULLIF(y, 1) = '24', NULLIF(dt, 1) = 20240105100000, NULLIF(dt, 1) = d FROM t",
+            "0|1|0|1|1",
+        ),
+        ("SELECT id FROM t WHERE NULLIF(dt, 1) > '2024-1-5'", ""),
+        ("SELECT id FROM t WHERE NULLIF(dt, 1) <= d", "1"),
+        (
+            "SELECT MAX(NULLIF(dt, dt3)) m FROM t HAVING m < '10:00'",
+            "",
+        ),
+        (
+            "SELECT IFNULL(NULLIF(dt, 1), d) = '2024-1-5 10:00:00', IFNULL(NULLIF(dt, 1), d) + 0, COALESCE(NULLIF(d, 1), d) = 20240105, CAST(NULLIF(dt, 1) AS SIGNED), NULLIF(dt, 1) + 0 FROM t",
+            "0|2024|0|2024|20240105100000",
+        ),
+    ]);
+}
+
+#[test]
+fn a_number_column_takes_a_date_that_a_function_chose_as_its_text() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, d DATE, dt DATETIME, tm TIME, n BIGINT, c DECIMAL(20,3), f DOUBLE, y YEAR)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t (id, d, dt, tm) VALUES (1, '2024-01-05', '2024-01-05 10:00:00', '10:00:00')",
+            "OK 1",
+        ),
+        ("UPDATE t SET c = IFNULL(dt, dt)", "E1366"),
+        ("UPDATE t SET n = IFNULL(d, d)", "E1265"),
+        ("UPDATE t SET n = CASE WHEN 1 THEN d END", "E1265"),
+        ("UPDATE t SET f = +IFNULL(d, d)", "E1265"),
+        ("UPDATE t SET f = IF(1, tm, tm)", "E1265"),
+        ("UPDATE t SET n = GREATEST(d, d)", "E1265"),
+        ("UPDATE t SET y = +d", "E1264"),
+        (
+            "UPDATE t SET n = +dt, c = +d, f = dt + INTERVAL 0 DAY",
+            "OK 1",
+        ),
+        (
+            "SELECT n, c, f FROM t",
+            "20240105100000|20240105.000|20240105100000",
+        ),
+        ("SET sql_mode = ''", "OK 0"),
+        ("UPDATE t SET n = IFNULL(dt, dt), f = IF(1, d, d)", "OK 1"),
+        ("SELECT n, f FROM t", "2024|2024"),
+    ]);
+}
+
+/// A date is after a year from the first of January of that year on, and never equal to a column
+/// of it. A constant date next to a `YEAR` column is its year.
+#[test]
+fn a_date_compares_with_a_year_as_with_the_day_before_it() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, y YEAR, d DATE, dt DATETIME, KEY k(y), KEY kd(d))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,2024,'2024-01-05','2024-01-05 10:00:00'),(2,1969,'1969-01-05','2000-01-01 00:00:00'),(3,2025,'2024-01-05','2024-01-01 00:00:00'),(4,2023,'2025-01-05',NULL)",
+            "OK 4",
+        ),
+        ("SELECT id FROM t WHERE y = DATE '2024-01-05'", "1"),
+        ("SELECT id FROM t WHERE y > DATE '2024-01-05'", "3"),
+        (
+            "SELECT id FROM t WHERE y >= TIMESTAMP '2024-01-05 00:00:00' ORDER BY id",
+            "1;3",
+        ),
+        ("SELECT id FROM t WHERE d < y", "3"),
+        (
+            "SELECT id FROM t WHERE d > CAST(2024 AS YEAR) ORDER BY id",
+            "1;3;4",
+        ),
+        ("SELECT id FROM t WHERE dt <= y", "3"),
+        (
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.d > b.y WHERE a.id = 1 ORDER BY 1,2",
+            "1|1;1|2;1|4",
+        ),
+        (
+            "SELECT id, IF(1,d,d) > y, d > IF(1,y,y) FROM t ORDER BY id",
+            "1|1|1;2|1|1;3|0|0;4|1|1",
+        ),
+    ]);
+}
+
+#[test]
+fn a_number_above_the_range_is_no_time() {
+    check(&[
+        (
+            "SELECT CAST(8385959 AS TIME), CAST(8385960 AS TIME), CAST(10000000 AS TIME), CAST(-10000000 AS TIME), CAST(20240105 AS TIME), CAST(1e7 AS TIME)",
+            "838:59:59|NULL|NULL|NULL|NULL|NULL",
+        ),
+        (
+            "SELECT CAST('10000000' AS TIME), CAST(8385959.5 AS TIME), CAST(20240105100000 AS TIME)",
+            "838:59:59|838:59:59|10:00:00",
+        ),
+    ]);
+}
+
+/// `CAST(.. AS FLOAT)` keeps a `FLOAT`, not a `DOUBLE`.
+#[test]
+fn a_cast_to_float_rounds_the_value() {
+    check(&[
+        ("CREATE TABLE t (d DATE, dt DATETIME)", "OK 0"),
+        (
+            "INSERT INTO t VALUES ('2024-01-05','2024-01-05 10:00:00')",
+            "OK 1",
+        ),
+        (
+            "SELECT CAST(d AS FLOAT) = 20240105, CAST(d AS FLOAT) = d, CAST(d AS FLOAT) + 0, CAST(dt AS FLOAT) = dt FROM t",
+            "0|0|20240104|0",
+        ),
+        (
+            "SELECT CAST(16777217 AS FLOAT) = 16777216, CAST(1.1 AS FLOAT) = 1.1, CAST(16777217 AS REAL) = 16777217",
+            "1|0|1",
+        ),
+        ("SELECT CAST('1e39' AS FLOAT)", "E1690"),
+    ]);
+}
+
+/// A statement that writes rows in strict mode refuses a number that is compared with a date
+/// column and is no date.
+#[test]
+fn a_change_refuses_a_number_that_is_no_date() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, dt DATETIME, ts TIMESTAMP NULL)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'2024-01-05 10:00:00','2024-01-05 10:00:00')",
+            "OK 1",
+        ),
+        ("UPDATE t SET id = 1 WHERE dt = 20240105.5", "E1292"),
+        ("UPDATE t SET id = 1 WHERE 100000.5 < dt", "E1292"),
+        ("DELETE FROM t WHERE ts < 100000", "E1292"),
+        ("DELETE FROM t WHERE ts < 1e5", "E1292"),
+        (
+            "DELETE FROM t WHERE dt < 100000 OR dt = 20240105100000.5 OR ts = 0",
+            "OK 0",
+        ),
+        ("SELECT COUNT(*) FROM t WHERE dt > 20240105.5", "1"),
+        ("SET sql_mode = ''", "OK 0"),
+        ("DELETE FROM t WHERE dt = 20240105.5", "OK 0"),
+    ]);
+}
+
+/// What is no date, compared with a date that an expression gives, is an error also without rows.
+#[test]
+fn a_string_that_is_no_date_beside_a_date_expression_is_an_error_without_rows() {
+    check(&[
+        ("CREATE TABLE e (id INT, d DATE, dt DATETIME)", "OK 0"),
+        ("SELECT id FROM e WHERE +d >= ''", "E1525"),
+        ("SELECT id FROM e WHERE +DATE '2024-01-05' >= ''", "E1525"),
+        ("SELECT id FROM e GROUP BY id HAVING MAX(d) >= ''", "E1525"),
+        (
+            "SELECT id FROM e WHERE (CAST(d AS DATETIME), +d) <=> (NULL, '')",
+            "E1525",
+        ),
+        (
+            "SELECT id FROM e WHERE (NULLIF(dt,1) + INTERVAL 1 DAY) = ''",
+            "",
+        ),
+    ]);
+}
+
+#[test]
+fn a_date_or_time_column_refuses_a_number_that_is_neither() {
+    check(&[
+        (
+            "CREATE TABLE t (d DATE, dt DATETIME(3), tm TIME(3))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES ('2024-01-05','2024-01-05 10:00:00','10:00:00')",
+            "OK 1",
+        ),
+        ("UPDATE t SET dt = 20240105.5", "E1292"),
+        ("UPDATE t SET d = 20240105.5", "E1292"),
+        ("UPDATE t SET dt = 2.02401055e7", "E1292"),
+        ("UPDATE t SET tm = 20240125340106.5", "E1292"),
+        ("UPDATE t SET tm = 20240230100000", "E1292"),
+        (
+            "SELECT CAST(20240125340106.5 AS TIME), TIME(20240105106000), CAST(20240105100000.5 AS TIME)",
+            "NULL|NULL|10:00:01",
+        ),
+        ("UPDATE t SET d = d WHERE 99999999 > +(+dt)", "E1292"),
+        ("UPDATE t SET d = d WHERE (SELECT d) > 99999999", "E1292"),
+        ("SET sql_mode = ''", "OK 0"),
+        ("UPDATE t SET dt = 20240105.5", "OK 1"),
+        ("SELECT dt FROM t", "2024-01-05 00:00:00"),
+    ]);
+}
+
+/// A `NULLIF` of a date is a string, in which a function of times finds no time.
+#[test]
+fn a_nullif_of_a_date_gives_no_time() {
+    check(&[
+        ("CREATE TABLE t (d DATE, dt DATETIME, tm TIME)", "OK 0"),
+        (
+            "INSERT INTO t VALUES ('2024-01-05','2024-01-05 10:00:00','10:00:00')",
+            "OK 1",
+        ),
+        (
+            "SELECT TIME(NULLIF(d,dt)), CAST(NULLIF(d,dt) AS TIME), HOUR(NULLIF(d,1)), ADDTIME(NULLIF(d,1),1), TIME(IFNULL(d,d)), HOUR(NULLIF(dt,1)), YEAR(NULLIF(d,1)) FROM t",
+            "NULL|NULL|NULL|NULL|00:00:00|10|2024",
+        ),
+        ("UPDATE t SET tm = TIME(NULLIF(d,dt))", "E1292"),
+        ("UPDATE t SET tm = NULLIF(d,dt)", "E1292"),
+    ]);
+}
+
+/// Next to a `TIME` column a constant date is its time of day.
+#[test]
+fn a_time_column_reads_a_constant_date_as_its_time() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, tm TIME, tm3 TIME(3), KEY k(tm))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'10:00:00','10:00:00.5'),(2,'00:00:00','23:59:59.5'),(3,'-10:00:00','00:00:00')",
+            "OK 3",
+        ),
+        ("SELECT id FROM t WHERE tm = DATE '1970-01-02'", "2"),
+        (
+            "SELECT id FROM t WHERE tm <= TIMESTAMP '2023-12-31 23:59:59' ORDER BY id",
+            "1;2;3",
+        ),
+        (
+            "SELECT id FROM t WHERE +tm = TIMESTAMP '2023-12-31 10:00:00'",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE tm3 = CAST('2023-12-31 10:00:00.4999' AS DATETIME(4))",
+            "1",
+        ),
+        (
+            "SELECT id, tm = TIMESTAMP '2024-01-05 10:00:00', IFNULL(tm,tm) = TIMESTAMP '2024-01-05 10:00:00' FROM t ORDER BY id",
+            "1|1|0;2|0|0;3|0|0",
+        ),
+    ]);
+}
+
+/// Next to a number that is not compared with a date column itself, a date or time is the number
+/// that its digits spell.
+#[test]
+fn a_date_or_time_beside_a_number_column_is_a_number() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, db DOUBLE, bi BIGINT, tm TIME, KEY k(db))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (7,20240106000000,20240106000000,'10:00:00')",
+            "OK 1",
+        ),
+        (
+            "SELECT DATE '2024-01-06' >= db, TIME '12:30:00' > db, TIME '12:30:00' > bi, tm > db, tm < bi, +tm > db, CAST('12:30:00' AS TIME) > db FROM t",
+            "0|0|0|0|1|0|0",
+        ),
+        ("SELECT id FROM t WHERE db < TIME '12:30:00'", ""),
+        ("SELECT id FROM t WHERE TIME '12:30:00' <= bi", "7"),
+        ("SELECT id FROM t WHERE tm < db", "7"),
+        ("SELECT id FROM t WHERE db >= CURDATE()", "7"),
+    ]);
+}
+
+#[test]
+fn greatest_and_least_of_dates_stay_dates_inside_a_choice() {
+    check(&[
+        (
+            "CREATE TABLE t (d DATE, dt DATETIME, dt3 DATETIME(3), bi BIGINT)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES ('2024-01-06','2023-12-31 23:59:59','2024-01-06 00:00:00',2024)",
+            "OK 1",
+        ),
+        (
+            "SELECT COALESCE(GREATEST(d, d), d) + 0, IFNULL(GREATEST(dt3, dt), d) + 0, IF(1, GREATEST(d, d), d) + 0 FROM t",
+            "20240106|20240106000000.000|20240106",
+        ),
+        (
+            "SELECT COALESCE(GREATEST(dt3, dt3), d) = bi, COALESCE(GREATEST(dt3, dt3), d) = 20240106000000 FROM t",
+            "0|1",
+        ),
+    ]);
+}
+
+#[test]
+fn year_of_a_date_compares_with_a_date_as_a_year() {
+    check(&[
+        ("CREATE TABLE t (id INT, d DATE, dt DATETIME)", "OK 0"),
+        (
+            "INSERT INTO t VALUES (1,'1970-01-02','2024-01-05 00:00:00')",
+            "OK 1",
+        ),
+        (
+            "SELECT YEAR(dt) < d, +YEAR(dt) < d, MAX(YEAR(dt)) < d, YEAR(dt) < DATE '1970-01-02', (SELECT YEAR(dt)) < d FROM t GROUP BY dt, d",
+            "0|0|0|0|0",
+        ),
+        ("SELECT id FROM t WHERE YEAR(dt) < d", ""),
+        ("SELECT id FROM t WHERE d < YEAR(dt)", "1"),
+    ]);
+}

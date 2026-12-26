@@ -533,3 +533,318 @@ fn a_client_can_ask_for_compression() {
         }
     }
 }
+
+/// The type code and the value of a parameter, from the literal that gives the value.
+fn parameter(literal: &str) -> (u8, Vec<u8>) {
+    let string = |code: u8, text: &str| (code, [&[text.len() as u8][..], text.as_bytes()].concat());
+    let Some((kind, rest)) = literal.split_once('\'') else {
+        return match literal {
+            _ if literal.ends_with("e0") => {
+                (5, literal.parse::<f64>().unwrap().to_le_bytes().into())
+            }
+            _ if literal.contains('.') => string(246, literal),
+            _ => (8, literal.parse::<i64>().unwrap().to_le_bytes().into()),
+        };
+    };
+    let text = rest.strip_suffix('\'').unwrap();
+    if kind.is_empty() {
+        return string(254, text);
+    }
+    let parts: Vec<u16> = text
+        .split(['-', ' ', ':'])
+        .map(|part| part.parse().unwrap())
+        .collect();
+    let bytes = |parts: &[u16]| parts.iter().map(|&part| part as u8).collect::<Vec<_>>();
+    if kind == "TIME" {
+        return (11, [&[8, 0, 0, 0, 0, 0][..], &bytes(&parts)].concat());
+    }
+    let value = [&parts[0].to_le_bytes()[..], &bytes(&parts[1..])].concat();
+    let code = if kind == "DATE" { 10 } else { 12 };
+    (code, [&[value.len() as u8][..], &value].concat())
+}
+
+/// A parameter takes the type of its place, unless one of the statement does not take its value.
+/// Each parameter here is written as the literal that gives the value to send. The results are
+/// those of MySQL 8.4.
+#[test]
+fn parameters_next_to_dates_and_times() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok(
+        "CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, tm TIME, y YEAR, i INT, \
+         bi BIGINT, KEY (d), KEY (dt), KEY (tm), KEY (y), KEY (bi))",
+    );
+    client.ok("INSERT INTO t VALUES \
+         (1,'2024-01-05','2024-01-05 10:00:00','10:00:00',2024,2024,9007199254740992),\
+         (2,'2023-12-31','2023-12-31 23:59:59','23:59:59',2023,20240105,9007199254740993),\
+         (3,'2024-02-29','2024-02-29 00:00:00','00:00:00',1970,235959,20240105),\
+         (4,NULL,NULL,NULL,NULL,NULL,NULL)");
+    // Each statement gives one string.
+    let cases: &[(&str, &[&str], &str)] = &[
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d = ?",
+            &["'20240105'"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d = ?",
+            &["20240105"],
+            "1",
+        ),
+        (
+            "SELECT CONCAT_WS(',', IFNULL(IFNULL(?, d), 'NULL')) FROM t WHERE id = 1",
+            &["'20240106'"],
+            "2024-01-06",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE i = ?",
+            &["'2024.0'"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE i = ?",
+            &["TIMESTAMP'2024-01-05 00:00:00'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = ?",
+            &["'2024:1'"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = ?",
+            &["2024"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d >= ?",
+            &["TIME'10:00:00'"],
+            "1,2,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE dt < ?",
+            &["TIME'10:00:00'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE +dt <= ?",
+            &["TIME'00:00:00'"],
+            "NULL",
+        ),
+        (
+            "SELECT CONCAT_WS(',', IFNULL(? IN (20240105, ?), 'NULL')) FROM t WHERE id = 1",
+            &["'2024-01-05'", "'x'"],
+            "0",
+        ),
+        (
+            "SELECT CONCAT_WS(',', IFNULL(? IN (?), 'NULL')) FROM t WHERE id = 1",
+            &["TIMESTAMP'2024-01-05 00:00:00'", "20240105"],
+            "0",
+        ),
+        (
+            "SELECT CONCAT_WS(',', IFNULL(? > ?, 'NULL')) FROM t WHERE id = 1",
+            &["DATE'2024-01-05'", "TIME'10:00:00'"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d BETWEEN ? AND ?",
+            &["1", "'2024-01-06'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d BETWEEN ? AND ?",
+            &["1", "DATE'2024-01-06'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE dt BETWEEN ? AND ?",
+            &["1", "DATE'2024-01-06'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE dt BETWEEN ? AND ?",
+            &["1.0", "'2024-01-06'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE dt BETWEEN ? AND ?",
+            &["20240101", "20240106"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d BETWEEN ? AND ?",
+            &["DATE'2024-01-01'", "TIMESTAMP'2024-01-05 00:00:00'"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE ? BETWEEN d AND dt",
+            &["TIMESTAMP'2024-01-05 05:00:00'"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE tm = ? OR d > ?",
+            &["DATE'2024-01-05'", "2024"],
+            "1,2,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE tm >= ?",
+            &["DATE'2024-01-05'"],
+            "1,2,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE (tm >= ?) AND i <> ?",
+            &["20240105100000", "DATE'2024-01-05'"],
+            "1,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE (tm <= ?) AND i <> ?",
+            &["20240105100000", "DATE'2024-01-05'"],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE tm = ?",
+            &["20240105100000"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE tm IN (?, ?)",
+            &[
+                "TIMESTAMP'2023-01-05 10:00:00'",
+                "TIMESTAMP'2023-01-05 23:59:59'",
+            ],
+            "NULL",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE NULLIF(dt, tm) + INTERVAL 1 DAY BETWEEN ? AND ?",
+            &["1", "TIMESTAMP'2024-01-06 00:00:00'"],
+            "2",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE IF(i > 0, NULLIF(dt, 1), d) >= ?",
+            &["2024"],
+            "1,2,3",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE dt + INTERVAL 1 DAY BETWEEN ? AND ?",
+            &["1", "TIMESTAMP'2024-01-06 00:00:00'"],
+            "NULL",
+        ),
+        (
+            "SELECT CONCAT_WS(',', IFNULL(HOUR(?), 'NULL'), IFNULL(MINUTE(?), 'NULL'), IFNULL(SECOND(?), 'NULL'), IFNULL(HOUR(?), 'NULL')) FROM t WHERE id = 1",
+            &[
+                "'10:20:30'",
+                "'2024-01-05 10:20:30'",
+                "TIME'10:20:30'",
+                "20240105",
+            ],
+            "10,20,30,0",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE bi = ?",
+            &["9007199254740992e0"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE (d, 1) IN ((?, 1))",
+            &["'2024-01-05'"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE dt IN (?, ?)",
+            &["'2024-01-05 10:00:00'", "'x'"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE d = ? OR dt = ?",
+            &["'x'", "'2024-01-05 10:00:00x'"],
+            "1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(CONCAT_WS(',', IFNULL(i = ?, 'NULL'), IFNULL(i >= ?, 'NULL'), IFNULL(i <= ?, 'NULL'), IFNULL(i IN (?), 'NULL'), IFNULL(i IN (?, 1), 'NULL'), IFNULL(i BETWEEN ? AND ?, 'NULL'), IFNULL(i <=> ?, 'NULL'), IFNULL(i <> ?, 'NULL')) ORDER BY id SEPARATOR ';') FROM t WHERE id < 3",
+            &[
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+            ],
+            "0,0,1,0,0,0,0,1;0,0,1,0,0,0,0,1",
+        ),
+        (
+            "SELECT GROUP_CONCAT(CONCAT_WS(',', IFNULL(i = ?, 'NULL'), IFNULL(i >= ?, 'NULL'), IFNULL(i <= ?, 'NULL'), IFNULL(i IN (?), 'NULL'), IFNULL(i IN (?, 1), 'NULL'), IFNULL(i BETWEEN ? AND ?, 'NULL'), IFNULL(i <=> ?, 'NULL'), IFNULL(i <> ?, 'NULL')) ORDER BY id SEPARATOR ';') FROM t WHERE id < 3",
+            &[
+                "DATE'2024-01-05'",
+                "DATE'2024-01-05'",
+                "DATE'2024-01-05'",
+                "DATE'2024-01-05'",
+                "DATE'2024-01-05'",
+                "DATE'2024-01-05'",
+                "DATE'2024-01-05'",
+                "DATE'2024-01-05'",
+                "DATE'2024-01-05'",
+            ],
+            "0,0,1,0,0,0,0,1;1,1,1,1,1,1,1,0",
+        ),
+        (
+            "SELECT GROUP_CONCAT(CONCAT_WS(',', IFNULL(? = ?, 'NULL'), IFNULL(? IN (?), 'NULL'), IFNULL(? < ?, 'NULL'), IFNULL(? >= ?, 'NULL'), IFNULL((?, 1) = (?, 1), 'NULL'), IFNULL(? <=> ?, 'NULL')) ORDER BY id SEPARATOR ';') FROM t WHERE id < 3",
+            &[
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "20240105",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "20240105",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "20240105",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "20240105",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "20240105",
+                "TIMESTAMP'2024-01-05 00:00:00'",
+                "20240105",
+            ],
+            "0,0,0,1,0,0;0,0,0,1,0,0",
+        ),
+        (
+            "SELECT GROUP_CONCAT(CONCAT_WS(',', IFNULL(? = ?, 'NULL'), IFNULL(? = ?, 'NULL'), IFNULL(? = ?, 'NULL')) ORDER BY id SEPARATOR ';') FROM t WHERE id < 3",
+            &[
+                "DATE'2024-01-05'",
+                "20240105",
+                "DATE'2024-01-05'",
+                "'20240105'",
+                "DATE'2024-01-05'",
+                "20240105.0",
+            ],
+            "1,1,1;1,1,1",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for &(sql, literals, expected) in cases {
+        let (id, _) = prepare(&mut client, sql);
+        let parameters: Vec<(u8, Vec<u8>)> = literals.iter().map(|text| parameter(text)).collect();
+        let mut execute = [&id.to_le_bytes()[..], &[0, 1, 0, 0, 0]].concat();
+        execute.extend(std::iter::repeat_n(0, literals.len().div_ceil(8)));
+        execute.push(1);
+        execute.extend(parameters.iter().flat_map(|(code, _)| [*code, 0]));
+        execute.extend(parameters.iter().flat_map(|(_, value)| value.clone()));
+        client.command(COM_STMT_EXECUTE, &execute);
+        let first = client.recv();
+        assert_eq!(first, [1], "{sql}: {}", String::from_utf8_lossy(&first));
+        client.recv();
+        let row = client.recv();
+        client.recv();
+        // A zero byte, the bitmap of the `NULL`s, and the string with its length.
+        let got = match row[1] {
+            0 => String::from_utf8_lossy(&row[3..]).into_owned(),
+            _ => "NULL".to_owned(),
+        };
+        if got != expected {
+            failures.push(format!(
+                "{sql} {literals:?}\n  MySQL:   {expected}\n  RustSQL: {got}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
