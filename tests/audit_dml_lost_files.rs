@@ -692,3 +692,45 @@ fn a_replica_whose_accounts_are_lost_is_refused() {
     let message = server(&promoted, false).err().expect("refused");
     assert!(message.contains("rustsql.auth is missing"), "{message}");
 }
+
+/// An empty log in place of a lost one gives its commits up. The marker of a replica can still
+/// name them, which must not keep the directory from opening, then or later.
+#[test]
+fn a_replica_opens_with_an_empty_log_in_place_of_a_lost_one() {
+    let tmp = TempDir::new("empty_log_replica");
+    let [data, backup, replica] = ["data", "backup", "replica"].map(|name| tmp.0.join(name));
+    let config = ServerConfig::new(0, "root", "root", "app")
+        .with_data_dir(&data)
+        .with_replication_port(0);
+    let primary = LoopbackServer::bind(config).unwrap();
+    let port = primary.replication_port().unwrap();
+    let mut root = Login::new("root", "root").connect(primary.port()).unwrap();
+    root.ok("CREATE TABLE app.t (id INT PRIMARY KEY)");
+    primary.hot_backup(&backup).unwrap();
+    seed_replica_from_backup(&backup, &replica).unwrap();
+    root.ok("INSERT INTO app.t VALUES (1)");
+
+    let standby = |port: u16| {
+        let config = ServerConfig::new(0, "root", "root", "app")
+            .with_data_dir(&replica)
+            .with_replica_of(format!("127.0.0.1:{port}"), "root", "root");
+        LoopbackServer::bind(config).map_err(|err| err.to_string())
+    };
+    // The second start notes in the marker how far the replica has got.
+    for _ in 0..2 {
+        let server = standby(port).unwrap();
+        let mut client = Login::new("root", "root").connect(server.port()).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while client.cell("SELECT COUNT(*) FROM app.t") != "1"
+            || !server.replica_controller().status().connected
+        {
+            assert!(Instant::now() < end, "the replica does not catch up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fs::write(replica.join(LOG), b"").unwrap();
+    // No primary answers.
+    for _ in 0..2 {
+        drop(standby(1).unwrap());
+    }
+}

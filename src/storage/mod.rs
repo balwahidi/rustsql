@@ -835,21 +835,26 @@ pub struct RecoveryMetrics {
 /// written beside a database remain: opening it would start an empty database over the old one.
 /// A log that still holds everything ever committed is let through: recovery rebuilds the database.
 /// Refuses files that are behind what was written only once the database had got further: they are
-/// older copies. `log_end` is the last LSN in the log, 0 in one without records.
+/// older copies. `log_end` is the last LSN in the log, 0 in one without records, and `replica_log`
+/// the generation of the log of a replica.
 pub(crate) fn check_not_behind(
     dir: &Path,
     superblock: &Superblock,
     log_end: u64,
-    standby_mode: bool,
+    replica_log: Option<u64>,
 ) -> Result<(), StorageError> {
     let reached = log_end.max(superblock.checkpoint_lsn);
     let retained = replwal::last_retained_lsn(dir).map(|lsn| {
         let remedy = "or give the commits after it up: remove rustsql.replwal, and set the replicas up again";
         (lsn, "rustsql.replwal", remedy)
     });
-    // Of this database, and not left over from before a promotion.
-    let marked = standby_mode
-        .then(|| standby::read_standby_marker(dir))
+    // The marker counts beside a log beyond the one that Page 0 names, as an older database is
+    // left with. An empty log put in place of a lost one, to give its commits up, takes Page 0's
+    // own number, and the marker still knows of them then. It must be of this database, and not
+    // left over from before a promotion.
+    let marked = replica_log
+        .filter(|log| superblock.log_generation != 0 && *log > superblock.log_generation)
+        .map(|_| standby::read_standby_marker(dir))
         .transpose()?
         .flatten()
         .filter(|marker| marker.timeline_id == superblock.timeline_id)
@@ -1339,12 +1344,8 @@ impl PersistentStore {
         }
 
         if let Some(dir) = data_dir {
-            check_not_behind(
-                dir,
-                pager.superblock(),
-                report.last_lsn,
-                config.standby_mode,
-            )?;
+            let replica_log = config.standby_mode.then_some(report.wal_generation);
+            check_not_behind(dir, pager.superblock(), report.last_lsn, replica_log)?;
         }
         // The archive has a segment only once the database has all of it. A log that has no
         // commit yet does not show an older database; the archive does.

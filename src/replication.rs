@@ -3759,7 +3759,8 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
         .read_page(0, &mut page0)
         .map_err(SqlError::from)?;
     let (mut sb, hdr) = Superblock::decode_without_size_check(&page0).map_err(SqlError::from)?;
-    crate::storage::check_not_behind(dir, &sb, report.last_lsn, true).map_err(SqlError::from)?;
+    crate::storage::check_not_behind(dir, &sb, report.last_lsn, Some(report.wal_generation))
+        .map_err(SqlError::from)?;
     let promoted_lsn = report.last_lsn.max(sb.checkpoint_lsn).max(hdr.lsn);
     // Pre-check WAL generation overflow BEFORE modifying Page 0 or WAL.
     let new_wal_gen = report
