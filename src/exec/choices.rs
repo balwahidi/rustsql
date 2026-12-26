@@ -1020,6 +1020,19 @@ pub(super) fn is_nullif(expr: &Expr<'_>) -> bool {
     value_of_nullif(expr).is_some()
 }
 
+/// Whether MySQL types what `expr` gives as a string although it can be a date or time: a `NULLIF`
+/// and the `MIN` or `MAX` of one.
+pub(super) fn is_typed_as_text(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::Aggregate {
+            func: AggFunc::Min | AggFunc::Max,
+            args,
+            ..
+        } => args.iter().any(is_nullif),
+        _ => is_nullif(expr),
+    }
+}
+
 /// The first argument of a `NULLIF`.
 fn value_of_nullif<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
     match &expr.kind {

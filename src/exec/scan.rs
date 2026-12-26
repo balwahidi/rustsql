@@ -1256,6 +1256,8 @@ struct Operands<'e, const N: usize> {
     exprs: [&'e Expr<'e>; N],
     /// What the constant strings among them are next to a date, in microseconds since 1970.
     moments: [Option<i64>; N],
+    /// Whether one is a `NULLIF`, whose dates and times are texts next to strings.
+    has_nullif: bool,
     /// The fraction digits of their types, for a time that is compared as a text.
     digits: [u8; N],
 }
@@ -1265,6 +1267,7 @@ impl<'e, const N: usize> Operands<'e, N> {
         Self {
             exprs,
             digits: [0; N],
+            has_nullif: exprs.iter().any(|e| choices::is_nullif(e)),
             moments: nodes.map(|node| match node {
                 Node::Const(EvalValue::Text(text)) => whole_moment(text),
                 _ => None,
@@ -1275,6 +1278,9 @@ impl<'e, const N: usize> Operands<'e, N> {
     /// All values as microseconds, if each is a date or a string that is one.
     #[inline]
     fn as_moments(&self, values: [&EvalValue<'_>; N]) -> Option<[i64; N]> {
+        if self.has_nullif {
+            return None;
+        }
         let mut all = [0; N];
         for (i, value) in values.into_iter().enumerate() {
             all[i] = match value {
@@ -1598,7 +1604,7 @@ impl Pred<'_> {
                     }));
                 }
                 match operands {
-                    Some(operands) if mixes_kinds(&left, &right) => {
+                    Some(operands) if mixes_kinds(&left, &right) || operands.has_nullif => {
                         if let Some([left, right]) = operands.as_moments([&left, &right]) {
                             return Ok(TriBool::from_bool(holds(*op, left.cmp(&right))));
                         }

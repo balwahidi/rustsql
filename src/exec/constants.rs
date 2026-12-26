@@ -171,7 +171,11 @@ impl Constants<'_> {
             expr.kind,
             ExprKind::FuncCall { .. } | ExprKind::Cast { .. } | ExprKind::DateAddSub { .. }
         );
-        if !is_computed || convert::compared_moment(text).is_some() {
+        // What a `NULLIF` gives is compared as a text.
+        if !is_computed
+            || choices::is_typed_as_text(expr)
+            || convert::compared_moment(text).is_some()
+        {
             return Ok(());
         }
         let inferred = infer_expr_type(expr, self.scope, None, self.outer, None, ctx, params, 0);

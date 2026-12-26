@@ -11145,11 +11145,15 @@ fn infer_common_type(
             all_not_null = false;
             continue;
         }
-        let (ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
+        let (mut ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
         if nn {
             any_not_null = true;
         } else {
             all_not_null = false;
+        }
+        // Beside others MySQL takes a `NULLIF` of a date or time for a string.
+        if exprs.len() > 1 && choices::is_nullif(e) && scan::is_temporal_type(ct) {
+            ct = ColumnType::Varchar(26);
         }
         non_null_types.push(ct);
     }
@@ -11221,8 +11225,12 @@ fn arg_types<'e, 'a>(
             }
             _ => expr,
         };
-        let (col, not_null) =
+        let (mut col, not_null) =
             infer_expr_type(typed, scope, store, outer, ctes, ctx, params, depth)?;
+        // `GREATEST` and `LEAST` take a `NULLIF` of a date or time for a string.
+        if args.len() > 1 && choices::is_nullif(typed) && scan::is_temporal_type(col) {
+            col = ColumnType::Varchar(26);
+        }
         types.push(functions::ArgType {
             expr,
             col,
@@ -14988,6 +14996,30 @@ fn compare_operands<'a>(
     span: Span,
     digits: impl Fn(usize) -> u8,
 ) -> Result<TriBool, SqlError> {
+    // Next to a string, date or time a `NULLIF` of a date or time is its text.
+    let compared_as_text =
+        |v: &EvalValue<'_>| matches!(v, EvalValue::Text(_)) || scan::is_temporal(v);
+    let is_text = [(left, &l, &r), (right, &r, &l)].map(|(operand, own, other)| {
+        choices::is_typed_as_text(operand) && scan::is_temporal(own) && compared_as_text(other)
+    });
+    for (side, value) in [&mut l, &mut r].into_iter().enumerate() {
+        if is_text[side] {
+            *value = EvalValue::Text(Cow::Owned(temporal_text(value, digits(side))));
+        }
+    }
+    // And that of a `YEAR` next to a string is a number, not a year the string is read as.
+    let is_year = [(left, &l, &r), (right, &r, &l)].map(|(operand, own, other)| {
+        matches!(own, EvalValue::Year(_))
+            && matches!(other, EvalValue::Text(_))
+            && choices::is_nullif(operand)
+    });
+    for (side, value) in [&mut l, &mut r].into_iter().enumerate() {
+        if is_year[side]
+            && let EvalValue::Year(year) = *value
+        {
+            *value = EvalValue::Int(year.into());
+        }
+    }
     dates::cut_times((left, &mut l), (right, &mut r), ctx, span)?;
     conform((left, &mut l), (right, &mut r), digits);
     reject_invalid_temporal((left, &l), (right, &r), ctx)?;
@@ -17396,6 +17428,12 @@ fn apply_to_operand<'a>(
         } => {
             let value = match target {
                 CastType::Decimal { .. } | CastType::Double => convert::own_number(operand, value),
+                // To an integer a `NULLIF` of a date or time is its text.
+                CastType::Signed | CastType::Unsigned
+                    if scan::is_temporal(&value) && choices::is_nullif(operand) =>
+                {
+                    EvalValue::Text(Cow::Owned(eval_value_to_string(&value)))
+                }
                 _ => value,
             };
             cast_number::cast(operand, &value, *target, ctx, expr.span)

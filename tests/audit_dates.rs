@@ -954,3 +954,36 @@ fn greatest_and_least_take_aliases_of_the_select_list() {
         ("SELECT MAX(i) AS m FROM t HAVING GREATEST(m, 1) > 0", "3"),
     ]);
 }
+
+#[test]
+fn a_nullif_of_a_date_or_time_is_compared_as_a_string() {
+    check(&[
+        ("SET NAMES utf8mb4", "OK 0"),
+        (
+            "CREATE TABLE t (id INT, d DATE, dt DATETIME, ts TIMESTAMP, tm TIME, dt3 DATETIME(3), y YEAR)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, '2024-01-05', '2024-01-05 10:00:00', '2024-01-05 10:00:00', '10:00:00', '2024-01-05 10:00:00.5', 2024)",
+            "OK 1",
+        ),
+        (
+            "SELECT NULLIF(dt, d) <=> 'x', NULLIF(dt, d) > '', NULLIF(ts, 1) = 'x', NULLIF(tm, 1) = '10:00' FROM t",
+            "0|1|0|0",
+        ),
+        (
+            "SELECT NULLIF(dt, 1) = '2024-1-5 10:00:00', NULLIF(dt3, 1) = '2024-01-05 10:00:00.500', NULLIF(y, 1) = '24', NULLIF(dt, 1) = 20240105100000, NULLIF(dt, 1) = d FROM t",
+            "0|1|0|1|1",
+        ),
+        ("SELECT id FROM t WHERE NULLIF(dt, 1) > '2024-1-5'", ""),
+        ("SELECT id FROM t WHERE NULLIF(dt, 1) <= d", "1"),
+        (
+            "SELECT MAX(NULLIF(dt, dt3)) m FROM t HAVING m < '10:00'",
+            "",
+        ),
+        (
+            "SELECT IFNULL(NULLIF(dt, 1), d) = '2024-1-5 10:00:00', IFNULL(NULLIF(dt, 1), d) + 0, COALESCE(NULLIF(d, 1), d) = 20240105, CAST(NULLIF(dt, 1) AS SIGNED), NULLIF(dt, 1) + 0 FROM t",
+            "0|2024|0|2024|20240105100000",
+        ),
+    ]);
+}
