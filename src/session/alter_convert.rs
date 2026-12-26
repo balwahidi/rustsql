@@ -11,12 +11,10 @@ use crate::error::{ErrorCategory, SqlError};
 use crate::exec::convert::time_for_number_column;
 use crate::exec::ignore::{ignored_default, numeric_prefix};
 use crate::exec::{EvalValue, coerce_for_column, stores_times_as_text, temporal_text};
-use crate::json::{JsonValue, parse_json};
+use crate::json::parse_json;
 use crate::stmt_env;
 use crate::temporal::parse_datetime;
-use crate::types::{
-    ColumnType, DecimalVal, MICROS_PER_DAY, Value, bit_to_be_bytes, format_f64, normalize_f64,
-};
+use crate::types::{ColumnType, DecimalVal, MICROS_PER_DAY, Value, bit_to_be_bytes, format_f64};
 
 /// `10000-01-01 00:00:00`, the first moment that no `DATETIME` holds.
 const END_OF_TIME_US: i64 = 253_402_300_800_000_000;
@@ -111,7 +109,89 @@ fn field_value<'v>(
         return Ok(number);
     }
     let digits = |s: String| EvalValue::Text(Cow::Owned(s));
+    let float = match value {
+        Value::Float(number) => Some(*number),
+        Value::Float32(number) => Some(f64::from(*number)),
+        _ => None,
+    };
     Ok(match (value, to.col_type) {
+        (Value::Json(document), T::Decimal { .. } | T::Bit(_)) => {
+            alter_text::of_json(document, to, row, strict)?
+        }
+        (Value::Bit { .. }, T::Json) => return Err(SqlError::json_from_binary(None)),
+        (Value::Enum { label, .. } | Value::Set { label, .. }, T::Json) => {
+            EvalValue::Text(Cow::Borrowed(label))
+        }
+        // The number is the bits, also of a negative one.
+        (_, T::Bit(_)) if let Some(number) = alter_text::integer(value, strict)? => {
+            EvalValue::UInt(number as u64)
+        }
+        (_, t) if float.is_some() && (t.is_integer() || t == T::Year) => {
+            let number = alter_text::integer(value, strict)?.unwrap_or_default();
+            EvalValue::Int(number.into())
+        }
+        (_, T::Decimal { .. })
+            if let Some(number) = float
+                && number.abs() >= alter_text::DECIMAL_LIMIT =>
+        {
+            let error = truncated_number("DECIMAL", &format_f64(number));
+            if strict {
+                return Err(error);
+            }
+            stmt_env::warn(error.errno, error.message);
+            plain()
+        }
+        // A `FLOAT` or `DOUBLE` reaches strings and documents as it is shown.
+        (
+            Value::Float(_) | Value::Float32(_),
+            T::Char(_)
+            | T::Varchar(_)
+            | T::Text
+            | T::Binary(_)
+            | T::VarBinary(_)
+            | T::Blob
+            | T::Enum
+            | T::Set
+            | T::Json,
+        ) => digits(from.format_value_text(value)),
+        // Zero is the empty value of an `ENUM`, without an error.
+        (_, T::Enum) if alter_text::integer(value, strict)? == Some(0) => EvalValue::Enum {
+            idx: 0,
+            label: Cow::Borrowed(""),
+        },
+        (Value::Bit { value, .. }, T::Enum | T::Set | T::Year) => EvalValue::UInt(*value),
+        // For a `SET`, a number is read as a label before it is read as bits.
+        (
+            Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::UInt(_)
+            | Value::Year(_),
+            T::Set,
+        ) => digits(value.to_string()),
+        (Value::Text(text), T::Float) if text.trim().parse::<f64>().is_ok_and(f64::is_infinite) => {
+            // Beyond a `DOUBLE`, and then beyond the column.
+            let error = SqlError::out_of_range(&to.name, row);
+            if strict {
+                return Err(error);
+            }
+            stmt_env::warn(error.errno, error.message);
+            plain()
+        }
+        (Value::Text(text), T::Binary(_) | T::VarBinary(_) | T::Blob)
+            if alter_text::is_latin1(from) =>
+        {
+            EvalValue::RawStringBytes(Cow::Owned(alter_text::latin1_bytes(text)))
+        }
+        (Value::Bytes(bytes), T::Char(_) | T::Varchar(_) | T::Text)
+            if alter_text::is_latin1(to) =>
+        {
+            digits(alter_text::latin1_text(bytes))
+        }
+        (Value::Bit { value, width }, T::Text) => {
+            alter_text::of_binary(&bit_to_be_bytes(*value, *width), to, row, strict)?
+        }
         (Value::Text(_) | Value::Bytes(_), T::Decimal { .. }) => {
             alter_text::decimal(text.unwrap_or_default(), from, to, row, strict)?
         }
@@ -173,7 +253,7 @@ fn field_value<'v>(
         (Value::UInt(_), _) if from.zerofill && stores_times_as_text(to) => {
             digits(from.format_value_text(value))
         }
-        (Value::Year(year), T::Time | T::Bit(_)) => EvalValue::Int(i128::from(*year)),
+        (Value::Year(year), T::Time) => EvalValue::Int(i128::from(*year)),
         (Value::Decimal(number), T::Enum | T::Set) => digits(number.to_string()),
         (
             Value::TinyInt(_)
@@ -182,14 +262,10 @@ fn field_value<'v>(
             | Value::BigInt(_)
             | Value::UInt(_)
             | Value::Decimal(_)
-            | Value::Float32(_)
-            | Value::Float(_)
             | Value::Year(_),
             T::Json,
         ) => {
             let number = match value {
-                Value::Float32(f) => JsonValue::Double(normalize_f64(f64::from(*f))),
-                Value::Float(f) => JsonValue::Double(*f),
                 // The digits are read as JSON: `3.00` is a double, and `3` an integer.
                 Value::Decimal(number) => parse_json(&number.to_string(), None)?,
                 _ => return Ok(EvalValue::Json(Cow::Owned(value.to_string()))),
@@ -197,7 +273,7 @@ fn field_value<'v>(
             EvalValue::Json(Cow::Owned(number.to_canonical_string()))
         }
         // The bytes of a bit value stay together only in a `BLOB`; elsewhere it is its number.
-        (Value::Bit { value, width }, T::Blob | T::Text) => {
+        (Value::Bit { value, width }, T::Blob) => {
             EvalValue::RawStringBytes(Cow::Owned(bit_to_be_bytes(*value, *width)))
         }
         (Value::Bit { value, .. }, T::Char(_) | T::Varchar(_) | T::Binary(_) | T::VarBinary(_)) => {
@@ -266,6 +342,19 @@ fn truncated_number(kind: &str, text: &str) -> SqlError {
     )
 }
 
+/// Whether MySQL copies a `CHAR`, `BINARY` or `VARBINARY` to its own kind by cutting it.
+fn cuts(from: &ColumnDef, to: &ColumnDef) -> bool {
+    use ColumnType as T;
+    let legacy = |column: &ColumnDef| column.extra.as_deref().and_then(|e| e.legacy_collation);
+    matches!(
+        (from.col_type, to.col_type),
+        (T::Char(_), T::Char(_))
+            | (T::Binary(_), T::Binary(_))
+            | (T::VarBinary(_), T::VarBinary(_))
+    ) && from.collation == to.collation
+        && legacy(from) == legacy(to)
+}
+
 /// The error for a value that `to` does not take, which names the value as MySQL does.
 fn refused(
     error: SqlError,
@@ -303,7 +392,7 @@ fn refused(
                 None,
             );
         }
-        if error.errno == 1406 && copies_varchar(from, to) {
+        if error.errno == 1406 && (copies_varchar(from, to) || cuts(from, to)) {
             return truncated();
         }
     }

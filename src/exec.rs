@@ -5765,6 +5765,18 @@ fn coerce_to_column_type(
                     && f.is_finite()
                 {
                     Ok(Value::float(f))
+                } else if s.trim().parse::<f64>().is_ok_and(f64::is_infinite)
+                    && !ignore::numeric_prefix(s).is_empty()
+                {
+                    if strict_mode {
+                        return Err(SqlError::out_of_range(&col.name, row_num));
+                    }
+                    let most = if s.trim_start().starts_with('-') {
+                        f64::MIN
+                    } else {
+                        f64::MAX
+                    };
+                    Ok(Value::float(most))
                 } else {
                     Err(ignore::no_number(s, col, row_num))
                 }
@@ -5927,13 +5939,21 @@ fn coerce_to_column_type(
             };
             // MySQL 8.4 strips trailing spaces when storing into CHAR(N).
             let stripped = s.trim_end_matches(' ');
-            coerce_string_len(
+            let stored = coerce_string_len(
                 Cow::Owned(stripped.to_owned()),
                 max_chars as usize,
                 col,
                 row_num,
                 strict_mode,
-            )
+            )?;
+            // What is cut off can leave spaces at the end.
+            Ok(match stored {
+                Value::Text(mut text) => {
+                    text.truncate(text.trim_end_matches(' ').len());
+                    Value::Text(text)
+                }
+                other => other,
+            })
         }
         ColumnType::Varchar(max_chars) => match val {
             EvalValue::Text(s)
