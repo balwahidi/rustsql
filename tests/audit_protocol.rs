@@ -782,6 +782,35 @@ fn prepared_temporal_predicates_respect_mysql_evaluation_order() {
 }
 
 #[test]
+fn a_datetime_string_in_a_time_case_is_not_a_time_parameter() {
+    let server = server();
+    let mut client = connect(&server);
+    client.ok("CREATE TABLE t(dt DATETIME(3), s TEXT)");
+    client.ok("INSERT INTO t VALUES ('2024-01-05 10:00:00.500','keep')");
+    for item in [
+        "+CAST(20240105100000.5 AS CHAR)",
+        "'2024-01-05 10:00:00.500'",
+    ] {
+        let (id, _) = prepare(
+            &mut client,
+            &format!("UPDATE t SET s=CASE TIME(dt) WHEN {item} THEN NULL ELSE ? END"),
+        );
+        let reply = execute_one(&mut client, id, "'keep'");
+        assert!(matches!(reply, Reply::Ok { .. }), "{reply:?}");
+        assert_eq!(client.cell("SELECT s FROM t"), "keep");
+    }
+    let (id, _) = prepare(
+        &mut client,
+        "UPDATE t SET s=CASE TIME(dt) WHEN ? THEN 'hit' ELSE 'miss' END",
+    );
+    let reply = execute_one(&mut client, id, "'20240105100000.5'");
+    assert!(matches!(reply, Reply::Ok { .. }), "{reply:?}");
+    assert_eq!(client.cell("SELECT s FROM t"), "hit");
+    client.ok("UPDATE t SET s=CASE TIME(dt) WHEN '10:00:00.500' THEN 'time' ELSE 'miss' END");
+    assert_eq!(client.cell("SELECT s FROM t"), "time");
+}
+
+#[test]
 fn strict_prepared_predicates_fail_without_partial_writes() {
     let server = server();
     let mut client = connect(&server);

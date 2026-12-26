@@ -1036,7 +1036,13 @@ impl<'a> Row<'_, 'a, '_> {
             if matches!(value, EvalValue::Time(_))
                 && convert::is_string(&item)
                 && !listed::is_only_a_time(&item)
-                && as_texts()
+                // A datetime string is not just its time of day, even in a
+                // strict write. A bound parameter, however, is typed as TIME.
+                && (as_texts()
+                    || self.ctx.config.functions.strict_writes()
+                        && !listed::has_parameter([operand, when].into_iter())
+                        && convert::text_next_to_temporal(&item).is_some_and(|s|
+                            convert::compared_moment(&s).is_some_and(|m| m.has_time && !m.truncated)))
             {
                 listed::as_text(&mut value);
             }
