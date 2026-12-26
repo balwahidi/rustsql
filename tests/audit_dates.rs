@@ -1182,3 +1182,35 @@ fn a_nullif_of_a_date_gives_no_time() {
         ("UPDATE t SET tm = NULLIF(d,dt)", "E1292"),
     ]);
 }
+
+/// Next to a `TIME` column a constant date is its time of day.
+#[test]
+fn a_time_column_reads_a_constant_date_as_its_time() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT, tm TIME, tm3 TIME(3), KEY k(tm))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'10:00:00','10:00:00.5'),(2,'00:00:00','23:59:59.5'),(3,'-10:00:00','00:00:00')",
+            "OK 3",
+        ),
+        ("SELECT id FROM t WHERE tm = DATE '1970-01-02'", "2"),
+        (
+            "SELECT id FROM t WHERE tm <= TIMESTAMP '2023-12-31 23:59:59' ORDER BY id",
+            "1;2;3",
+        ),
+        (
+            "SELECT id FROM t WHERE +tm = TIMESTAMP '2023-12-31 10:00:00'",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE tm3 = CAST('2023-12-31 10:00:00.4999' AS DATETIME(4))",
+            "1",
+        ),
+        (
+            "SELECT id, tm = TIMESTAMP '2024-01-05 10:00:00', IFNULL(tm,tm) = TIMESTAMP '2024-01-05 10:00:00' FROM t ORDER BY id",
+            "1|1|0;2|0|0;3|0|0",
+        ),
+    ]);
+}
