@@ -2790,9 +2790,9 @@ impl<'a> Parser<'a> {
                 && jt == JoinType::Left
                 && !natural
                 && matches!(self.current.kind, TokenKind::LParen)
-                && !self.lparen_starts_query()
+                && !self.starts_derived_operand()?
             {
-                let (table, mut nested, _) = self.parse_from_factor()?;
+                let (table, mut nested) = self.parse_join_group(false)?;
                 if nested.len() != 1
                     || nested[0].join_type != JoinType::Inner
                     || nested[0].on.is_none()
@@ -2916,7 +2916,7 @@ impl<'a> Parser<'a> {
     /// (e.g. `IN ((SELECT 1))` or `IN ((SELECT 1) INTERSECT (SELECT 1))`) from an expression list
     /// whose first item starts with a parenthesized scalar subquery (e.g. `IN ((SELECT 1) + 1)`
     /// or `IN ((SELECT 1), (SELECT 2))`).
-    fn lparen_starts_in_subquery(&self) -> bool {
+    fn parenthesized_query_at(&self, start: usize) -> bool {
         fn is_in_subquery_follow_tok(kind: &TokenKind<'_>) -> bool {
             match kind {
                 TokenKind::RParen => true,
@@ -2930,7 +2930,7 @@ impl<'a> Parser<'a> {
                 _ => false,
             }
         }
-        let Some(rest) = self.lexer.source().get(self.current.span.start..) else {
+        let Some(rest) = self.lexer.source().get(start..) else {
             return false;
         };
         let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes())
@@ -3113,19 +3113,36 @@ impl<'a> Parser<'a> {
         Ok((from, joins))
     }
 
+    fn starts_derived_operand(&mut self) -> Result<bool, SqlError> {
+        // In ((SELECT ...) alias JOIN ...), only the inner parentheses
+        // enclose a query. A closing parenthesis or set operator continues it.
+        if matches!(self.peek()?.kind, TokenKind::LParen) {
+            let start = self.peek()?.span.start;
+            return Ok(self.parenthesized_query_at(start));
+        }
+        Ok(self.lparen_starts_query())
+    }
+
+    fn parse_join_group(
+        &mut self,
+        known_join_prefix: bool,
+    ) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>), SqlError> {
+        let open = self.advance()?;
+        // Reuse the FROM lookahead across a run of leading parentheses.
+        self.in_join_parens = known_join_prefix && matches!(self.current.kind, TokenKind::LParen);
+        self.enter_nesting(open.span)?;
+        let res = self.parse_from_table_and_joins();
+        self.leave_nesting();
+        let group = res?;
+        self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        Ok(group)
+    }
+
     fn parse_from_factor(&mut self) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>, bool), SqlError> {
         if matches!(self.current.kind, TokenKind::LParen)
             && (std::mem::take(&mut self.in_join_parens) || !self.lparen_starts_query())
         {
-            let open = self.advance()?;
-            // The probe looked past every following `(`, so its answer holds for those too.
-            // Asking again at each one would be quadratic.
-            self.in_join_parens = matches!(self.current.kind, TokenKind::LParen);
-            self.enter_nesting(open.span)?;
-            let res = self.parse_from_table_and_joins();
-            self.leave_nesting();
-            let (from, joins) = res?;
-            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            let (from, joins) = self.parse_join_group(true)?;
             let has_comma_in_paren = joins.iter().any(|j| j.is_comma);
             return Ok((from, joins, has_comma_in_paren));
         }
@@ -6565,7 +6582,7 @@ impl<'a> Parser<'a> {
             let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             if self.at_query_start()
                 || (matches!(self.current.kind, TokenKind::LParen)
-                    && self.lparen_starts_in_subquery())
+                    && self.parenthesized_query_at(self.current.span.start))
             {
                 let query = self.parse_subquery_body(open.span)?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;

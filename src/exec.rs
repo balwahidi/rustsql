@@ -23723,6 +23723,16 @@ fn strip_derived_rows(tables: &[BoundTable]) -> Vec<BoundTable> {
         .collect()
 }
 
+// An inner ON inside (b JOIN c ON ...) sees just b and c. The following
+// outer joins resume the normal comma-separated chain.
+fn on_start(joins: &[JoinClause<'_>], index: usize, chain: usize) -> usize {
+    if index > 0 && joins[index - 1].starts_left_pair {
+        index
+    } else {
+        chain
+    }
+}
+
 fn on_clause_scope<'a>(
     scope: &'a QueryScope,
     range: std::ops::RangeInclusive<usize>,
@@ -25170,7 +25180,7 @@ fn collect_all_needed_cols(
             continue;
         }
         if let Some(ref on) = j.on {
-            let on_scope = on_clause_scope(scope, chain_t0..=t_idx);
+            let on_scope = on_clause_scope(scope, on_start(&stmt.joins, j_idx, chain_t0)..=t_idx);
             record_expr_deps_with_aliases(on, on_scope.as_ref(), None, &mut needed);
         }
     }
@@ -25550,7 +25560,7 @@ fn build_plan<'a>(
             continue;
         }
         if let Some(ref on) = j.on {
-            let on_scope = on_clause_scope(&scope, chain_t0..=t_idx);
+            let on_scope = on_clause_scope(&scope, on_start(&stmt.joins, j_idx, chain_t0)..=t_idx);
             validate_expr_full(
                 on,
                 Some(on_scope.as_ref()),
@@ -25722,15 +25732,16 @@ fn build_plan<'a>(
         if join.is_comma {
             plan_chain_t0 = t_idx;
         }
+        let start = on_start(&stmt.joins, j_idx, plan_chain_t0);
         let this_on_assigns = join.on.as_ref().is_some_and(expr_has_user_var_assign);
         let on_scope = if join.on.is_some() {
-            on_clause_scope(&scope, plan_chain_t0..=t_idx)
+            on_clause_scope(&scope, start..=t_idx)
         } else {
             ScopeRef::Borrowed(&scope)
         };
         joins.push(plan_join_step(
             j_idx,
-            plan_chain_t0,
+            start,
             t_idx,
             join_types[j_idx],
             join.on.as_ref(),
@@ -26577,7 +26588,7 @@ fn validate_select_inner(
             continue;
         }
         if let Some(ref on) = j.on {
-            let on_scope = on_clause_scope(&scope, chain_t0..=t_idx);
+            let on_scope = on_clause_scope(&scope, on_start(&stmt.joins, j_idx, chain_t0)..=t_idx);
             validate_expr_full(
                 on,
                 Some(on_scope.as_ref()),
@@ -33784,7 +33795,7 @@ fn collect_table_needed_without_where_filter(
             continue;
         }
         if let Some(ref on) = j.on {
-            let on_scope = on_clause_scope(scope, chain_t0..=t_idx);
+            let on_scope = on_clause_scope(scope, on_start(&stmt.joins, j_idx, chain_t0)..=t_idx);
             record_expr_deps_with_aliases(on, on_scope.as_ref(), None, &mut all_needed);
         }
     }
@@ -33845,7 +33856,7 @@ fn collect_inner_needed_without_this_on(
         if j_idx != skip_join_idx
             && let Some(ref on) = j.on
         {
-            let on_scope = on_clause_scope(scope, chain_t0..=t_idx);
+            let on_scope = on_clause_scope(scope, on_start(&stmt.joins, j_idx, chain_t0)..=t_idx);
             record_expr_deps_with_aliases(on, on_scope.as_ref(), None, &mut all_needed);
         }
     }

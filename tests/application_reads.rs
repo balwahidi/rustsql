@@ -80,3 +80,79 @@ fn left_join_preserves_only_complete_pairs() {
         vec![vec![Value::BigInt(4)]]
     );
 }
+
+#[test]
+fn timed_reads_bound_table_and_row_lock_waits() {
+    use rustsql::{SessionConfig, SharedCatalog};
+    use std::time::{Duration, Instant};
+    let catalog = SharedCatalog::new();
+    let mut writer = Session::with_shared_catalog(SessionConfig::default(), catalog.clone());
+    let mut reader = Session::with_shared_catalog(SessionConfig::default(), catalog);
+    writer
+        .execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        .unwrap();
+    writer.execute_one("INSERT INTO t VALUES (1)").unwrap();
+    reader
+        .execute_one("SET innodb_lock_wait_timeout = 3")
+        .unwrap();
+    let mut blocked = |query: &str| {
+        let start = Instant::now();
+        let error = reader
+            .execute_one(&format!(
+                "SET STATEMENT max_statement_time=0.05 FOR {query}"
+            ))
+            .unwrap_err();
+        assert_eq!(error.errno, 1969, "{error:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    };
+    writer.execute_one("LOCK TABLES t WRITE").unwrap();
+    blocked("SELECT id FROM t");
+    writer.execute_one("UNLOCK TABLES").unwrap();
+    writer.execute_one("BEGIN").unwrap();
+    writer
+        .execute_one("SELECT id FROM t WHERE id=1 FOR UPDATE")
+        .unwrap();
+    blocked("SELECT id FROM t WHERE id=1 FOR UPDATE");
+    writer.execute_one("ROLLBACK").unwrap();
+    assert_eq!(
+        rows(&mut reader, "SELECT id FROM t"),
+        vec![vec![Value::Int(1)]]
+    );
+}
+
+#[test]
+fn inner_pair_has_its_own_column_scope() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE a (id INT PRIMARY KEY)",
+        "CREATE TABLE b (aid INT, cid INT)",
+        "CREATE TABLE c (id INT PRIMARY KEY)",
+        "INSERT INTO a VALUES (1)",
+        "INSERT INTO b VALUES (1,2)",
+        "INSERT INTO c VALUES (2)",
+    ] {
+        session.execute_one(sql).unwrap();
+    }
+    for source in [
+        "b JOIN c",
+        "(SELECT aid,cid FROM b) b JOIN c",
+        "b JOIN (SELECT id FROM c) c",
+    ] {
+        let sql = format!("SELECT c.id FROM a LEFT JOIN ({source} ON id=b.cid) ON b.aid=a.id");
+        assert_eq!(rows(&mut session, &sql), vec![vec![Value::Int(2)]]);
+    }
+    assert_eq!(
+        session
+            .execute_one("SELECT c.id FROM a LEFT JOIN (b JOIN c ON c.id=a.id) ON b.aid=a.id")
+            .unwrap_err()
+            .errno,
+        1054
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT d.id FROM a LEFT JOIN ((SELECT id FROM c)) d ON TRUE"
+        ),
+        vec![vec![Value::Int(2)]]
+    );
+}

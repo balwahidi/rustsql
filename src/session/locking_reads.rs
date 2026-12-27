@@ -462,7 +462,7 @@ fn select_from_one_table(
         };
         let result = if locks_reads {
             let (result, log) = read_log::record(|| attempt(tx, &mut snapshot));
-            if !read_locks.lock(tx, sc, ctx.config, ctx.cancel_flag, log)? {
+            if !read_locks.lock(tx, sc, ctx, log)? {
                 None
             } else {
                 result?
@@ -803,7 +803,7 @@ fn select_from_tables(
             let (pass, log) = read_log::record(pass);
             // It may have to wait.
             drop(view);
-            let is_current = read_locks.lock(tx, sc, ctx.config, ctx.cancel_flag, log)?;
+            let is_current = read_locks.lock(tx, sc, ctx, log)?;
             (pass, is_current)
         } else {
             let pass = pass();
@@ -899,7 +899,7 @@ fn lock_joined_row(
     };
     let mode = lock_mode(clause);
     if clause.wait == SelectLockWait::Wait {
-        let got = acquire_tx_lock_mode(tx, sc, key, mode, timeout, ctx.cancel_flag)?;
+        let got = acquire_read_lock(tx, sc, key, mode, timeout, ctx)?;
         return Ok(Some(got == AcquireResult::NewlyAcquired));
     }
     match try_acquire_tx_lock_mode(tx, sc, key, mode)? {

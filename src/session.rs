@@ -6146,8 +6146,10 @@ impl Session {
                         s.execute_statement_inner(stmt, params)
                     })
                     .map_err(|err| {
-                        if err.errno == 1317 && deadline == requested && Instant::now() >= requested
-                        {
+                        if !matches!(err.errno, 1317 | 1205) || Instant::now() < deadline {
+                            return err;
+                        }
+                        if deadline == requested {
                             SqlError::new(
                                 ErrorCategory::QueryInterrupted,
                                 1969,
@@ -6156,7 +6158,7 @@ impl Session {
                                 None,
                             )
                         } else {
-                            err
+                            SqlError::query_interrupted()
                         }
                     });
             }
@@ -10430,7 +10432,7 @@ impl Session {
         let held_keys = mgr.acquire_sorted(
             self.table_lock_owner_id,
             &reqs,
-            timeout,
+            remaining_lock_wait(timeout, self.statement_deadline),
             self.cancel_flag.as_deref(),
         )?;
         let mut write_keys: Vec<_> = held_keys
@@ -15080,7 +15082,7 @@ impl Session {
                 locks.begin_attempt(tx, &sc);
                 let (result, log) = read_log::record(|| f(tx, &sc, schema_cache, ctx));
                 if matches!(&result, Err(err) if err.category == ErrorCategory::Deadlock)
-                    || locks.lock(tx, &sc, ctx.config, ctx.cancel_flag, log)?
+                    || locks.lock(tx, &sc, ctx, log)?
                 {
                     return result;
                 }
@@ -31887,6 +31889,24 @@ fn acquire_tx_lock(
     acquire_tx_lock_mode(tx, sc, key, LockMode::Exclusive, timeout, None).map(|_| ())
 }
 
+fn remaining_lock_wait(timeout: Duration, deadline: Option<Instant>) -> Duration {
+    deadline.map_or(timeout, |end| {
+        timeout.min(end.saturating_duration_since(Instant::now()))
+    })
+}
+
+fn acquire_read_lock(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    key: LockKey,
+    mode: LockMode,
+    timeout: Duration,
+    ctx: EvalCtx<'_>,
+) -> Result<AcquireResult, SqlError> {
+    ctx.check_cancelled()?;
+    acquire_tx_lock_until(tx, sc, key, mode, timeout, ctx.cancel_flag, ctx.deadline)
+}
+
 fn acquire_tx_lock_mode(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
@@ -31895,11 +31915,31 @@ fn acquire_tx_lock_mode(
     timeout: Duration,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<AcquireResult, SqlError> {
+    acquire_tx_lock_until(tx, sc, key, mode, timeout, cancel_flag, None)
+}
+
+fn acquire_tx_lock_until(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    key: LockKey,
+    mode: LockMode,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<AcquireResult, SqlError> {
     if mode == LockMode::Exclusive
         && let Some(table_id) = key.table_of_row()
     {
-        read_locks::lock_table_for_write(tx, sc, table_id, timeout, cancel_flag)?;
+        read_locks::lock_table_for_write(
+            tx,
+            sc,
+            table_id,
+            remaining_lock_wait(timeout, deadline),
+            cancel_flag,
+        )?;
     }
+    // The intent lock may have consumed part of this statement's budget.
+    let timeout = remaining_lock_wait(timeout, deadline);
     let (res, waited_us) = sc.lock_mgr().acquire_mode_cancellable_timed(
         tx.tx_id,
         key.clone(),
@@ -34299,8 +34339,7 @@ impl DmlRowSource<'_> {
                 _ => Ok(()),
             };
         }
-        let cancel_flag = self.ctx.cancel_flag;
-        acquire_tx_lock_mode(tx, sc, key, lock_mode, lock_timeout, cancel_flag).map(|_| ())
+        acquire_read_lock(tx, sc, key, lock_mode, lock_timeout, self.ctx).map(|_| ())
     }
 
     /// Selects and locks the first `limit` rows in `ORDER BY` order. Locks only those rows.
