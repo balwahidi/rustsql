@@ -3,6 +3,7 @@ mod client_rules;
 mod client_show;
 mod full_group_by;
 mod fulltext_keys;
+mod indexed_join;
 pub(crate) use fulltext_keys::check_index as check_fulltext_index;
 pub(crate) mod sysvars;
 
@@ -39399,23 +39400,28 @@ fn exec_multi_update_concurrent(
         let probe = {
             let mut cat = sc.lock();
             tx.observe_latest_rows(sc, &cat);
-            let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
-                Vec::with_capacity(slot_metas.len());
-            for m in &slot_metas {
-                if let Some(meta) = m {
-                    let rows = scan_latest_canonical_rows(
-                        &mut cat,
-                        &meta.storage_key,
-                        &meta.schema,
-                        meta.layout_mode,
-                        meta.table_id,
-                        &tx.write_buf,
-                    )?;
-                    table_rows_by_slot.push(Some(rows));
-                } else {
-                    table_rows_by_slot.push(None);
-                }
+            let mut join_slots = Vec::with_capacity(slot_metas.len());
+            join_slots.push(indexed_join::JoinSlot {
+                table: &stmt.from,
+                meta: slot_metas[0].as_ref(),
+            });
+            for (j, m) in stmt.joins.iter().zip(slot_metas[1..].iter()) {
+                join_slots.push(indexed_join::JoinSlot {
+                    table: &j.table,
+                    meta: m.as_ref(),
+                });
             }
+            let table_rows_by_slot = indexed_join::load_join_slots(
+                &mut cat,
+                sc,
+                &tx.write_buf,
+                &join_slots,
+                &stmt.joins,
+                stmt.where_clause.as_ref(),
+                None,
+                ctx,
+                params,
+            )?;
             let snap_ctx = SnapshotReadCtx {
                 mvcc: sc.mvcc(),
                 snap_seq: sc.mvcc().visible_seq(),
@@ -40064,23 +40070,28 @@ fn exec_multi_delete_concurrent(
         let probe = {
             let mut cat = sc.lock();
             tx.observe_latest_rows(sc, &cat);
-            let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
-                Vec::with_capacity(slot_metas.len());
-            for m in &slot_metas {
-                if let Some(meta) = m {
-                    let rows = scan_latest_canonical_rows(
-                        &mut cat,
-                        &meta.storage_key,
-                        &meta.schema,
-                        meta.layout_mode,
-                        meta.table_id,
-                        &tx.write_buf,
-                    )?;
-                    table_rows_by_slot.push(Some(rows));
-                } else {
-                    table_rows_by_slot.push(None);
-                }
+            let mut join_slots = Vec::with_capacity(slot_metas.len());
+            join_slots.push(indexed_join::JoinSlot {
+                table: &stmt.from,
+                meta: slot_metas[0].as_ref(),
+            });
+            for (j, m) in stmt.joins.iter().zip(slot_metas[1..].iter()) {
+                join_slots.push(indexed_join::JoinSlot {
+                    table: &j.table,
+                    meta: m.as_ref(),
+                });
             }
+            let table_rows_by_slot = indexed_join::load_join_slots(
+                &mut cat,
+                sc,
+                &tx.write_buf,
+                &join_slots,
+                &stmt.joins,
+                stmt.where_clause.as_ref(),
+                None,
+                ctx,
+                params,
+            )?;
             let snap_ctx = SnapshotReadCtx {
                 mvcc: sc.mvcc(),
                 snap_seq: sc.mvcc().visible_seq(),

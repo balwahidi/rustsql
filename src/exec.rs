@@ -20294,7 +20294,7 @@ fn plan_base_table(
 }
 
 /// Character truncation can move a value out of its collation equivalence class.
-fn prefix_supports_lookup(prefix_len: Option<u32>, collation: Collation) -> bool {
+pub(crate) fn prefix_supports_lookup(prefix_len: Option<u32>, collation: Collation) -> bool {
     prefix_len.is_none() || collation.is_binary()
 }
 
@@ -23716,7 +23716,7 @@ fn single_table_eval_scope(bt: &BoundTable) -> QueryScope {
 /// Returns `true` if table `t_idx` in `FROM` + `joins` can be NULL-extended by a `LEFT` or
 /// `RIGHT` join, respecting SQL comma-join precedence (`,` has lower precedence than `JOIN`,
 /// so a `RIGHT JOIN` only NULL-extends tables within its own comma-separated join chain).
-fn table_nullable_from_joins(joins: &[JoinClause<'_>], t_idx: usize) -> bool {
+pub(crate) fn table_nullable_from_joins(joins: &[JoinClause<'_>], t_idx: usize) -> bool {
     let left_nullable = t_idx > 0 && joins[t_idx - 1].join_type == JoinType::Left;
     if left_nullable {
         return true;

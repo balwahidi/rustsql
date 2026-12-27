@@ -512,3 +512,74 @@ fn comma_prefix_survives_unmatched_right_rows() {
         ",
     );
 }
+
+#[test]
+fn indexed_purge_join_dml_respects_reprints_overlays_and_concurrent_writes() {
+    check(
+        "indexed_purge_join_dml",
+        "
+        0: CREATE TABLE pq(id BIGINT PRIMARY KEY, status VARCHAR(16), reprint_of BIGINT NULL, KEY idx_reprint(reprint_of))
+        0: INSERT INTO pq VALUES (1,'failed',NULL),(2,'failed',NULL),(3,'failed',NULL),(4,'printed',1)
+        A: BEGIN
+        A: INSERT INTO pq VALUES (5,'printed',3) -> 1
+        A: UPDATE pq q LEFT JOIN pq c ON c.reprint_of=q.id SET q.status='canceled' WHERE q.id IN (1,2,3) AND q.status='failed' AND c.id IS NULL -> 1
+        A: SELECT id,status FROM pq WHERE id IN (1,2,3) ORDER BY id -> 1,failed; 2,canceled; 3,failed
+        A: DELETE q FROM pq q LEFT JOIN pq c ON c.reprint_of=q.id WHERE q.id IN (1,2,3) AND c.id IS NULL -> 1
+        A: SELECT id FROM pq WHERE id IN (1,2,3) ORDER BY id -> 1; 3
+        A: ROLLBACK
+        A: BEGIN
+        A: UPDATE pq SET status='failed' WHERE id=2 -> 1
+        A: INSERT INTO pq VALUES (6,'printed',2) -> 1
+        B: BEGIN
+        B? UPDATE pq q LEFT JOIN pq c ON c.reprint_of=q.id SET q.status='canceled' WHERE q.id IN (1,2,3) AND q.status='failed' AND c.id IS NULL -> waits
+        A: COMMIT
+        B. -> 1
+        B: SELECT id,status FROM pq WHERE id IN (1,2,3) ORDER BY id -> 1,failed; 2,failed; 3,canceled
+        B: ROLLBACK
+        A: BEGIN
+        A: UPDATE pq q IGNORE INDEX (PRIMARY) LEFT JOIN pq c IGNORE INDEX (idx_reprint) ON c.reprint_of=q.id SET q.status='canceled' WHERE q.id IN (1,2,3) AND q.status='failed' AND c.id IS NULL -> 1
+        A: SELECT id,status FROM pq WHERE id IN (1,2,3) ORDER BY id -> 1,failed; 2,failed; 3,canceled
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn indexed_derived_union_update_probes_primary_key() {
+    check(
+        "indexed_derived_union_update",
+        "
+        0: CREATE TABLE products(id BIGINT PRIMARY KEY, sort_order INT NOT NULL)
+        0: INSERT INTO products VALUES (1,0),(2,0),(3,0),(4,0)
+        A: BEGIN
+        A: INSERT INTO products VALUES (5,0) -> 1
+        A: UPDATE products p JOIN (SELECT 2 AS id, 20 AS s UNION ALL SELECT 5, 50 UNION ALL SELECT 99, 99) v ON v.id=p.id SET p.sort_order=v.s -> 2
+        A: SELECT id,sort_order FROM products ORDER BY id -> 1,0; 2,20; 3,0; 4,0; 5,50
+        A: ROLLBACK
+        A: BEGIN
+        A: UPDATE products p IGNORE INDEX (PRIMARY) JOIN (SELECT 2 AS id, 20 AS s UNION ALL SELECT 4, 40) v ON v.id=p.id SET p.sort_order=v.s -> 2
+        A: SELECT id,sort_order FROM products ORDER BY id -> 1,0; 2,20; 3,0; 4,40
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn text_and_compound_keyed_join_preserves_collation_and_locking() {
+    check(
+        "text_compound_keyed_join",
+        "
+        0: CREATE TABLE items(id INT PRIMARY KEY, sku VARCHAR(32) COLLATE utf8mb4_0900_ai_ci NOT NULL, active INT NOT NULL, KEY idx_sku(sku))
+        0: CREATE TABLE balances(id INT PRIMARY KEY, sku VARCHAR(32) COLLATE utf8mb4_0900_ai_ci NOT NULL, qty INT NOT NULL, KEY idx_bsku(sku))
+        0: INSERT INTO items VALUES (1,'Sku-A',1),(2,'sku-b',0),(3,'SKU-C',1)
+        0: INSERT INTO balances VALUES (10,'sku-a',5),(11,'SKU-B',7),(12,'sku-c',9)
+        A: BEGIN
+        A: SELECT i.id,b.id FROM items i JOIN balances b ON b.sku=i.sku AND i.active=1 ORDER BY i.id FOR UPDATE -> 1,10; 3,12
+        B: SELECT id FROM balances WHERE id=10 FOR UPDATE NOWAIT -> 3572 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+        B: SELECT id FROM balances WHERE id=11 FOR UPDATE NOWAIT -> 11
+        A: UPDATE balances b JOIN items i ON i.sku=b.sku AND i.active=1 SET b.qty=b.qty+1 WHERE i.sku='SKU-A' -> 1
+        A: SELECT id,qty FROM balances ORDER BY id -> 10,6; 11,7; 12,9
+        A: ROLLBACK
+        ",
+    );
+}

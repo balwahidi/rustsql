@@ -861,6 +861,42 @@ fn select_from_tables(
 
         let mut scanned = if let Some(plan) = &point_join {
             plan.scan(tx, &mut view)?
+        } else if needed > 0 && sources.len() > 1 && found.is_none() {
+            let mut join_slots = Vec::with_capacity(sources.len());
+            for (i, (source, clause)) in sources.iter().zip(clauses).enumerate() {
+                let table = if i == 0 {
+                    from
+                } else {
+                    &stmt.joins[i - 1].table
+                };
+                let meta = match (clause, source) {
+                    (Some(_), Source::Table(meta)) => Some(meta),
+                    _ => None,
+                };
+                join_slots.push(super::indexed_join::JoinSlot { table, meta });
+            }
+            let loaded = super::indexed_join::load_join_slots(
+                &mut view,
+                sc,
+                &tx.write_buf,
+                &join_slots,
+                &stmt.joins,
+                stmt.where_clause.as_ref(),
+                Some(&skipped),
+                ctx,
+                params,
+            )?;
+            let mut scanned = Vec::with_capacity(sources.len());
+            for ((source, clause), rows) in sources.iter().zip(clauses).zip(loaded) {
+                scanned.push(if clause.is_none() {
+                    Scanned::Plain
+                } else if let Some(rows) = rows {
+                    Scanned::Rows(rows)
+                } else {
+                    source.scan(&mut view, &tx.write_buf, &skipped)?
+                });
+            }
+            scanned
         } else {
             let mut scanned = Vec::with_capacity(sources.len());
             for (source, clause) in sources.iter().zip(clauses) {

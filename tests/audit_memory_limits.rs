@@ -75,7 +75,7 @@ fn no_query_holds_more_than_its_limit() {
         "SELECT (SELECT GROUP_CONCAT(b ORDER BY i DESC) FROM big) = 'x'".to_owned(),
         "SELECT @n := i, b FROM big ORDER BY i DESC".to_owned(),
         "SELECT b FROM big FOR UPDATE".to_owned(),
-        "SELECT a.id FROM fanout a JOIN fanout b ON a.k=b.k WHERE a.id=0 FOR UPDATE".to_owned(),
+        "SELECT a.id FROM fanout a JOIN fanout b ON a.k=b.k WHERE a.id+0=0 FOR UPDATE".to_owned(),
         format!("INSERT INTO big SELECT i + 100, {mb} FROM n"),
         format!(
             "SET {}",
