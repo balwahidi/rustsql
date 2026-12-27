@@ -249,22 +249,30 @@ fn collect(
         Ok(start..next_acc.len())
     };
     if let Some(groups) = groups {
-        // Publish ranges only after all groups succeed. A retry must read
-        // the original input slices, including those of completed groups.
+        // Only indexed attempts can retry. Preserve their input ranges until
+        // all groups succeed. Scans can publish each range in place.
         let mut range_memory = memory_charge(ctx);
-        range_memory.add(
-            groups
-                .len()
-                .saturating_mul(size_of::<std::ops::Range<usize>>()),
-        )?;
-        let mut ranges = Vec::with_capacity(groups.len());
-        for (prefix, range) in groups.iter() {
+        let mut ranges = Vec::new();
+        if candidates.is_some() {
+            range_memory.add(
+                groups
+                    .len()
+                    .saturating_mul(size_of::<std::ops::Range<usize>>()),
+            )?;
+            ranges.reserve_exact(groups.len());
+        }
+        for (prefix, range) in groups.iter_mut() {
             let rows = if join.is_comma {
                 std::slice::from_ref(prefix)
             } else {
                 &acc[range.clone()]
             };
-            ranges.push(join_group(rows, Some(prefix))?);
+            let output = join_group(rows, Some(prefix))?;
+            if candidates.is_some() {
+                ranges.push(output);
+            } else {
+                *range = output;
+            }
         }
         for ((_, range), output) in groups.iter_mut().zip(ranges) {
             *range = output;
