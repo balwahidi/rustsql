@@ -103,6 +103,7 @@ fn timed_reads_bound_table_and_row_lock_waits() {
             ))
             .unwrap_err();
         assert_eq!(error.errno, 1969, "{error:?}");
+        assert_eq!(rows(&mut reader, "SHOW ERRORS")[0][1], Value::Int(1969));
         assert!(start.elapsed() < Duration::from_secs(2));
     };
     writer.execute_one("LOCK TABLES t WRITE").unwrap();

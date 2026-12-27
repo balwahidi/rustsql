@@ -6149,7 +6149,7 @@ impl Session {
                         if !matches!(err.errno, 1317 | 1205) || Instant::now() < deadline {
                             return err;
                         }
-                        if deadline == requested {
+                        let err = if deadline == requested {
                             SqlError::new(
                                 ErrorCategory::QueryInterrupted,
                                 1969,
@@ -6159,7 +6159,9 @@ impl Session {
                             )
                         } else {
                             SqlError::query_interrupted()
-                        }
+                        };
+                        this.record_error_warning(&err);
+                        err
                     });
             }
             this.execute_statement_inner(stmt, params)
