@@ -31,22 +31,35 @@ impl Candidates {
         let Some((probe, build, domain)) = equality(scope, slot, join) else {
             return Ok(None);
         };
-        // Budget for sparse buckets and duplicate lists before allocating.
-        let bytes = rows.len().saturating_mul(128);
+        // Budget for sparse buckets, duplicate lists, and owned variable-width keys.
+        let tmp_cap = ctx
+            .config
+            .tmp_table_size
+            .min(ctx.config.max_heap_table_size);
+        let mut charged = rows.len().saturating_mul(128);
         let mut memory = memory_charge(ctx);
-        if bytes
-            > ctx
-                .config
-                .tmp_table_size
-                .min(ctx.config.max_heap_table_size)
-            || memory.add(bytes).is_err()
-        {
+        if charged > tmp_cap || memory.add(charged).is_err() {
             return Ok(None);
         }
+        let variable_keys = matches!(domain, HashJoinDomain::Text(_) | HashJoinDomain::Bytes);
         let mut table = HashJoinTable::with_domains(&[domain], rows.len());
         for (i, (_, row)) in rows.iter().enumerate() {
             if i & 255 == 0 {
                 ctx.check_cancelled()?;
+            }
+            if variable_keys
+                && let Some(val) = row.get(build)
+                && !matches!(val, Value::Null)
+                && table.probe_from_slice(row, &[build], &[domain]).is_empty()
+            {
+                let key_bytes = crate::hash_join::key_owned_bytes(domain, val);
+                let Some(next) = charged.checked_add(key_bytes) else {
+                    return Ok(None);
+                };
+                if next > tmp_cap || memory.add(key_bytes).is_err() {
+                    return Ok(None);
+                }
+                charged = next;
             }
             if !table.insert_from_slice(row, &[build], &[domain], i)
                 && !matches!(row.get(build), Some(Value::Null))
@@ -74,7 +87,7 @@ impl Candidates {
     }
 }
 
-/// Extract a leading lossless equi-join predicate without side effects on rejected pairs.
+/// Extract a standalone lossless equi-join predicate without side effects or reordered ON errors.
 fn equality(
     scope: &QueryScope,
     slot: usize,
@@ -84,21 +97,11 @@ fn equality(
     if expr_has_user_var_assign(on) || expr_is_volatile(on) || expr_has_subquery(on) {
         return None;
     }
-    // Check the leading conjunct so short-circuit AND semantics are preserved.
-    let mut head = on;
-    while let ExprKind::Binary {
-        op: BinaryOp::And,
-        left,
-        ..
-    } = &head.kind
-    {
-        head = left;
-    }
     let ExprKind::Binary {
         op: BinaryOp::Eq,
         left,
         right,
-    } = &head.kind
+    } = &on.kind
     else {
         return None;
     };

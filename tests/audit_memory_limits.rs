@@ -239,3 +239,43 @@ fn locking_joins_release_optional_memory_before_rejecting_results() {
     let sql = "SELECT a.id FROM a JOIN b ON a.id=b.id FOR UPDATE";
     assert!(matches!(client.query(sql), Reply::Rows { rows, .. } if rows.len() == 10));
 }
+
+#[test]
+fn wide_binary_and_text_hash_keys_respect_memory_and_tmp_table_limits() {
+    let server = LoopbackServer::bind(config().with_memory_limits(MemoryLimits {
+        query: MIB,
+        total: 20 * MIB,
+    }))
+    .unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE bin_a (id INT PRIMARY KEY, k VARBINARY(2048) NOT NULL)");
+    client.ok("CREATE TABLE bin_b (id INT PRIMARY KEY, k VARBINARY(2048) NOT NULL)");
+    client.ok("CREATE TABLE txt_a (id INT PRIMARY KEY, k VARCHAR(2048) COLLATE utf8mb4_0900_ai_ci NOT NULL)");
+    client.ok("CREATE TABLE txt_b (id INT PRIMARY KEY, k VARCHAR(2048) COLLATE utf8mb4_0900_ai_ci NOT NULL)");
+    client.ok("INSERT INTO bin_a VALUES (1, CONCAT('a1_', REPEAT('x', 2000))), (2, CONCAT('a2_', REPEAT('x', 2000)))");
+    for base in [0, 200, 400] {
+        client.ok(&format!(
+            "INSERT INTO bin_b WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<200) SELECT {base}+i, CONCAT('b_', LPAD({base}+i,4,'0'), REPEAT('y', 2000)) FROM r"
+        ));
+    }
+    client.ok("UPDATE bin_b SET k = CONCAT('a1_', REPEAT('x', 2000)) WHERE id = 1");
+    client.ok("INSERT INTO txt_a VALUES (1, CONCAT('A1_', REPEAT('x', 1000))), (2, CONCAT('A2_', REPEAT('x', 1000)))");
+    for base in [0, 200, 400] {
+        client.ok(&format!(
+            "INSERT INTO txt_b WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<200) SELECT {base}+i, CONCAT('t_', LPAD({base}+i,4,'0'), REPEAT('z', 1000)) FROM r"
+        ));
+    }
+    client.ok("UPDATE txt_b SET k = CONCAT('a1_', REPEAT('x', 1000)) WHERE id = 1");
+
+    // 600 distinct 2 KiB binary keys (>1.2 MiB owned key copies) exceed the 1 MiB query limit
+    // and tmp_table_size; the hash build must fall back to scan and still return the match.
+    client.ok("SET SESSION tmp_table_size = 524288");
+    assert_eq!(
+        client.cell("SELECT a.id FROM bin_a a JOIN bin_b b ON a.k = b.k FOR UPDATE"),
+        "1"
+    );
+    assert_eq!(
+        client.cell("SELECT a.id FROM txt_a a JOIN txt_b b ON a.k = b.k FOR UPDATE"),
+        "1"
+    );
+}

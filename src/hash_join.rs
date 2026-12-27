@@ -204,6 +204,17 @@ fn canonicalize_time(val: &Value) -> Option<i64> {
     }
 }
 
+/// Extra heap bytes that inserting `val` under `domain` owns for a new distinct key.
+pub fn key_owned_bytes(domain: HashJoinDomain, val: &Value) -> usize {
+    match domain {
+        HashJoinDomain::Text(coll) => {
+            canonicalize_text_ref(val).map_or(0, |s| coll.sort_key(s).len())
+        }
+        HashJoinDomain::Bytes => canonicalize_bytes_ref(val).map_or(0, <[u8]>::len),
+        _ => 0,
+    }
+}
+
 /// Canonicalizes a single runtime [`Value`] within `domain`.
 ///
 /// Returns `None` for `Value::Null`, `NaN` floats (neither matches under SQL

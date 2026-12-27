@@ -583,3 +583,74 @@ fn text_and_compound_keyed_join_preserves_collation_and_locking() {
         ",
     );
 }
+
+#[test]
+fn enum_and_set_reordered_members_match_full_scan_in_indexed_and_hash_joins() {
+    check(
+        "enum_set_reordered_joins",
+        "
+        0: CREATE TABLE src(id INT PRIMARY KEY, st ENUM('new','paid') NOT NULL, tags SET('a','b') NOT NULL, KEY idx_st(st), KEY idx_tags(tags))
+        0: CREATE TABLE dst(id INT PRIMARY KEY, st ENUM('paid','new') NOT NULL, tags SET('b','a') NOT NULL, v INT NOT NULL, KEY idx_st(st), KEY idx_tags(tags))
+        0: INSERT INTO src VALUES (1,'paid','a,b'),(2,'new','a')
+        0: INSERT INTO dst VALUES (10,'paid','b,a',0),(11,'new','a',0),(12,'paid','b',0)
+        A: BEGIN
+        A: SELECT s.id,d.id FROM src s JOIN dst d ON d.st=s.st WHERE s.id=1 ORDER BY d.id FOR UPDATE -> 1,10; 1,12
+        A: SELECT s.id,d.id FROM src s IGNORE INDEX (PRIMARY,idx_st) JOIN dst d IGNORE INDEX (idx_st) ON d.st=s.st WHERE s.id=1 ORDER BY d.id FOR UPDATE -> 1,10; 1,12
+        A: UPDATE dst d JOIN src s ON d.st=s.st SET d.v=d.v+1 WHERE s.id=1 -> 2
+        A: SELECT id,v FROM dst ORDER BY id -> 10,1; 11,0; 12,1
+        A: ROLLBACK
+        A: BEGIN
+        A: UPDATE dst d IGNORE INDEX (idx_st) JOIN src s IGNORE INDEX (PRIMARY,idx_st) ON d.st=s.st SET d.v=d.v+1 WHERE s.id=1 -> 2
+        A: SELECT id,v FROM dst ORDER BY id -> 10,1; 11,0; 12,1
+        A: ROLLBACK
+        A: BEGIN
+        A: SELECT s.id,d.id FROM src s JOIN dst d ON d.tags=s.tags ORDER BY s.id,d.id FOR UPDATE -> 2,11
+        A: SELECT s.id,d.id FROM src s IGNORE INDEX (idx_tags) JOIN dst d IGNORE INDEX (idx_tags) ON d.tags=s.tags ORDER BY s.id,d.id FOR UPDATE -> 2,11
+        A: UPDATE dst d JOIN src s ON d.tags=s.tags SET d.v=9 WHERE s.id=2 -> 1
+        A: SELECT id,v FROM dst ORDER BY id -> 10,0; 11,9; 12,0
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn on_user_var_assignment_matches_full_scan_in_indexed_and_hash_joins() {
+    check(
+        "on_user_var_side_effects",
+        "
+        0: CREATE TABLE a(id INT PRIMARY KEY, saved INT NULL)
+        0: CREATE TABLE b(id INT PRIMARY KEY)
+        0: INSERT INTO a VALUES (1,NULL),(2,NULL)
+        0: INSERT INTO b VALUES (1),(2)
+        A: BEGIN
+        A: SET @picked=0 -> 0
+        A: UPDATE a JOIN b ON a.id=b.id AND (@picked := a.id) SET a.saved=@picked WHERE a.id=1 -> 1
+        A: SELECT id,saved FROM a ORDER BY id -> 1,2; 2,NULL
+        A: SELECT @picked -> 2
+        A: ROLLBACK
+        A: BEGIN
+        A: SET @picked=0 -> 0
+        A: UPDATE a IGNORE INDEX (PRIMARY) JOIN b IGNORE INDEX (PRIMARY) ON a.id=b.id AND (@picked := a.id) SET a.saved=@picked WHERE a.id=1 -> 1
+        A: SELECT id,saved FROM a ORDER BY id -> 1,2; 2,NULL
+        A: SELECT @picked -> 2
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn on_predicate_error_is_not_suppressed_by_hash_or_indexed_join() {
+    check(
+        "on_predicate_errors",
+        r#"
+        0: CREATE TABLE a(id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL, KEY idx_k(k))
+        0: CREATE TABLE b(id INT PRIMARY KEY, k INT NOT NULL, KEY idx_k(k))
+        0: INSERT INTO a VALUES (1,10,0),(2,20,0)
+        0: INSERT INTO b VALUES (10,30),(11,40)
+        A: SELECT a.id FROM a JOIN b ON a.k=b.k AND JSON_EXTRACT('{bad', '$') IS NOT NULL FOR UPDATE -> 3141 Invalid JSON text in argument 1 to function json_extract: Invalid JSON text: "Missing a name for object member." at position 1 in value
+        A: SELECT a.id FROM a IGNORE INDEX (PRIMARY,idx_k) JOIN b IGNORE INDEX (idx_k) ON a.k=b.k AND JSON_EXTRACT('{bad', '$') IS NOT NULL FOR UPDATE -> 3141 Invalid JSON text in argument 1 to function json_extract: Invalid JSON text: "Missing a name for object member." at position 1 in value
+        A: UPDATE a JOIN b ON a.k=b.k AND JSON_EXTRACT('{bad', '$') IS NOT NULL SET a.v=1 WHERE a.id=1 -> 3141 Invalid JSON text in argument 1 to function json_extract: Invalid JSON text: "Missing a name for object member." at position 1 in value
+        A: UPDATE a IGNORE INDEX (PRIMARY,idx_k) JOIN b IGNORE INDEX (idx_k) ON a.k=b.k AND JSON_EXTRACT('{bad', '$') IS NOT NULL SET a.v=1 WHERE a.id=1 -> 3141 Invalid JSON text in argument 1 to function json_extract: Invalid JSON text: "Missing a name for object member." at position 1 in value
+        "#,
+    );
+}

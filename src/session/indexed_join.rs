@@ -76,7 +76,15 @@ pub(super) fn load_join_slots(
 ) -> Result<Vec<Option<Vec<KeyedRow>>>, SqlError> {
     let mut loaded: Vec<Option<Vec<KeyedRow>>> = vec![None; slots.len()];
 
-    if !ctx.config.force_full_scan {
+    let has_user_var_assign = where_clause.is_some_and(expr_has_user_var_assign)
+        || joins
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign));
+    let all_ons_pure_col_eq = joins
+        .iter()
+        .all(|j| j.on.as_ref().is_none_or(|on| on_is_pure_col_eq(on, slots)));
+
+    if !ctx.config.force_full_scan && !has_user_var_assign && all_ons_pure_col_eq {
         let nullable: Vec<bool> = (0..slots.len())
             .map(|s| table_nullable_from_joins(joins, s))
             .collect();
@@ -607,7 +615,30 @@ fn probe_types_compatible(src: &ColumnDef, dst: &ColumnDef) -> bool {
     if src.col_type.is_integer() && dst.col_type.is_integer() {
         return true;
     }
+    if matches!(src.col_type, ColumnType::Enum | ColumnType::Set)
+        || matches!(dst.col_type, ColumnType::Enum | ColumnType::Set)
+    {
+        return src.col_type == dst.col_type
+            && src.collation == dst.collation
+            && src.enum_values == dst.enum_values;
+    }
     src.col_type == dst.col_type && src.collation == dst.collation
+}
+
+fn on_is_pure_col_eq(on: &Expr<'_>, slots: &[JoinSlot<'_>]) -> bool {
+    let mut terms = Vec::new();
+    flatten_and_terms(on, &mut terms);
+    terms.iter().all(|term| {
+        matches!(
+            &term.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } if resolve_column_ref(left, slots).is_some()
+                && resolve_column_ref(right, slots).is_some()
+        )
+    })
 }
 
 fn coerce_int_to_col_type(v: i128, dst_type: ColumnType) -> Option<Value> {
