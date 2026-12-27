@@ -80,9 +80,10 @@ pub(super) fn load_join_slots(
         || joins
             .iter()
             .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign));
-    let all_ons_error_free = joins
-        .iter()
-        .all(|j| j.on.as_ref().is_none_or(|on| on_is_error_free(on, slots)));
+    let all_ons_error_free = joins.iter().all(|j| {
+        j.on.as_ref()
+            .is_none_or(|on| on_is_error_free(on, slots, params))
+    });
 
     if !ctx.config.force_full_scan && !has_user_var_assign && all_ons_error_free {
         let nullable: Vec<bool> = (0..slots.len())
@@ -625,13 +626,15 @@ fn probe_types_compatible(src: &ColumnDef, dst: &ColumnDef) -> bool {
     src.col_type == dst.col_type && src.collation == dst.collation
 }
 
-fn on_is_error_free(on: &Expr<'_>, slots: &[JoinSlot<'_>]) -> bool {
+fn on_is_error_free(on: &Expr<'_>, slots: &[JoinSlot<'_>], params: &[Value]) -> bool {
     let mut terms = Vec::new();
     flatten_and_terms(on, &mut terms);
-    terms.iter().all(|term| on_term_is_error_free(term, slots))
+    terms
+        .iter()
+        .all(|term| on_term_is_error_free(term, slots, params))
 }
 
-fn on_term_is_error_free(term: &Expr<'_>, slots: &[JoinSlot<'_>]) -> bool {
+fn on_term_is_error_free(term: &Expr<'_>, slots: &[JoinSlot<'_>], params: &[Value]) -> bool {
     match &term.kind {
         ExprKind::IsNull { expr, .. } => resolve_column_ref(expr, slots).is_some(),
         ExprKind::Binary {
@@ -639,12 +642,76 @@ fn on_term_is_error_free(term: &Expr<'_>, slots: &[JoinSlot<'_>]) -> bool {
             left,
             right,
         } => {
-            if resolve_column_ref(left, slots).is_some()
-                && resolve_column_ref(right, slots).is_some()
-            {
-                return true;
+            if let (Some(l), Some(r)) = (
+                resolve_column_ref(left, slots),
+                resolve_column_ref(right, slots),
+            ) {
+                return col_refs_compare_error_free(l, r, slots, params);
             }
             is_int_col_and_lit(left, right, slots) || is_int_col_and_lit(right, left, slots)
+        }
+        _ => false,
+    }
+}
+
+fn col_refs_compare_error_free(
+    l: (usize, Option<usize>, &str),
+    r: (usize, Option<usize>, &str),
+    slots: &[JoinSlot<'_>],
+    params: &[Value],
+) -> bool {
+    match (l, r) {
+        ((ls, Some(lc), _), (rs, Some(rc), _)) => {
+            let (Some(lm), Some(rm)) = (slots[ls].meta, slots[rs].meta) else {
+                return false;
+            };
+            cols_compare_error_free(&lm.schema.columns[lc], &rm.schema.columns[rc])
+        }
+        ((ds, None, dcol), (ts, Some(tc), _)) | ((ts, Some(tc), _), (ds, None, dcol)) => {
+            let Some(tm) = slots[ts].meta else {
+                return false;
+            };
+            let TableSource::Derived(query) = &slots[ds].table.source else {
+                return false;
+            };
+            let tdef = &tm.schema.columns[tc];
+            let Some(vals) = extract_pure_literal_derived_col(query, dcol, params) else {
+                return false;
+            };
+            vals.iter().all(|v| match v {
+                Value::Null => true,
+                Value::Int(_) | Value::UInt(_) => tdef.col_type.is_integer(),
+                Value::Text(_) => matches!(
+                    tdef.col_type,
+                    ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
+                ),
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+fn cols_compare_error_free(a: &ColumnDef, b: &ColumnDef) -> bool {
+    if a.col_type.is_integer() && b.col_type.is_integer() {
+        return true;
+    }
+    match (a.col_type, b.col_type) {
+        (
+            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text,
+            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text,
+        ) => a.collation == b.collation,
+        (
+            ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob,
+            ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob,
+        ) => true,
+        (ColumnType::Decimal { .. }, ColumnType::Decimal { .. })
+        | (ColumnType::Date, ColumnType::Date)
+        | (ColumnType::DateTime, ColumnType::DateTime)
+        | (ColumnType::Timestamp, ColumnType::Timestamp)
+        | (ColumnType::Time, ColumnType::Time) => true,
+        (ColumnType::Enum, ColumnType::Enum) | (ColumnType::Set, ColumnType::Set) => {
+            a.collation == b.collation && a.enum_values == b.enum_values
         }
         _ => false,
     }
