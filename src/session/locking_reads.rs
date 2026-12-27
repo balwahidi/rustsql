@@ -637,6 +637,11 @@ impl<'a> PointJoin<'a> {
         let [join] = stmt.joins.as_slice() else {
             return None;
         };
+        // Only the ordinary binder resolves index hints into access restrictions.
+        let from = stmt.from.as_ref()?;
+        if !from.index_hints.is_empty() || !join.table.index_hints.is_empty() {
+            return None;
+        }
         if !matches!(join.join_type, JoinType::Inner | JoinType::Left)
             || join.natural
             || !join.using_cols.is_empty()
@@ -671,7 +676,6 @@ impl<'a> PointJoin<'a> {
             }
             meta.schema.find_column(&column.name).map(|(i, _)| i)
         };
-        let from = stmt.from.as_ref()?;
         let ExprKind::Binary {
             op: BinaryOp::Eq,
             left: lhs,
