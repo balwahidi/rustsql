@@ -129,23 +129,20 @@ pub(super) fn step(
     join: &JoinClause<'_>,
     acc: &[KeyedJoinRow],
     inner_rows: &[SlotRow],
-    groups: Option<&mut [Group]>,
+    mut groups: Option<&mut [Group]>,
     ctx: EvalCtx<'_>,
     keep: &mut dyn FnMut(&[Value]) -> Result<bool, SqlError>,
 ) -> Result<(Vec<KeyedJoinRow>, Charge), SqlError> {
-    // Group ranges are updated in place. Keep those joins on the scan path.
     // A plain integer equality has no side effects, so a failed indexed step
     // can release its buckets and partial output before retrying as a scan.
-    if groups.is_none()
-        && let Some(index) = Candidates::build(scope, t_idx, join, acc.len(), inner_rows, ctx)?
-    {
+    if let Some(index) = Candidates::build(scope, t_idx, join, acc.len(), inner_rows, ctx)? {
         match collect(
             scope,
             t_idx,
             join,
             acc,
             inner_rows,
-            None,
+            groups.as_deref_mut(),
             ctx,
             keep,
             Some(index),
@@ -252,12 +249,25 @@ fn collect(
         Ok(start..next_acc.len())
     };
     if let Some(groups) = groups {
-        for (prefix, range) in groups {
-            *range = if join.is_comma {
-                join_group(std::slice::from_ref(prefix), Some(prefix))?
+        // Publish ranges only after all groups succeed. A retry must read
+        // the original input slices, including those of completed groups.
+        let mut range_memory = memory_charge(ctx);
+        range_memory.add(
+            groups
+                .len()
+                .saturating_mul(size_of::<std::ops::Range<usize>>()),
+        )?;
+        let mut ranges = Vec::with_capacity(groups.len());
+        for (prefix, range) in groups.iter() {
+            let rows = if join.is_comma {
+                std::slice::from_ref(prefix)
             } else {
-                join_group(&acc[range.clone()], Some(prefix))?
+                &acc[range.clone()]
             };
+            ranges.push(join_group(rows, Some(prefix))?);
+        }
+        for ((_, range), output) in groups.iter_mut().zip(ranges) {
+            *range = output;
         }
     } else {
         join_group(acc, None)?;

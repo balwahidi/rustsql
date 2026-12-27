@@ -507,6 +507,8 @@ fn comma_prefix_survives_unmatched_right_rows() {
         B: SELECT id FROM a WHERE id=2 FOR UPDATE NOWAIT -> 3572 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
         A: ROLLBACK
         A: SELECT b.id,a.id,c.id FROM b, a RIGHT JOIN c ON a.id=c.id FOR UPDATE ->
+        A: INSERT INTO b VALUES (5),(7) -> 2
+        A: SELECT a.id,b.id,c.id FROM a, b RIGHT JOIN c ON b.id=c.id ORDER BY a.id,c.id FOR UPDATE -> 1,5,5; 1,NULL,6; 2,5,5; 2,NULL,6
         ",
     );
 }
