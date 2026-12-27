@@ -156,6 +156,7 @@ use self::result_type::{
     is_plain_literal,
 };
 mod join_pipeline;
+mod keyed_join;
 pub(crate) use self::checks::{
     add_new_checks, change_check, check_not_read_auto_increment, check_prefix, next_number,
     rename_table, resolve_constraint,
@@ -7181,7 +7182,7 @@ pub fn eval_keyed_join_with_store(
     let load_slot_rows = |slot: usize,
                           bt: &BoundTable,
                           store_ref: &QueryStore<'_>|
-     -> Vec<(Option<Vec<u8>>, Vec<Value>)> {
+     -> Vec<keyed_join::SlotRow> {
         if let Some(Some(keyed)) = table_rows_by_slot.get(slot)
             && key_elsewhere(&bt.table_name).is_none()
         {
@@ -7219,189 +7220,61 @@ pub fn eval_keyed_join_with_store(
         })
         .collect();
 
-    let mut left_col_count = scope.tables[0].schema.columns.len();
-
+    // Keep both generations charged while building the next join. A comma
+    // prefix can outlive several steps when a RIGHT JOIN follows it.
+    let mut acc_memory = memory_charge(ctx);
     let mut exec_chain_t0 = 0usize;
+    let mut groups = None;
     for (j_idx, join) in joins.iter().enumerate() {
         ctx.check_cancelled()?;
         let t_idx = j_idx + 1;
         if join.is_comma {
             exec_chain_t0 = t_idx;
+            groups = if table_nullable_from_joins(joins, t_idx) {
+                Some((
+                    keyed_join::prefixes(std::mem::take(&mut acc), ctx)?,
+                    acc_memory,
+                ))
+            } else {
+                None
+            };
         }
-        let inner_bt = &scope.tables[t_idx];
-        let inner_col_count = inner_bt.schema.columns.len();
-        let inner_rows = load_slot_rows(t_idx, inner_bt, store);
+        let inner_rows = load_slot_rows(t_idx, &scope.tables[t_idx], store);
         let on_scope = on_clause_scope(&scope, exec_chain_t0..=t_idx);
         let on_has_subq = join.on.as_ref().is_some_and(expr_has_subquery);
-
-        let mut next_acc: Vec<KeyedJoinRow> = Vec::new();
-        match join.join_type {
-            JoinType::Inner | JoinType::Cross | JoinType::Left => {
-                for left_item in &acc {
-                    ctx.check_cancelled()?;
-                    let mut matched_any = false;
-                    for (r_idx, (rk, r_row)) in inner_rows.iter().enumerate() {
-                        if (r_idx & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let mut combined = Vec::with_capacity(left_col_count + inner_col_count);
-                        combined.extend_from_slice(&left_item.row);
-                        combined.extend_from_slice(r_row);
-
-                        let keep = if let Some(ref uc) = scope.using_conds[j_idx] {
-                            eval_join_using_cond(uc, &combined, ctx)?
-                        } else {
-                            match join.on {
-                                None => true,
-                                Some(ref on_expr) => {
-                                    if on_has_subq {
-                                        let mut sq = SubqueryExecCtx {
-                                            store,
-                                            outer: None,
-                                            ctes: active_ctes,
-                                            depth: 0,
-                                            cache: &mut subq_cache,
-                                            uncorrelated: &uncorrelated,
-                                        };
-                                        (Conditions {
-                                            scope: Some(on_scope.as_ref()),
-                                            aliases: None,
-                                            ctx,
-                                            params,
-                                            context: "on clause",
-                                        })
-                                        .are_met(
-                                            on_expr,
-                                            EvalSource::Row(&combined),
-                                            Some(&mut sq),
-                                        )?
-                                    } else {
-                                        (Conditions {
-                                            scope: Some(on_scope.as_ref()),
-                                            aliases: None,
-                                            ctx,
-                                            params,
-                                            context: "on clause",
-                                        })
-                                        .are_met(
-                                            on_expr,
-                                            EvalSource::Row(&combined),
-                                            None,
-                                        )?
-                                    }
-                                }
-                            }
-                        };
-                        if keep {
-                            matched_any = true;
-                            let mut keys = Vec::with_capacity(left_item.keys.len() + 1);
-                            keys.extend(left_item.keys.iter().cloned());
-                            keys.push(rk.clone());
-                            next_acc.push(KeyedJoinRow {
-                                keys,
-                                row: combined,
-                            });
-                        }
-                    }
-                    if !matched_any && join.join_type == JoinType::Left {
-                        let mut combined = Vec::with_capacity(left_col_count + inner_col_count);
-                        combined.extend_from_slice(&left_item.row);
-                        combined.resize(left_col_count + inner_col_count, Value::Null);
-                        let mut keys = Vec::with_capacity(left_item.keys.len() + 1);
-                        keys.extend(left_item.keys.iter().cloned());
-                        keys.push(None);
-                        next_acc.push(KeyedJoinRow {
-                            keys,
-                            row: combined,
-                        });
-                    }
+        let conditions = Conditions {
+            scope: Some(on_scope.as_ref()),
+            aliases: None,
+            ctx,
+            params,
+            context: "on clause",
+        };
+        (acc, acc_memory) = keyed_join::step(
+            on_scope.as_ref(),
+            t_idx,
+            join,
+            &acc,
+            &inner_rows,
+            groups.as_mut().map(|(rows, _)| rows.as_mut_slice()),
+            ctx,
+            &mut |combined| {
+                if let Some(ref uc) = scope.using_conds[j_idx] {
+                    eval_join_using_cond(uc, combined, ctx)
+                } else if let Some(on_expr) = &join.on {
+                    let mut subquery = on_has_subq.then_some(SubqueryExecCtx {
+                        store: &mut *store,
+                        outer: None,
+                        ctes: active_ctes,
+                        depth: 0,
+                        cache: &mut subq_cache,
+                        uncorrelated: &uncorrelated,
+                    });
+                    conditions.are_met(on_expr, EvalSource::Row(combined), subquery.as_mut())
+                } else {
+                    Ok(true)
                 }
-            }
-            JoinType::Right => {
-                let mut right_matched = vec![false; inner_rows.len()];
-                for left_item in &acc {
-                    ctx.check_cancelled()?;
-                    for (r_idx, (rk, r_row)) in inner_rows.iter().enumerate() {
-                        if (r_idx & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let mut combined = Vec::with_capacity(left_col_count + inner_col_count);
-                        combined.extend_from_slice(&left_item.row);
-                        combined.extend_from_slice(r_row);
-
-                        let keep = if let Some(ref uc) = scope.using_conds[j_idx] {
-                            eval_join_using_cond(uc, &combined, ctx)?
-                        } else {
-                            match join.on {
-                                None => true,
-                                Some(ref on_expr) => {
-                                    if on_has_subq {
-                                        let mut sq = SubqueryExecCtx {
-                                            store,
-                                            outer: None,
-                                            ctes: active_ctes,
-                                            depth: 0,
-                                            cache: &mut subq_cache,
-                                            uncorrelated: &uncorrelated,
-                                        };
-                                        (Conditions {
-                                            scope: Some(on_scope.as_ref()),
-                                            aliases: None,
-                                            ctx,
-                                            params,
-                                            context: "on clause",
-                                        })
-                                        .are_met(
-                                            on_expr,
-                                            EvalSource::Row(&combined),
-                                            Some(&mut sq),
-                                        )?
-                                    } else {
-                                        (Conditions {
-                                            scope: Some(on_scope.as_ref()),
-                                            aliases: None,
-                                            ctx,
-                                            params,
-                                            context: "on clause",
-                                        })
-                                        .are_met(
-                                            on_expr,
-                                            EvalSource::Row(&combined),
-                                            None,
-                                        )?
-                                    }
-                                }
-                            }
-                        };
-                        if keep {
-                            right_matched[r_idx] = true;
-                            let mut keys = Vec::with_capacity(left_item.keys.len() + 1);
-                            keys.extend(left_item.keys.iter().cloned());
-                            keys.push(rk.clone());
-                            next_acc.push(KeyedJoinRow {
-                                keys,
-                                row: combined,
-                            });
-                        }
-                    }
-                }
-                for (r_idx, (rk, r_row)) in inner_rows.iter().enumerate() {
-                    if !right_matched[r_idx] {
-                        let mut combined = Vec::with_capacity(left_col_count + inner_col_count);
-                        combined.resize(left_col_count, Value::Null);
-                        combined.extend_from_slice(r_row);
-                        let mut keys = vec![None; t_idx];
-                        keys.push(rk.clone());
-                        next_acc.push(KeyedJoinRow {
-                            keys,
-                            row: combined,
-                        });
-                    }
-                }
-            }
-        }
-        acc = next_acc;
-        left_col_count += inner_col_count;
+            },
+        )?;
     }
 
     if let Some(w) = where_clause {

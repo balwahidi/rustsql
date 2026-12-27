@@ -75,6 +75,8 @@ pub(crate) const VARIABLES: &[Var] = &[
     v("autocommit", Both, Field, "1"),
     v("basedir", Const, Text, ""),
     v("big_tables", Both, Bool, "0"),
+    // MySQL compatibility default for clients probing isolation support. log_bin is off.
+    v("binlog_format", Const, Text, "ROW"),
     v("bulk_insert_buffer_size", Both, Uint(0, U64), "8388608"),
     v("character_set_client", Both, Field, "utf8mb4"),
     v("character_set_connection", Both, Field, "utf8mb4"),

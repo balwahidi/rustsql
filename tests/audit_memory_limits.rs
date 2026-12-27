@@ -45,6 +45,8 @@ fn no_query_holds_more_than_its_limit() {
     let server = LoopbackServer::bind(config()).unwrap();
     let mut client = root(&server);
     fill(&mut client);
+    client.ok("CREATE TABLE fanout (id INT PRIMARY KEY, k INT, payload TEXT)");
+    client.ok("INSERT INTO fanout SELECT i, 1, REPEAT('x', 2000) FROM n");
     client.ok("SET group_concat_max_len = 100000000");
     let mb = "REPEAT('a', 1000000)";
     let ten = |f: &str| format!("{f}({})", [mb; 10].join(", "));
@@ -73,6 +75,7 @@ fn no_query_holds_more_than_its_limit() {
         "SELECT (SELECT GROUP_CONCAT(b ORDER BY i DESC) FROM big) = 'x'".to_owned(),
         "SELECT @n := i, b FROM big ORDER BY i DESC".to_owned(),
         "SELECT b FROM big FOR UPDATE".to_owned(),
+        "SELECT a.id FROM fanout a JOIN fanout b ON a.k=b.k WHERE a.id=0 FOR UPDATE".to_owned(),
         format!("INSERT INTO big SELECT i + 100, {mb} FROM n"),
         format!(
             "SET {}",

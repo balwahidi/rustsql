@@ -676,11 +676,36 @@ impl<'a> PointJoin<'a> {
             }
             meta.schema.find_column(&column.name).map(|(i, _)| i)
         };
+        // A trailing text filter (e.g. document kind) can only discard the
+        // selected key. Leave its full SQL comparison to the normal evaluator.
+        let mut predicate = stmt.where_clause.as_ref()?;
+        if let ExprKind::Binary {
+            op: BinaryOp::And,
+            left: first,
+            right: extra,
+        } = &predicate.kind
+        {
+            let ExprKind::Binary {
+                op: BinaryOp::Eq,
+                left: field,
+                right: literal,
+            } = &extra.kind
+            else {
+                return None;
+            };
+            let index = column(field, from, left)?;
+            if !left.schema.columns[index].col_type.is_text_like()
+                || !matches!(literal.kind, ExprKind::StrLit(_))
+            {
+                return None;
+            }
+            predicate = first;
+        }
         let ExprKind::Binary {
             op: BinaryOp::Eq,
             left: lhs,
             right: rhs,
-        } = &stmt.where_clause.as_ref()?.kind
+        } = &predicate.kind
         else {
             return None;
         };

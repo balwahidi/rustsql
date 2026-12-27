@@ -471,3 +471,42 @@ fn locked_point_join_rechecks_the_customer_and_overlays_local_writes() {
         ",
     );
 }
+
+#[test]
+fn integer_join_buckets_preserve_duplicates_nulls_and_lock_identity() {
+    check(
+        "locked_integer_buckets",
+        "
+        0: CREATE TABLE a(id INT PRIMARY KEY, k BIGINT)
+        0: CREATE TABLE b(id INT PRIMARY KEY, k BIGINT UNSIGNED)
+        0: INSERT INTO a VALUES (1,7),(2,NULL),(3,-1),(4,7)
+        0: INSERT INTO b VALUES (10,7),(11,7),(12,NULL),(13,18446744073709551615)
+        A: BEGIN
+        A: SELECT a.id,b.id FROM a JOIN b ON b.k=a.k FOR UPDATE -> 1,10; 1,11; 4,10; 4,11
+        B: SELECT id FROM b WHERE id=11 FOR UPDATE NOWAIT -> 3572 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+        B: SELECT id FROM b WHERE id=12 FOR UPDATE NOWAIT -> 12
+        A: SELECT a.id,b.id FROM a LEFT JOIN b ON a.k=b.k ORDER BY a.id,b.id FOR SHARE -> 1,10; 1,11; 2,NULL; 3,NULL; 4,10; 4,11
+        A: SELECT a.id,b.id FROM a RIGHT JOIN b ON b.k=a.k ORDER BY b.id,a.id FOR SHARE -> 1,10; 4,10; 1,11; 4,11; NULL,12; NULL,13
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn comma_prefix_survives_unmatched_right_rows() {
+    check(
+        "locked_right_chain",
+        "
+        0: CREATE TABLE a(id INT PRIMARY KEY)
+        0: CREATE TABLE b(id INT PRIMARY KEY)
+        0: CREATE TABLE c(id INT PRIMARY KEY)
+        0: INSERT INTO a VALUES (1),(2)
+        0: INSERT INTO c VALUES (5),(6)
+        A: BEGIN
+        A: SELECT a.id,b.id,c.id FROM a, b RIGHT JOIN c ON b.id=c.id ORDER BY a.id,c.id FOR UPDATE -> 1,NULL,5; 1,NULL,6; 2,NULL,5; 2,NULL,6
+        B: SELECT id FROM a WHERE id=2 FOR UPDATE NOWAIT -> 3572 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+        A: ROLLBACK
+        A: SELECT b.id,a.id,c.id FROM b, a RIGHT JOIN c ON a.id=c.id FOR UPDATE ->
+        ",
+    );
+}

@@ -199,3 +199,14 @@ fn nested_price_choices_preserve_fractional_cents() {
         vec![vec![Value::BigInt(5)], vec![Value::BigInt(204)]]
     );
 }
+
+#[test]
+fn print_sync_can_read_the_binary_log_settings_together() {
+    let mut session = Session::new();
+    let settings = rows(
+        &mut session,
+        "SELECT @@log_bin AS log_bin, @@binlog_format AS binlog_format",
+    );
+    assert_eq!(settings[0][0].to_string(), "0");
+    assert_eq!(settings[0][1], Value::Text("ROW".to_owned()));
+}
