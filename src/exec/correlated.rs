@@ -653,6 +653,7 @@ impl CorrelatedQuery {
             calc_found_rows: false,
             buffer_result: false,
             into_before_lock: false,
+            statement_time: None,
             lock_of: Vec::new(),
             having: None,
             order_by: Vec::new(),

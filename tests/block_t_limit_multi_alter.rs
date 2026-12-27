@@ -63,7 +63,7 @@ fn parameterized_limit_select_union_cte_explain_and_errors() {
     let mut s = Session::new();
     setup_items(&mut s);
 
-    // 1. Prisma 6 pattern: WHERE id = ? LIMIT ? OFFSET ?
+    // 1. WHERE id = ? LIMIT ? OFFSET ?
     let (n, cols) = s
         .prepare_statement("SELECT id, name FROM items WHERE id = ? LIMIT ? OFFSET ?")
         .unwrap();
@@ -87,7 +87,7 @@ fn parameterized_limit_select_union_cte_explain_and_errors() {
     );
 
     // 2. All valid parameter value types for LIMIT ? (including exact non-negative integral DOUBLE,
-    //    matching Node `mysql2` / Prisma JS number wire encoding).
+    //    matching Node `mysql2` JS number wire encoding).
     for val in [
         Value::TinyInt(2),
         Value::Int(2),
@@ -512,8 +512,8 @@ fn parameterized_limit_dml_and_locking_reads_across_backends() {
 }
 
 #[test]
-fn multi_action_alter_table_prisma_dependent_renames_and_atomicity() {
-    // 1. Prisma 6 multi-action MODIFY + dependent actions + RENAME TO + cross-DB RENAME TO + DISABLE/ENABLE KEYS
+fn multi_action_alter_table_dependent_renames_and_atomicity() {
+    // 1. multi-action MODIFY + dependent actions + RENAME TO + cross-DB RENAME TO + DISABLE/ENABLE KEYS
     // on both In-Memory and Persistent (with reopen & integrity check).
     let run_success_suite = |s: &mut Session| {
         s.execute_one(
@@ -528,7 +528,7 @@ fn multi_action_alter_table_prisma_dependent_renames_and_atomicity() {
         s.execute_one("INSERT INTO User (id, name) VALUES (1, 'alice'), (2, 'bob')")
             .unwrap();
 
-        // Exact Prisma 6 DDL: two MODIFY COLUMN clauses in one ALTER TABLE.
+        // DDL: two MODIFY COLUMN clauses in one ALTER TABLE.
         s.execute_one(
             "ALTER TABLE User \
                 MODIFY COLUMN active BOOLEAN NOT NULL DEFAULT true, \

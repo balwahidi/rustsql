@@ -1341,7 +1341,7 @@ impl Session {
         inner.cancel_registry.clone_from(&self.cancel_registry);
         inner.observability.clone_from(&self.observability);
         inner.runtime_config.clone_from(&self.runtime_config);
-        inner.load_deadline = self.load_deadline;
+        inner.statement_deadline = self.statement_deadline;
         inner
             .live_database_override
             .clone_from(&self.live_database_override);

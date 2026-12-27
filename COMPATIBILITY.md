@@ -16,18 +16,22 @@ RustSQL (`8.4.9-rustsql`) targets a measured, well-defined subset of **MySQL Com
 - **`sql_mode`:** the files set one that is not strict. `rustsql import` accepts it but keeps strict checking on, so a value that does not fit its column (a text that is too long, for example) stops the import instead of being shortened. Through the `mysql` client the file's mode applies as in MySQL: such a value is changed with a warning.
 - **Size:** a statement is limited by the statement size limit of the server or of `rustsql import`. `mysqldump` writes rows many at a time; `--skip-extended-insert` or a smaller `--net-buffer-length` keeps statements short.
 
-## 1. Verified Client Drivers & ORMs
+## 1. Client drivers and application scope
+
+The primary compatibility target is application SQL through mysql2. We test transaction and retry behavior, prepared statements, constraints, and query results. ORM releases are outside the support matrix.
+
+Two read patterns used by POSAppV4 are supported:
+
+- `SET STATEMENT max_statement_time=0.250 FOR SELECT ...` gives one SELECT a budget in seconds. A shorter session limit wins. The statement budget reports error 1969 on interruption. Set operations and writes are outside this syntax.
+- `a LEFT JOIN (b JOIN c ON c.b_id=b.id) ON b.a_id=a.id` preserves unmatched rows of a with both b and c NULL. The outer condition must bind before c. This form supports one inner pair in ordinary reads.
 
 Measured head-to-head against live **MySQL Community Server 8.4.9** on Windows 11 (`SERVER_VERSION = "8.4.9-rustsql"`, TCP loopback, `caching_sha2_password`):
 
-| Driver / ORM | Version Verified | Transport & Auth | Status | Verified Coverage & Notes |
+| Driver | Version Verified | Transport & Auth | Status | Verified Coverage & Notes |
 |---|---|---|---|---|
 | Oracle `mysql` CLI | `8.4.9` (Win64) | TCP loopback, `caching_sha2_password` (`--ssl-mode=DISABLED`) | **Passing** | **10/10** checks vs. MySQL 8.4.9 (~**2.4× faster**): interactive queries, DDL, views, `SHOW`, `DESCRIBE`, `EXPLAIN FORMAT=JSON`. |
 | Oracle `mysqldump` | `8.4.9` (Win64) | TCP loopback, `caching_sha2_password` | **Import only** | Files that `mysqldump` writes from MySQL 8.4 load into RustSQL (see *Loading `mysqldump` files* below). Running `mysqldump` **against** RustSQL is not supported. Use `rustsql dump` to export from RustSQL. |
 | Node.js `mysql2` / `mysql2/promise` | `3.27.0` (Node `v24.16.0`) | TCP loopback, `caching_sha2_password` | **Passing** | **7/7** vs. MySQL 8.4.9 (**1.89× faster**): pooling, all 14 column types over native binary `COM_STMT_PREPARE`/`COM_STMT_EXECUTE`, `namedPlaceholders`, `ON DUPLICATE KEY UPDATE`, `SAVEPOINT`, `COM_RESET_CONNECTION`, concurrent `FOR UPDATE SKIP LOCKED`/`NOWAIT`, recursive CTEs, `EXPLAIN FORMAT=JSON`. |
-| Drizzle ORM (`drizzle-orm/mysql2`) | with `mysql2` `3.27.0` (Node `v24.16.0`) | TCP loopback, `caching_sha2_password` | **Passing** | **6/6** vs. MySQL 8.4.9 (**1.73× faster**): schema DDL, `VALUES (DEFAULT)`, `$returningId()`, `onDuplicateKeyUpdate`, joins + `GROUP BY`, prepared queries, relational queries API (`LEFT JOIN LATERAL` + `JSON_ARRAYAGG` + `ROW_NUMBER() OVER (...)`), nested savepoint transactions, CTEs, `.for('update', { skipLocked: true })`. |
-| Python `PyMySQL` + `SQLAlchemy` | `PyMySQL` `2.2.8` + `SQLAlchemy` `2.1.10` | TCP loopback, `caching_sha2_password` | **Passing** | **10/10** vs. MySQL 8.4.9 (**1.84× faster**): `create_engine` + `pool_pre_ping`, `Base.metadata.create_all`/`drop_all`, full `inspect(engine)` & `MetaData.reflect()` schema reflection, ORM CRUD + `selectinload`/`joinedload` across `Numeric`/`Boolean`/`Date`/`DateTime`/`JSON`/`LargeBinary`, `begin_nested()` savepoints, `mysql_insert().on_duplicate_key_update()` with `AS new`, `with_for_update(skip_locked=True/nowait=True)`, recursive CTE + window + view, FK `ON DELETE SET NULL`/`CASCADE`. |
-| Prisma (`prisma db push` + `@prisma/client`) | `6.19.3` (Node `v24.16.0`) | TCP loopback, `caching_sha2_password` | **Passing** | **7/7** vs. MySQL 8.4.9 (**1.72× faster**): schema introspection over `INFORMATION_SCHEMA` + `BINARY` operator, `prisma db push` + idempotent re-push with multi-action `ALTER TABLE`, nested relation `create`, `createMany`, `upsert`, `findMany` + `include` + `contains`, `aggregate`, `groupBy`, interactive `$transaction` + rollback, `$queryRaw`, cascade `delete`, parameterized `LIMIT ? OFFSET ?`. |
 | PHP `PDO_MYSQL` (`mysqlnd`) | PHP `8.2.12` | TCP loopback, `caching_sha2_password` | **Passing** *(Stage 7 verified)* | Verified with `PDO::ATTR_EMULATE_PREPARES => false` (native binary `COM_STMT_PREPARE`/`COM_STMT_EXECUTE` + column metadata via `getColumnMeta`). |
 
 ---

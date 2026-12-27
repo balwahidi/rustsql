@@ -46,6 +46,7 @@ pub(crate) fn bare_select<'a>(projection: Vec<SelectProjectionItem<'a>>) -> Sele
         calc_found_rows: false,
         buffer_result: false,
         into_before_lock: false,
+        statement_time: None,
         lock_of: Vec::new(),
     }
 }

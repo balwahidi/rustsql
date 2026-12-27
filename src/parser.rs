@@ -92,7 +92,13 @@ fn parse_whole<'a>(
     config: &SessionConfig,
 ) -> Result<(Statement<'a>, Parser<'a>), SqlError> {
     let mut parser = Parser::new(sql, config)?;
-    let stmt = parser.parse_stmt()?;
+    let stmt = if parser.is_kw("SET")
+        && matches!(parser.peek()?.kind, TokenKind::Word(w) if w.eq_ignore_ascii_case("STATEMENT"))
+    {
+        parser.parse_timed_select()?
+    } else {
+        parser.parse_stmt()?
+    };
 
     // Allow at most one optional trailing semicolon.
     if matches!(parser.current.kind, TokenKind::Semicolon) {
@@ -596,6 +602,33 @@ impl<'a> Parser<'a> {
             return self.parse_ident().map(Some);
         }
         self.try_parse_optional_alias()
+    }
+
+    fn parse_timed_select(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("SET")?;
+        self.expect_kw("STATEMENT")?;
+        self.expect_kw("max_statement_time")?;
+        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+        let invalid = || self.unexpected_token("a nonnegative timeout in seconds");
+        let seconds = match self.current.kind {
+            TokenKind::IntLit(n) => n as f64,
+            TokenKind::DecLit(raw) => raw.parse().map_err(|_| invalid())?,
+            _ => return Err(invalid()),
+        };
+        let budget = std::time::Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
+        if seconds > 0.0 && budget.is_zero() {
+            return Err(invalid());
+        }
+        self.advance()?;
+        self.expect_kw("FOR")?;
+        if !self.is_kw("SELECT") {
+            return Err(self.unexpected_token("SELECT"));
+        }
+        let QueryBody::Select(mut select) = self.parse_main_query()? else {
+            return Err(SqlError::unsupported("Timed set operations", None));
+        };
+        select.statement_time = (!budget.is_zero()).then_some(budget);
+        Ok(Statement::Select(select))
     }
 
     fn parse_stmt(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -2703,11 +2736,12 @@ impl<'a> Parser<'a> {
             calc_found_rows,
             buffer_result,
             into_before_lock: false,
+            statement_time: None,
             lock_of,
         })
     }
 
-    fn parse_joins(&mut self) -> Result<Vec<JoinClause<'a>>, SqlError> {
+    fn parse_joins(&mut self, allow_pairs: bool) -> Result<Vec<JoinClause<'a>>, SqlError> {
         let mut joins = Vec::new();
         loop {
             let (jt, is_comma, natural) = if matches!(self.current.kind, TokenKind::Comma) {
@@ -2752,7 +2786,29 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
-            let table = self.parse_table_ref()?;
+            let (table, mut pair) = if allow_pairs
+                && jt == JoinType::Left
+                && !natural
+                && matches!(self.current.kind, TokenKind::LParen)
+                && !self.lparen_starts_query()
+            {
+                let (table, mut nested, _) = self.parse_from_factor()?;
+                if nested.len() != 1
+                    || nested[0].join_type != JoinType::Inner
+                    || nested[0].on.is_none()
+                    || nested[0].table.lateral
+                    || table.lateral
+                    || !self.is_kw("ON")
+                {
+                    return Err(SqlError::unsupported(
+                        "Expected LEFT JOIN (table JOIN table ON ...) ON ...",
+                        Some(table.span),
+                    ));
+                }
+                (table, nested.pop())
+            } else {
+                (self.parse_table_ref()?, None)
+            };
             let (join_type, on, using_cols) = if is_comma {
                 (JoinType::Cross, None, Vec::new())
             } else if natural {
@@ -2801,6 +2857,7 @@ impl<'a> Parser<'a> {
                 (JoinType::Cross, None, Vec::new())
             };
             joins.push(JoinClause {
+                starts_left_pair: pair.is_some(),
                 join_type,
                 table,
                 on,
@@ -2808,6 +2865,11 @@ impl<'a> Parser<'a> {
                 natural,
                 using_cols,
             });
+            if let Some(mut inner) = pair.take() {
+                // The planner must treat both tables as nullable, including for WHERE pushdown.
+                inner.join_type = JoinType::Left;
+                joins.push(inner);
+            }
             self.check_join_tables(&joins)?;
         }
         Ok(joins)
@@ -3045,7 +3107,7 @@ impl<'a> Parser<'a> {
                 Some(self.current.span),
             ));
         }
-        let more_joins = self.parse_joins()?;
+        let more_joins = self.parse_joins(true)?;
         joins.extend(more_joins);
         self.check_join_tables(&joins)?;
         Ok((from, joins))
@@ -4399,7 +4461,7 @@ impl<'a> Parser<'a> {
         let _ = self.consume_kw("LOW_PRIORITY")?;
         let ignore = self.consume_kw("IGNORE")?;
         let from = self.parse_table_ref()?;
-        let joins = self.parse_joins()?;
+        let joins = self.parse_joins(false)?;
         self.expect_kw("SET")?;
 
         let mut assignments = Vec::with_capacity(2);
@@ -4536,7 +4598,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_kw("USING")?;
                 let from = self.parse_table_ref()?;
-                let joins = self.parse_joins()?;
+                let joins = self.parse_joins(false)?;
                 let where_clause = if self.consume_kw("WHERE")? {
                     Some(self.parse_expr()?)
                 } else {
@@ -4598,7 +4660,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_kw("FROM")?;
             let from = self.parse_table_ref()?;
-            let joins = self.parse_joins()?;
+            let joins = self.parse_joins(false)?;
             let where_clause = if self.consume_kw("WHERE")? {
                 Some(self.parse_expr()?)
             } else {
@@ -8381,6 +8443,7 @@ fn one_row_table<'a>(span: Span) -> TableRef<'a> {
         calc_found_rows: false,
         buffer_result: false,
         into_before_lock: false,
+        statement_time: None,
         lock_of: Vec::new(),
     };
     TableRef {

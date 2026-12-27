@@ -376,6 +376,7 @@ struct Stats {
 struct Step<'p> {
     /// Position of this step in the join list (execution order).
     join_idx: usize,
+    starts_left_pair: bool,
     /// Columns this step writes.
     cols: Range<usize>,
     /// Columns set to NULL when a row is kept without a match.
@@ -493,6 +494,36 @@ fn feed(
     let Some((step, rest)) = steps.split_first_mut() else {
         return sink.push(env, row);
     };
+    if !step.starts_left_pair {
+        return probe_step(step, rest, row, env, sink);
+    }
+
+    // Only complete pairs count. Check the second step before WHERE filters
+    // so filtering out a real match cannot manufacture a NULL row.
+    let before = rest[0].stats.counts.joined;
+    let flow = probe_step(step, rest, row, env, sink)?;
+    if flow == Flow::Stop || rest[0].stats.counts.joined != before {
+        return Ok(flow);
+    }
+    let (second, tail) = rest.split_first_mut().unwrap();
+    set_null(&mut row[step.cols.start..second.cols.end]);
+    emit(
+        &second.filters,
+        &mut second.stats.counts,
+        tail,
+        row,
+        env,
+        sink,
+    )
+}
+
+fn probe_step<'p>(
+    step: &mut Step<'p>,
+    rest: &mut [Step<'p>],
+    row: &mut [Value],
+    env: &mut JoinEnv<'_, '_>,
+    sink: &mut dyn Sink,
+) -> Result<Flow, SqlError> {
     if step
         .switch
         .as_ref()
@@ -1555,7 +1586,11 @@ pub(super) fn run_join<'q>(
             plan.joins[join_idx].on_chain_start
         };
         let has_later_right = join_types[join_idx + 1..].contains(&JoinType::Right);
-        let anti = join_type == JoinType::Left
+        let starts_left_pair = join_clause.starts_left_pair;
+        let in_pair =
+            starts_left_pair || (join_idx > 0 && stmt.joins[join_idx - 1].starts_left_pair);
+        let anti = !in_pair
+            && join_type == JoinType::Left
             && !lateral
             && !has_later_right
             && detect_anti_join_term(
@@ -1567,6 +1602,7 @@ pub(super) fn run_join<'q>(
             .is_some();
         let mut kind = match join_type {
             JoinType::Inner | JoinType::Cross => Kind::Inner,
+            JoinType::Left if in_pair => Kind::Inner,
             JoinType::Left if anti => Kind::Anti,
             JoinType::Left => Kind::Left,
             JoinType::Right => Kind::Right,
@@ -1633,7 +1669,12 @@ pub(super) fn run_join<'q>(
         }
         // WHERE conjuncts on this table alone are kept for joined rows when it is planned for
         // lookups. Reading all of it applies them first.
-        if rplan.is_none() && kind == Kind::Inner && !has_right && !probes && planned.hash.is_some()
+        if !in_pair
+            && rplan.is_none()
+            && kind == Kind::Inner
+            && !has_right
+            && !probes
+            && planned.hash.is_some()
         {
             for &(w_idx, term) in q.post_terms {
                 let mut tables = FastSet::default();
@@ -1727,6 +1768,7 @@ pub(super) fn run_join<'q>(
                     // For the first join, hash the smaller side and drive from the other.
                     let mut rows = None;
                     if join_idx == 0
+                        && !in_pair
                         && !q.preserve_order
                         && !q.keep_order
                         && !q.first_rows
@@ -1798,7 +1840,7 @@ pub(super) fn run_join<'q>(
                     let subquery = join_clause.on.as_ref().is_some_and(expr_has_subquery);
                     let spill = ctx
                         .spill_arena
-                        .filter(|_| build.can_spill && !q.first_rows && !subquery)
+                        .filter(|_| !in_pair && build.can_spill && !q.first_rows && !subquery)
                         .map(|arena| (arena, live, kind == Kind::Right));
                     let typed = side.typed_build && side.typed_probe;
                     match build.hash_op(env, rows, keys, side, *exact_on, spill, &mut stats)? {
@@ -1807,6 +1849,7 @@ pub(super) fn run_join<'q>(
                                 enforced.extend(from_where_terms.iter().copied());
                             }
                             steps.push(Step {
+                                starts_left_pair,
                                 join_idx,
                                 cols: step_cols.clone(),
                                 nulls,
@@ -1936,6 +1979,7 @@ pub(super) fn run_join<'q>(
             _ => None,
         };
         steps.push(Step {
+            starts_left_pair,
             join_idx,
             cols,
             nulls,
@@ -1987,6 +2031,11 @@ pub(super) fn run_join<'q>(
         let at = match tables.iter().map(|&t| position[t]).max() {
             Some(pos) if early => pos.saturating_sub(1).max(after_right),
             _ => last,
+        };
+        let at = if steps[at].starts_left_pair {
+            at + 1
+        } else {
+            at
         };
         let filter = Cond::new(term, where_env);
         steps[at].filters.push(filter);

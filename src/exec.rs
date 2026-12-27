@@ -7048,6 +7048,12 @@ pub fn eval_keyed_join_with_store(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(QueryScope, Vec<KeyedJoinRow>), SqlError> {
+    if joins.iter().any(|j| j.starts_left_pair) {
+        return Err(SqlError::unsupported(
+            "Locking reads with grouped LEFT JOIN",
+            None,
+        ));
+    }
     let mut tables = Vec::with_capacity(1 + joins.len());
     let mut offset = 0usize;
 
@@ -25197,7 +25203,7 @@ fn effective_join_types(stmt: &SelectStmt<'_>, scope: &QueryScope) -> Vec<JoinTy
         .filter_map(|j| j.on.as_ref())
         .chain(stmt.where_clause.as_ref())
         .any(expr_has_user_var_assign);
-    if assigns {
+    if assigns || stmt.joins.iter().any(|j| j.starts_left_pair) {
         return types;
     }
     // Table index of the first table of each join's comma-separated chain.

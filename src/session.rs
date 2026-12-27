@@ -2144,7 +2144,7 @@ pub struct Session {
     /// See [`Session::with_names`].
     names: RefCell<Option<Box<CatalogNames>>>,
     cancel_flag: Option<Arc<AtomicBool>>,
-    load_deadline: Option<Instant>,
+    statement_deadline: Option<Instant>,
     cancel_registry: Option<CancelRegistry>,
     schema_cache: SessionSchemaCache,
     active_string_wire_params: Vec<bool>,
@@ -2301,7 +2301,7 @@ impl Session {
             invoker_views: Default::default(),
             names: Default::default(),
             cancel_flag: None,
-            load_deadline: None,
+            statement_deadline: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
@@ -2361,7 +2361,7 @@ impl Session {
             invoker_views: Default::default(),
             names: Default::default(),
             cancel_flag: None,
-            load_deadline: None,
+            statement_deadline: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
@@ -2451,7 +2451,7 @@ impl Session {
             invoker_views: Default::default(),
             names: Default::default(),
             cancel_flag: None,
-            load_deadline: None,
+            statement_deadline: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
@@ -2683,8 +2683,8 @@ impl Session {
     }
 
     pub(crate) fn compute_deadline(&self) -> Option<Instant> {
-        if self.load_deadline.is_some() {
-            return self.load_deadline;
+        if self.statement_deadline.is_some() {
+            return self.statement_deadline;
         }
         self.config
             .max_execution_time_ms
@@ -3278,6 +3278,7 @@ impl Session {
             && self.autocommit
             && self.active_tx.is_none()
             && !self.config.force_full_scan
+            && s.statement_time.is_none()
             && dml_forms::is_plain_select(s)
             && self.results_charset().is_none()
             && !self.config.is_serializable()
@@ -3614,7 +3615,7 @@ impl Session {
             && cache_key.is_some()
             && params_cacheable
             && !sql.contains("/*+")
-            && matches!(&stmt, Statement::Select(s) if dml_forms::is_plain_select(s))
+            && matches!(&stmt, Statement::Select(s) if s.statement_time.is_none() && dml_forms::is_plain_select(s))
             && !Self::stmt_touches_virtual_schema(&stmt, prepare_db)
             && self.temp.is_none();
         // Fingerprinting reads the catalog. Non-SELECT commands such as
@@ -6131,6 +6132,34 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         self.config.functions.begin_statement(self.last_insert_id);
         let result = self.with_stmt_env(client_rules::flags(stmt), |this| {
+            if let Statement::Select(select) = stmt
+                && let Some(budget) = select.statement_time
+            {
+                let requested = Instant::now()
+                    .checked_add(budget)
+                    .ok_or_else(|| SqlError::unsupported("Statement timeout out of range", None))?;
+                let deadline = this
+                    .compute_deadline()
+                    .map_or(requested, |d| d.min(requested));
+                return this
+                    .with_statement_deadline(Some(deadline), |s| {
+                        s.execute_statement_inner(stmt, params)
+                    })
+                    .map_err(|err| {
+                        if err.errno == 1317 && deadline == requested && Instant::now() >= requested
+                        {
+                            SqlError::new(
+                                ErrorCategory::QueryInterrupted,
+                                1969,
+                                "70100",
+                                "Query execution was interrupted (max_statement_time exceeded)",
+                                None,
+                            )
+                        } else {
+                            err
+                        }
+                    });
+            }
             this.execute_statement_inner(stmt, params)
         });
         self.end_function_statement(Self::outcome_of(result.as_ref()));
@@ -6625,7 +6654,7 @@ impl Session {
             } => self.exec_kill(connection_id, *span, params, true),
             Statement::BackupDatabase { output_dir } => self.exec_backup_database(output_dir),
             Statement::LoadData(ld) => {
-                self.with_load_deadline(self.compute_deadline(), |s| s.exec_load_data(ld))
+                self.with_statement_deadline(self.compute_deadline(), |s| s.exec_load_data(ld))
             }
             Statement::ResetPersist {
                 var_name,
@@ -13803,14 +13832,14 @@ impl Session {
         res
     }
 
-    fn with_load_deadline(
+    fn with_statement_deadline(
         &mut self,
         deadline: Option<Instant>,
         f: impl FnOnce(&mut Self) -> Result<QueryOutput, SqlError>,
     ) -> Result<QueryOutput, SqlError> {
-        let previous = std::mem::replace(&mut self.load_deadline, deadline);
+        let previous = std::mem::replace(&mut self.statement_deadline, deadline);
         let result = self.check_cancelled_no_lock().and_then(|()| f(self));
-        self.load_deadline = previous;
+        self.statement_deadline = previous;
         result
     }
 
@@ -13854,7 +13883,8 @@ impl Session {
             let mut table_lock = (this.acquire_load_data_table_lock(stmt))
                 .inspect_err(|err| this.table_locks_failed(err))?;
             let plan = this.validate_load_data_plan(stmt)?;
-            let result = this.with_load_deadline(deadline, |s| s.execute_load(stmt, file, &plan));
+            let result =
+                this.with_statement_deadline(deadline, |s| s.execute_load(stmt, file, &plan));
             if result.is_ok() {
                 table_lock.retain_writes(this.active_tx.as_mut());
             }
@@ -17070,6 +17100,7 @@ fn empty_select_body() -> QueryBody<'static> {
         calc_found_rows: false,
         buffer_result: false,
         into_before_lock: false,
+        statement_time: None,
         lock_of: Vec::new(),
         having: None,
         order_by: Vec::new(),

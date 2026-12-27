@@ -1850,7 +1850,7 @@ fn kill_query_and_max_execution_time_cancel_long_queries_cleanly() {
 }
 
 #[test]
-fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
+fn binary_prepared_limit_and_multi_alter_over_tcp() {
     let server = LoopbackServer::bind(ServerConfig::new(0, "lab", "secret-7", "appdb")).unwrap();
     let port = server.port();
     let mut c = Stage7Client::connect_plain(port, "lab", "secret-7", "appdb", true).unwrap();
@@ -1874,7 +1874,7 @@ fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
         }
     ));
 
-    // 1. Prisma 6 multi-action ALTER TABLE over TCP.
+    // 1. multi-action ALTER TABLE over TCP.
     assert!(matches!(
         c.query(
             "ALTER TABLE User \
@@ -1906,7 +1906,7 @@ fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
         ]]
     );
 
-    // 3. Prisma 6 binary prepared statement `WHERE id = ? LIMIT ? OFFSET ?` with [1, 1, 0].
+    // 3. binary prepared statement `WHERE id = ? LIMIT ? OFFSET ?` with [1, 1, 0].
     let PrepareReply::Ok {
         stmt_id,
         num_cols,
@@ -1998,7 +1998,7 @@ fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
     assert_eq!(rows, vec![vec![BinVal::Int(2)], vec![BinVal::Int(3)]]);
     c.stmt_close(comma_id);
 
-    // 5. BUG_0004: Node `mysql2` / Prisma wire encoding sends JS numbers as `MYSQL_TYPE_DOUBLE`
+    // 5. BUG_0004: Node `mysql2` wire encoding sends JS numbers as `MYSQL_TYPE_DOUBLE`
     //    for `LIMIT ? OFFSET ?`. Exact non-negative integral doubles must succeed; fractional or
     //    negative doubles must still return 1210 / HY000.
     let PrepareReply::Ok {
