@@ -87,7 +87,11 @@ pub(super) fn load_join_slots(
                 .is_none_or(|on| on_is_error_free(on, slots, params))
     });
 
-    if !ctx.config.force_full_scan && !has_user_var_assign && all_ons_error_free {
+    let has_staged = cat
+        .persistent_store_mut()
+        .is_some_and(|s| s.has_staged_commits());
+
+    if !ctx.config.force_full_scan && !has_staged && !has_user_var_assign && all_ons_error_free {
         let nullable: Vec<bool> = (0..slots.len())
             .map(|s| table_nullable_from_joins(joins, s))
             .collect();
