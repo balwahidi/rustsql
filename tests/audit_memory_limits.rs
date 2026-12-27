@@ -279,3 +279,32 @@ fn wide_binary_and_text_hash_keys_respect_memory_and_tmp_table_limits() {
         "1"
     );
 }
+
+#[test]
+fn single_row_joined_update_with_compound_int_on_stays_within_budget() {
+    let server = LoopbackServer::bind(config().with_memory_limits(MemoryLimits {
+        query: MIB,
+        total: 20 * MIB,
+    }))
+    .unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE items (id INT PRIMARY KEY, active INT NOT NULL)");
+    client.ok(
+        "CREATE TABLE balances (id INT PRIMARY KEY, item_id INT NOT NULL, qty INT NOT NULL, notes TEXT NOT NULL, KEY idx_item (item_id))",
+    );
+    client.ok(
+        "INSERT INTO items WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<200) SELECT i, 1 FROM r",
+    );
+    for base in [0, 50, 100, 150] {
+        client.ok(&format!(
+            "INSERT INTO balances WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<50) SELECT {base}+i, {base}+i, 0, REPEAT('n', 8192) FROM r"
+        ));
+    }
+    // Unfiltered join would materialize >1.6 MiB of notes (>1 MiB query budget),
+    // but WHERE i.id = 1 with error-free ON i.id=b.item_id AND i.active=1 uses the PK + index.
+    client.ok(
+        "UPDATE balances b JOIN items i ON i.id=b.item_id AND i.active=1 SET b.qty=b.qty+1 WHERE i.id=1",
+    );
+    assert_eq!(client.cell("SELECT qty FROM balances WHERE id = 1"), "1");
+    assert_eq!(client.cell("SELECT SUM(qty) FROM balances"), "1");
+}

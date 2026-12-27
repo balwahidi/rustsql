@@ -80,11 +80,11 @@ pub(super) fn load_join_slots(
         || joins
             .iter()
             .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign));
-    let all_ons_pure_col_eq = joins
+    let all_ons_error_free = joins
         .iter()
-        .all(|j| j.on.as_ref().is_none_or(|on| on_is_pure_col_eq(on, slots)));
+        .all(|j| j.on.as_ref().is_none_or(|on| on_is_error_free(on, slots)));
 
-    if !ctx.config.force_full_scan && !has_user_var_assign && all_ons_pure_col_eq {
+    if !ctx.config.force_full_scan && !has_user_var_assign && all_ons_error_free {
         let nullable: Vec<bool> = (0..slots.len())
             .map(|s| table_nullable_from_joins(joins, s))
             .collect();
@@ -625,20 +625,52 @@ fn probe_types_compatible(src: &ColumnDef, dst: &ColumnDef) -> bool {
     src.col_type == dst.col_type && src.collation == dst.collation
 }
 
-fn on_is_pure_col_eq(on: &Expr<'_>, slots: &[JoinSlot<'_>]) -> bool {
+fn on_is_error_free(on: &Expr<'_>, slots: &[JoinSlot<'_>]) -> bool {
     let mut terms = Vec::new();
     flatten_and_terms(on, &mut terms);
-    terms.iter().all(|term| {
-        matches!(
-            &term.kind,
-            ExprKind::Binary {
-                op: BinaryOp::Eq,
-                left,
-                right,
-            } if resolve_column_ref(left, slots).is_some()
+    terms.iter().all(|term| on_term_is_error_free(term, slots))
+}
+
+fn on_term_is_error_free(term: &Expr<'_>, slots: &[JoinSlot<'_>]) -> bool {
+    match &term.kind {
+        ExprKind::IsNull { expr, .. } => resolve_column_ref(expr, slots).is_some(),
+        ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } => {
+            if resolve_column_ref(left, slots).is_some()
                 && resolve_column_ref(right, slots).is_some()
-        )
-    })
+            {
+                return true;
+            }
+            is_int_col_and_lit(left, right, slots) || is_int_col_and_lit(right, left, slots)
+        }
+        _ => false,
+    }
+}
+
+fn is_int_col_and_lit(col_expr: &Expr<'_>, lit_expr: &Expr<'_>, slots: &[JoinSlot<'_>]) -> bool {
+    let Some((slot, Some(col_idx), _)) = resolve_column_ref(col_expr, slots) else {
+        return false;
+    };
+    let Some(meta) = slots[slot].meta else {
+        return false;
+    };
+    if !meta.schema.columns[col_idx].col_type.is_integer() {
+        return false;
+    }
+    match &lit_expr.kind {
+        ExprKind::IntLit(n) => i64::try_from(*n).is_ok() || u64::try_from(*n).is_ok(),
+        ExprKind::UnaryPos(inner) => {
+            matches!(inner.kind, ExprKind::IntLit(n) if i64::try_from(n).is_ok() || u64::try_from(n).is_ok())
+        }
+        ExprKind::UnaryNeg(inner) => {
+            matches!(inner.kind, ExprKind::IntLit(n) if i64::try_from(n).ok().and_then(i64::checked_neg).is_some())
+        }
+        ExprKind::BoolLit(_) => true,
+        _ => false,
+    }
 }
 
 fn coerce_int_to_col_type(v: i128, dst_type: ColumnType) -> Option<Value> {
