@@ -565,6 +565,9 @@ pub struct JoinClause<'a> {
     pub join_type: JoinType,
     pub table: TableRef<'a>,
     pub on: Option<Expr<'a>>,
+    /// Starts a LEFT JOIN whose right operand is a pair of inner-joined tables.
+    /// Both slots are nullable and the second ON must match before either is emitted.
+    pub starts_left_pair: bool,
     pub is_comma: bool,
     pub natural: bool,
     pub using_cols: Vec<Ident<'a>>,
@@ -747,6 +750,8 @@ pub struct SelectStmt<'a> {
     pub buffer_result: bool,
     /// `INTO` stands before the locking clause, which MySQL warns of.
     pub into_before_lock: bool,
+    /// Optional read budget from SET STATEMENT max_statement_time.
+    pub statement_time: Option<std::time::Duration>,
     /// All locking clauses, if one has `OF` or there are several. `lock` is the first one.
     pub lock_of: Vec<TableLocks<'a>>,
 }
@@ -2075,6 +2080,7 @@ impl JoinClause<'_> {
             join_type: self.join_type,
             table: self.table.into_owned(),
             on: self.on.map(Expr::into_owned),
+            starts_left_pair: self.starts_left_pair,
             is_comma: self.is_comma,
             natural: self.natural,
             using_cols: self.using_cols.into_iter().map(Ident::into_owned).collect(),
@@ -2126,6 +2132,7 @@ impl SelectStmt<'_> {
             calc_found_rows: self.calc_found_rows,
             buffer_result: self.buffer_result,
             into_before_lock: self.into_before_lock,
+            statement_time: self.statement_time,
             lock_of: (self.lock_of.into_iter())
                 .map(|locks| TableLocks {
                     clause: locks.clause,

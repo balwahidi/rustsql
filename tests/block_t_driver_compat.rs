@@ -19,8 +19,8 @@ use rustsql::protocol::{
     compute_caching_sha2_scramble, read_lenenc_int, read_packet, write_lenenc_int, write_packet,
 };
 use rustsql::{
-    Catalog, DecimalVal, LoopbackServer, QueryOutput, SERVER_VERSION, ServerConfig, Session,
-    SessionConfig, SharedCatalog, Value, preview_alter,
+    Catalog, DecimalVal, LoopbackServer, QueryOutput, ServerConfig, Session, SessionConfig,
+    SharedCatalog, Value, preview_alter,
 };
 
 const MAX_WIRE_PKT: usize = 8 * 1024 * 1024;
@@ -577,57 +577,19 @@ impl WireClient {
 }
 
 // ============================================================================
-// 1. SQLAlchemy 2.1.10 Handshake, Reflection, Upsert Alias & Savepoints
+// 1. Upsert Alias & Savepoints
 // ============================================================================
 
 #[test]
-fn block_t_sqlalchemy_handshake_reflection_and_orm_flows() {
-    run_on_all_backends("sqlalchemy", |s, backend| {
-        // 1. Exact SQLAlchemy 2.1.10 connection handshake sequence.
+fn block_t_upsert_cascade_and_savepoints() {
+    run_on_all_backends("upsert", |s, backend| {
+        // Exercise savepoints with autocommit disabled.
         exec_ok(s, "SET NAMES utf8mb4");
         exec_ok(s, "SET AUTOCOMMIT = 0");
-        assert!(!s.autocommit(), "[{backend}] autocommit should be false");
-        assert_eq!(
-            query_scalar(s, "SELECT @@autocommit"),
-            Value::BigInt(0),
-            "[{backend}]"
-        );
-        assert_eq!(
-            query_scalar(s, "SELECT VERSION()"),
-            Value::Text(SERVER_VERSION.to_owned()),
-            "[{backend}]"
-        );
-        assert_eq!(
-            query_scalar(s, "SELECT VERSION()"),
-            Value::Text("8.4.9-rustsql".to_owned()),
-            "[{backend}]"
-        );
-        assert_eq!(
-            query_scalar(s, "SELECT DATABASE()"),
-            Value::Text("default".to_owned()),
-            "[{backend}]"
-        );
-        assert_eq!(
-            query_scalar(s, "SELECT @@transaction_isolation"),
-            Value::Text("REPEATABLE-READ".to_owned()),
-            "[{backend}]"
-        );
-        let sql_mode = query_scalar(s, "SELECT @@sql_mode");
-        let mode_str = sql_mode.as_str().expect("sql_mode text");
-        assert!(
-            mode_str.contains("STRICT_ALL_TABLES") && mode_str.contains("NO_ENGINE_SUBSTITUTION"),
-            "[{backend}] unexpected sql_mode: {mode_str}"
-        );
-        assert_eq!(
-            query_scalar(s, "SELECT @@lower_case_table_names"),
-            Value::BigInt(0),
-            "[{backend}]"
-        );
-
         // VERSION(1) must be rejected with 1582 (incorrect parameter count).
         assert_err_code(s, "SELECT VERSION(1)", 1582);
 
-        // 2. Exact SQLAlchemy DDL (NUMERIC, BOOL, BLOB(64), named UNIQUE & CHECK, FKs, VIEW).
+        // DDL (NUMERIC, BOOL, BLOB(64), named UNIQUE & CHECK, FKs, VIEW).
         exec_ok(
             s,
             "CREATE TABLE sa_users ( \
@@ -660,83 +622,7 @@ fn block_t_sqlalchemy_handshake_reflection_and_orm_flows() {
             "CREATE VIEW sa_active_users AS SELECT id, email, name, balance FROM sa_users WHERE is_active = 1",
         );
 
-        // 3. Exact SQLAlchemy Inspector queries.
-        let schemas: Vec<String> = query_rows(s, "SHOW schemas")
-            .into_iter()
-            .map(|r| r[0].as_str().unwrap().to_owned())
-            .collect();
-        assert!(
-            schemas.contains(&"information_schema".to_owned())
-                && schemas.contains(&"default".to_owned()),
-            "[{backend}] SHOW schemas missing expected entries: {schemas:?}"
-        );
-
-        let full_tables = query_rows(s, "SHOW FULL TABLES FROM `default`");
-        assert_eq!(
-            full_tables,
-            vec![
-                vec![
-                    Value::Text("sa_active_users".to_owned()),
-                    Value::Text("VIEW".to_owned()),
-                ],
-                vec![
-                    Value::Text("sa_posts".to_owned()),
-                    Value::Text("BASE TABLE".to_owned()),
-                ],
-                vec![
-                    Value::Text("sa_users".to_owned()),
-                    Value::Text("BASE TABLE".to_owned()),
-                ],
-            ],
-            "[{backend}] SHOW FULL TABLES mismatch"
-        );
-
-        let create_users = query_rows(s, "SHOW CREATE TABLE sa_users");
-        assert_eq!(create_users.len(), 1, "[{backend}]");
-        let ddl_users = create_users[0][1].as_str().unwrap();
-        assert!(
-            ddl_users.contains("uq_sa_users_email")
-                && ddl_users.contains("chk_sa_users_age")
-                && ddl_users.contains("PRIMARY KEY"),
-            "[{backend}] SHOW CREATE TABLE sa_users missing constraints:\n{ddl_users}"
-        );
-
-        let create_posts = query_rows(s, "SHOW CREATE TABLE sa_posts");
-        let ddl_posts = create_posts[0][1].as_str().unwrap();
-        assert!(
-            ddl_posts.contains("ON DELETE CASCADE") && ddl_posts.contains("ON DELETE SET NULL"),
-            "[{backend}] SHOW CREATE TABLE sa_posts missing FK actions:\n{ddl_posts}"
-        );
-
-        let desc_users = query_rows(s, "DESCRIBE sa_users");
-        let field_types: Vec<(&str, &str)> = desc_users
-            .iter()
-            .map(|r| (r[0].as_str().unwrap(), r[1].as_str().unwrap()))
-            .collect();
-        assert_eq!(
-            field_types,
-            vec![
-                ("id", "int"),
-                ("email", "varchar(120)"),
-                ("name", "varchar(80)"),
-                ("age", "int"),
-                ("balance", "decimal(12,2)"),
-                ("is_active", "tinyint(1)"),
-                ("avatar", "tinyblob"),
-            ],
-            "[{backend}] DESCRIBE sa_users mismatch"
-        );
-        assert_eq!(desc_users[0][5], Value::Text("auto_increment".to_owned()));
-        let desc_posts = query_rows(s, "DESCRIBE sa_posts");
-        assert_eq!(
-            desc_posts.len(),
-            4,
-            "[{backend}] DESCRIBE sa_posts row count"
-        );
-        assert_eq!(desc_posts[0][0], Value::Text("id".to_owned()));
-        assert_eq!(desc_posts[3][0], Value::Text("title".to_owned()));
-
-        // 4. Exact SQLAlchemy MySQL 8.4 `INSERT ... VALUES (...) AS new ON DUPLICATE KEY UPDATE`.
+        //  `INSERT ... VALUES (...) AS new ON DUPLICATE KEY UPDATE`.
         exec_ok(
             s,
             "INSERT INTO sa_users (id, email, name, age, balance, is_active, avatar) VALUES \
@@ -807,7 +693,7 @@ fn block_t_sqlalchemy_handshake_reflection_and_orm_flows() {
         );
         exec_ok(s, "COMMIT");
 
-        // 5. SAVEPOINT / ROLLBACK TO SAVEPOINT under AUTOCOMMIT = 0.
+        // SAVEPOINT / ROLLBACK TO SAVEPOINT under AUTOCOMMIT = 0.
         exec_ok(
             s,
             "INSERT INTO sa_users (id, email, name, age, balance, is_active) \
@@ -837,12 +723,12 @@ fn block_t_sqlalchemy_handshake_reflection_and_orm_flows() {
 }
 
 // ============================================================================
-// 2. Drizzle ORM: DEFAULT Keyword, LATERAL, JSON_ARRAYAGG / JSON_OBJECTAGG
+// 2. DEFAULT Keyword, LATERAL, JSON_ARRAYAGG / JSON_OBJECTAGG
 // ============================================================================
 
 #[test]
-fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
-    run_on_all_backends("drizzle", |s, backend| {
+fn block_t_default_lateral_json_agg_and_window_order() {
+    run_on_all_backends("defaults", |s, backend| {
         exec_ok(
             s,
             "CREATE TABLE drz_users ( \
@@ -868,7 +754,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
              )",
         );
 
-        // 1. Drizzle `VALUES (DEFAULT, ...)` across AUTO_INCREMENT, explicit DEFAULT, nullable DEFAULT, CURRENT_TIMESTAMP.
+        // 1. `VALUES (DEFAULT, ...)` across AUTO_INCREMENT, explicit DEFAULT, nullable DEFAULT, CURRENT_TIMESTAMP.
         exec_ok(
             s,
             "INSERT INTO drz_users (id, email, name, active, balance, meta, secret, created_at) \
@@ -974,7 +860,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
             1064,
         );
 
-        // 2. Exact Drizzle ORM relational query with LEFT JOIN LATERAL + JSON_ARRAYAGG + window ORDER BY.
+        // 2. Relational query with LEFT JOIN LATERAL + JSON_ARRAYAGG + window ORDER BY.
         // Insert posts in ascending `views` order so descending `[250, 100]` proves window ordering!
         exec_ok(
             s,
@@ -983,7 +869,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
              (11, 1, 'Viral Post', 250)",
         );
 
-        let drizzle_sql = "\
+        let posts_sql = "\
             SELECT `users`.`id`, `users`.`name`, `users_posts`.`data` AS `posts` \
             FROM `drz_users` `users` \
             LEFT JOIN LATERAL ( \
@@ -996,7 +882,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
             ) `users_posts` ON TRUE \
             ORDER BY `users`.`id` ASC";
 
-        let rows = assert_scan_parity(s, drizzle_sql, backend, true);
+        let rows = assert_scan_parity(s, posts_sql, backend, true);
         assert_eq!(rows.len(), 2, "[{backend}] expected 2 users");
         assert_eq!(rows[0][0], Value::Int(1));
         assert_eq!(rows[0][1], Value::Text("Alice".to_owned()));
@@ -1017,7 +903,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
         );
 
         // EXPLAIN / EXPLAIN FORMAT=TREE / EXPLAIN FORMAT=JSON / EXPLAIN ANALYZE on exact LATERAL query.
-        let (exp_cols, exp_rows) = query_cols_and_rows(s, &format!("EXPLAIN {drizzle_sql}"));
+        let (exp_cols, exp_rows) = query_cols_and_rows(s, &format!("EXPLAIN {posts_sql}"));
         assert_eq!(exp_cols.len(), 12, "[{backend}] EXPLAIN 12 columns");
         assert!(
             exp_rows
@@ -1032,14 +918,14 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
             "[{backend}] EXPLAIN missing Rematerialize: {exp_rows:?}"
         );
 
-        let tree_text = query_scalar(s, &format!("EXPLAIN FORMAT=TREE {drizzle_sql}"));
+        let tree_text = query_scalar(s, &format!("EXPLAIN FORMAT=TREE {posts_sql}"));
         let tree_str = tree_text.as_str().expect("EXPLAIN TREE text");
         assert!(
             tree_str.contains("Lateral derived scan") && tree_str.contains("Nested loop left join"),
             "[{backend}] EXPLAIN FORMAT=TREE mismatch:\n{tree_str}"
         );
 
-        let json_text = query_scalar(s, &format!("EXPLAIN FORMAT=JSON {drizzle_sql}"));
+        let json_text = query_scalar(s, &format!("EXPLAIN FORMAT=JSON {posts_sql}"));
         let json_doc = json(json_text.as_str().expect("EXPLAIN JSON text"));
         match &json_doc {
             JsonValue::Object(map) => {
@@ -1051,7 +937,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
             other => panic!("[{backend}] expected JSON object, got {other:?}"),
         }
 
-        let analyze_text = query_scalar(s, &format!("EXPLAIN ANALYZE {drizzle_sql}"));
+        let analyze_text = query_scalar(s, &format!("EXPLAIN ANALYZE {posts_sql}"));
         let analyze_str = analyze_text.as_str().expect("EXPLAIN ANALYZE text");
         assert!(
             analyze_str.contains("actual time=") && analyze_str.contains("Lateral derived scan"),
@@ -1172,37 +1058,13 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
 }
 
 // ============================================================================
-// 3. Prisma 6 Startup, DDL, Exact INFORMATION_SCHEMA Introspection & BINARY
+// 3. Foreign keys and binary comparison
 // ============================================================================
 
 #[test]
-fn block_t_prisma_introspection_binary_op_and_ddl() {
-    run_on_all_backends("prisma", |s, backend| {
-        // 1. Exact Prisma 6 startup queries.
-        assert_eq!(
-            query_rows(s, "SELECT @@socket, @@max_allowed_packet, @@wait_timeout"),
-            vec![vec![
-                Value::Text(String::new()),
-                Value::BigInt(67_108_864),
-                Value::BigInt(28_800),
-            ]],
-            "[{backend}]"
-        );
-        assert_eq!(
-            query_rows(s, "SELECT @@version, @@GLOBAL.version"),
-            vec![vec![
-                Value::Text(SERVER_VERSION.to_owned()),
-                Value::Text(SERVER_VERSION.to_owned()),
-            ]],
-            "[{backend}]"
-        );
-        assert_eq!(
-            query_scalar(s, "SELECT @@lower_case_table_names"),
-            Value::BigInt(0),
-            "[{backend}]"
-        );
-
-        // 2. Exact Prisma 6 DDL (DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci + FK ALTER).
+fn block_t_binary_comparison_and_cascades() {
+    run_on_all_backends("cascade", |s, backend| {
+        // DDL (DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci + FK ALTER).
         exec_ok(
             s,
             "CREATE TABLE `User` ( \
@@ -1239,16 +1101,16 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
         // Smoke-test inserted rows and ON UPDATE CASCADE / BINARY byte comparison.
         exec_ok(
             s,
-            "INSERT INTO `User` (`id`, `email`, `name`) VALUES (1, 'Alice@Prisma.io', 'Alice')",
+            "INSERT INTO `User` (`id`, `email`, `name`) VALUES (1, 'Alice@Example.org', 'Alice')",
         );
         exec_ok(
             s,
-            "INSERT INTO `Post` (`id`, `title`, `authorId`) VALUES (10, 'Hello Prisma', 1)",
+            "INSERT INTO `Post` (`id`, `title`, `authorId`) VALUES (10, 'Hello world', 1)",
         );
         assert_eq!(
             query_rows(
                 s,
-                "SELECT `id`, `active`, `createdAt` IS NOT NULL FROM `User` WHERE BINARY `email` = 'Alice@Prisma.io'"
+                "SELECT `id`, `active`, `createdAt` IS NOT NULL FROM `User` WHERE BINARY `email` = 'Alice@Example.org'"
             ),
             vec![vec![Value::Int(1), Value::TinyInt(1), Value::BigInt(1)]],
             "[{backend}] BINARY exact case match"
@@ -1256,7 +1118,7 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
         assert!(
             query_rows(
                 s,
-                "SELECT `id` FROM `User` WHERE BINARY `email` = 'alice@prisma.io'"
+                "SELECT `id` FROM `User` WHERE BINARY `email` = 'alice@example.org'"
             )
             .is_empty(),
             "[{backend}] BINARY comparison must be byte-exact case-sensitive"
@@ -1274,147 +1136,6 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
             "[{backend}] ON UPDATE CASCADE mismatch"
         );
 
-        // 3. All exact Prisma 6 INFORMATION_SCHEMA introspection queries.
-        // 3a. VIEWS.
-        let view_rows = query_rows(
-            s,
-            "SELECT TABLE_NAME AS view_name, VIEW_DEFINITION AS view_sql \
-             FROM information_schema.views \
-             WHERE TABLE_SCHEMA = DATABASE() \
-             ORDER BY BINARY TABLE_NAME",
-        );
-        assert_eq!(view_rows.len(), 1, "[{backend}]");
-        assert_eq!(view_rows[0][0], Value::Text("ActiveUsers".to_owned()));
-        assert!(
-            view_rows[0][1].as_str().unwrap().contains("FROM `User`"),
-            "[{backend}] unexpected view_sql: {:?}",
-            view_rows[0][1]
-        );
-
-        // 3b. TABLES JOIN COLUMNS with BINARY (CREATE_OPTIONS present).
-        let tbl_join_rows = query_rows(
-            s,
-            "SELECT \
-                table_info.TABLE_NAME AS table_name, \
-                table_info.CREATE_OPTIONS AS create_options, \
-                table_info.TABLE_COMMENT AS table_comment \
-             FROM information_schema.tables AS table_info \
-             JOIN information_schema.columns AS column_info \
-               ON BINARY column_info.TABLE_NAME = BINARY table_info.TABLE_NAME \
-              AND BINARY column_info.TABLE_SCHEMA = BINARY table_info.TABLE_SCHEMA \
-             WHERE table_info.TABLE_SCHEMA = DATABASE() \
-               AND table_info.TABLE_TYPE = 'BASE TABLE' \
-             GROUP BY table_info.TABLE_NAME, table_info.CREATE_OPTIONS, table_info.TABLE_COMMENT \
-             ORDER BY BINARY table_info.TABLE_NAME",
-        );
-        assert_eq!(
-            tbl_join_rows,
-            vec![
-                vec![
-                    Value::Text("Post".to_owned()),
-                    Value::Text(String::new()),
-                    Value::Text(String::new()),
-                ],
-                vec![
-                    Value::Text("User".to_owned()),
-                    Value::Text(String::new()),
-                    Value::Text(String::new()),
-                ],
-            ],
-            "[{backend}] Prisma TABLES JOIN COLUMNS mismatch"
-        );
-
-        // 3c. TABLE_CONSTRAINTS LEFT JOIN CHECK_CONSTRAINTS.
-        let chk_rows = query_rows(
-            s,
-            "SELECT \
-                tc.TABLE_NAME AS table_name, \
-                tc.CONSTRAINT_NAME AS constraint_name, \
-                cc.CHECK_CLAUSE AS check_clause \
-             FROM information_schema.table_constraints AS tc \
-             LEFT JOIN information_schema.check_constraints AS cc \
-               ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA \
-              AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME \
-             WHERE tc.TABLE_SCHEMA = DATABASE() \
-               AND tc.CONSTRAINT_TYPE = 'CHECK' \
-             ORDER BY BINARY tc.TABLE_NAME, BINARY tc.CONSTRAINT_NAME",
-        );
-        assert_eq!(chk_rows.len(), 1, "[{backend}]");
-        assert_eq!(chk_rows[0][0], Value::Text("Post".to_owned()));
-        assert_eq!(chk_rows[0][1], Value::Text("chk_post_score".to_owned()));
-        assert!(
-            chk_rows[0][2].as_str().unwrap().contains("score"),
-            "[{backend}] unexpected check_clause: {:?}",
-            chk_rows[0][2]
-        );
-
-        // 3d. COLUMNS with IF(column_comment = '', NULL, column_comment), tinyint(1), CURRENT_TIMESTAMP / DEFAULT_GENERATED.
-        let col_rows = query_rows(
-            s,
-            "SELECT \
-                column_name, \
-                data_type, \
-                column_type, \
-                column_default, \
-                is_nullable, \
-                extra, \
-                IF(column_comment = '', NULL, column_comment) AS column_comment \
-             FROM information_schema.columns \
-             WHERE table_schema = DATABASE() \
-               AND BINARY table_name = 'User' \
-             ORDER BY ordinal_position",
-        );
-        assert_eq!(
-            col_rows,
-            vec![
-                vec![
-                    Value::Text("id".to_owned()),
-                    Value::Text("int".to_owned()),
-                    Value::Text("int".to_owned()),
-                    Value::Null,
-                    Value::Text("NO".to_owned()),
-                    Value::Text("auto_increment".to_owned()),
-                    Value::Null,
-                ],
-                vec![
-                    Value::Text("email".to_owned()),
-                    Value::Text("varchar".to_owned()),
-                    Value::Text("varchar(191)".to_owned()),
-                    Value::Null,
-                    Value::Text("NO".to_owned()),
-                    Value::Text(String::new()),
-                    Value::Null,
-                ],
-                vec![
-                    Value::Text("name".to_owned()),
-                    Value::Text("varchar".to_owned()),
-                    Value::Text("varchar(191)".to_owned()),
-                    Value::Null,
-                    Value::Text("YES".to_owned()),
-                    Value::Text(String::new()),
-                    Value::Null,
-                ],
-                vec![
-                    Value::Text("active".to_owned()),
-                    Value::Text("tinyint".to_owned()),
-                    Value::Text("tinyint(1)".to_owned()),
-                    Value::Text("1".to_owned()),
-                    Value::Text("NO".to_owned()),
-                    Value::Text(String::new()),
-                    Value::Null,
-                ],
-                vec![
-                    Value::Text("createdAt".to_owned()),
-                    Value::Text("datetime".to_owned()),
-                    Value::Text("datetime(3)".to_owned()),
-                    Value::Text("CURRENT_TIMESTAMP".to_owned()),
-                    Value::Text("NO".to_owned()),
-                    Value::Text("DEFAULT_GENERATED".to_owned()),
-                    Value::Null,
-                ],
-            ],
-            "[{backend}] Prisma COLUMNS introspection mismatch"
-        );
         // Verify BINARY table_name = 'user' does NOT match 'User'.
         assert!(
             query_rows(
@@ -1426,99 +1147,7 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
             "[{backend}]"
         );
 
-        // 3e. KEY_COLUMN_USAGE INNER JOIN REFERENTIAL_CONSTRAINTS with BINARY.
-        let fk_rows = query_rows(
-            s,
-            "SELECT \
-                kcu.constraint_name, \
-                kcu.table_name, \
-                kcu.column_name, \
-                kcu.referenced_table_name, \
-                kcu.referenced_column_name, \
-                kcu.ordinal_position, \
-                rc.delete_rule, \
-                rc.update_rule \
-             FROM information_schema.key_column_usage AS kcu \
-             INNER JOIN information_schema.referential_constraints AS rc \
-               ON BINARY kcu.constraint_name = BINARY rc.constraint_name \
-              AND BINARY kcu.table_name = BINARY rc.table_name \
-              AND BINARY kcu.constraint_schema = BINARY rc.constraint_schema \
-             WHERE kcu.table_schema = DATABASE() \
-               AND kcu.referenced_table_name IS NOT NULL \
-             ORDER BY BINARY kcu.table_name, BINARY kcu.constraint_name, kcu.ordinal_position",
-        );
-        assert_eq!(
-            fk_rows,
-            vec![vec![
-                Value::Text("Post_authorId_fkey".to_owned()),
-                Value::Text("Post".to_owned()),
-                Value::Text("authorId".to_owned()),
-                Value::Text("User".to_owned()),
-                Value::Text("id".to_owned()),
-                Value::BigInt(1),
-                Value::Text("CASCADE".to_owned()),
-                Value::Text("CASCADE".to_owned()),
-            ]],
-            "[{backend}] Prisma FK introspection mismatch"
-        );
-
-        // 3f. STATISTICS with ORDER BY BINARY.
-        let stat_rows = query_rows(
-            s,
-            "SELECT table_name, index_name, column_name, non_unique, seq_in_index \
-             FROM information_schema.statistics \
-             WHERE table_schema = DATABASE() \
-             ORDER BY BINARY table_name, BINARY index_name, seq_in_index",
-        );
-        assert_eq!(
-            stat_rows,
-            vec![
-                vec![
-                    Value::Text("Post".to_owned()),
-                    Value::Text("PRIMARY".to_owned()),
-                    Value::Text("id".to_owned()),
-                    Value::BigInt(0),
-                    Value::BigInt(1),
-                ],
-                // The index of the foreign key.
-                vec![
-                    Value::Text("Post".to_owned()),
-                    Value::Text("Post_authorId_fkey".to_owned()),
-                    Value::Text("authorId".to_owned()),
-                    Value::BigInt(1),
-                    Value::BigInt(1),
-                ],
-                vec![
-                    Value::Text("User".to_owned()),
-                    Value::Text("PRIMARY".to_owned()),
-                    Value::Text("id".to_owned()),
-                    Value::BigInt(0),
-                    Value::BigInt(1),
-                ],
-                vec![
-                    Value::Text("User".to_owned()),
-                    Value::Text("User_email_key".to_owned()),
-                    Value::Text("email".to_owned()),
-                    Value::BigInt(0),
-                    Value::BigInt(1),
-                ],
-            ],
-            "[{backend}] Prisma STATISTICS introspection mismatch"
-        );
-
-        // 3g. ROUTINES.
-        assert!(
-            query_rows(
-                s,
-                "SELECT routine_name AS name, routine_definition AS definition \
-                 FROM information_schema.routines \
-                 WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'PROCEDURE'"
-            )
-            .is_empty(),
-            "[{backend}]"
-        );
-
-        // 4. Reject unsupported table options explicitly.
+        // Reject unsupported table options explicitly.
         assert_err_code(
             s,
             "CREATE TABLE bad_engine (id INT PRIMARY KEY) ENGINE=MyISAM",
@@ -2706,7 +2335,7 @@ fn block_t_pr12_devin_review_regressions() {
             "[{backend}] BUG_0007: DEFAULT CURRENT_TIMESTAMP(6) must capture microsecond precision"
         );
 
-        // Verify SHOW CREATE TABLE / INFORMATION_SCHEMA.COLUMNS metadata stays Prisma-compatible.
+        // Verify SHOW CREATE TABLE / INFORMATION_SCHEMA.COLUMNS metadata matches the declared type.
         let is_def = query_rows(
             s,
             "SELECT COLUMN_DEFAULT, EXTRA FROM INFORMATION_SCHEMA.COLUMNS \

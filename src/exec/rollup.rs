@@ -299,6 +299,7 @@ pub(super) fn below_windows<'a>(
         order_by: Vec::new(),
         limit: None,
         lock: None,
+        statement_time: None,
         lock_of: Vec::new(),
         into: Vec::new(),
         outfile: None,

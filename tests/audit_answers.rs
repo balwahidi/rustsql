@@ -198,12 +198,10 @@ answers! {
     decimal_columns
     decimal_indexes
     decimals
-    digests
     duplicate_keys
     found_rows
     group_concat
     group_concat_warnings
-    gtid_sets
     ids_in_upserts
     index_only_rows
     json_table
@@ -230,7 +228,6 @@ answers! {
     upserts_beside_triggers
     user_variables
     week_format
-    xml
     years_of_dates
     zerofill
 }

@@ -15,8 +15,6 @@ use crate::fast_hash::FastMap;
 mod codec;
 pub(in crate::exec) mod compare;
 pub(in crate::exec) mod datetime;
-mod digest;
-mod gtid;
 mod hash;
 mod info;
 pub(crate) mod json;
@@ -27,7 +25,6 @@ mod numeric;
 mod regexp;
 mod state;
 mod string;
-mod xml;
 
 pub(crate) use codec::{zlib_pack, zlib_unpack};
 pub(super) use latin1::{is_latin1, latin1_differs, latin1_in_case};
@@ -147,6 +144,8 @@ pub(super) enum CollationRule {
     /// A string with the collation of the string arguments that this selects by position, or of
     /// the connection if none of those is a string.
     Text(fn(usize) -> bool),
+    /// GREATEST and LEAST return text only when comparing string operands.
+    Extremum,
 }
 
 /// The collation of a call of `f`; `arg` gives the collation of an argument.
@@ -156,11 +155,11 @@ pub(super) fn result_collation(
     connection: DerivedCollation,
     mut arg: impl FnMut(usize) -> Result<DerivedCollation, SqlError>,
 ) -> Result<DerivedCollation, SqlError> {
-    let CollationRule::Text(uses) = f.collation else {
-        return Ok(DerivedCollation::new(
-            Collation::Binary,
-            Coercibility::Numeric,
-        ));
+    let numeric = DerivedCollation::new(Collation::Binary, Coercibility::Numeric);
+    let (uses, fallback): (fn(usize) -> bool, _) = match f.collation {
+        CollationRule::Numeric => return Ok(numeric),
+        CollationRule::Text(uses) => (uses, connection),
+        CollationRule::Extremum => (|_| true, numeric),
     };
     let mut all = DerivedCollation::ignorable();
     for i in (0..argc).filter(|&i| uses(i)) {
@@ -170,7 +169,7 @@ pub(super) fn result_collation(
         }
     }
     Ok(if all.coercibility == Coercibility::Ignorable {
-        connection
+        fallback
     } else {
         all
     })
@@ -230,9 +229,6 @@ const FAMILIES: &[&[Function]] = &[
     datetime::FUNCTIONS,
     json::FUNCTIONS,
     codec::FUNCTIONS,
-    xml::FUNCTIONS,
-    digest::FUNCTIONS,
-    gtid::FUNCTIONS,
 ];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {

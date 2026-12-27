@@ -3,6 +3,7 @@ mod client_rules;
 mod client_show;
 mod full_group_by;
 mod fulltext_keys;
+mod indexed_join;
 pub(crate) use fulltext_keys::check_index as check_fulltext_index;
 pub(crate) mod sysvars;
 
@@ -2144,7 +2145,7 @@ pub struct Session {
     /// See [`Session::with_names`].
     names: RefCell<Option<Box<CatalogNames>>>,
     cancel_flag: Option<Arc<AtomicBool>>,
-    load_deadline: Option<Instant>,
+    statement_deadline: Option<Instant>,
     cancel_registry: Option<CancelRegistry>,
     schema_cache: SessionSchemaCache,
     active_string_wire_params: Vec<bool>,
@@ -2301,7 +2302,7 @@ impl Session {
             invoker_views: Default::default(),
             names: Default::default(),
             cancel_flag: None,
-            load_deadline: None,
+            statement_deadline: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
@@ -2361,7 +2362,7 @@ impl Session {
             invoker_views: Default::default(),
             names: Default::default(),
             cancel_flag: None,
-            load_deadline: None,
+            statement_deadline: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
@@ -2451,7 +2452,7 @@ impl Session {
             invoker_views: Default::default(),
             names: Default::default(),
             cancel_flag: None,
-            load_deadline: None,
+            statement_deadline: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
@@ -2683,8 +2684,8 @@ impl Session {
     }
 
     pub(crate) fn compute_deadline(&self) -> Option<Instant> {
-        if self.load_deadline.is_some() {
-            return self.load_deadline;
+        if self.statement_deadline.is_some() {
+            return self.statement_deadline;
         }
         self.config
             .max_execution_time_ms
@@ -3278,6 +3279,7 @@ impl Session {
             && self.autocommit
             && self.active_tx.is_none()
             && !self.config.force_full_scan
+            && s.statement_time.is_none()
             && dml_forms::is_plain_select(s)
             && self.results_charset().is_none()
             && !self.config.is_serializable()
@@ -3614,7 +3616,7 @@ impl Session {
             && cache_key.is_some()
             && params_cacheable
             && !sql.contains("/*+")
-            && matches!(&stmt, Statement::Select(s) if dml_forms::is_plain_select(s))
+            && matches!(&stmt, Statement::Select(s) if s.statement_time.is_none() && dml_forms::is_plain_select(s))
             && !Self::stmt_touches_virtual_schema(&stmt, prepare_db)
             && self.temp.is_none();
         // Fingerprinting reads the catalog. Non-SELECT commands such as
@@ -6131,6 +6133,38 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         self.config.functions.begin_statement(self.last_insert_id);
         let result = self.with_stmt_env(client_rules::flags(stmt), |this| {
+            if let Statement::Select(select) = stmt
+                && let Some(budget) = select.statement_time
+            {
+                let requested = Instant::now()
+                    .checked_add(budget)
+                    .ok_or_else(|| SqlError::unsupported("Statement timeout out of range", None))?;
+                let deadline = this
+                    .compute_deadline()
+                    .map_or(requested, |d| d.min(requested));
+                return this
+                    .with_statement_deadline(Some(deadline), |s| {
+                        s.execute_statement_inner(stmt, params)
+                    })
+                    .map_err(|err| {
+                        if !matches!(err.errno, 1317 | 1205) || Instant::now() < deadline {
+                            return err;
+                        }
+                        let err = if deadline == requested {
+                            SqlError::new(
+                                ErrorCategory::QueryInterrupted,
+                                1969,
+                                "70100",
+                                "Query execution was interrupted (max_statement_time exceeded)",
+                                None,
+                            )
+                        } else {
+                            SqlError::query_interrupted()
+                        };
+                        this.record_error_warning(&err);
+                        err
+                    });
+            }
             this.execute_statement_inner(stmt, params)
         });
         self.end_function_statement(Self::outcome_of(result.as_ref()));
@@ -6625,7 +6659,7 @@ impl Session {
             } => self.exec_kill(connection_id, *span, params, true),
             Statement::BackupDatabase { output_dir } => self.exec_backup_database(output_dir),
             Statement::LoadData(ld) => {
-                self.with_load_deadline(self.compute_deadline(), |s| s.exec_load_data(ld))
+                self.with_statement_deadline(self.compute_deadline(), |s| s.exec_load_data(ld))
             }
             Statement::ResetPersist {
                 var_name,
@@ -10401,7 +10435,7 @@ impl Session {
         let held_keys = mgr.acquire_sorted(
             self.table_lock_owner_id,
             &reqs,
-            timeout,
+            remaining_lock_wait(timeout, self.statement_deadline),
             self.cancel_flag.as_deref(),
         )?;
         let mut write_keys: Vec<_> = held_keys
@@ -13803,14 +13837,14 @@ impl Session {
         res
     }
 
-    fn with_load_deadline(
+    fn with_statement_deadline(
         &mut self,
         deadline: Option<Instant>,
         f: impl FnOnce(&mut Self) -> Result<QueryOutput, SqlError>,
     ) -> Result<QueryOutput, SqlError> {
-        let previous = std::mem::replace(&mut self.load_deadline, deadline);
+        let previous = std::mem::replace(&mut self.statement_deadline, deadline);
         let result = self.check_cancelled_no_lock().and_then(|()| f(self));
-        self.load_deadline = previous;
+        self.statement_deadline = previous;
         result
     }
 
@@ -13854,7 +13888,8 @@ impl Session {
             let mut table_lock = (this.acquire_load_data_table_lock(stmt))
                 .inspect_err(|err| this.table_locks_failed(err))?;
             let plan = this.validate_load_data_plan(stmt)?;
-            let result = this.with_load_deadline(deadline, |s| s.execute_load(stmt, file, &plan));
+            let result =
+                this.with_statement_deadline(deadline, |s| s.execute_load(stmt, file, &plan));
             if result.is_ok() {
                 table_lock.retain_writes(this.active_tx.as_mut());
             }
@@ -15050,7 +15085,7 @@ impl Session {
                 locks.begin_attempt(tx, &sc);
                 let (result, log) = read_log::record(|| f(tx, &sc, schema_cache, ctx));
                 if matches!(&result, Err(err) if err.category == ErrorCategory::Deadlock)
-                    || locks.lock(tx, &sc, ctx.config, ctx.cancel_flag, log)?
+                    || locks.lock(tx, &sc, ctx, log)?
                 {
                     return result;
                 }
@@ -17070,6 +17105,7 @@ fn empty_select_body() -> QueryBody<'static> {
         calc_found_rows: false,
         buffer_result: false,
         into_before_lock: false,
+        statement_time: None,
         lock_of: Vec::new(),
         having: None,
         order_by: Vec::new(),
@@ -31856,6 +31892,24 @@ fn acquire_tx_lock(
     acquire_tx_lock_mode(tx, sc, key, LockMode::Exclusive, timeout, None).map(|_| ())
 }
 
+fn remaining_lock_wait(timeout: Duration, deadline: Option<Instant>) -> Duration {
+    deadline.map_or(timeout, |end| {
+        timeout.min(end.saturating_duration_since(Instant::now()))
+    })
+}
+
+fn acquire_read_lock(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    key: LockKey,
+    mode: LockMode,
+    timeout: Duration,
+    ctx: EvalCtx<'_>,
+) -> Result<AcquireResult, SqlError> {
+    ctx.check_cancelled()?;
+    acquire_tx_lock_until(tx, sc, key, mode, timeout, ctx.cancel_flag, ctx.deadline)
+}
+
 fn acquire_tx_lock_mode(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
@@ -31864,11 +31918,31 @@ fn acquire_tx_lock_mode(
     timeout: Duration,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<AcquireResult, SqlError> {
+    acquire_tx_lock_until(tx, sc, key, mode, timeout, cancel_flag, None)
+}
+
+fn acquire_tx_lock_until(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    key: LockKey,
+    mode: LockMode,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<AcquireResult, SqlError> {
     if mode == LockMode::Exclusive
         && let Some(table_id) = key.table_of_row()
     {
-        read_locks::lock_table_for_write(tx, sc, table_id, timeout, cancel_flag)?;
+        read_locks::lock_table_for_write(
+            tx,
+            sc,
+            table_id,
+            remaining_lock_wait(timeout, deadline),
+            cancel_flag,
+        )?;
     }
+    // The intent lock may have consumed part of this statement's budget.
+    let timeout = remaining_lock_wait(timeout, deadline);
     let (res, waited_us) = sc.lock_mgr().acquire_mode_cancellable_timed(
         tx.tx_id,
         key.clone(),
@@ -34268,8 +34342,7 @@ impl DmlRowSource<'_> {
                 _ => Ok(()),
             };
         }
-        let cancel_flag = self.ctx.cancel_flag;
-        acquire_tx_lock_mode(tx, sc, key, lock_mode, lock_timeout, cancel_flag).map(|_| ())
+        acquire_read_lock(tx, sc, key, lock_mode, lock_timeout, self.ctx).map(|_| ())
     }
 
     /// Selects and locks the first `limit` rows in `ORDER BY` order. Locks only those rows.
@@ -39327,23 +39400,28 @@ fn exec_multi_update_concurrent(
         let probe = {
             let mut cat = sc.lock();
             tx.observe_latest_rows(sc, &cat);
-            let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
-                Vec::with_capacity(slot_metas.len());
-            for m in &slot_metas {
-                if let Some(meta) = m {
-                    let rows = scan_latest_canonical_rows(
-                        &mut cat,
-                        &meta.storage_key,
-                        &meta.schema,
-                        meta.layout_mode,
-                        meta.table_id,
-                        &tx.write_buf,
-                    )?;
-                    table_rows_by_slot.push(Some(rows));
-                } else {
-                    table_rows_by_slot.push(None);
-                }
+            let mut join_slots = Vec::with_capacity(slot_metas.len());
+            join_slots.push(indexed_join::JoinSlot {
+                table: &stmt.from,
+                meta: slot_metas[0].as_ref(),
+            });
+            for (j, m) in stmt.joins.iter().zip(slot_metas[1..].iter()) {
+                join_slots.push(indexed_join::JoinSlot {
+                    table: &j.table,
+                    meta: m.as_ref(),
+                });
             }
+            let table_rows_by_slot = indexed_join::load_join_slots(
+                &mut cat,
+                sc,
+                &tx.write_buf,
+                &join_slots,
+                &stmt.joins,
+                stmt.where_clause.as_ref(),
+                None,
+                ctx,
+                params,
+            )?;
             let snap_ctx = SnapshotReadCtx {
                 mvcc: sc.mvcc(),
                 snap_seq: sc.mvcc().visible_seq(),
@@ -39992,23 +40070,28 @@ fn exec_multi_delete_concurrent(
         let probe = {
             let mut cat = sc.lock();
             tx.observe_latest_rows(sc, &cat);
-            let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
-                Vec::with_capacity(slot_metas.len());
-            for m in &slot_metas {
-                if let Some(meta) = m {
-                    let rows = scan_latest_canonical_rows(
-                        &mut cat,
-                        &meta.storage_key,
-                        &meta.schema,
-                        meta.layout_mode,
-                        meta.table_id,
-                        &tx.write_buf,
-                    )?;
-                    table_rows_by_slot.push(Some(rows));
-                } else {
-                    table_rows_by_slot.push(None);
-                }
+            let mut join_slots = Vec::with_capacity(slot_metas.len());
+            join_slots.push(indexed_join::JoinSlot {
+                table: &stmt.from,
+                meta: slot_metas[0].as_ref(),
+            });
+            for (j, m) in stmt.joins.iter().zip(slot_metas[1..].iter()) {
+                join_slots.push(indexed_join::JoinSlot {
+                    table: &j.table,
+                    meta: m.as_ref(),
+                });
             }
+            let table_rows_by_slot = indexed_join::load_join_slots(
+                &mut cat,
+                sc,
+                &tx.write_buf,
+                &join_slots,
+                &stmt.joins,
+                stmt.where_clause.as_ref(),
+                None,
+                ctx,
+                params,
+            )?;
             let snap_ctx = SnapshotReadCtx {
                 mvcc: sc.mvcc(),
                 snap_seq: sc.mvcc().visible_seq(),

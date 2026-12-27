@@ -45,6 +45,8 @@ fn no_query_holds_more_than_its_limit() {
     let server = LoopbackServer::bind(config()).unwrap();
     let mut client = root(&server);
     fill(&mut client);
+    client.ok("CREATE TABLE fanout (id INT PRIMARY KEY, k INT, payload TEXT)");
+    client.ok("INSERT INTO fanout SELECT i, 1, REPEAT('x', 2000) FROM n");
     client.ok("SET group_concat_max_len = 100000000");
     let mb = "REPEAT('a', 1000000)";
     let ten = |f: &str| format!("{f}({})", [mb; 10].join(", "));
@@ -73,6 +75,7 @@ fn no_query_holds_more_than_its_limit() {
         "SELECT (SELECT GROUP_CONCAT(b ORDER BY i DESC) FROM big) = 'x'".to_owned(),
         "SELECT @n := i, b FROM big ORDER BY i DESC".to_owned(),
         "SELECT b FROM big FOR UPDATE".to_owned(),
+        "SELECT a.id FROM fanout a JOIN fanout b ON a.k=b.k WHERE a.id+0=0 FOR UPDATE".to_owned(),
         format!("INSERT INTO big SELECT i + 100, {mb} FROM n"),
         format!(
             "SET {}",
@@ -212,4 +215,104 @@ fn the_server_has_a_limit() {
         matches!(other.query(sql), Reply::Rows { .. })
     });
     assert!(freed, "the variables of a closed session still count");
+}
+
+#[test]
+fn locking_joins_release_optional_memory_before_rejecting_results() {
+    let server = LoopbackServer::bind(config().with_memory_limits(MemoryLimits {
+        query: MIB,
+        total: 20 * MIB,
+    }))
+    .unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE a (id INT PRIMARY KEY, payload TEXT)");
+    client.ok("INSERT INTO a WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<10) SELECT i,REPEAT('a',35000) FROM r");
+    client.ok("CREATE TABLE seed (id INT PRIMARY KEY)");
+    client.ok("INSERT INTO seed VALUES (1)");
+    client.ok("CREATE TABLE b (id INT PRIMARY KEY)");
+    client.ok("CREATE TABLE d (id INT PRIMARY KEY, payload TEXT)");
+    client.ok("INSERT INTO d VALUES (1,REPEAT('d',20000))");
+    let sql = "SELECT a.id FROM a CROSS JOIN seed, b RIGHT JOIN seed c ON b.id=c.id CROSS JOIN d FOR UPDATE";
+    assert!(matches!(client.query(sql), Reply::Rows { rows, .. } if rows.len() == 10));
+
+    client.ok("INSERT INTO b SELECT x.id+10*y.id+100*z.id+1000*w.id-1110 FROM a x,a y,a z,a w WHERE w.id<=6");
+    let sql = "SELECT a.id FROM a JOIN b ON a.id=b.id FOR UPDATE";
+    assert!(matches!(client.query(sql), Reply::Rows { rows, .. } if rows.len() == 10));
+}
+
+#[test]
+fn wide_binary_and_text_hash_keys_respect_memory_and_tmp_table_limits() {
+    let server = LoopbackServer::bind(config().with_memory_limits(MemoryLimits {
+        query: MIB,
+        total: 20 * MIB,
+    }))
+    .unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE bin_a (id INT PRIMARY KEY, k VARBINARY(2048) NOT NULL)");
+    client.ok("CREATE TABLE bin_b (id INT PRIMARY KEY, k VARBINARY(2048) NOT NULL)");
+    client.ok("CREATE TABLE txt_a (id INT PRIMARY KEY, k VARCHAR(2048) COLLATE utf8mb4_0900_ai_ci NOT NULL)");
+    client.ok("CREATE TABLE txt_b (id INT PRIMARY KEY, k VARCHAR(2048) COLLATE utf8mb4_0900_ai_ci NOT NULL)");
+    client.ok("INSERT INTO bin_a VALUES (1, CONCAT('a1_', REPEAT('x', 2000))), (2, CONCAT('a2_', REPEAT('x', 2000)))");
+    for base in [0, 200, 400] {
+        client.ok(&format!(
+            "INSERT INTO bin_b WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<200) SELECT {base}+i, CONCAT('b_', LPAD({base}+i,4,'0'), REPEAT('y', 2000)) FROM r"
+        ));
+    }
+    client.ok("UPDATE bin_b SET k = CONCAT('a1_', REPEAT('x', 2000)) WHERE id = 1");
+    client.ok("INSERT INTO txt_a VALUES (1, CONCAT('A1_', REPEAT('x', 1000))), (2, CONCAT('A2_', REPEAT('x', 1000)))");
+    for base in [0, 200, 400] {
+        client.ok(&format!(
+            "INSERT INTO txt_b WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<200) SELECT {base}+i, CONCAT('t_', LPAD({base}+i,4,'0'), REPEAT('z', 1000)) FROM r"
+        ));
+    }
+    client.ok("UPDATE txt_b SET k = CONCAT('a1_', REPEAT('x', 1000)) WHERE id = 1");
+
+    // 600 distinct 2 KiB binary keys (>1.2 MiB owned key copies) exceed the 1 MiB query limit
+    // and tmp_table_size; the hash build must fall back to scan and still return the match.
+    client.ok("SET SESSION tmp_table_size = 524288");
+    assert_eq!(
+        client.cell("SELECT a.id FROM bin_a a JOIN bin_b b ON a.k = b.k FOR UPDATE"),
+        "1"
+    );
+    assert_eq!(
+        client.cell("SELECT a.id FROM txt_a a JOIN txt_b b ON a.k = b.k FOR UPDATE"),
+        "1"
+    );
+}
+
+#[test]
+fn single_row_joined_update_with_compound_int_on_stays_within_budget() {
+    let server = LoopbackServer::bind(config().with_memory_limits(MemoryLimits {
+        query: MIB,
+        total: 20 * MIB,
+    }))
+    .unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE items (id INT PRIMARY KEY, active INT NOT NULL, weight DECIMAL(4,0) NOT NULL)");
+    client.ok(
+        "CREATE TABLE balances (id INT PRIMARY KEY, item_id INT NOT NULL, weight INT NOT NULL, qty INT NOT NULL, notes TEXT NOT NULL, KEY idx_item (item_id))",
+    );
+    client.ok(
+        "INSERT INTO items WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<200) SELECT i, 1, 1 FROM r",
+    );
+    for base in [0, 50, 100, 150] {
+        client.ok(&format!(
+            "INSERT INTO balances WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<50) SELECT {base}+i, {base}+i, 1, 0, REPEAT('n', 8192) FROM r"
+        ));
+    }
+    // Unfiltered join would materialize >1.6 MiB of notes (>1 MiB query budget),
+    // but WHERE i.id = 1 / derived literal / mixed numeric ON all keep indexed pruning.
+    client.ok(
+        "UPDATE balances b JOIN items i ON i.id=b.item_id AND i.active=1 SET b.qty=b.qty+1 WHERE i.id=1",
+    );
+    client.ok(
+        "UPDATE balances b JOIN items i ON i.id=b.item_id AND i.weight=b.weight SET b.qty=b.qty+1 WHERE i.id=1",
+    );
+    client.ok(
+        "UPDATE balances b JOIN items i ON i.id=b.item_id JOIN (SELECT 1 AS id) v ON v.id=i.id SET b.qty=b.qty+1",
+    );
+    client
+        .ok("UPDATE balances b JOIN items i USING (id) SET b.qty=b.qty+1 WHERE b.id=1 AND i.id=1");
+    assert_eq!(client.cell("SELECT qty FROM balances WHERE id = 1"), "4");
+    assert_eq!(client.cell("SELECT SUM(qty) FROM balances"), "4");
 }

@@ -34,7 +34,6 @@ pub mod server;
 pub mod session;
 mod sorted_runs;
 pub mod spill;
-mod statement_digest;
 pub mod stats;
 mod stmt_env;
 pub mod storage;

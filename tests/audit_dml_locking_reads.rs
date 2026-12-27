@@ -445,3 +445,232 @@ fn share_a_queue(from: &'static str) {
         assert_eq!(sc.lock_mgr().metrics().active_locks, 0);
     }
 }
+
+#[test]
+fn locked_point_join_rechecks_the_customer_and_overlays_local_writes() {
+    check(
+        "locked_point_join",
+        "
+        0: CREATE TABLE orders(id INT PRIMARY KEY, customer_id INT)
+        0: CREATE TABLE customers(id INT PRIMARY KEY)
+        0: INSERT INTO customers VALUES (1),(2)
+        0: INSERT INTO orders VALUES (10,1),(11,NULL)
+        A: BEGIN
+        A: UPDATE orders SET customer_id=2 WHERE id=10 -> 1
+        B: BEGIN
+        B? SELECT o.id,c.id FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.id=10 FOR SHARE -> waits
+        A: COMMIT
+        B. -> 10,2
+        A: SELECT id FROM customers WHERE id=2 FOR UPDATE NOWAIT -> 3572 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+        A: SELECT id FROM orders WHERE id=11 FOR UPDATE NOWAIT -> 11
+        B: DELETE FROM customers WHERE id=2 -> 1
+        B: SELECT o.id,c.id FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.id=10 FOR UPDATE -> 10,NULL
+        B: SELECT o.id,c.id FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.id=11 FOR UPDATE -> 11,NULL
+        B: ROLLBACK
+        A: SELECT c.id FROM orders o JOIN customers c ON o.customer_id=c.id WHERE 10=o.id FOR UPDATE -> 2
+        ",
+    );
+}
+
+#[test]
+fn integer_join_buckets_preserve_duplicates_nulls_and_lock_identity() {
+    check(
+        "locked_integer_buckets",
+        "
+        0: CREATE TABLE a(id INT PRIMARY KEY, k BIGINT)
+        0: CREATE TABLE b(id INT PRIMARY KEY, k BIGINT UNSIGNED)
+        0: INSERT INTO a VALUES (1,7),(2,NULL),(3,-1),(4,7)
+        0: INSERT INTO b VALUES (10,7),(11,7),(12,NULL),(13,18446744073709551615)
+        A: BEGIN
+        A: SELECT a.id,b.id FROM a JOIN b ON b.k=a.k FOR UPDATE -> 1,10; 1,11; 4,10; 4,11
+        B: SELECT id FROM b WHERE id=11 FOR UPDATE NOWAIT -> 3572 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+        B: SELECT id FROM b WHERE id=12 FOR UPDATE NOWAIT -> 12
+        A: SELECT a.id,b.id FROM a LEFT JOIN b ON a.k=b.k ORDER BY a.id,b.id FOR SHARE -> 1,10; 1,11; 2,NULL; 3,NULL; 4,10; 4,11
+        A: SELECT a.id,b.id FROM a RIGHT JOIN b ON b.k=a.k ORDER BY b.id,a.id FOR SHARE -> 1,10; 4,10; 1,11; 4,11; NULL,12; NULL,13
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn comma_prefix_survives_unmatched_right_rows() {
+    check(
+        "locked_right_chain",
+        "
+        0: CREATE TABLE a(id INT PRIMARY KEY)
+        0: CREATE TABLE b(id INT PRIMARY KEY)
+        0: CREATE TABLE c(id INT PRIMARY KEY)
+        0: INSERT INTO a VALUES (1),(2)
+        0: INSERT INTO c VALUES (5),(6)
+        A: BEGIN
+        A: SELECT a.id,b.id,c.id FROM a, b RIGHT JOIN c ON b.id=c.id ORDER BY a.id,c.id FOR UPDATE -> 1,NULL,5; 1,NULL,6; 2,NULL,5; 2,NULL,6
+        B: SELECT id FROM a WHERE id=2 FOR UPDATE NOWAIT -> 3572 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+        A: ROLLBACK
+        A: SELECT b.id,a.id,c.id FROM b, a RIGHT JOIN c ON a.id=c.id FOR UPDATE ->
+        A: INSERT INTO b VALUES (5),(7) -> 2
+        A: SELECT a.id,b.id,c.id FROM a, b RIGHT JOIN c ON b.id=c.id ORDER BY a.id,c.id FOR UPDATE -> 1,5,5; 1,NULL,6; 2,5,5; 2,NULL,6
+        ",
+    );
+}
+
+#[test]
+fn indexed_purge_join_dml_respects_reprints_overlays_and_concurrent_writes() {
+    check(
+        "indexed_purge_join_dml",
+        "
+        0: CREATE TABLE pq(id BIGINT PRIMARY KEY, status VARCHAR(16), reprint_of BIGINT NULL, KEY idx_reprint(reprint_of))
+        0: INSERT INTO pq VALUES (1,'failed',NULL),(2,'failed',NULL),(3,'failed',NULL),(4,'printed',1)
+        A: BEGIN
+        A: INSERT INTO pq VALUES (5,'printed',3) -> 1
+        A: UPDATE pq q LEFT JOIN pq c ON c.reprint_of=q.id SET q.status='canceled' WHERE q.id IN (1,2,3) AND q.status='failed' AND c.id IS NULL -> 1
+        A: SELECT id,status FROM pq WHERE id IN (1,2,3) ORDER BY id -> 1,failed; 2,canceled; 3,failed
+        A: DELETE q FROM pq q LEFT JOIN pq c ON c.reprint_of=q.id WHERE q.id IN (1,2,3) AND c.id IS NULL -> 1
+        A: SELECT id FROM pq WHERE id IN (1,2,3) ORDER BY id -> 1; 3
+        A: ROLLBACK
+        A: BEGIN
+        A: UPDATE pq SET status='failed' WHERE id=2 -> 1
+        A: INSERT INTO pq VALUES (6,'printed',2) -> 1
+        B: BEGIN
+        B? UPDATE pq q LEFT JOIN pq c ON c.reprint_of=q.id SET q.status='canceled' WHERE q.id IN (1,2,3) AND q.status='failed' AND c.id IS NULL -> waits
+        A: COMMIT
+        B. -> 1
+        B: SELECT id,status FROM pq WHERE id IN (1,2,3) ORDER BY id -> 1,failed; 2,failed; 3,canceled
+        B: ROLLBACK
+        A: BEGIN
+        A: UPDATE pq q IGNORE INDEX (PRIMARY) LEFT JOIN pq c IGNORE INDEX (idx_reprint) ON c.reprint_of=q.id SET q.status='canceled' WHERE q.id IN (1,2,3) AND q.status='failed' AND c.id IS NULL -> 1
+        A: SELECT id,status FROM pq WHERE id IN (1,2,3) ORDER BY id -> 1,failed; 2,failed; 3,canceled
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn indexed_derived_union_update_probes_primary_key() {
+    check(
+        "indexed_derived_union_update",
+        "
+        0: CREATE TABLE products(id BIGINT PRIMARY KEY, sort_order INT NOT NULL)
+        0: INSERT INTO products VALUES (1,0),(2,0),(3,0),(4,0)
+        A: BEGIN
+        A: INSERT INTO products VALUES (5,0) -> 1
+        A: UPDATE products p JOIN (SELECT 2 AS id, 20 AS s UNION ALL SELECT 5, 50 UNION ALL SELECT 99, 99) v ON v.id=p.id SET p.sort_order=v.s -> 2
+        A: SELECT id,sort_order FROM products ORDER BY id -> 1,0; 2,20; 3,0; 4,0; 5,50
+        A: ROLLBACK
+        A: BEGIN
+        A: UPDATE products p IGNORE INDEX (PRIMARY) JOIN (SELECT 2 AS id, 20 AS s UNION ALL SELECT 4, 40) v ON v.id=p.id SET p.sort_order=v.s -> 2
+        A: SELECT id,sort_order FROM products ORDER BY id -> 1,0; 2,20; 3,0; 4,40
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn text_and_compound_keyed_join_preserves_collation_and_locking() {
+    check(
+        "text_compound_keyed_join",
+        "
+        0: CREATE TABLE items(id INT PRIMARY KEY, sku VARCHAR(32) COLLATE utf8mb4_0900_ai_ci NOT NULL, active INT NOT NULL, KEY idx_sku(sku))
+        0: CREATE TABLE balances(id INT PRIMARY KEY, sku VARCHAR(32) COLLATE utf8mb4_0900_ai_ci NOT NULL, qty INT NOT NULL, KEY idx_bsku(sku))
+        0: INSERT INTO items VALUES (1,'Sku-A',1),(2,'sku-b',0),(3,'SKU-C',1)
+        0: INSERT INTO balances VALUES (10,'sku-a',5),(11,'SKU-B',7),(12,'sku-c',9)
+        A: BEGIN
+        A: SELECT i.id,b.id FROM items i JOIN balances b ON b.sku=i.sku AND i.active=1 ORDER BY i.id FOR UPDATE -> 1,10; 3,12
+        B: SELECT id FROM balances WHERE id=10 FOR UPDATE NOWAIT -> 3572 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+        B: SELECT id FROM balances WHERE id=11 FOR UPDATE NOWAIT -> 11
+        A: UPDATE balances b JOIN items i ON i.sku=b.sku AND i.active=1 SET b.qty=b.qty+1 WHERE i.sku='SKU-A' -> 1
+        A: SELECT id,qty FROM balances ORDER BY id -> 10,6; 11,7; 12,9
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn enum_and_set_reordered_members_match_full_scan_in_indexed_and_hash_joins() {
+    check(
+        "enum_set_reordered_joins",
+        "
+        0: CREATE TABLE src(id INT PRIMARY KEY, st ENUM('new','paid') NOT NULL, tags SET('a','b') NOT NULL, KEY idx_st(st), KEY idx_tags(tags))
+        0: CREATE TABLE dst(id INT PRIMARY KEY, st ENUM('paid','new') NOT NULL, tags SET('b','a') NOT NULL, v INT NOT NULL, KEY idx_st(st), KEY idx_tags(tags))
+        0: INSERT INTO src VALUES (1,'paid','a,b'),(2,'new','a')
+        0: INSERT INTO dst VALUES (10,'paid','b,a',0),(11,'new','a',0),(12,'paid','b',0)
+        A: BEGIN
+        A: SELECT s.id,d.id FROM src s JOIN dst d ON d.st=s.st WHERE s.id=1 ORDER BY d.id FOR UPDATE -> 1,10; 1,12
+        A: SELECT s.id,d.id FROM src s IGNORE INDEX (PRIMARY,idx_st) JOIN dst d IGNORE INDEX (idx_st) ON d.st=s.st WHERE s.id=1 ORDER BY d.id FOR UPDATE -> 1,10; 1,12
+        A: UPDATE dst d JOIN src s ON d.st=s.st SET d.v=d.v+1 WHERE s.id=1 -> 2
+        A: SELECT id,v FROM dst ORDER BY id -> 10,1; 11,0; 12,1
+        A: ROLLBACK
+        A: BEGIN
+        A: UPDATE dst d IGNORE INDEX (idx_st) JOIN src s IGNORE INDEX (PRIMARY,idx_st) ON d.st=s.st SET d.v=d.v+1 WHERE s.id=1 -> 2
+        A: SELECT id,v FROM dst ORDER BY id -> 10,1; 11,0; 12,1
+        A: ROLLBACK
+        A: BEGIN
+        A: SELECT s.id,d.id FROM src s JOIN dst d ON d.tags=s.tags ORDER BY s.id,d.id FOR UPDATE -> 2,11
+        A: SELECT s.id,d.id FROM src s IGNORE INDEX (idx_tags) JOIN dst d IGNORE INDEX (idx_tags) ON d.tags=s.tags ORDER BY s.id,d.id FOR UPDATE -> 2,11
+        A: UPDATE dst d JOIN src s ON d.tags=s.tags SET d.v=9 WHERE s.id=2 -> 1
+        A: SELECT id,v FROM dst ORDER BY id -> 10,0; 11,9; 12,0
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn on_user_var_assignment_matches_full_scan_in_indexed_and_hash_joins() {
+    check(
+        "on_user_var_side_effects",
+        "
+        0: CREATE TABLE a(id INT PRIMARY KEY, saved INT NULL)
+        0: CREATE TABLE b(id INT PRIMARY KEY)
+        0: INSERT INTO a VALUES (1,NULL),(2,NULL)
+        0: INSERT INTO b VALUES (1),(2)
+        A: BEGIN
+        A: SET @picked=0 -> 0
+        A: UPDATE a JOIN b ON a.id=b.id AND (@picked := a.id) SET a.saved=@picked WHERE a.id=1 -> 1
+        A: SELECT id,saved FROM a ORDER BY id -> 1,2; 2,NULL
+        A: SELECT @picked -> 2
+        A: ROLLBACK
+        A: BEGIN
+        A: SET @picked=0 -> 0
+        A: UPDATE a IGNORE INDEX (PRIMARY) JOIN b IGNORE INDEX (PRIMARY) ON a.id=b.id AND (@picked := a.id) SET a.saved=@picked WHERE a.id=1 -> 1
+        A: SELECT id,saved FROM a ORDER BY id -> 1,2; 2,NULL
+        A: SELECT @picked -> 2
+        A: ROLLBACK
+        ",
+    );
+}
+
+#[test]
+fn on_predicate_error_is_not_suppressed_by_hash_or_indexed_join() {
+    check(
+        "on_predicate_errors",
+        r#"
+        0: CREATE TABLE a(id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL, KEY idx_k(k))
+        0: CREATE TABLE b(id INT PRIMARY KEY, k INT NOT NULL, KEY idx_k(k))
+        0: INSERT INTO a VALUES (1,10,0),(2,20,0)
+        0: INSERT INTO b VALUES (10,30),(11,40)
+        A: SELECT a.id FROM a JOIN b ON a.k=b.k AND JSON_EXTRACT('{bad', '$') IS NOT NULL FOR UPDATE -> 3141 Invalid JSON text in argument 1 to function json_extract: Invalid JSON text: "Missing a name for object member." at position 1 in value
+        A: SELECT a.id FROM a IGNORE INDEX (PRIMARY,idx_k) JOIN b IGNORE INDEX (idx_k) ON a.k=b.k AND JSON_EXTRACT('{bad', '$') IS NOT NULL FOR UPDATE -> 3141 Invalid JSON text in argument 1 to function json_extract: Invalid JSON text: "Missing a name for object member." at position 1 in value
+        A: UPDATE a JOIN b ON a.k=b.k AND JSON_EXTRACT('{bad', '$') IS NOT NULL SET a.v=1 WHERE a.id=1 -> 3141 Invalid JSON text in argument 1 to function json_extract: Invalid JSON text: "Missing a name for object member." at position 1 in value
+        A: UPDATE a IGNORE INDEX (PRIMARY,idx_k) JOIN b IGNORE INDEX (idx_k) ON a.k=b.k AND JSON_EXTRACT('{bad', '$') IS NOT NULL SET a.v=1 WHERE a.id=1 -> 3141 Invalid JSON text in argument 1 to function json_extract: Invalid JSON text: "Missing a name for object member." at position 1 in value
+        "#,
+    );
+}
+
+#[test]
+fn strict_cross_type_on_conversion_error_is_not_hidden_by_indexed_pruning() {
+    check(
+        "strict_cross_type_on_error",
+        "
+        0: CREATE TABLE a(id INT PRIMARY KEY, code INT NOT NULL, weight DECIMAL(4,0) NOT NULL, qty INT NOT NULL)
+        0: CREATE TABLE b(id INT PRIMARY KEY, code VARCHAR(16) NOT NULL, active INT NOT NULL)
+        0: CREATE TABLE c(id INT PRIMARY KEY, weight INT NOT NULL)
+        0: INSERT INTO a VALUES (1,10,1,0)
+        0: INSERT INTO b VALUES (1,'10',1),(2,'bad',1)
+        0: INSERT INTO c VALUES (1,1)
+        A: UPDATE a JOIN b ON a.code=b.code AND b.active=1 SET a.qty=1 WHERE b.id=1 -> 1292 Truncated incorrect DOUBLE value: 'bad'
+        A: UPDATE a IGNORE INDEX (PRIMARY) JOIN b IGNORE INDEX (PRIMARY) ON a.code=b.code AND b.active=1 SET a.qty=1 WHERE b.id=1 -> 1292 Truncated incorrect DOUBLE value: 'bad'
+        A: UPDATE a JOIN b USING (code) JOIN c ON a.weight=c.weight SET a.qty=1 WHERE b.id=1 -> 1292 Truncated incorrect DOUBLE value: 'bad'
+        A: UPDATE a IGNORE INDEX (PRIMARY) JOIN b IGNORE INDEX (PRIMARY) USING (code) JOIN c ON a.weight=c.weight SET a.qty=1 WHERE b.id=1 -> 1292 Truncated incorrect DOUBLE value: 'bad'
+        A: SELECT qty FROM a WHERE id=1 -> 0
+        ",
+    );
+}

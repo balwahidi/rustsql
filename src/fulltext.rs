@@ -931,7 +931,7 @@ fn score_weighted_terms<R: FtKvReader + ?Sized>(
     };
     let mut doc_len_cache: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
     let mut scores: BTreeMap<Vec<u8>, f64> = BTreeMap::new();
-    for (term, &weight) in weighted_terms {
+    for (i, (term, &weight)) in weighted_terms.iter().enumerate() {
         cancel_check()?;
         if weight <= 0.0 {
             continue;
@@ -947,7 +947,10 @@ fn score_weighted_terms<R: FtKvReader + ?Sized>(
                 cached
             } else {
                 let len = effective_doc_len(kv, overlay, &loc)?;
-                doc_len_cache.insert(loc.clone(), len);
+                // Each posting list has unique locators. Only later terms can reuse this length.
+                if i + 1 < weighted_terms.len() {
+                    doc_len_cache.insert(loc.clone(), len);
+                }
                 len
             };
             let contrib = weight * bm25_contribution(tf, dl, avgdl, n_f, df_f);
@@ -1073,18 +1076,28 @@ where
             }
         }
 
-        let mut ranked: Vec<(Vec<u8>, f64)> = pass1.iter().map(|(l, s)| (l.clone(), *s)).collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // pass1 visits locators in ascending order. Insert after equal scores to preserve
+        // that tie-break without copying or sorting the whole result set.
+        let mut ranked: Vec<(&[u8], f64)> = Vec::with_capacity(QUERY_EXPANSION_TOP_DOCS);
+        for (loc, &score) in &pass1 {
+            let pos = ranked.partition_point(|(_, prior)| prior.total_cmp(&score).is_ge());
+            if pos < QUERY_EXPANSION_TOP_DOCS {
+                if ranked.len() == QUERY_EXPANSION_TOP_DOCS {
+                    ranked.pop();
+                }
+                ranked.insert(pos, (loc, score));
+            }
+        }
 
         let mut exp_counts: BTreeMap<String, u32> = BTreeMap::new();
-        for (loc, _) in ranked.into_iter().take(QUERY_EXPANSION_TOP_DOCS) {
+        for (loc, _) in ranked {
             (self.cancel_check)()?;
             let tokenized;
-            let doc = match self.overlay.and_then(|ov| ov.delta.get(&loc)) {
+            let doc = match self.overlay.and_then(|ov| ov.delta.get(loc)) {
                 Some(Some((_, doc))) => doc,
                 Some(None) => continue,
                 None => {
-                    let Some(row) = (self.fetch_base_row)(self.kv, &loc)? else {
+                    let Some(row) = (self.fetch_base_row)(self.kv, loc)? else {
                         continue;
                     };
                     tokenized = tokenize_row_doc(self.idx, self.word_collation, &row, loc.len());
@@ -1450,6 +1463,33 @@ mod tests {
                 assert_eq!(found, expected, "{query}");
             }
         }
+    }
+
+    #[test]
+    fn expansion_keeps_the_best_five_and_breaks_ties_by_locator() {
+        let (_, idx) = sample_schema();
+        let mut tree = Tree::new();
+        for id in 1..=7 {
+            let text = if id == 7 { "coffee" } else { "coffee beans" };
+            let row = [Value::Null, Value::Text(text.to_owned()), Value::Null];
+            insert_doc(&mut tree, &idx, None, &[id], &row).unwrap();
+        }
+        let mut fetched = Vec::new();
+        let query = parse("coffee", FulltextMode::QueryExpansion);
+        search(
+            &mut tree,
+            None,
+            &idx,
+            None,
+            &query,
+            |_, loc| {
+                fetched.push(loc[0]);
+                Ok(None)
+            },
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fetched, [7, 1, 2, 3, 4]);
     }
 
     #[test]

@@ -462,7 +462,7 @@ fn select_from_one_table(
         };
         let result = if locks_reads {
             let (result, log) = read_log::record(|| attempt(tx, &mut snapshot));
-            if !read_locks.lock(tx, sc, ctx.config, ctx.cancel_flag, log)? {
+            if !read_locks.lock(tx, sc, ctx, log)? {
                 None
             } else {
                 result?
@@ -617,6 +617,177 @@ fn in_lock_order(locks: &mut WantedLocks) {
     locks.dedup_by(|b, a| a.0 == b.0);
 }
 
+/// For a locked pair selected by a primary key, fetch just the two candidates.
+/// The ordinary join still binds and tests both predicates and acquires the locks.
+/// Re-read both keys on every attempt: the foreign key may change during a wait.
+struct PointJoin<'a> {
+    left: &'a CachedTableMeta,
+    right: &'a CachedTableMeta,
+    key: Vec<u8>,
+    foreign: usize,
+    right_pk: usize,
+}
+
+impl<'a> PointJoin<'a> {
+    fn plan(stmt: &SelectStmt<'_>, sources: &'a [Source], params: &[Value]) -> Option<Self> {
+        use crate::ast::BinaryOp;
+        let [Source::Table(left), Source::Table(right)] = sources else {
+            return None;
+        };
+        let [join] = stmt.joins.as_slice() else {
+            return None;
+        };
+        // Only the ordinary binder resolves index hints into access restrictions.
+        let from = stmt.from.as_ref()?;
+        if !from.index_hints.is_empty() || !join.table.index_hints.is_empty() {
+            return None;
+        }
+        if !matches!(join.join_type, JoinType::Inner | JoinType::Left)
+            || join.natural
+            || !join.using_cols.is_empty()
+            || !stmt.ctes.is_empty()
+            || !stmt.order_by.is_empty()
+            || projects_subquery(stmt)
+            || left.schema.has_virtual_column()
+            || right.schema.has_virtual_column()
+            || !left.schema.has_usable_pk()
+            || !right.schema.has_usable_pk()
+        {
+            return None;
+        }
+        let [left_pk] = *left.schema.pk_cols() else {
+            return None;
+        };
+        let [right_pk] = *right.schema.pk_cols() else {
+            return None;
+        };
+        let column = |expr: &Expr<'_>, table: &TableRef<'_>, meta: &CachedTableMeta| {
+            let ExprKind::Column {
+                schema: None,
+                table: Some(name),
+                column,
+            } = &expr.kind
+            else {
+                return None;
+            };
+            let alias = table.alias.as_ref().or_else(|| table.table_name_ident())?;
+            if !alias.name.eq_ignore_ascii_case(&name.name) {
+                return None;
+            }
+            meta.schema.find_column(&column.name).map(|(i, _)| i)
+        };
+        // A trailing text filter (e.g. document kind) can only discard the
+        // selected key. Leave its full SQL comparison to the normal evaluator.
+        let mut predicate = stmt.where_clause.as_ref()?;
+        if let ExprKind::Binary {
+            op: BinaryOp::And,
+            left: first,
+            right: extra,
+        } = &predicate.kind
+        {
+            let ExprKind::Binary {
+                op: BinaryOp::Eq,
+                left: field,
+                right: literal,
+            } = &extra.kind
+            else {
+                return None;
+            };
+            let index = column(field, from, left)?;
+            if !left.schema.columns[index].col_type.is_text_like()
+                || !matches!(literal.kind, ExprKind::StrLit(_))
+            {
+                return None;
+            }
+            predicate = first;
+        }
+        let ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left: lhs,
+            right: rhs,
+        } = &predicate.kind
+        else {
+            return None;
+        };
+        let value = if column(lhs, from, left) == Some(left_pk) {
+            rhs
+        } else if column(rhs, from, left) == Some(left_pk) {
+            lhs
+        } else {
+            return None;
+        };
+        let number = match value.kind {
+            ExprKind::IntLit(n) => n,
+            ExprKind::Placeholder(i) => params.get(i)?.as_i128()?,
+            _ => return None,
+        };
+        let pk = &left.schema.columns[left_pk];
+        let value = match pk.col_type {
+            ColumnType::Int => Value::Int(number.try_into().ok()?),
+            ColumnType::BigInt => Value::BigInt(number.try_into().ok()?),
+            _ => return None,
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left: lhs,
+            right: rhs,
+        } = &join.on.as_ref()?.kind
+        else {
+            return None;
+        };
+        let foreign = if column(lhs, &join.table, right) == Some(right_pk) {
+            column(rhs, from, left)?
+        } else if column(rhs, &join.table, right) == Some(right_pk) {
+            column(lhs, from, left)?
+        } else {
+            return None;
+        };
+        let ty = right.schema.columns[right_pk].col_type;
+        if !matches!(ty, ColumnType::Int | ColumnType::BigInt)
+            || left.schema.columns[foreign].col_type != ty
+        {
+            return None;
+        }
+        Some(Self {
+            left,
+            right,
+            key: encode_raw_pk_val(pk, &value).ok()?,
+            foreign,
+            right_pk,
+        })
+    }
+
+    fn scan(
+        &self,
+        tx: &ConcurrentTx,
+        view: &mut SharedReadView<'_>,
+    ) -> Result<Vec<Scanned>, SqlError> {
+        let mut lookup = |table: &CachedTableMeta, key: Vec<u8>| {
+            get_latest_row_overlaid(
+                view,
+                tx,
+                table.table_id,
+                &table.storage_key,
+                &table.schema,
+                &key,
+            )
+            .map(|row| row.map(|row| (key, row)))
+        };
+        let left = lookup(self.left, self.key.clone())?;
+        let right = match left.as_ref().map(|(_, row)| &row[self.foreign]) {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let pk = &self.right.schema.columns[self.right_pk];
+                lookup(self.right, encode_raw_pk_val(pk, value)?)?
+            }
+        };
+        Ok(vec![
+            Scanned::Rows(left.into_iter().collect()),
+            Scanned::Rows(right.into_iter().collect()),
+        ])
+    }
+}
+
 /// A locking read of a join or of a view, or one that groups, is distinct or has aggregates or a `WITH` clause.
 ///
 /// Evaluates the query, locks the rows that it is made of, and starts again until these are all
@@ -652,6 +823,16 @@ fn select_from_tables(
         _ => usize::MAX,
     };
     let skips = (clauses.iter().flatten()).any(|c| c.wait == SelectLockWait::SkipLocked);
+    let point_join = if !ctx.config.force_full_scan
+        && returns_rows
+        && needed > 0
+        && !skips
+        && clauses.iter().all(Option::is_some)
+    {
+        PointJoin::plan(stmt, sources, params)
+    } else {
+        None
+    };
     let locks_reads = ctx.config.is_serializable();
     let timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
 
@@ -678,18 +859,60 @@ fn select_from_tables(
         let mut view = sc.open_read_view();
         let seq = (snapshot.as_ref()).map_or_else(|| view.visible_seq(), |s| s.seq);
 
-        let mut scanned = Vec::with_capacity(sources.len());
-        for (source, clause) in sources.iter().zip(clauses) {
-            scanned.push(if clause.is_none() {
-                Scanned::Plain
-            } else if needed == 0 {
-                source.no_rows()
-            } else if let Some(found) = found.take() {
-                found
-            } else {
-                source.scan(&mut view, &tx.write_buf, &skipped)?
-            });
-        }
+        let mut scanned = if let Some(plan) = &point_join {
+            plan.scan(tx, &mut view)?
+        } else if needed > 0 && sources.len() > 1 && found.is_none() {
+            let mut join_slots = Vec::with_capacity(sources.len());
+            for (i, (source, clause)) in sources.iter().zip(clauses).enumerate() {
+                let table = if i == 0 {
+                    from
+                } else {
+                    &stmt.joins[i - 1].table
+                };
+                let meta = match (clause, source) {
+                    (Some(_), Source::Table(meta)) => Some(meta),
+                    _ => None,
+                };
+                join_slots.push(super::indexed_join::JoinSlot { table, meta });
+            }
+            let loaded = super::indexed_join::load_join_slots(
+                &mut view,
+                sc,
+                &tx.write_buf,
+                &join_slots,
+                &stmt.joins,
+                stmt.where_clause.as_ref(),
+                Some(&skipped),
+                ctx,
+                params,
+            )?;
+            let mut scanned = Vec::with_capacity(sources.len());
+            for ((source, clause), rows) in sources.iter().zip(clauses).zip(loaded) {
+                scanned.push(if clause.is_none() {
+                    Scanned::Plain
+                } else if let Some(rows) = rows {
+                    Scanned::Rows(rows)
+                } else {
+                    source.scan(&mut view, &tx.write_buf, &skipped)?
+                });
+            }
+            scanned
+        } else {
+            let mut scanned = Vec::with_capacity(sources.len());
+            for (source, clause) in sources.iter().zip(clauses) {
+                scanned.push(if clause.is_none() {
+                    Scanned::Plain
+                } else if needed == 0 {
+                    source.no_rows()
+                } else if let Some(found) = found.take() {
+                    found
+                } else {
+                    source.scan(&mut view, &tx.write_buf, &skipped)?
+                });
+            }
+
+            scanned
+        };
 
         let mut pass = || {
             with_store_at(env, tx, sc, &mut view, seq, |qs| {
@@ -803,7 +1026,7 @@ fn select_from_tables(
             let (pass, log) = read_log::record(pass);
             // It may have to wait.
             drop(view);
-            let is_current = read_locks.lock(tx, sc, ctx.config, ctx.cancel_flag, log)?;
+            let is_current = read_locks.lock(tx, sc, ctx, log)?;
             (pass, is_current)
         } else {
             let pass = pass();
@@ -899,7 +1122,7 @@ fn lock_joined_row(
     };
     let mode = lock_mode(clause);
     if clause.wait == SelectLockWait::Wait {
-        let got = acquire_tx_lock_mode(tx, sc, key, mode, timeout, ctx.cancel_flag)?;
+        let got = acquire_read_lock(tx, sc, key, mode, timeout, ctx)?;
         return Ok(Some(got == AcquireResult::NewlyAcquired));
     }
     match try_acquire_tx_lock_mode(tx, sc, key, mode)? {

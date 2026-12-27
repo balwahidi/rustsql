@@ -45,8 +45,7 @@ impl ReadLocks {
         &mut self,
         tx: &mut ConcurrentTx,
         sc: &SharedCatalog,
-        config: &SessionConfig,
-        cancel_flag: Option<&AtomicBool>,
+        ctx: EvalCtx<'_>,
         log: ReadLog,
     ) -> Result<bool, SqlError> {
         if log.tables.is_empty() {
@@ -78,10 +77,10 @@ impl ReadLocks {
         if !self.held.is_empty() {
             keys.retain(|key| !self.held.contains(key));
         }
-        let timeout = Duration::from_millis(config.lock_wait_timeout_ms);
+        let timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
         let mut unchanged = true;
         for key in &keys {
-            acquire_tx_lock_mode(tx, sc, key.clone(), LockMode::Shared, timeout, cancel_flag)?;
+            acquire_read_lock(tx, sc, key.clone(), LockMode::Shared, timeout, ctx)?;
             unchanged &= sc.lock_mgr().released_by_commit(key) <= self.seen;
         }
         self.locked = keys;
@@ -105,7 +104,7 @@ pub(super) fn read_and_lock<R>(
     loop {
         locks.begin_attempt(tx, sc);
         let (result, log) = record(|| read(tx));
-        if locks.lock(tx, sc, ctx.config, ctx.cancel_flag, log)? {
+        if locks.lock(tx, sc, ctx, log)? {
             return result;
         }
         before.restore(ctx.config, ctx.user_vars);
@@ -207,7 +206,12 @@ impl Session {
             else {
                 return result;
             };
-            if locks.lock(tx, &sc, &self.config, self.cancel_flag.as_deref(), log)? {
+            let ctx = EvalCtx {
+                cancel_flag: self.cancel_flag.as_deref(),
+                deadline: self.statement_deadline,
+                ..EvalCtx::bare(&self.config, self.autocommit)
+            };
+            if locks.lock(tx, &sc, ctx, log)? {
                 return result;
             }
             before.restore(&self.config, Some(&self.user_vars));

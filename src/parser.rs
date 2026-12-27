@@ -74,25 +74,18 @@ pub fn parse_statement_with_param_count<'a>(
     Ok((stmt, parser.next_placeholder))
 }
 
-/// Whether `sql`, which is not the statement that runs, can be parsed. It may have no parameters.
-pub(crate) fn check_statement(sql: &str, config: &SessionConfig) -> Result<(), SqlError> {
-    let (_, parser) = parse_whole(sql, config)?;
-    if parser.next_placeholder == 0 {
-        return Ok(());
-    }
-    let mut parser = Parser::new(sql, config)?;
-    while !matches!(parser.current.kind, TokenKind::Question) {
-        parser.advance()?;
-    }
-    Err(parser.unexpected_token("a value"))
-}
-
 fn parse_whole<'a>(
     sql: &'a str,
     config: &SessionConfig,
 ) -> Result<(Statement<'a>, Parser<'a>), SqlError> {
     let mut parser = Parser::new(sql, config)?;
-    let stmt = parser.parse_stmt()?;
+    let stmt = if parser.is_kw("SET")
+        && matches!(parser.peek()?.kind, TokenKind::Word(w) if w.eq_ignore_ascii_case("STATEMENT"))
+    {
+        parser.parse_timed_select()?
+    } else {
+        parser.parse_stmt()?
+    };
 
     // Allow at most one optional trailing semicolon.
     if matches!(parser.current.kind, TokenKind::Semicolon) {
@@ -596,6 +589,33 @@ impl<'a> Parser<'a> {
             return self.parse_ident().map(Some);
         }
         self.try_parse_optional_alias()
+    }
+
+    fn parse_timed_select(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("SET")?;
+        self.expect_kw("STATEMENT")?;
+        self.expect_kw("max_statement_time")?;
+        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+        let invalid = || self.unexpected_token("a nonnegative timeout in seconds");
+        let seconds = match self.current.kind {
+            TokenKind::IntLit(n) => n as f64,
+            TokenKind::DecLit(raw) => raw.parse().map_err(|_| invalid())?,
+            _ => return Err(invalid()),
+        };
+        let budget = std::time::Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
+        if seconds > 0.0 && budget.is_zero() {
+            return Err(invalid());
+        }
+        self.advance()?;
+        self.expect_kw("FOR")?;
+        if !self.is_kw("SELECT") {
+            return Err(self.unexpected_token("SELECT"));
+        }
+        let QueryBody::Select(mut select) = self.parse_main_query()? else {
+            return Err(SqlError::unsupported("Timed set operations", None));
+        };
+        select.statement_time = (!budget.is_zero()).then_some(budget);
+        Ok(Statement::Select(select))
     }
 
     fn parse_stmt(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -2703,11 +2723,12 @@ impl<'a> Parser<'a> {
             calc_found_rows,
             buffer_result,
             into_before_lock: false,
+            statement_time: None,
             lock_of,
         })
     }
 
-    fn parse_joins(&mut self) -> Result<Vec<JoinClause<'a>>, SqlError> {
+    fn parse_joins(&mut self, allow_pairs: bool) -> Result<Vec<JoinClause<'a>>, SqlError> {
         let mut joins = Vec::new();
         loop {
             let (jt, is_comma, natural) = if matches!(self.current.kind, TokenKind::Comma) {
@@ -2752,7 +2773,29 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
-            let table = self.parse_table_ref()?;
+            let (table, mut pair) = if allow_pairs
+                && jt == JoinType::Left
+                && !natural
+                && matches!(self.current.kind, TokenKind::LParen)
+                && !self.starts_derived_operand()?
+            {
+                let (table, mut nested) = self.parse_join_group(false)?;
+                if nested.len() != 1
+                    || nested[0].join_type != JoinType::Inner
+                    || nested[0].on.is_none()
+                    || nested[0].table.lateral
+                    || table.lateral
+                    || !self.is_kw("ON")
+                {
+                    return Err(SqlError::unsupported(
+                        "Expected LEFT JOIN (table JOIN table ON ...) ON ...",
+                        Some(table.span),
+                    ));
+                }
+                (table, nested.pop())
+            } else {
+                (self.parse_table_ref()?, None)
+            };
             let (join_type, on, using_cols) = if is_comma {
                 (JoinType::Cross, None, Vec::new())
             } else if natural {
@@ -2801,6 +2844,7 @@ impl<'a> Parser<'a> {
                 (JoinType::Cross, None, Vec::new())
             };
             joins.push(JoinClause {
+                starts_left_pair: pair.is_some(),
                 join_type,
                 table,
                 on,
@@ -2808,6 +2852,11 @@ impl<'a> Parser<'a> {
                 natural,
                 using_cols,
             });
+            if let Some(mut inner) = pair.take() {
+                // The planner must treat both tables as nullable, including for WHERE pushdown.
+                inner.join_type = JoinType::Left;
+                joins.push(inner);
+            }
             self.check_join_tables(&joins)?;
         }
         Ok(joins)
@@ -2854,7 +2903,7 @@ impl<'a> Parser<'a> {
     /// (e.g. `IN ((SELECT 1))` or `IN ((SELECT 1) INTERSECT (SELECT 1))`) from an expression list
     /// whose first item starts with a parenthesized scalar subquery (e.g. `IN ((SELECT 1) + 1)`
     /// or `IN ((SELECT 1), (SELECT 2))`).
-    fn lparen_starts_in_subquery(&self) -> bool {
+    fn parenthesized_query_at(&self, start: usize) -> bool {
         fn is_in_subquery_follow_tok(kind: &TokenKind<'_>) -> bool {
             match kind {
                 TokenKind::RParen => true,
@@ -2868,7 +2917,7 @@ impl<'a> Parser<'a> {
                 _ => false,
             }
         }
-        let Some(rest) = self.lexer.source().get(self.current.span.start..) else {
+        let Some(rest) = self.lexer.source().get(start..) else {
             return false;
         };
         let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes())
@@ -3045,25 +3094,42 @@ impl<'a> Parser<'a> {
                 Some(self.current.span),
             ));
         }
-        let more_joins = self.parse_joins()?;
+        let more_joins = self.parse_joins(true)?;
         joins.extend(more_joins);
         self.check_join_tables(&joins)?;
         Ok((from, joins))
+    }
+
+    fn starts_derived_operand(&mut self) -> Result<bool, SqlError> {
+        // In ((SELECT ...) alias JOIN ...), only the inner parentheses
+        // enclose a query. A closing parenthesis or set operator continues it.
+        if matches!(self.peek()?.kind, TokenKind::LParen) {
+            let start = self.peek()?.span.start;
+            return Ok(self.parenthesized_query_at(start));
+        }
+        Ok(self.lparen_starts_query())
+    }
+
+    fn parse_join_group(
+        &mut self,
+        known_join_prefix: bool,
+    ) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>), SqlError> {
+        let open = self.advance()?;
+        // Reuse the FROM lookahead across a run of leading parentheses.
+        self.in_join_parens = known_join_prefix && matches!(self.current.kind, TokenKind::LParen);
+        self.enter_nesting(open.span)?;
+        let res = self.parse_from_table_and_joins();
+        self.leave_nesting();
+        let group = res?;
+        self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        Ok(group)
     }
 
     fn parse_from_factor(&mut self) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>, bool), SqlError> {
         if matches!(self.current.kind, TokenKind::LParen)
             && (std::mem::take(&mut self.in_join_parens) || !self.lparen_starts_query())
         {
-            let open = self.advance()?;
-            // The probe looked past every following `(`, so its answer holds for those too.
-            // Asking again at each one would be quadratic.
-            self.in_join_parens = matches!(self.current.kind, TokenKind::LParen);
-            self.enter_nesting(open.span)?;
-            let res = self.parse_from_table_and_joins();
-            self.leave_nesting();
-            let (from, joins) = res?;
-            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            let (from, joins) = self.parse_join_group(true)?;
             let has_comma_in_paren = joins.iter().any(|j| j.is_comma);
             return Ok((from, joins, has_comma_in_paren));
         }
@@ -4399,7 +4465,7 @@ impl<'a> Parser<'a> {
         let _ = self.consume_kw("LOW_PRIORITY")?;
         let ignore = self.consume_kw("IGNORE")?;
         let from = self.parse_table_ref()?;
-        let joins = self.parse_joins()?;
+        let joins = self.parse_joins(false)?;
         self.expect_kw("SET")?;
 
         let mut assignments = Vec::with_capacity(2);
@@ -4536,7 +4602,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_kw("USING")?;
                 let from = self.parse_table_ref()?;
-                let joins = self.parse_joins()?;
+                let joins = self.parse_joins(false)?;
                 let where_clause = if self.consume_kw("WHERE")? {
                     Some(self.parse_expr()?)
                 } else {
@@ -4598,7 +4664,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_kw("FROM")?;
             let from = self.parse_table_ref()?;
-            let joins = self.parse_joins()?;
+            let joins = self.parse_joins(false)?;
             let where_clause = if self.consume_kw("WHERE")? {
                 Some(self.parse_expr()?)
             } else {
@@ -6503,7 +6569,7 @@ impl<'a> Parser<'a> {
             let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             if self.at_query_start()
                 || (matches!(self.current.kind, TokenKind::LParen)
-                    && self.lparen_starts_in_subquery())
+                    && self.parenthesized_query_at(self.current.span.start))
             {
                 let query = self.parse_subquery_body(open.span)?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
@@ -8381,6 +8447,7 @@ fn one_row_table<'a>(span: Span) -> TableRef<'a> {
         calc_found_rows: false,
         buffer_result: false,
         into_before_lock: false,
+        statement_time: None,
         lock_of: Vec::new(),
     };
     TableRef {
