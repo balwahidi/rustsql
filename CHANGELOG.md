@@ -7,6 +7,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 ## Unreleased
 
 ### Upgrading
+- Replace calls to `ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, `STATEMENT_DIGEST_TEXT`, `GTID_SUBSET`, `GTID_SUBTRACT` and `WAIT_FOR_EXECUTED_GTID_SET` before upgrading, including in stored expressions, views and triggers. These functions have been removed.
 - Expressions with `LOCATE`, `INSTR`, `POSITION`, `LIKE`, `IF`/`CASE` and times now give MySQL's results. Indexes on expressions and `VIRTUAL` columns made by an older version are therefore built again once, at the first start (or when a replica is promoted). That start takes longer on large tables, and older versions cannot open the database afterwards. Databases without such indexes are not changed.
 - Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose keys in a primary key or a unique index have become equal are all kept, and the log has a warning for each such table; so are rows whose primary key is now too long. Another index whose keys are now too long is dropped, a unique one too, and the log has an error for it. **Look at the log after the first start.** A dump of a table with equal keys cannot be imported until they are changed. `rustsql dump` names these rows, and keys that can be longer than 3,072 bytes, in warnings on stderr.
 - **Foreign keys** need a unique key in the parent table (6125), unless `restrict_fk_on_non_standard_key` is 0, and get an index of their own. `REFERENCES` behind a single column no longer makes a foreign key, as in MySQL; those that exist stay.
@@ -28,7 +29,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - **Keys:** `PRIMARY KEY` over a prefix, `ALTER INDEX ... VISIBLE | INVISIBLE`, foreign keys on `ENUM`, `SET`, `BINARY` and `DECIMAL`, and `ON DELETE | UPDATE SET DEFAULT`.
 - **Character sets:** databases with `latin1`, `ascii` or `utf8mb3`, which their tables inherit, and `COLLATE` with their collations in expressions. Older versions cannot open a database that has one; those made with `utf8mb3` before stay `utf8mb4`.
 - `DECIMAL` with up to 65 digits, 30 of them after the point.
-- **Functions:** `ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, `GTID_SUBSET` and `GTID_SUBTRACT`, lookahead, lookbehind and back references in `REGEXP`, `default_week_format`, `SQL_CALC_FOUND_ROWS` with `UNION`, and the ODBC forms `{d '...'}` and `{fn ...}`.
+- **Functions:** Lookahead, lookbehind and back references in `REGEXP`, `default_week_format`, `SQL_CALC_FOUND_ROWS` with `UNION`, and the ODBC forms `{d '...'}` and `{fn ...}`.
 - **Accounts:** the privileges of MySQL 8.4 down to single columns, `SET PASSWORD`, expired passwords, locked accounts and `SHOW CREATE USER`.
 - **Limits:** the memory of one query and of all queries together (`--max-query-memory-bytes`, `--max-total-query-memory-bytes`). `LOAD DATA` reads files of any size without holding them in memory.
 - **Protocol:** zlib compression, and MySQL's types for the parameters of prepared statements.

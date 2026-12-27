@@ -296,7 +296,7 @@ fn interval(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, S
 const EXTREMUM: Function = Function {
     min_args: 2,
     max_args: usize::MAX,
-    collation: CollationRule::Text(|_| true),
+    collation: CollationRule::Extremum,
     result: extremum_type,
     ..Function::PURE
 };

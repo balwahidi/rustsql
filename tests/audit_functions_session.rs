@@ -71,25 +71,9 @@ fn deep_nesting_is_refused() {
         let nested = |open: &str, inner: &str, close: &str| {
             format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))
         };
-        let document = nested("<a>", "x", "</a>");
         for sql in [
-            format!("SELECT ExtractValue('{document}', '//a')"),
-            format!("SELECT UpdateXML('{document}', '//a', '<b/>')"),
-            format!(
-                "SELECT ExtractValue('<a>1</a>', '{}')",
-                nested("(", "1", ")")
-            ),
-            format!(
-                "SELECT ExtractValue('<a>1</a>', '/a{}')",
-                nested("[1", "", "]")
-            ),
-            format!("SELECT ExtractValue('<a>1</a>', '{}1')", "-".repeat(depth)),
             format!("SELECT REGEXP_LIKE('a', '{}')", nested("(", "a", ")")),
             format!("SELECT REGEXP_LIKE('a', '{}')", nested("(?=", "a", ")")),
-            format!(
-                "SELECT STATEMENT_DIGEST_TEXT('SELECT {}')",
-                nested("(", "1", ")")
-            ),
             format!("SELECT {}", nested("{x ", "1", "}")),
         ] {
             assert!(!matches!(c.query(&sql), Reply::Ok { .. }), "{:.60}", sql);

@@ -57,7 +57,7 @@ impl Collation {
             "utf8mb4_unicode_ci" => Some(Self::Utf8mb4UnicodeCi),
             "utf8mb4_general_ci" => Some(Self::Utf8mb4GeneralCi),
             "utf8mb4_0900_as_cs" => Some(Self::Utf8mb40900AsCs),
-            "utf8mb4_0900_bin" => Some(Self::Utf8mb40900Bin),
+            "utf8mb4_0900_bin" | "utf8mb4_nopad_bin" => Some(Self::Utf8mb40900Bin),
             "binary" => Some(Self::Binary),
             _ => None,
         }

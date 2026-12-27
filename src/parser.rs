@@ -74,19 +74,6 @@ pub fn parse_statement_with_param_count<'a>(
     Ok((stmt, parser.next_placeholder))
 }
 
-/// Whether `sql`, which is not the statement that runs, can be parsed. It may have no parameters.
-pub(crate) fn check_statement(sql: &str, config: &SessionConfig) -> Result<(), SqlError> {
-    let (_, parser) = parse_whole(sql, config)?;
-    if parser.next_placeholder == 0 {
-        return Ok(());
-    }
-    let mut parser = Parser::new(sql, config)?;
-    while !matches!(parser.current.kind, TokenKind::Question) {
-        parser.advance()?;
-    }
-    Err(parser.unexpected_token("a value"))
-}
-
 fn parse_whole<'a>(
     sql: &'a str,
     config: &SessionConfig,

@@ -157,3 +157,45 @@ fn inner_pair_has_its_own_column_scope() {
         vec![vec![Value::Int(2)]]
     );
 }
+
+#[test]
+fn sales_labels_keep_case_and_trailing_spaces() {
+    let mut session = Session::new();
+    session
+        .execute_one("CREATE TABLE sales (label VARCHAR(20))")
+        .unwrap();
+    session
+        .execute_one("INSERT INTO sales VALUES ('Tea'), ('tea'), ('Tea '), ('Tea')")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT CONVERT(label USING utf8mb4) COLLATE utf8mb4_nopad_bin AS item, COUNT(*) FROM sales GROUP BY item ORDER BY item"
+        ),
+        vec![
+            vec![Value::Text("Tea".into()), Value::BigInt(2)],
+            vec![Value::Text("Tea ".into()), Value::BigInt(1)],
+            vec![Value::Text("tea".into()), Value::BigInt(1)],
+        ]
+    );
+}
+
+#[test]
+fn nested_price_choices_preserve_fractional_cents() {
+    let mut session = Session::new();
+    session
+        .execute_one("CREATE TABLE prices (price DECIMAL(10,6), discount DECIMAL(10,6))")
+        .unwrap();
+    session
+        .execute_one("INSERT INTO prices VALUES (0.05, NULL), (2.05, 0.01)")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT CAST(100 * GREATEST(0, CASE WHEN discount IS NULL
+             THEN price ELSE LEAST(price, price - discount) END) AS SIGNED)
+             FROM prices ORDER BY price"
+        ),
+        vec![vec![Value::BigInt(5)], vec![Value::BigInt(204)]]
+    );
+}

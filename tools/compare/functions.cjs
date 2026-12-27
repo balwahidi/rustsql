@@ -217,9 +217,6 @@ f('cast', 'CONVERT(... USING)', `CONVERT('abc' USING utf8mb4)`, `CONVERT('abc' U
 f('cast', 'implicit str->num', `'10' = 10.0`, `'1e2' + 0`, `'  12  ' + 0`, `'0x10' + 0`, `'abc' = 0`, `1 = '1abc'`);
 f('cast', 'implicit date', `DATE '2024-01-01' = '2024-1-1'`, `'2024-01-01' < dt ${T} WHERE id=1`, `da = 20240315 ${T} WHERE id=1`);
 
-// XML
-f('xml', 'ExtractValue', `ExtractValue('<a><b>x</b></a>','/a/b')`);
-f('xml', 'UpdateXML', `UpdateXML('<a><b>x</b></a>','/a/b','<c/>')`);
 
 // bit
 f('bit', 'BIT_COUNT', `BIT_COUNT(29)`, `BIT_COUNT(NULL)`, `BIT_COUNT(-1)`);
@@ -235,8 +232,6 @@ f('encryption', 'COMPRESS', `LENGTH(COMPRESS(REPEAT('a',100)))`, `LENGTH(COMPRES
 f('encryption', 'UNCOMPRESS', `UNCOMPRESS(COMPRESS('abc'))`);
 f('encryption', 'UNCOMPRESSED_LENGTH', `UNCOMPRESSED_LENGTH(COMPRESS('abc'))`);
 f('encryption', 'RANDOM_BYTES', `LENGTH(RANDOM_BYTES(16))`);
-f('encryption', 'STATEMENT_DIGEST', `LENGTH(STATEMENT_DIGEST('select 1'))`);
-f('encryption', 'STATEMENT_DIGEST_TEXT', `STATEMENT_DIGEST_TEXT('select 1')`);
 f('encryption', 'VALIDATE_PASSWORD_STRENGTH', `VALIDATE_PASSWORD_STRENGTH('abc')`);
 
 // locking
@@ -359,9 +354,6 @@ f('misc', 'IS_IPV4_COMPAT', `IS_IPV4_COMPAT(INET6_ATON('::10.0.5.9'))`);
 f('misc', 'IS_IPV4_MAPPED', `IS_IPV4_MAPPED(INET6_ATON('::ffff:10.0.5.9'))`);
 f('misc', 'IS_IPV6', `IS_IPV6('::1')`);
 f('misc', 'SOURCE_POS_WAIT', `SOURCE_POS_WAIT('x',1,1)`);
-f('misc', 'WAIT_FOR_EXECUTED_GTID_SET', `WAIT_FOR_EXECUTED_GTID_SET('', 1)`);
-f('misc', 'GTID_SUBSET', `GTID_SUBSET('', '')`);
-f('misc', 'GTID_SUBTRACT', `GTID_SUBTRACT('', '')`);
 f('misc', '@@ system variable', `@@version_comment IS NOT NULL`, `@@session.sql_mode`, `@@global.max_allowed_packet > 0`);
 f('misc', '@user variable', `@undefined_var`);
 
