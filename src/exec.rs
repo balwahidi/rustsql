@@ -7275,7 +7275,14 @@ pub fn eval_keyed_join_with_store(
                 }
             },
         )?;
+        if groups.is_some()
+            && join.join_type == JoinType::Right
+            && !table_nullable_from_joins(joins, t_idx)
+        {
+            groups = None;
+        }
     }
+    drop(groups);
 
     if let Some(w) = where_clause {
         let w_has_subq = expr_has_subquery(w);

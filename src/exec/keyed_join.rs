@@ -133,9 +133,44 @@ pub(super) fn step(
     ctx: EvalCtx<'_>,
     keep: &mut dyn FnMut(&[Value]) -> Result<bool, SqlError>,
 ) -> Result<(Vec<KeyedJoinRow>, Charge), SqlError> {
+    // Group ranges are updated in place. Keep those joins on the scan path.
+    // A plain integer equality has no side effects, so a failed indexed step
+    // can release its buckets and partial output before retrying as a scan.
+    if groups.is_none()
+        && let Some(index) = Candidates::build(scope, t_idx, join, acc.len(), inner_rows, ctx)?
+    {
+        match collect(
+            scope,
+            t_idx,
+            join,
+            acc,
+            inner_rows,
+            None,
+            ctx,
+            keep,
+            Some(index),
+        ) {
+            Err(error) if error.errno == 1038 => ctx.check_cancelled()?,
+            result => return result,
+        }
+    }
+    collect(scope, t_idx, join, acc, inner_rows, groups, ctx, keep, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect(
+    scope: &QueryScope,
+    t_idx: usize,
+    join: &JoinClause<'_>,
+    acc: &[KeyedJoinRow],
+    inner_rows: &[SlotRow],
+    groups: Option<&mut [Group]>,
+    ctx: EvalCtx<'_>,
+    keep: &mut dyn FnMut(&[Value]) -> Result<bool, SqlError>,
+    candidates: Option<Candidates>,
+) -> Result<(Vec<KeyedJoinRow>, Charge), SqlError> {
     let left_col_count = scope.tables[t_idx].col_offset;
     let inner_col_count = scope.tables[t_idx].schema.columns.len();
-    let candidates = Candidates::build(scope, t_idx, join, acc.len(), inner_rows, ctx)?;
     let mut next_acc = Vec::new();
     let mut memory = memory_charge(ctx);
     let mut push = |out: &mut Vec<KeyedJoinRow>,

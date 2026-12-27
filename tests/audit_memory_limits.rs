@@ -216,3 +216,26 @@ fn the_server_has_a_limit() {
     });
     assert!(freed, "the variables of a closed session still count");
 }
+
+#[test]
+fn locking_joins_release_optional_memory_before_rejecting_results() {
+    let server = LoopbackServer::bind(config().with_memory_limits(MemoryLimits {
+        query: MIB,
+        total: 20 * MIB,
+    }))
+    .unwrap();
+    let mut client = root(&server);
+    client.ok("CREATE TABLE a (id INT PRIMARY KEY, payload TEXT)");
+    client.ok("INSERT INTO a WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<10) SELECT i,REPEAT('a',35000) FROM r");
+    client.ok("CREATE TABLE seed (id INT PRIMARY KEY)");
+    client.ok("INSERT INTO seed VALUES (1)");
+    client.ok("CREATE TABLE b (id INT PRIMARY KEY)");
+    client.ok("CREATE TABLE d (id INT PRIMARY KEY, payload TEXT)");
+    client.ok("INSERT INTO d VALUES (1,REPEAT('d',20000))");
+    let sql = "SELECT a.id FROM a CROSS JOIN seed, b RIGHT JOIN seed c ON b.id=c.id CROSS JOIN d FOR UPDATE";
+    assert!(matches!(client.query(sql), Reply::Rows { rows, .. } if rows.len() == 10));
+
+    client.ok("INSERT INTO b SELECT x.id+10*y.id+100*z.id+1000*w.id-1110 FROM a x,a y,a z,a w WHERE w.id<=6");
+    let sql = "SELECT a.id FROM a JOIN b ON a.id=b.id FOR UPDATE";
+    assert!(matches!(client.query(sql), Reply::Rows { rows, .. } if rows.len() == 10));
+}
