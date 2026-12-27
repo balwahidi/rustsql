@@ -680,7 +680,7 @@ fn col_refs_compare_error_free(
             };
             vals.iter().all(|v| match v {
                 Value::Null => true,
-                Value::Int(_) | Value::UInt(_) => tdef.col_type.is_integer(),
+                _ if value_as_i128(v).is_some() => tdef.col_type.is_integer(),
                 Value::Text(_) => matches!(
                     tdef.col_type,
                     ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
@@ -692,8 +692,16 @@ fn col_refs_compare_error_free(
     }
 }
 
+fn is_numeric_col_type(col_type: ColumnType) -> bool {
+    col_type.is_integer()
+        || matches!(
+            col_type,
+            ColumnType::Decimal { .. } | ColumnType::Float | ColumnType::Double
+        )
+}
+
 fn cols_compare_error_free(a: &ColumnDef, b: &ColumnDef) -> bool {
-    if a.col_type.is_integer() && b.col_type.is_integer() {
+    if is_numeric_col_type(a.col_type) && is_numeric_col_type(b.col_type) {
         return true;
     }
     match (a.col_type, b.col_type) {
@@ -705,8 +713,7 @@ fn cols_compare_error_free(a: &ColumnDef, b: &ColumnDef) -> bool {
             ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob,
             ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob,
         ) => true,
-        (ColumnType::Decimal { .. }, ColumnType::Decimal { .. })
-        | (ColumnType::Date, ColumnType::Date)
+        (ColumnType::Date, ColumnType::Date)
         | (ColumnType::DateTime, ColumnType::DateTime)
         | (ColumnType::Timestamp, ColumnType::Timestamp)
         | (ColumnType::Time, ColumnType::Time) => true,
