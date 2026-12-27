@@ -80,9 +80,8 @@ pub(super) fn load_join_slots(
         || joins
             .iter()
             .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign));
-    let all_ons_error_free = joins.iter().all(|j| {
-        !j.natural
-            && j.using_cols.is_empty()
+    let all_ons_error_free = joins.iter().enumerate().all(|(i, j)| {
+        implicit_join_is_error_free(j, i + 1, slots)
             && j.on
                 .as_ref()
                 .is_none_or(|on| on_is_error_free(on, slots, params))
@@ -627,6 +626,52 @@ fn probe_types_compatible(src: &ColumnDef, dst: &ColumnDef) -> bool {
             && src.enum_values == dst.enum_values;
     }
     src.col_type == dst.col_type && src.collation == dst.collation
+}
+
+fn implicit_join_is_error_free(
+    join: &JoinClause<'_>,
+    right_slot: usize,
+    slots: &[JoinSlot<'_>],
+) -> bool {
+    if !join.natural && join.using_cols.is_empty() {
+        return true;
+    }
+    let Some(rmeta) = slots[right_slot].meta else {
+        return false;
+    };
+    if slots[..right_slot].iter().any(|s| s.meta.is_none()) {
+        return false;
+    }
+    if !join.using_cols.is_empty() {
+        return join.using_cols.iter().all(|col| {
+            let Some((_, rdef)) = rmeta.schema.find_column(&col.name) else {
+                return false;
+            };
+            let mut left_match: Option<&ColumnDef> = None;
+            for s in &slots[..right_slot] {
+                let lmeta = s.meta.unwrap();
+                if let Some((_, ldef)) = lmeta.schema.find_column(&col.name) {
+                    if left_match.is_some() {
+                        return false;
+                    }
+                    left_match = Some(ldef);
+                }
+            }
+            left_match.is_some_and(|ldef| cols_compare_error_free(ldef, rdef))
+        });
+    }
+    // NATURAL JOIN: every shared column name between prefix and right_slot must compare error-free.
+    for rdef in &rmeta.schema.columns {
+        for s in &slots[..right_slot] {
+            let lmeta = s.meta.unwrap();
+            if let Some((_, ldef)) = lmeta.schema.find_column(&rdef.name)
+                && !cols_compare_error_free(ldef, rdef)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn on_is_error_free(on: &Expr<'_>, slots: &[JoinSlot<'_>], params: &[Value]) -> bool {

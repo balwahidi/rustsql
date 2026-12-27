@@ -311,6 +311,8 @@ fn single_row_joined_update_with_compound_int_on_stays_within_budget() {
     client.ok(
         "UPDATE balances b JOIN items i ON i.id=b.item_id JOIN (SELECT 1 AS id) v ON v.id=i.id SET b.qty=b.qty+1",
     );
-    assert_eq!(client.cell("SELECT qty FROM balances WHERE id = 1"), "3");
-    assert_eq!(client.cell("SELECT SUM(qty) FROM balances"), "3");
+    client
+        .ok("UPDATE balances b JOIN items i USING (id) SET b.qty=b.qty+1 WHERE b.id=1 AND i.id=1");
+    assert_eq!(client.cell("SELECT qty FROM balances WHERE id = 1"), "4");
+    assert_eq!(client.cell("SELECT SUM(qty) FROM balances"), "4");
 }
