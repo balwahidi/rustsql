@@ -6556,6 +6556,9 @@ pub fn retain_matching_rows<K>(
     params: &[Value],
     mut is_last: impl FnMut(&K) -> bool,
 ) -> Result<(), SqlError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
     let db_name = ctx
         .dml_target_db
         .or(ctx.config.database.as_deref())
@@ -6567,6 +6570,16 @@ pub fn retain_matching_rows<K>(
         TableLayoutMode::Clustered,
         false,
     );
+    let compiled = scan::TableFilter::new(
+        expr,
+        None,
+        scan::Env {
+            scope: &scope,
+            outer: None,
+            ctx,
+            params,
+        },
+    );
     let conditions = Conditions {
         scope: Some(&scope),
         aliases: None,
@@ -6574,15 +6587,23 @@ pub fn retain_matching_rows<K>(
         params,
         context: "where clause",
     };
-    let ranges = conditions.int_ranges(expr);
+    let ranges = if compiled.is_none() {
+        conditions.int_ranges(expr)
+    } else {
+        None
+    };
     let mut keep = Vec::with_capacity(rows.len());
     for (i, (key, row)) in rows.iter().enumerate() {
         if i % 256 == 0 {
             ctx.check_cancelled()?;
         }
-        let is_met = match ranges.as_ref().and_then(|ranges| ranges.are_met(row)) {
-            Some(is_met) => is_met,
-            None => conditions.are_met(expr, EvalSource::Row(row), None)?,
+        let is_met = if let Some(filter) = &compiled {
+            filter.matches(row)?
+        } else {
+            match ranges.as_ref().and_then(|ranges| ranges.are_met(row)) {
+                Some(is_met) => is_met,
+                None => conditions.are_met(expr, EvalSource::Row(row), None)?,
+            }
         };
         keep.push(is_met);
         if is_met && is_last(key) {
@@ -7284,14 +7305,31 @@ pub fn eval_keyed_join_with_store(
     }
     drop(groups);
 
-    if let Some(w) = where_clause {
+    if let Some(w) = where_clause
+        && !acc.is_empty()
+    {
         let w_has_subq = expr_has_subquery(w);
+        let compiled = (!w_has_subq).then(|| {
+            scan::TableFilter::new(
+                w,
+                None,
+                scan::Env {
+                    scope: &scope,
+                    outer: None,
+                    ctx,
+                    params,
+                },
+            )
+        });
+        let compiled = compiled.flatten();
         let mut filtered = Vec::with_capacity(acc.len());
         for (idx, item) in acc.into_iter().enumerate() {
             if (idx & 0xFF) == 0 {
                 ctx.check_cancelled()?;
             }
-            let keep = if w_has_subq {
+            let keep = if let Some(filter) = &compiled {
+                filter.matches(&item.row)?
+            } else if w_has_subq {
                 let mut sq = SubqueryExecCtx {
                     store,
                     outer: None,

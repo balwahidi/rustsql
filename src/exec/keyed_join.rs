@@ -7,6 +7,7 @@ pub(super) type SlotRow = (Option<Vec<u8>>, Vec<Value>);
 struct Candidates {
     table: HashJoinTable,
     probe: usize,
+    domain: HashJoinDomain,
     _memory: Charge,
 }
 
@@ -27,7 +28,7 @@ impl Candidates {
         {
             return Ok(None);
         }
-        let Some((probe, build)) = equality(scope, slot, join) else {
+        let Some((probe, build, domain)) = equality(scope, slot, join) else {
             return Ok(None);
         };
         // Budget for sparse buckets and duplicate lists before allocating.
@@ -42,12 +43,12 @@ impl Candidates {
         {
             return Ok(None);
         }
-        let mut table = HashJoinTable::with_domains(&[HashJoinDomain::Int], rows.len());
+        let mut table = HashJoinTable::with_domains(&[domain], rows.len());
         for (i, (_, row)) in rows.iter().enumerate() {
             if i & 255 == 0 {
                 ctx.check_cancelled()?;
             }
-            if !table.insert_from_slice(row, &[build], &[HashJoinDomain::Int], i)
+            if !table.insert_from_slice(row, &[build], &[domain], i)
                 && !matches!(row.get(build), Some(Value::Null))
             {
                 return Ok(None);
@@ -56,55 +57,92 @@ impl Candidates {
         Ok(Some(Self {
             table,
             probe,
+            domain,
             _memory: memory,
         }))
     }
 
     /// Fall back to all pairs for a runtime value outside the declared domain.
     fn matches(&self, row: &[Value]) -> Option<&[usize]> {
-        if !value_matches_hash_domain(HashJoinDomain::Int, row.get(self.probe)?) {
+        if !value_matches_hash_domain(self.domain, row.get(self.probe)?) {
             return None;
         }
         Some(
             self.table
-                .probe_from_slice(row, &[self.probe], &[HashJoinDomain::Int]),
+                .probe_from_slice(row, &[self.probe], &[self.domain]),
         )
     }
 }
 
-/// A single qualified integer equality cannot have side effects on rejected pairs.
-fn equality(scope: &QueryScope, slot: usize, join: &JoinClause<'_>) -> Option<(usize, usize)> {
+/// Extract a leading lossless equi-join predicate without side effects on rejected pairs.
+fn equality(
+    scope: &QueryScope,
+    slot: usize,
+    join: &JoinClause<'_>,
+) -> Option<(usize, usize, HashJoinDomain)> {
+    let on = join.on.as_ref()?;
+    if expr_has_user_var_assign(on) || expr_is_volatile(on) || expr_has_subquery(on) {
+        return None;
+    }
+    // Check the leading conjunct so short-circuit AND semantics are preserved.
+    let mut head = on;
+    while let ExprKind::Binary {
+        op: BinaryOp::And,
+        left,
+        ..
+    } = &head.kind
+    {
+        head = left;
+    }
     let ExprKind::Binary {
         op: BinaryOp::Eq,
         left,
         right,
-    } = &join.on.as_ref()?.kind
+    } = &head.kind
     else {
         return None;
     };
     let resolve = |expr: &Expr<'_>| {
         let ExprKind::Column {
             schema,
-            table: Some(table),
+            table,
             column,
         } = &expr.kind
         else {
             return None;
         };
         let (index, local, absolute) = scope
-            .resolve_column(schema.as_deref(), Some(table), column, "on clause")
+            .resolve_column(schema.as_deref(), table.as_ref(), column, "on clause")
             .ok()?;
         let bound = &scope.tables[index];
-        if !matches!(bound.source, BoundTableSource::UserTable)
-            || !bound.schema.columns[local].col_type.is_integer()
-        {
+        if !matches!(
+            bound.source,
+            BoundTableSource::UserTable
+                | BoundTableSource::Derived { .. }
+                | BoundTableSource::Cte { .. }
+        ) {
             return None;
         }
-        Some((index, local, absolute))
+        let col = &bound.schema.columns[local];
+        Some((index, local, absolute, col.col_type, col.collation))
     };
     let (a, b) = (resolve(left)?, resolve(right)?);
     let (outer, inner) = if a.0 == slot { (b, a) } else { (a, b) };
-    (outer.0 < slot && inner.0 == slot).then_some((outer.2, inner.1))
+    if !(outer.0 < slot && inner.0 == slot) {
+        return None;
+    }
+    let domain = hash_join_domain_with_collations(
+        outer.3,
+        inner.3,
+        outer.4,
+        Coercibility::Implicit,
+        inner.4,
+        Coercibility::Implicit,
+    )?;
+    if matches!(domain, HashJoinDomain::Numeric) {
+        return None;
+    }
+    Some((outer.2, inner.1, domain))
 }
 
 type Group = (KeyedJoinRow, std::ops::Range<usize>);
@@ -189,6 +227,7 @@ fn collect(
         let start = next_acc.len();
         let mut right_matched =
             (join.join_type == JoinType::Right).then(|| vec![false; inner_rows.len()]);
+        let mut scratch = Vec::with_capacity(left_col_count + inner_col_count);
         for left_item in rows {
             ctx.check_cancelled()?;
             let hits = candidates
@@ -201,15 +240,19 @@ fn collect(
                 }
                 let r_idx = hits.map_or(i, |positions| positions[i]);
                 let (rk, r_row) = &inner_rows[r_idx];
-                let mut combined = Vec::with_capacity(left_col_count + inner_col_count);
-                combined.extend_from_slice(&left_item.row);
-                combined.extend_from_slice(r_row);
+                scratch.clear();
+                scratch.extend_from_slice(&left_item.row);
+                scratch.extend_from_slice(r_row);
 
-                if keep(&combined)? {
+                if keep(&scratch)? {
                     matched_any = true;
                     if let Some(matched) = &mut right_matched {
                         matched[r_idx] = true;
                     }
+                    let combined = std::mem::replace(
+                        &mut scratch,
+                        Vec::with_capacity(left_col_count + inner_col_count),
+                    );
                     let mut keys = Vec::with_capacity(left_item.keys.len() + 1);
                     keys.extend(left_item.keys.iter().cloned());
                     keys.push(rk.clone());
