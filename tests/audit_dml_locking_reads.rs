@@ -660,12 +660,16 @@ fn strict_cross_type_on_conversion_error_is_not_hidden_by_indexed_pruning() {
     check(
         "strict_cross_type_on_error",
         "
-        0: CREATE TABLE a(id INT PRIMARY KEY, code INT NOT NULL, qty INT NOT NULL)
+        0: CREATE TABLE a(id INT PRIMARY KEY, code INT NOT NULL, weight DECIMAL(4,0) NOT NULL, qty INT NOT NULL)
         0: CREATE TABLE b(id INT PRIMARY KEY, code VARCHAR(16) NOT NULL, active INT NOT NULL)
-        0: INSERT INTO a VALUES (1,10,0)
+        0: CREATE TABLE c(id INT PRIMARY KEY, weight INT NOT NULL)
+        0: INSERT INTO a VALUES (1,10,1,0)
         0: INSERT INTO b VALUES (1,'10',1),(2,'bad',1)
+        0: INSERT INTO c VALUES (1,1)
         A: UPDATE a JOIN b ON a.code=b.code AND b.active=1 SET a.qty=1 WHERE b.id=1 -> 1292 Truncated incorrect DOUBLE value: 'bad'
         A: UPDATE a IGNORE INDEX (PRIMARY) JOIN b IGNORE INDEX (PRIMARY) ON a.code=b.code AND b.active=1 SET a.qty=1 WHERE b.id=1 -> 1292 Truncated incorrect DOUBLE value: 'bad'
+        A: UPDATE a JOIN b USING (code) JOIN c ON a.weight=c.weight SET a.qty=1 WHERE b.id=1 -> 1292 Truncated incorrect DOUBLE value: 'bad'
+        A: UPDATE a IGNORE INDEX (PRIMARY) JOIN b IGNORE INDEX (PRIMARY) USING (code) JOIN c ON a.weight=c.weight SET a.qty=1 WHERE b.id=1 -> 1292 Truncated incorrect DOUBLE value: 'bad'
         A: SELECT qty FROM a WHERE id=1 -> 0
         ",
     );

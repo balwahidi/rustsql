@@ -81,8 +81,11 @@ pub(super) fn load_join_slots(
             .iter()
             .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign));
     let all_ons_error_free = joins.iter().all(|j| {
-        j.on.as_ref()
-            .is_none_or(|on| on_is_error_free(on, slots, params))
+        !j.natural
+            && j.using_cols.is_empty()
+            && j.on
+                .as_ref()
+                .is_none_or(|on| on_is_error_free(on, slots, params))
     });
 
     if !ctx.config.force_full_scan && !has_user_var_assign && all_ons_error_free {
