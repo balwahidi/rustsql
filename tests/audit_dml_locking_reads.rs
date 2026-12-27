@@ -445,3 +445,29 @@ fn share_a_queue(from: &'static str) {
         assert_eq!(sc.lock_mgr().metrics().active_locks, 0);
     }
 }
+
+#[test]
+fn locked_point_join_rechecks_the_customer_and_overlays_local_writes() {
+    check(
+        "locked_point_join",
+        "
+        0: CREATE TABLE orders(id INT PRIMARY KEY, customer_id INT)
+        0: CREATE TABLE customers(id INT PRIMARY KEY)
+        0: INSERT INTO customers VALUES (1),(2)
+        0: INSERT INTO orders VALUES (10,1),(11,NULL)
+        A: BEGIN
+        A: UPDATE orders SET customer_id=2 WHERE id=10 -> 1
+        B: BEGIN
+        B? SELECT o.id,c.id FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.id=10 FOR SHARE -> waits
+        A: COMMIT
+        B. -> 10,2
+        A: SELECT id FROM customers WHERE id=2 FOR UPDATE NOWAIT -> 3572 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+        A: SELECT id FROM orders WHERE id=11 FOR UPDATE NOWAIT -> 11
+        B: DELETE FROM customers WHERE id=2 -> 1
+        B: SELECT o.id,c.id FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.id=10 FOR UPDATE -> 10,NULL
+        B: SELECT o.id,c.id FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.id=11 FOR UPDATE -> 11,NULL
+        B: ROLLBACK
+        A: SELECT c.id FROM orders o JOIN customers c ON o.customer_id=c.id WHERE 10=o.id FOR UPDATE -> 2
+        ",
+    );
+}
